@@ -186,20 +186,24 @@ async fn task_log(State(st): State<AppState>, UrlPath(id): UrlPath<String>) -> s
     Ok(([(header::CONTENT_TYPE, "text/plain; charset=utf-8")], text).into_response())
 }
 
-pub fn task_action(e: &Engine, id: &str, action: &str) -> Result<crate::store::Task> {
+pub fn task_action(e: &Engine, id: &str, action: &str, reason: Option<&str>) -> Result<crate::store::Task> {
     match action {
         "ready" => e.store.transition(id, "ready", None),
         "backlog" => e.store.transition(id, "backlog", None),
         "retry" => e.retry(id, false),
         "retry-fresh" => e.retry(id, true),
         "cancel" => e.store.request_cancel(id),
-        other => bail!("unknown action '{other}' (ready, backlog, retry, retry-fresh, cancel)"),
+        "resolve" => e.resolve(id, reason),
+        other => bail!("unknown action '{other}' (ready, backlog, retry, retry-fresh, cancel, resolve)"),
     }
 }
 
-async fn act(State(st): State<AppState>, UrlPath((id, action)): UrlPath<(String, String)>) -> ApiResult {
+async fn act(State(st): State<AppState>, UrlPath((id, action)): UrlPath<(String, String)>, body: String) -> ApiResult {
     let e = Arc::clone(&st.engine);
-    let t = blocking(move || task_action(&e, &id, &action)).await?;
+    let reason = serde_json::from_str::<Value>(&body)
+        .ok()
+        .and_then(|v| v.get("reason").and_then(Value::as_str).map(str::to_string));
+    let t = blocking(move || task_action(&e, &id, &action, reason.as_deref())).await?;
     let _ = st.wake.send(());
     Ok(Json(json!(t)))
 }

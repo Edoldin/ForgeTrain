@@ -7,6 +7,7 @@ case "$FORGETRAIN_TASK_TITLE" in
   *SLEEP*) sleep 120 ;;
   *FAIL*) echo "fake agent failing on purpose"; rm -f prompt-received.txt; result true "fake agent failing on purpose"; exit 4 ;;
   *NOOP*) rm -f prompt-received.txt; exit 0 ;;
+  *ALREADY*) rm -f prompt-received.txt; result false 'Checked origin/main.\n`FORGETRAIN: NO_CHANGE` solved by abc1234'; exit 0 ;;
   *FLAG-A*) echo a > a.flag ;;
   *FLAG-B*) echo b > b.flag ;;
   *CONFLICT*) echo "$FORGETRAIN_TASK_ID" > shared.txt ;;

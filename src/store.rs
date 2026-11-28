@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 pub const STATUSES: &[&str] =
-    &["backlog", "ready", "running", "completed", "integrable", "merged", "failed", "cancelled"];
+    &["backlog", "ready", "running", "completed", "integrable", "merged", "no_change", "failed", "cancelled"];
 
 pub fn now() -> String {
     chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
@@ -66,6 +66,7 @@ pub fn report_event(status: &str) -> Option<&'static str> {
         "completed" => Some("completed"),
         "integrable" => Some("integrable"),
         "merged" => Some("merged"),
+        "no_change" => Some("no_change"),
         "failed" => Some("failed"),
         "cancelled" => Some("cancelled"),
         _ => None,
@@ -118,7 +119,12 @@ pub fn transition_allowed(from: &str, to: &str) -> bool {
             | ("integrable", "completed") // its candidate was dropped; integrate again
             | ("completed", "failed") // rejected by an integration train
             | ("failed", "ready")
+            | ("failed", "cancelled") // closed by the user without retrying
             | ("cancelled", "ready")
+            // nothing to do: the agent found the task already solved, or the user resolved it
+            | ("running", "no_change")
+            | ("backlog" | "ready" | "failed" | "cancelled", "no_change")
+            | ("no_change", "ready")
     )
 }
 
@@ -314,9 +320,9 @@ impl Store {
         let c = self.conn()?;
         let changed = c.execute(
             "UPDATE tasks SET status=?2, updated_at=?3,
-                last_error = CASE WHEN ?2 IN ('failed','cancelled') THEN ?4 WHEN ?2='ready' THEN last_error ELSE NULL END,
+                last_error = CASE WHEN ?2 IN ('failed','cancelled','no_change') THEN ?4 WHEN ?2='ready' THEN last_error ELSE NULL END,
                 cancel_requested = 0,
-                finished_at = CASE WHEN ?2 IN ('completed','failed','cancelled','integrable','merged') THEN ?3 ELSE finished_at END
+                finished_at = CASE WHEN ?2 IN ('completed','failed','cancelled','integrable','merged','no_change') THEN ?3 ELSE finished_at END
              WHERE id=?1 AND status=?5",
             params![t.id, to, stamp, error, t.status],
         )?;
@@ -577,6 +583,13 @@ impl Store {
                 self.task(&t.id)
             }
             "backlog" | "ready" => self.transition(&t.id, "cancelled", Some("cancelled by user")),
+            "failed" => {
+                let why = match t.last_error.as_deref() {
+                    Some(e) => format!("closed by user after failure: {e}"),
+                    None => "closed by user after failure".into(),
+                };
+                self.transition(&t.id, "cancelled", Some(&why))
+            }
             s => bail!("task {} is '{}' and cannot be cancelled", t.id, s),
         }
     }

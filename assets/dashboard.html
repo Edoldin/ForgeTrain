@@ -9,7 +9,7 @@
   --bg: #f6f6f4; --panel: #ffffff; --ink: #1b1d1f; --muted: #6a6f75; --line: #e3e3df;
   --accent: #c2410c; --accent-ink: #ffffff;
   --s-backlog: #8a8f96; --s-ready: #2563eb; --s-running: #c2410c; --s-completed: #0f766e;
-  --s-integrable: #15803d; --s-merged: #7c3aed; --s-failed: #b91c1c; --s-cancelled: #6b7280;
+  --s-integrable: #15803d; --s-merged: #7c3aed; --s-no_change: #0e7490; --s-failed: #b91c1c; --s-cancelled: #6b7280;
   --mono: ui-monospace, "SF Mono", "Cascadia Code", Menlo, Consolas, monospace;
 }
 @media (prefers-color-scheme: dark) {
@@ -17,7 +17,7 @@
     --bg: #121315; --panel: #1b1d20; --ink: #e8e8e6; --muted: #9a9fa6; --line: #2c2f33;
     --accent: #f97316; --accent-ink: #111;
     --s-backlog: #9aa0a6; --s-ready: #60a5fa; --s-running: #fb923c; --s-completed: #2dd4bf;
-    --s-integrable: #4ade80; --s-merged: #a78bfa; --s-failed: #f87171; --s-cancelled: #9ca3af;
+    --s-integrable: #4ade80; --s-merged: #a78bfa; --s-no_change: #22d3ee; --s-failed: #f87171; --s-cancelled: #9ca3af;
   }
 }
 * { box-sizing: border-box; }
@@ -32,8 +32,8 @@ main { max-width: 1200px; margin: 0 auto; padding: 18px 16px 60px; display: grid
 @media (max-width: 900px) { main { grid-template-columns: minmax(0, 1fr); } }
 section { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; min-width: 0; }
 section h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); margin: 0 0 10px; font-weight: 600; }
-.counts { grid-column: 1 / -1; display: grid; grid-template-columns: repeat(8, minmax(0, 1fr)); gap: 8px; padding: 0; background: none; border: 0; }
-@media (max-width: 700px) { .counts { grid-template-columns: repeat(4, minmax(0, 1fr)); } }
+.counts { grid-column: 1 / -1; display: grid; grid-template-columns: repeat(9, minmax(0, 1fr)); gap: 8px; padding: 0; background: none; border: 0; }
+@media (max-width: 700px) { .counts { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
 .count { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; cursor: pointer; }
 .count.active { outline: 2px solid var(--accent); }
 .count .n { font-size: 22px; font-weight: 650; font-variant-numeric: tabular-nums; }
@@ -124,7 +124,7 @@ dialog pre { margin: 0; padding: 12px 14px; font-family: var(--mono); font-size:
   <pre id="logBody"></pre>
 </dialog>
 <script>
-const STATUSES = ["backlog","ready","running","completed","integrable","merged","failed","cancelled"];
+const STATUSES = ["backlog","ready","running","completed","integrable","merged","no_change","failed","cancelled"];
 const $ = (id) => document.getElementById(id);
 let filter = null, logTarget = null;
 
@@ -172,8 +172,10 @@ function actionsFor(t) {
   const out = [];
   if (t.status === "backlog") out.push(b("ready", "Queue"));
   if (t.status === "ready") out.push(b("backlog", "Unqueue"));
-  if (["failed","cancelled"].includes(t.status)) { out.push(b("retry", "Retry")); out.push(b("retry-fresh", "Retry fresh")); }
+  if (["failed","cancelled","no_change"].includes(t.status)) { out.push(b("retry", "Retry")); out.push(b("retry-fresh", "Retry fresh")); }
   if (["backlog","ready","running"].includes(t.status)) out.push(b("cancel", "Cancel"));
+  if (t.status === "failed") out.push(`<button data-id="${t.id}" data-act="cancel" title="Close it without retrying">Close</button>`);
+  if (["failed","cancelled","backlog","ready"].includes(t.status)) out.push(`<button data-id="${t.id}" data-act="resolve" title="Nothing to do (already solved, obsolete): close it as no_change">No change</button>`);
   if (t.attempts > 0) out.push(`<button data-log="${t.id}" data-name="${esc(t.title)}">Log</button>`);
   return out.join("");
 }
@@ -191,7 +193,8 @@ async function refresh() {
       `<span>spent <b>$${st.spend.last_24h.toFixed(2)}</b>/24h${st.spend.daily_budget > 0 ? ` of $${st.spend.daily_budget.toFixed(2)}` : ""}</span>` +
       (st.budget_paused ? `<span><b>${esc(st.budget_paused)}</b></span>` : "") +
       (st.reports.failed ? `<span title="forgetrain connector status"><b>${st.reports.failed} ticket report(s) failed</b></span>` : "") +
-      (st.shutting_down ? `<span><b>stopping…</b></span>` : "");
+      (st.shutting_down ? `<span><b>stopping…</b></span>` : "") +
+      `<span class="small" title="The dashboard refreshes every few seconds">updated ${new Date().toLocaleTimeString()}</span>`;
     document.title = `ForgeTrain · ${repoName}` + (st.active.length ? ` (${st.active.length} running)` : "");
     $("trainBtn").disabled = st.train_running || !st.counts.completed;
     $("importBtn").style.display = st.connectors.some(c => c.import) ? "" : "none";
@@ -202,7 +205,7 @@ async function refresh() {
     $("tasks").innerHTML = rows.length ? rows.map(t => `<tr>
       <td class="id">${t.id}</td>
       <td><div class="title">${esc(t.title)}</div>${t.source ? `<div class="small">${t.ext_url && /^https?:/.test(t.ext_url) ? `<a href="${esc(t.ext_url)}" target="_blank" rel="noopener">${esc(t.source)} #${esc(t.ext_id)}</a>` : `${esc(t.source)} #${esc(t.ext_id)}`}</div>` : ""}${t.description ? `<div class="small">${esc(t.description.slice(0, 160))}${t.description.length > 160 ? "…" : ""}</div>` : ""}
-        ${t.last_error && ["failed","cancelled","ready"].includes(t.status) ? `<div class="err">${esc(t.last_error)}</div>` : ""}
+        ${t.last_error && ["failed","cancelled","ready"].includes(t.status) ? `<div class="err">${esc(t.last_error)}</div>` : ""}${t.last_error && t.status === "no_change" ? `<div class="small">${esc(t.last_error)}</div>` : ""}
         ${t.branch ? `<div class="small mono">${esc(t.branch)}</div>` : ""}</td>
       <td>${statusChip(t.status, t.status === "running")}${t.cancel_requested ? `<div class="small">cancelling…</div>` : ""}<div class="small">${ago(t.updated_at)}</div></td>
       <td class="small">${t.attempts}${t.cost_usd > 0 ? `<div>$${t.cost_usd.toFixed(2)}${t.max_budget_usd ? ` / $${t.max_budget_usd.toFixed(2)}` : ""}</div>` : ""}${t.model ? `<div class="mono">${esc(t.model)}</div>` : ""}</td>
@@ -220,7 +223,7 @@ async function refresh() {
     $("events").innerHTML = events.map(e => `<div class="item"><span class="small">${ago(e.created_at)}</span>
       <span class="mono">${e.task_id || (e.train_id ? "train " + e.train_id : "")}</span> ${esc(e.kind)} <span class="small">${esc(e.details).slice(0, 140)}</span></div>`).join("");
   } catch (e) {
-    $("meta").textContent = "Disconnected: " + e.message;
+    $("meta").textContent = `Disconnected (${new Date().toLocaleTimeString()}): ` + e.message;
   }
   if (logTarget) loadLog();
 }
@@ -277,6 +280,7 @@ $("importBtn").onclick = async () => {
 $("trainBtn").onclick = async () => { try { await api("/api/trains", { method: "POST", body: "{}" }); setTimeout(refresh, 300); } catch (e) { showError(e); } };
 refresh();
 setInterval(refresh, 2500);
+document.addEventListener("visibilitychange", () => { if (!document.hidden) refresh(); });
 </script>
 </body>
 </html>

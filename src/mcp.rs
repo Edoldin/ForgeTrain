@@ -45,12 +45,13 @@ fn tools() -> Value {
         },
         {
             "name": "forgetrain_task_action",
-            "description": "Change a task: ready (queue it), backlog, retry (keep previous work), retry-fresh (discard branch), cancel.",
+            "description": "Change a task: ready (queue it), backlog, retry (keep previous work), retry-fresh (discard branch), cancel (also closes a failed task), resolve (close it as needing no change, e.g. already solved; optional reason).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "id": { "type": "string" },
-                    "action": { "type": "string", "enum": ["ready", "backlog", "retry", "retry-fresh", "cancel"] }
+                    "action": { "type": "string", "enum": ["ready", "backlog", "retry", "retry-fresh", "cancel", "resolve"] },
+                    "reason": { "type": "string", "description": "For resolve: why no change is needed" }
                 },
                 "required": ["id", "action"]
             }
@@ -118,7 +119,7 @@ fn call(engine: &Engine, name: &str, args: &Value) -> Result<String> {
         "forgetrain_task_action" => {
             let id = s("id").ok_or_else(|| anyhow!("id is required"))?;
             let action = s("action").ok_or_else(|| anyhow!("action is required"))?;
-            let t = server::task_action(engine, &id, &action)?;
+            let t = server::task_action(engine, &id, &action, s("reason").as_deref())?;
             Ok(format!("Task {} is now {}", t.id, t.status))
         }
         "forgetrain_list_trains" => Ok(pretty(json!(engine.store.trains(20)?))),

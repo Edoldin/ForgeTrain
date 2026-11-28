@@ -40,6 +40,8 @@ enum Check {
 
 enum End {
     Completed(String),
+    /// The agent reported that the task needs no change (reason).
+    NoChange(String),
     Cancelled,
     Interrupted,
 }
@@ -259,6 +261,11 @@ impl Engine {
                 procs::log_line(&log, "=== forgetrain: task completed ===");
                 "completed"
             }
+            Ok(End::NoChange(reason)) => {
+                self.store.transition(id, "no_change", Some(&reason))?;
+                procs::log_line(&log, &format!("=== forgetrain: no change needed: {reason} ==="));
+                "no_change"
+            }
             Ok(End::Cancelled) => {
                 self.store.transition(id, "cancelled", Some("cancelled by user"))?;
                 procs::log_line(&log, "=== forgetrain: task cancelled ===");
@@ -276,7 +283,7 @@ impl Engine {
                 "failed"
             }
         };
-        if matches!(final_status, "completed" | "cancelled" | "failed") {
+        if matches!(final_status, "completed" | "cancelled" | "failed" | "no_change") {
             self.retire_worktree(id, final_status);
         }
         Ok(final_status.to_string())
@@ -468,7 +475,18 @@ impl Engine {
             }
         }
         if gitops::commits_ahead(&ws, &start, "HEAD")? == 0 {
-            bail!("agent finished without producing any change");
+            let said = result.as_ref().and_then(|r| r.text.clone()).unwrap_or_else(|| read_from(&log, offset));
+            if let Some(reason) = agent::no_change_reason(&said) {
+                return Ok(End::NoChange(reason));
+            }
+            match result.as_ref().and_then(|r| r.text.as_deref()).map(excerpt).filter(|t| !t.is_empty()) {
+                Some(text) => bail!(
+                    "agent finished without producing any change (if that is right, mark it with \
+                     'forgetrain task resolve {}'); the agent said: {text}",
+                    task.id
+                ),
+                None => bail!("agent finished without producing any change"),
+            }
         }
         match self.validate(&ws, &log, &stop, self.cfg.validation.task_checks(), Stage::Task)? {
             Check::Pass => {}
@@ -527,14 +545,26 @@ impl Engine {
 
     pub fn retry(&self, id: &str, fresh: bool) -> Result<Task> {
         let t = self.store.task(id)?;
-        if !matches!(t.status.as_str(), "failed" | "cancelled") {
-            bail!("only failed or cancelled tasks can be retried (task {} is {})", t.id, t.status);
+        if !matches!(t.status.as_str(), "failed" | "cancelled" | "no_change") {
+            bail!("only failed, cancelled or no_change tasks can be retried (task {} is {})", t.id, t.status);
         }
         if fresh {
             self.discard_workspace(&t)?;
             self.store.reset_branch(&t.id)?;
         }
         self.store.transition(&t.id, "ready", None)
+    }
+
+    /// Close a task that needs no change (already solved, obsolete...). It is not retried.
+    pub fn resolve(&self, id: &str, reason: Option<&str>) -> Result<Task> {
+        let t = self.store.task(id)?;
+        if !matches!(t.status.as_str(), "backlog" | "ready" | "failed" | "cancelled") {
+            bail!("only backlog, ready, failed or cancelled tasks can be resolved (task {} is {})", t.id, t.status);
+        }
+        let reason = reason.map(str::trim).filter(|r| !r.is_empty()).unwrap_or("resolved by user: no change needed");
+        let t = self.store.transition(&t.id, "no_change", Some(reason))?;
+        self.retire_worktree(&t.id, "no_change");
+        self.store.task(&t.id)
     }
 
     fn discard_workspace(&self, t: &Task) -> Result<()> {
@@ -552,7 +582,7 @@ impl Engine {
     pub fn clean(&self, include_failed: bool) -> Result<usize> {
         let mut n = 0;
         for t in self.store.tasks(None)? {
-            let eligible = matches!(t.status.as_str(), "integrable" | "merged" | "cancelled")
+            let eligible = matches!(t.status.as_str(), "integrable" | "merged" | "cancelled" | "no_change")
                 || (include_failed && t.status == "failed");
             if let (true, Some(ws)) = (eligible, &t.workspace) {
                 let _g = self.git_lock.lock().unwrap();
@@ -1122,6 +1152,12 @@ impl Engine {
                     self.discard_workspace(&current)?;
                     self.store.reset_branch(&t.id)?;
                 }
+                // "nothing to do" may have relied on the dropped work: check again
+                "no_change" => {
+                    self.discard_workspace(&current)?;
+                    self.store.reset_branch(&t.id)?;
+                    self.store.transition(&t.id, "ready", Some(reason))?;
+                }
                 _ => continue,
             }
             self.store.event(Some(&t.id), None, "reset", reason)?;
@@ -1249,6 +1285,10 @@ impl Engine {
                 "ForgeTrain: attempt {} failed: {}",
                 t.attempts,
                 t.last_error.as_deref().unwrap_or("see the task log")
+            ),
+            "no_change" => format!(
+                "ForgeTrain: no change needed: {}",
+                t.last_error.as_deref().unwrap_or("the task is already done")
             ),
             "cancelled" => "ForgeTrain: the task was cancelled.".into(),
             other => format!("ForgeTrain: {other}"),
@@ -1486,6 +1526,15 @@ fn short(sha: &str) -> &str {
 }
 
 /// Last meaningful line the agent printed, to surface the reason for a failure.
+/// First 600 characters of an agent's final message, on one line.
+fn excerpt(text: &str) -> String {
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    match flat.char_indices().nth(600) {
+        Some((i, _)) => format!("{}…", &flat[..i]),
+        None => flat,
+    }
+}
+
 fn last_output_line(log: &Path) -> Option<String> {
     let text = procs::tail(log, 4096);
     let line =

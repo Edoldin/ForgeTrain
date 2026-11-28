@@ -302,8 +302,10 @@ fn server_schedules_trains_cancels_and_recovers() {
     assert_eq!(code, 200, "{body}");
     let id = serde_json::from_str::<Value>(&body).unwrap()["id"].as_str().unwrap().to_string();
     wait_for("auto train", Duration::from_secs(60), || status_of(&r.root, &id) == "integrable");
-    let (_, trains) = http(&url, "GET", "/api/trains", None, None);
-    assert!(trains.contains("passed"), "{trains}");
+    // Tasks become integrable just before the train record is marked passed.
+    wait_for("train passed", Duration::from_secs(10), || {
+        http(&url, "GET", "/api/trains", None, None).1.contains("passed")
+    });
 
     // Cancel a running task.
     let sleeper = add(&r.root, "SLEEP cancel me");
@@ -792,4 +794,58 @@ fn parallel_isolation_tests_tasks_side_by_side() {
             .any(|e| { e.unwrap().file_name().to_string_lossy().contains("-iso-") }),
         "isolation worktrees are removed"
     );
+}
+
+#[test]
+fn no_change_tasks_are_not_failures() {
+    let r = setup(2, "");
+    let already = add(&r.root, "ALREADY solved on main");
+    let out = ft(&r.root, &["run", "--limit", "5"]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "a no-change task is not a failure: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let t = task_of(&r.root, &already);
+    assert_eq!(t["status"], "no_change");
+    assert_eq!(t["last_error"], "solved by abc1234");
+    assert_eq!(t["cost_usd"], 0.25);
+    assert!(!r.root.join(".forgetrain/worktrees").join(&already).exists(), "its worktree is removed");
+    let show = ft_ok(&r.root, &["task", "show", &already]);
+    assert!(show.contains("Reason:    solved by abc1234"), "{show}");
+    let status: Value = serde_json::from_str(&ft_ok(&r.root, &["status", "--json"])).unwrap();
+    assert_eq!(status["counts"]["no_change"], 1, "{status}");
+    assert_eq!(status["counts"]["failed"], 0, "{status}");
+    // Nothing to integrate, and the prompt explained the marker.
+    let prompt = std::fs::read_to_string(r.root.join(format!(".forgetrain/logs/{already}.prompt.md"))).unwrap();
+    assert!(prompt.contains("FORGETRAIN: NO_CHANGE <reason>"), "{prompt}");
+
+    // Without the marker, no change is still a failure, and the agent's words are kept.
+    let noop = add(&r.root, "NOOP change");
+    let fail = add(&r.root, "FAIL on purpose");
+    let out = ft(&r.root, &["run", "--limit", "5"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(status_of(&r.root, &noop), "failed");
+    let err = task_of(&r.root, &fail)["last_error"].as_str().unwrap().to_string();
+
+    // A failed task can be closed (cancelled, keeping why) or resolved as needing no change.
+    ft_ok(&r.root, &["task", "cancel", &noop]);
+    let t = task_of(&r.root, &noop);
+    assert_eq!(t["status"], "cancelled");
+    assert!(t["last_error"].as_str().unwrap().contains("closed by user after failure"), "{t}");
+    ft_ok(&r.root, &["task", "resolve", &fail, "--reason", "duplicate of another ticket"]);
+    let t = task_of(&r.root, &fail);
+    assert_eq!(t["status"], "no_change");
+    assert_eq!(t["last_error"], "duplicate of another ticket");
+    assert!(!err.is_empty());
+    let out = ft(&r.root, &["task", "resolve", &fail]);
+    assert!(!out.status.success(), "resolving twice is refused");
+    // ...and reopened if that was wrong.
+    ft_ok(&r.root, &["task", "retry", &already]);
+    assert_eq!(status_of(&r.root, &already), "ready");
+}
+
+fn task_of(root: &Path, id: &str) -> Value {
+    tasks(root).into_iter().find(|t| t["id"] == id).unwrap()
 }

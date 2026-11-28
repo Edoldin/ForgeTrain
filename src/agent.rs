@@ -97,6 +97,34 @@ pub struct AgentResult {
     pub subtype: Option<String>,
 }
 
+/// Line an agent prints when the task needs no change.
+pub const NO_CHANGE_MARKER: &str = "FORGETRAIN: NO_CHANGE";
+
+/// Reason given with the no-change marker, if `output` contains it (the last occurrence wins).
+/// Markdown decoration around the marker (`code`, **bold**, list bullets) is tolerated.
+pub fn no_change_reason(output: &str) -> Option<String> {
+    output.lines().rev().find_map(|line| {
+        let l = line.trim().trim_start_matches(['-', '>', ' ']);
+        // Markdown wrapped around the marker itself: `FORGETRAIN: NO_CHANGE` or **...**
+        let deco = &l[..l.len() - l.trim_start_matches(['*', '`']).len()];
+        let l = &l[deco.len()..];
+        let head = l.get(..NO_CHANGE_MARKER.len()).filter(|h| h.eq_ignore_ascii_case(NO_CHANGE_MARKER))?;
+        let mut rest = &l[head.len()..];
+        let closed = !deco.is_empty() && rest.starts_with(deco);
+        if closed {
+            rest = &rest[deco.len()..];
+        }
+        let mut reason = rest.trim_start_matches(|c: char| c.is_whitespace() || matches!(c, ':' | '-')).trim_end();
+        if !closed && !deco.is_empty() {
+            reason = reason.strip_suffix(deco).unwrap_or(reason).trim_end();
+        }
+        if reason.starts_with("<reason>") {
+            return None; // the rule from the prompt, echoed by the agent CLI
+        }
+        Some(if reason.is_empty() { "the agent found nothing to change".to_string() } else { reason.to_string() })
+    })
+}
+
 pub fn parse_result(output: &str) -> Option<AgentResult> {
     output.lines().rev().map(str::trim).filter(|l| l.starts_with('{') && l.contains("total_cost_usd")).find_map(|l| {
         let v: serde_json::Value = serde_json::from_str(l).ok()?;
@@ -181,7 +209,10 @@ pub fn prompt(task: &Task, ctx: &PromptContext) -> String {
          - Implement only this task. Avoid unrelated edits and refactors.\n\
          - Never weaken, skip or delete tests or validation to make them pass.\n\
          - Do not push, merge, rebase onto other branches or change git configuration.\n\
-         - If you are blocked, stop and explain why instead of producing a partial solution.\n",
+         - If you are blocked, stop and explain why instead of producing a partial solution.\n\
+         - If the task is already done or needs no change, change nothing and end your final message with \
+         one line `{marker} <reason>`, where the reason says why (e.g. the commit that already solved it).\n",
+        marker = NO_CHANGE_MARKER,
         id = task.id,
         title = task.title,
         desc = if task.description.trim().is_empty() { "(no further description)" } else { task.description.trim() },
@@ -223,7 +254,7 @@ pub fn prompt(task: &Task, ctx: &PromptContext) -> String {
             "The worktree contains the previous attempt's work."
         };
         p.push_str(&format!(
-            "\nThis is attempt {}. The previous attempt failed with:\n{}\n{state}\n",
+            "\nThis is attempt {}. The previous attempt ended with:\n{}\n{state}\n",
             task.attempts, err
         ));
     }
@@ -233,6 +264,26 @@ pub fn prompt(task: &Task, ctx: &PromptContext) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn no_change_marker() {
+        use super::no_change_reason as r;
+        assert_eq!(r("Checked.\nFORGETRAIN: NO_CHANGE fixed by abc123").as_deref(), Some("fixed by abc123"));
+        assert_eq!(r("`FORGETRAIN: NO_CHANGE: already on main`").as_deref(), Some("already on main"));
+        assert_eq!(r("- **forgetrain: no_change** - done in #12").as_deref(), Some("done in #12"));
+        assert_eq!(r("FORGETRAIN: NO_CHANGE").as_deref(), Some("the agent found nothing to change"));
+        assert_eq!(r("one line `FORGETRAIN: NO_CHANGE <reason>`, where"), None);
+        assert_eq!(r("FORGETRAIN: NO_CHANGE <reason>"), None);
+        assert_eq!(r("I changed nothing."), None);
+        assert_eq!(r("ñandú FORGETRAIN"), None);
+        assert_eq!(
+            r("`FORGETRAIN: NO_CHANGE` `greet()` already returns it").as_deref(),
+            Some("`greet()` already returns it")
+        );
+        assert_eq!(r("**FORGETRAIN: NO_CHANGE** see `a.rs`").as_deref(), Some("see `a.rs`"));
+        assert_eq!(r("**FORGETRAIN: NO_CHANGE: done**").as_deref(), Some("done"));
+        assert_eq!(r("FORGETRAIN: NO_CHANGE `greet()` is fine").as_deref(), Some("`greet()` is fine"));
+    }
+
     use super::*;
 
     fn task() -> Task {

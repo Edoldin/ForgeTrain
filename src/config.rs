@@ -9,7 +9,7 @@ pub const ISOLATION: &[&str] = &["bisect", "linear", "parallel", "none"];
 pub const KEEP_WORKTREES: &[&str] = &["failed", "all", "none"];
 pub const BUILTIN_CONNECTORS: &[&str] = &["github", "files"];
 /// Task events reported to ticket connectors.
-pub const EVENTS: &[&str] = &["started", "completed", "integrable", "merged", "failed", "cancelled"];
+pub const EVENTS: &[&str] = &["started", "completed", "integrable", "merged", "no_change", "failed", "cancelled"];
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]

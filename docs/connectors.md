@@ -21,7 +21,7 @@ builtin = "github"                 # built-in connector: "github" or "files"
 import = true                      # use it as a ticket source (default true)
 import_as = "backlog"              # "backlog": review imported tasks first; "ready": run them right away
 poll_minutes = 5                   # server: how often to look for new tickets
-report = ["started", "completed", "integrable", "merged", "failed", "cancelled"]  # events sent back
+report = ["started", "completed", "integrable", "merged", "no_change", "failed", "cancelled"]  # events sent back
 timeout_seconds = 120              # per request; the process tree is killed after it
 options = { labels = ["forgetrain"] }   # free-form, passed to the connector verbatim
 
@@ -115,6 +115,7 @@ Sent when a task created from one of your tickets reaches an event listed in `re
 | `completed` | the change passed the task checks |
 | `integrable` | it is part of a candidate that passed the train checks |
 | `merged` | its changes landed in the base branch |
+| `no_change` | nothing to do: the agent found it already solved, or a user resolved it (`task.last_error` holds the reason) |
 | `failed` | the attempt failed or a train rejected it (`task.last_error` says why) |
 | `cancelled` | the task was cancelled |
 

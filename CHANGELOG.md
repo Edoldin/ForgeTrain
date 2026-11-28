@@ -59,6 +59,14 @@ Makes the pipeline work for large projects (slow test suites, remote-first workf
   The others run once on the accepted set. New `isolation = "parallel"` tests tasks alone side by side
   (`isolation_workers`).
 
+- **`no_change` task status**: an agent that finds the task already done (e.g. solved on the base) ends
+  with `FORGETRAIN: NO_CHANGE <reason>`. The task then closes as `no_change` with that reason instead of
+  failing, is not retried, and the `no_change` event is reported to its ticket. `forgetrain task resolve ID
+  [--reason]` does the same by hand. Without the marker, "no change" is still a failure, and the error now
+  quotes the agent's final message.
+- `forgetrain task cancel` also closes a failed task so it is not retried (the failure reason is kept).
+  The dashboard has Close and No change buttons and shows when it last refreshed.
+
 ### Changed
 - `create_pr = true` now delivers through the built-in github connector (same behaviour; PR bodies link
   imported GitHub issues with `Closes #n`).

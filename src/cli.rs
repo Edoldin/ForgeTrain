@@ -154,8 +154,15 @@ pub enum TaskCommands {
         #[arg(long)]
         fresh: bool,
     },
-    /// Cancel a queued or running task
+    /// Cancel a queued or running task, or close a failed one so it is not retried
     Cancel { id: String },
+    /// Close a task that needs no change (already solved, obsolete); it is not retried
+    Resolve {
+        id: String,
+        /// Why no change is needed (kept with the task and reported to its ticket)
+        #[arg(long)]
+        reason: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -497,7 +504,7 @@ fn task(root: &Path, command: TaskCommands) -> Result<()> {
                 println!("Ticket:    {src} #{ext} {}", t.ext_url.as_deref().unwrap_or(""));
             }
             if let Some(err) = &t.last_error {
-                println!("Error:     {err}");
+                println!("{}{err}", if t.status == "no_change" { "Reason:    " } else { "Error:     " });
             }
             println!("Created:   {}\nUpdated:   {}", t.created_at, t.updated_at);
             if !t.description.is_empty() {
@@ -512,9 +519,10 @@ fn task(root: &Path, command: TaskCommands) -> Result<()> {
             let t = e.store.task(&id)?;
             print!("{}", procs::tail(&e.log_path(&t.id), u64::MAX));
         }
-        TaskCommands::Ready { id } => report(server::task_action(&e, &id, "ready")?),
-        TaskCommands::Backlog { id } => report(server::task_action(&e, &id, "backlog")?),
+        TaskCommands::Ready { id } => report(server::task_action(&e, &id, "ready", None)?),
+        TaskCommands::Backlog { id } => report(server::task_action(&e, &id, "backlog", None)?),
         TaskCommands::Retry { id, fresh } => report(e.retry(&id, fresh)?),
+        TaskCommands::Resolve { id, reason } => report(e.resolve(&id, reason.as_deref())?),
         TaskCommands::Cancel { id } => {
             let t = e.store.request_cancel(&id)?;
             if t.status == "running" {

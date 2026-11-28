@@ -41,7 +41,7 @@ claude mcp add forgetrain -- forgetrain mcp
 ```
 
 Tools: `forgetrain_status`, `forgetrain_add_task`, `forgetrain_list_tasks`, `forgetrain_show_task`,
-`forgetrain_task_action` (ready, backlog, retry, retry-fresh, cancel), `forgetrain_list_trains`, `forgetrain_start_server`.
+`forgetrain_task_action` (ready, backlog, retry, retry-fresh, cancel, resolve), `forgetrain_list_trains`, `forgetrain_start_server`.
 
 ## 4. CLI equivalents
 
@@ -53,6 +53,7 @@ forgetrain status
 forgetrain task show <id>      # history and last error
 forgetrain task log <id>       # full agent + validation log
 forgetrain task retry <id> [--fresh]
+forgetrain task resolve <id> --reason "..."   # close a task that needs no change
 forgetrain trains              # integration results and candidate branches
 forgetrain train --drop <id>   # discard a candidate the user will not merge
 forgetrain sync                # mark tasks whose changes landed in the base as merged
@@ -77,4 +78,7 @@ with `forgetrain connector test -- python3 my_connector.py`.
 - `integrable`: merged into a passing candidate branch. Review/merge that branch (or the PR, when `create_pr = true`).
   Later trains stack on an unmerged candidate, so merging the newest candidate merges the whole stack.
 - `merged`: its changes are in the base.
-- `failed`: see `last_error` and the log; retry or rewrite the task.
+- `no_change`: the agent found nothing to do (e.g. already solved on the base); `last_error` holds its reason.
+  Not retried. Tasks that ask to "check first whether it is already solved" end this way instead of failing.
+- `failed`: see `last_error` and the log; retry, rewrite, or close it (`task cancel`, or `task resolve` when
+  the change turned out to be unnecessary).

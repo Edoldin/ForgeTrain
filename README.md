@@ -118,7 +118,7 @@ backlog ─► ready ─► running ─► completed ─► integrable ─► me
                       │            │              │
                       ▼            ▼              ▼
               failed / cancelled   failed      completed (train dropped)
-                                (rejected)
+                  no_change     (rejected)
 ```
 
 1. **Run.** For a ready task ForgeTrain creates branch `forgetrain/task-<id>` and a worktree under
@@ -127,7 +127,9 @@ backlog ─► ready ─► running ─► completed ─► integrable ─► me
    so it cannot conflict with it. The agent runs there with the task as a prompt on stdin. Its process tree is killed when it
    exceeds `timeout_minutes` or the task is cancelled.
 2. **Task checks.** Leftover changes are committed (`auto_commit`). The task fails if nothing changed or a
-   **task check** fails (`validation.task`, keep it fast: build, lint, format).
+   **task check** fails (`validation.task`, keep it fast: build, lint, format). An agent that finds the
+   task already done ends its answer with a line `FORGETRAIN: NO_CHANGE <reason>` (the prompt asks for
+   it): the task becomes `no_change` with that reason, which is not a failure and is not retried.
 3. **Integrate.** A train takes up to `batch_size` completed tasks in queue order and merges them onto the
    base in a fresh candidate branch. Conflicting tasks are rejected right away, with no tests needed, and
    requeued from scratch on top of the new candidate (`conflict_retries`, 1 by default). Then the **train
@@ -161,8 +163,9 @@ Restarting is safe. If the server dies, tasks left `running` are requeued on the
 | `forgetrain task edit ID [--model M] [--budget USD] [--label L]` | Change model, budget or labels |
 | `forgetrain task list [--status S] [--json]` | List tasks |
 | `forgetrain task show ID` / `task log ID` | Details and history / full log |
-| `forgetrain task ready\|backlog\|cancel ID` | Queue, unqueue, cancel (also stops a running agent) |
-| `forgetrain task retry ID [--fresh]` | Requeue a failed task (`--fresh` discards its branch) |
+| `forgetrain task ready\|backlog\|cancel ID` | Queue, unqueue, cancel (also stops a running agent, or closes a failed task) |
+| `forgetrain task resolve ID [--reason TEXT]` | Close a task that needs no change (already solved, obsolete) |
+| `forgetrain task retry ID [--fresh]` | Requeue a failed, cancelled or no_change task (`--fresh` discards its branch) |
 | `forgetrain run [--limit N] [--train]` | Run ready tasks once without a server |
 | `forgetrain train [--batch N] [--no-chain]` | Run an integration train |
 | `forgetrain train --drop TRAIN_ID` | Discard an accepted candidate and the trains stacked on it |
