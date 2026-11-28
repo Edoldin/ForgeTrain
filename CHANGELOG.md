@@ -103,6 +103,10 @@ Makes the pipeline work for large projects (slow test suites, remote-first workf
   priorities. Ready tasks, and completed tasks waiting for a train, are taken by priority, then by age.
   `task add/edit --priority N`, `priority` in `POST /api/tasks`.
 
+- **Server resources**: `GET /api/system` and a *Server* panel in the dashboard show CPU, memory, swap,
+  disk space and worktrees size per repository, and what each running task uses, to help size
+  `max_parallel`.
+
 ### Changed
 - `create_pr = true` now delivers through the built-in github connector (same behaviour; PR bodies link
   imported GitHub issues with `Closes #n`).

@@ -344,6 +344,7 @@ All endpoints are JSON. Send `Authorization: Bearer <token>` when a token is con
 | `POST /api/import` | Import new tickets from the connectors |
 | `GET /api/events?limit=N`, `GET /api/health`, `POST /api/shutdown` | Misc |
 | `GET /api/projects`, `POST /api/projects` `{path}`, `POST /api/hub/shutdown` | Repositories served by the server |
+| `GET /api/system` | Server resources: `hostname`, `os`, `cpu` (`count`, `usage_percent`, `load_average`, null on Windows), `memory` and `swap`, `server` (`version`, `uptime_seconds`, own `memory`), `projects` (`disk` `total`/`free` of the repository's volume, `worktrees_bytes`, measured in the background at most once a minute and null until the first result) and `agents` (processes, `cpu_percent` of the machine and `memory` of each running task's process tree). Sizes in bytes |
 | `GET /api/accounts[?refresh=1]`, `POST /api/accounts` `{name, provider, mode, api_key?, weekly_limit?}` | Agent accounts with usage / add |
 | `POST /api/accounts/{id}` `{enabled?, weekly_limit?}`, `DELETE /api/accounts/{id}` | Change / remove an account |
 | `GET /api/providers`, `POST /api/providers/{id}/install`, `GET /api/providers/{id}/install` | Agent CLIs / install one / progress |

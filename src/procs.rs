@@ -7,6 +7,7 @@ use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -85,6 +86,30 @@ pub fn log_line(path: &Path, line: &str) {
     }
 }
 
+/// Supervised children alive right now: working directory and PID.
+static RUNNING: Mutex<Vec<(PathBuf, u32)>> = Mutex::new(Vec::new());
+
+/// PIDs of the supervised children (agents and checks) currently running in `cwd`.
+pub fn running_in(cwd: &Path) -> Vec<u32> {
+    RUNNING.lock().unwrap().iter().filter(|(d, _)| d == cwd).map(|(_, pid)| *pid).collect()
+}
+
+/// Lists a child in `RUNNING` until dropped.
+struct Tracked(u32);
+
+impl Tracked {
+    fn new(cwd: &Path, pid: u32) -> Self {
+        RUNNING.lock().unwrap().push((cwd.to_path_buf(), pid));
+        Tracked(pid)
+    }
+}
+
+impl Drop for Tracked {
+    fn drop(&mut self) {
+        RUNNING.lock().unwrap().retain(|(_, pid)| *pid != self.0);
+    }
+}
+
 /// Run a supervised child. `should_stop` is polled a few times per second.
 pub fn run(spec: Spec, should_stop: &dyn Fn() -> bool) -> Result<Outcome> {
     let log = open_log(&spec.log)?;
@@ -105,6 +130,7 @@ pub fn run(spec: Spec, should_stop: &dyn Fn() -> bool) -> Result<Outcome> {
     let mut child = cmd
         .spawn()
         .with_context(|| format!("starting {} in {}", Path::new(&spec.program).display(), spec.cwd.display()))?;
+    let _tracked = Tracked::new(&spec.cwd, child.id());
     if let Some(input) = spec.stdin {
         let mut pipe = child.stdin.take().expect("stdin piped");
         // Separate thread: a child that never reads stdin must not block supervision.

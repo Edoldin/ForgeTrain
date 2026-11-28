@@ -343,6 +343,46 @@ fn server_schedules_trains_cancels_and_recovers() {
 }
 
 #[test]
+fn server_reports_system_resources() {
+    let r = setup(1, "[integration]\nauto_train = false\n\n[server]\nbind = \"127.0.0.1:0\"\npoll_seconds = 1\n");
+    ft_ok(&r.root, &["serve", "--detach"]);
+    struct Guard(PathBuf);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let _ = ft(&self.0, &["stop"]);
+        }
+    }
+    let _guard = Guard(r.root.clone());
+    let url = server_url(&r.root);
+    let get = || {
+        // Server-wide: an unknown project selector is ignored.
+        let (code, body) = http(&url, "GET", "/api/system?project=nope", None, None);
+        assert_eq!(code, 200, "{body}");
+        serde_json::from_str::<Value>(&body).unwrap()
+    };
+    let v = get();
+    assert!(v["cpu"]["count"].as_u64().unwrap() >= 1, "{v}");
+    let usage = v["cpu"]["usage_percent"].as_f64().unwrap();
+    assert!((0.0..=100.5).contains(&usage), "{v}");
+    let total = v["memory"]["total"].as_u64().unwrap();
+    assert!(total > 0 && v["memory"]["used"].as_u64().unwrap() <= total, "{v}");
+    assert!(v["memory"]["available"].as_u64().unwrap() <= total, "{v}");
+    assert!(v["swap"]["used"].as_u64().unwrap() <= v["swap"]["total"].as_u64().unwrap(), "{v}");
+    assert!(v["server"]["memory"].as_u64().unwrap() > 0 && v["server"]["uptime_seconds"].is_u64(), "{v}");
+    let disk = &v["projects"][0]["disk"];
+    assert!(disk["free"].as_u64().unwrap() <= disk["total"].as_u64().unwrap(), "{v}");
+    wait_for("worktrees size", Duration::from_secs(10), || get()["projects"][0]["worktrees_bytes"].is_u64());
+
+    // A running task reports the usage of its process tree.
+    let sleeper = add(&r.root, "SLEEP measure me");
+    wait_for("agent usage", Duration::from_secs(30), || {
+        let v = get();
+        let a = &v["agents"][0];
+        a["task"] == sleeper.as_str() && a["memory"].as_u64().is_some_and(|m| m > 0) && a["cpu_percent"].is_number()
+    });
+}
+
+#[test]
 fn mcp_server_speaks_json_rpc() {
     let r = setup(1, "");
     let mut child = Command::new(BIN)
