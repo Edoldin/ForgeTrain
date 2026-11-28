@@ -200,7 +200,7 @@ pub fn status_json(e: &Engine) -> Result<Value> {
 }
 
 fn settings_json(cfg: &Config) -> Value {
-    json!({ "values": cfg.settings(), "options": Config::setting_options() })
+    json!({ "values": cfg.settings(), "options": Config::setting_options(), "help": Config::setting_help() })
 }
 
 async fn get_settings(Extension(st): Extension<Arc<Project>>) -> Json<Value> {

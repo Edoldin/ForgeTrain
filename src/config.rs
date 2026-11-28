@@ -26,6 +26,29 @@ pub enum SettingKind {
     List,
 }
 
+/// This file: the doc comments of the config fields are the setting descriptions shown to users.
+const SOURCE: &str = include_str!("config.rs");
+
+/// The doc comment of the field behind a "table.key" setting, on one line.
+fn field_doc(key: &str) -> String {
+    let Some((table, field)) = key.split_once('.') else { return String::new() };
+    let mut chars = table.chars();
+    let name: String = chars.next().map(|c| c.to_ascii_uppercase()).into_iter().chain(chars).collect();
+    let start = format!("pub struct {name}Config {{");
+    let mut doc = vec![];
+    for line in SOURCE.lines().skip_while(|l| *l != start).skip(1).take_while(|l| *l != "}") {
+        let line = line.trim();
+        if let Some(text) = line.strip_prefix("///") {
+            doc.push(text.trim());
+        } else if line.strip_prefix("pub ").and_then(|l| l.split_once(':')).is_some_and(|(name, _)| name == field) {
+            return doc.join(" ").replace('`', "");
+        } else if !line.starts_with("#[") {
+            doc.clear();
+        }
+    }
+    String::new()
+}
+
 /// Settings the dashboard and `/api/settings` may change, as "table.key".
 pub const SETTINGS: &[(&str, SettingKind)] = &[
     ("project.max_parallel", SettingKind::Count),
@@ -127,17 +150,19 @@ pub struct ProjectConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AgentConfig {
-    /// claude | codex | gemini | grok | opencode | custom
+    /// Coding agent CLI that runs the tasks: claude | codex | gemini | grok | opencode | custom (which needs
+    /// agent.executable).
     pub provider: String,
     /// Executable to run. Empty = provider default ("claude" / "codex").
     pub executable: String,
-    /// What the agent may do without approval: edit | auto | full. Ignored when `args` is set.
+    /// What the agent may do without approval: edit (change files only) | auto (may also run commands) |
+    /// full (no approvals at all). Ignored when `args` is set.
     pub permissions: String,
     /// Full argument list. Empty = provider defaults. The prompt is always sent on stdin.
     pub args: Vec<String>,
     /// Extra arguments appended after `args` (or the provider defaults).
     pub extra_args: Vec<String>,
-    /// Hard limit per agent run. The whole process tree is killed when exceeded.
+    /// Hard limit per agent run, in minutes (0 = none). The whole process tree is killed when exceeded.
     pub timeout_minutes: u64,
     /// Commit leftover changes after the agent exits successfully.
     pub auto_commit: bool,
@@ -149,7 +174,7 @@ pub struct AgentConfig {
     pub prompt_file: String,
     /// Default model. Empty = the agent's own default (or whatever extra_args says).
     pub model: String,
-    /// Default spending limit per task, summed over all its attempts (USD, 0 = none).
+    /// Default spending limit per task, summed over all its attempts (USD, 0 = none). Passed to Claude Code only.
     pub max_budget_usd: f64,
     /// Do not start new attempts once this much was spent in the last 24 hours (USD, 0 = none).
     pub daily_budget_usd: f64,
@@ -191,7 +216,8 @@ pub struct IntegrationConfig {
     pub auto_train: bool,
     /// Build a new train on top of the previous accepted candidate until it lands in `base`.
     pub chain: bool,
-    /// How to find the culprit when a batch fails: bisect | linear | none.
+    /// How to find the culprit when a batch fails: bisect (fewest runs) | linear (one task at a time) |
+    /// parallel (each task alone) | none (reject the batch).
     pub isolation: String,
     /// Checks used while isolating culprits. Default: only the train check that failed.
     pub isolation_checks: Option<Vec<String>>,
@@ -235,7 +261,7 @@ pub struct ServerConfig {
     pub bind: String,
     /// API token. Required when binding to a non-loopback address. Env FORGETRAIN_TOKEN overrides.
     pub token: String,
-    /// Scheduler tick interval.
+    /// Scheduler tick interval in seconds: how often the server looks for work to start.
     pub poll_seconds: u64,
 }
 
@@ -439,6 +465,15 @@ impl Config {
             "agent.permissions": PERMISSIONS,
             "integration.isolation": ISOLATION,
         })
+    }
+
+    /// Description of each of the [`SETTINGS`], taken from the doc comment of its field.
+    pub fn setting_help() -> Json {
+        SETTINGS
+            .iter()
+            .map(|(key, _)| (key.to_string(), field_doc(key).into()))
+            .collect::<serde_json::Map<_, _>>()
+            .into()
     }
 
     /// Apply `changes` (a subset of [`SETTINGS`]) to the text of a config file, keeping its comments
@@ -751,6 +786,19 @@ mod tests {
             let cfg: Config = toml::from_str(bad).unwrap();
             assert!(cfg.check().is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn every_setting_is_described_by_its_doc_comment() {
+        let help = Config::setting_help();
+        for (key, _) in SETTINGS {
+            assert!(help[key].as_str().is_some_and(|h| !h.is_empty()), "{key} has no doc comment");
+        }
+        assert_eq!(
+            help["scheduler.avoid_overlap"],
+            "Server: start other ready tasks before one expected to touch the same files as a running task \
+             or a finished one that has not landed."
+        );
     }
 
     #[test]
