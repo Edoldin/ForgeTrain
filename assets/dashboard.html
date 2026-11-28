@@ -229,11 +229,26 @@ dialog pre { margin: 0; padding: 12px 14px; font-family: var(--mono); font-size:
 #settingsFields fieldset { border: 0; border-top: 1px solid var(--line); margin: 0; padding: 10px 0 0; display: grid; gap: 12px; min-width: 0; }
 #settingsFields fieldset:first-of-type { border-top: 0; }
 #settingsFields legend { float: left; width: 100%; padding: 0; font-weight: 650; }
+.setting .field-head { font-size: 12px; color: var(--muted); }
 #settingsFields label.check { display: flex; gap: 8px; align-items: center; color: var(--ink); }
 .setting { display: grid; gap: 3px; }
 .form-foot { position: sticky; bottom: 0; background: var(--panel); border-top: 1px solid var(--line); padding: 10px 0; display: grid; gap: 8px; }
 .form-foot .err { margin: 0; }
 #configMeta { margin-bottom: 12px; }
+
+/* Contextual help */
+[data-tip], [data-tip-more] { cursor: help; }
+button[data-tip] { cursor: pointer; }
+#tooltip { position: fixed; z-index: 20; top: 0; left: 0; width: max-content; max-width: min(320px, calc(100vw - 16px)); max-height: calc(100vh - 16px); overflow: auto; padding: 7px 10px; background: var(--ink); color: var(--panel); border-radius: 7px; box-shadow: 0 8px 24px rgba(0,0,0,.2); font-size: 12px; font-weight: 400; line-height: 1.45; text-align: left; white-space: pre-line; overflow-wrap: anywhere; }
+.field-head { display: flex; align-items: center; gap: 6px; }
+button.help { flex: none; width: 18px; height: 18px; padding: 0; border-radius: 50%; font-size: 11px; line-height: 1; color: var(--muted); cursor: help; }
+@media (pointer: coarse) { button.help { width: 28px; height: 28px; font-size: 13px; } }
+#legendDlg { width: min(560px, 94vw); height: auto; max-height: 85vh; }
+#legendBody { padding: 4px 14px 14px; }
+#legendBody h3 { font-size: 13px; margin: 12px 0 4px; }
+#legendBody dl { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 7px 12px; margin: 0; align-items: baseline; }
+#legendBody dd { margin: 0; font-size: 13px; }
+@media (max-width: 480px) { #legendBody dl { grid-template-columns: minmax(0, 1fr); gap: 2px; } #legendBody dd { margin-bottom: 8px; } }
 
 .banner { border: 1px solid var(--s-failed); color: var(--s-failed); background: var(--panel); border-radius: 10px; padding: 10px 14px; }
 #banner { position: sticky; top: calc(var(--head-h, 56px) + 48px); z-index: 3; }
@@ -249,7 +264,7 @@ dialog pre { margin: 0; padding: 12px 14px; font-family: var(--mono); font-size:
   <h1>Forge<span>Train</span></h1>
   <div class="meta" id="meta">Connecting…</div>
   <div class="spacer"></div>
-  <span class="live" id="live" role="status" aria-live="polite"><span class="dot"></span><span id="liveText">connecting</span></span>
+  <span class="live" id="live" role="status" aria-live="polite" tabindex="0" data-tip="live" data-tip-id="live"><span class="dot"></span><span id="liveText">connecting</span></span>
   <button id="importBtn" hidden title="Import new tickets from the configured connectors">Import tickets</button>
   <button id="trainBtn" class="primary">Run train</button>
 </header>
@@ -293,7 +308,7 @@ dialog pre { margin: 0; padding: 12px 14px; font-family: var(--mono); font-size:
         </div>
       </form>
     </details>
-    <div class="section-head"><h2 id="tasksHead">Tasks</h2><span class="small" id="tasksNote" role="status"></span></div>
+    <div class="section-head"><h2 id="tasksHead">Tasks</h2><span class="small" id="tasksNote" role="status"></span><button type="button" class="link" id="legendBtn" aria-haspopup="dialog">Status legend</button></div>
     <div class="filters" id="filters" role="search" aria-label="Filter tasks" hidden>
       <div class="statuses" id="statusChips" role="group" aria-label="Statuses shown"></div>
       <div class="row">
@@ -382,6 +397,11 @@ dialog pre { margin: 0; padding: 12px 14px; font-family: var(--mono); font-size:
   </section>
   </div>
 </main>
+<dialog id="legendDlg" aria-labelledby="legendTitle">
+  <div class="head"><b id="legendTitle">Status legend</b><div class="spacer"></div><button type="button" id="legendClose">Close</button></div>
+  <div id="legendBody"></div>
+</dialog>
+<div id="tooltip" role="tooltip" hidden></div>
 <dialog id="logDlg" aria-labelledby="logTitle">
   <div class="head"><b id="logTitle">Log</b><div class="spacer"></div><label class="small"><input type="checkbox" id="follow" checked> follow</label><button id="logClose">Close</button></div>
   <pre id="logBody" tabindex="0"></pre>
@@ -420,6 +440,72 @@ async function api(path, opts = {}, timeout = TIMEOUT_MS) {
   return data;
 }
 
+// ---------------------------------------------------------------- contextual help
+// Every explanation shown in a tooltip. Setting descriptions come from the server (src/config.rs).
+const HELP = {
+  "task:backlog": "Backlog: not queued. No agent runs it until you queue it.",
+  "task:ready": "Ready: queued, waiting for a free agent slot or for its dependencies.",
+  "task:running": "Running: an agent is working on it.",
+  "task:completed": "Completed: the agent finished and the task checks passed. Waiting for an integration train; not in the base branch yet.",
+  "task:integrable": "Integrable: accepted by a train. Its candidate branch passed the train checks, but has not landed in the base branch yet.",
+  "task:merged": "Merged: landed in the base branch.",
+  "task:no_change": "No change: nothing to change, because it was already solved or is obsolete.",
+  "task:failed": "Failed: the agent, the checks or a train rejected it.",
+  "task:cancelled": "Cancelled: stopped or closed by the user. It does not run unless retried.",
+  "task:blocked": "Blocked: an epic that cannot progress. What is left failed, was cancelled, or waits for something that did.",
+  "train:running": "Running: the train is being assembled and checked.",
+  "train:passed": "Passed: no task was rejected. The candidate branch passed the train checks and has not landed yet.",
+  "train:partial": "Partial: some tasks were accepted into the candidate and others rejected. Not landed yet.",
+  "train:failed": "Failed: tasks were rejected and none accepted, so there is no candidate to land.",
+  "train:landed": "Landed: its accepted tasks are in the base branch.",
+  "train:empty": "Empty: nothing was accepted or rejected, e.g. the changes were already in the base or the tasks were deferred.",
+  "train:error": "Error: the train itself broke before finishing; see its details and log.",
+  "train:interrupted": "Interrupted: stopped by a server shutdown before finishing.",
+  "train:dropped": "Dropped: its candidate was discarded.",
+  progress: "Epic progress over its direct subtasks. Merged: landed in the base or needing no change. Integrable: passed a train, not landed yet. The epic's status is derived from its subtasks.",
+  priority: "Priority: P0 is the most urgent and lower numbers run first. Tasks without a priority run last.",
+  repair: "Repair: this run only resolves a merge conflict.",
+  cancelling: "Cancellation was requested; the agent is being stopped.",
+  tries: "Tries: agent runs on this task so far, including conflict repairs.",
+  cost: "Cost reported by the agent over all attempts. A second amount is the budget set on this task.",
+  model: "Model chosen for this task.",
+  account: "Agent account of the latest attempt.",
+  files: "Files changed by its branch:",
+  waits: "Unfinished dependency: it must be integrable, merged or no change first.",
+  running: "Agents working in this repository right now.",
+  spend: "Agent cost reported in the last 24 hours. With a daily budget, no new attempt starts once it is spent.",
+  budgetPaused: "New attempts are paused until spending in the last 24 hours drops below the daily budget.",
+  accountsExhausted: "Tasks wait until an account of this provider has usage left again.",
+  reports: "Progress reports that could not be sent to ticket connectors. Run: forgetrain connector status",
+  base: "Git ref that tasks and trains start from.",
+  agent: "Coding agent, its permission preset, and how many agents may run at the same time.",
+  isolation: "How a failing train finds the culprit. Chained: new trains build on the previous accepted candidate until it lands.",
+  live: "Whether the data on this page is up to date.",
+  usageFive: "Share of the account's 5-hour usage window already used.",
+  usageWeek: "Share of the account's weekly usage allowance already used.",
+  accountPick: "Each run uses the available account with the most usage left, judged by its fullest window (5 hours or week). Unknown usage ranks in the middle, and accounts already running tasks rank lower.",
+  accountProvider: "Agent CLI this account logs in to.",
+  accountRunning: "Runs using this account right now.",
+  accountStatus: "Only enabled accounts that are available are picked. Others are disabled, need a login, reached a usage limit (until it resets) or are exhausted.",
+  accountTokens: "Tokens and cost of ForgeTrain runs on this account in the last 7 days.",
+  usageSource: "Where the usage figures come from: reported live by the provider, or estimated locally from ForgeTrain runs against the weekly allowance.",
+  free: "Works without any account.",
+  freeTier: "Has a free tier, with a free account.",
+  paid: "Needs a paid account or API key.",
+  cpu: "Processor use of the server's computer. More agents at the same time need more CPU.",
+  ram: "Memory use of the server's computer.",
+  swap: "Memory moved to disk. Heavy use suggests running fewer agents at the same time.",
+  disk: "Space used on the disk holding this repository's worktrees.",
+  worktrees: "Disk space taken by the task and train worktrees.",
+  agentUse: "CPU and memory used by this running task's processes.",
+  server: "ForgeTrain server: version, uptime and its own memory use.",
+};
+// Attributes that give an element a tooltip: `key` in HELP and/or `more` (text of this element).
+// `id` identifies the element across re-renders, so an open tooltip and the focus stay on it.
+function tip(key, id, more) {
+  return ` tabindex="0" data-tip-id="${esc(id)}"` + (key ? ` data-tip="${key}"` : "") + (more ? ` data-tip-more="${esc(more)}"` : "");
+}
+
 function esc(s) { return String(s ?? "").replace(/[&<>"']/g, c => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[c])); }
 function label(s) { return LABELS[s] || s; }
 function ago(ts) {
@@ -431,12 +517,12 @@ function ago(ts) {
   return new Date(ts).toLocaleDateString();
 }
 function money(v) { return "$" + (v < 0.01 && v > 0 ? v.toFixed(4) : v.toFixed(2)); }
-function statusChip(s, running) {
-  return `<span class="status"><span class="dot ${running ? "pulse" : ""}" style="background:var(--s-${s})"></span>${esc(label(s))}</span>`;
+function statusChip(s, running, id, more) {
+  return `<span class="status"${tip(`task:${s}`, id, more)}><span class="dot ${running ? "pulse" : ""}" style="background:var(--s-${s})"></span>${esc(label(s))}</span>`;
 }
 const TRAIN_COLORS = { passed: "integrable", partial: "completed", landed: "merged", running: "running", dropped: "cancelled", empty: "backlog", interrupted: "cancelled" };
-function trainChip(s) {
-  return `<span class="status"><span class="dot ${s === "running" ? "pulse" : ""}" style="background:var(--s-${TRAIN_COLORS[s] || "failed"})"></span>${esc(s)}</span>`;
+function trainChip(s, id) {
+  return `<span class="status"${tip(`train:${s}`, `train-${id}-status`)}><span class="dot ${s === "running" ? "pulse" : ""}" style="background:var(--s-${TRAIN_COLORS[s] || "failed"})"></span>${esc(s)}</span>`;
 }
 let bannerTimer = null;
 function showError(e) {
@@ -444,7 +530,13 @@ function showError(e) {
   clearTimeout(bannerTimer); bannerTimer = setTimeout(() => b.hidden = true, 8000);
 }
 // Replace a region only when its content changed: keeps focus, open menus and text selection.
-function render(id, html) { const el = $(id); if (el._html !== html) { el._html = html; el.innerHTML = html; } }
+function render(id, html) {
+  const el = $(id);
+  if (el._html === html) return;
+  const focused = el.contains(document.activeElement) ? document.activeElement.dataset.tipId : null;
+  el._html = html; el.innerHTML = html;
+  if (focused) tipElement(focused)?.focus({ preventScroll: true });
+}
 
 async function act(id, action, body = {}) {
   try { await api(`/api/tasks/${id}/${action}`, { method: "POST", body: JSON.stringify(body) }); refresh(); } catch (e) { showError(e); }
@@ -505,13 +597,13 @@ function waitingFor(t, byId) {
   const integrating = (d) => runningTrains.has(d.train_id) || allTasks.some(c => c.parent_id === d.id && integrating(c));
   return (t.depends_on || []).filter(id => { const d = byId.get(id); return !d || !DONE.includes(stateOf(d)) || integrating(d); });
 }
-function progressBar(p) {
+function progressBar(p, id) {
   const n = (s) => p.by_status[s] || 0;
   const merged = n("merged") + n("no_change"), integrable = n("integrable");
   const text = [`${merged}/${p.total} merged`, integrable ? `${integrable} integrable` : "",
     p.running ? `${p.running} running` : "", p.failed ? `${p.failed} failed` : ""].filter(Boolean).join(" · ");
   const part = (count, s) => count ? `<span style="width:${count / p.total * 100}%;background:var(--s-${s})"></span>` : "";
-  return `<div class="progress"><span class="bar" role="progressbar" aria-label="Subtask progress" aria-valuemin="0" aria-valuemax="${p.total}" aria-valuenow="${merged}" aria-valuetext="${text}">` +
+  return `<div class="progress"${tip("progress", `task-${id}-progress`)}><span class="bar" role="progressbar" aria-label="Subtask progress" aria-valuemin="0" aria-valuemax="${p.total}" aria-valuenow="${merged}" aria-valuetext="${text}">` +
     part(merged, "merged") + part(integrable, "integrable") + part(p.running, "running") + part(p.failed, "failed") +
     `</span><span class="small">${text}</span></div>`;
 }
@@ -553,21 +645,21 @@ function taskRow(t, tree) {
   const why = !t.last_error ? "" : t.status === "no_change" ? `<div class="note">${esc(t.last_error)}</div>`
     : ["failed","cancelled","ready"].includes(t.status) ? `<div class="err">${esc(t.last_error)}</div>` : "";
   const files = t.files || [];
-  const changed = files.length ? `<span class="small" title="${esc(files.join("\n"))}">${files.length} ${files.length === 1 ? "file" : "files"} changed</span>` : "";
+  const changed = files.length ? `<span class="small"${tip("files", `task-${t.id}-files`, files.join("\n"))}>${files.length} ${files.length === 1 ? "file" : "files"} changed</span>` : "";
   const sub = [ticket, t.branch ? `<span class="mono small">${esc(t.branch)}</span>` : "", changed,
     t.attempts > 0 || t.cost_usd > 0 || t.progress ? `<button class="link" data-log="${t.id}" data-name="${esc(t.title)}">View log</button>` : ""].filter(Boolean).join("");
-  const cost = t.cost_usd > 0 ? `<div>${money(t.cost_usd)}${t.max_budget_usd ? ` / ${money(t.max_budget_usd)}` : ""}</div>` : "";
+  const cost = t.cost_usd > 0 ? `<div${tip("cost", `task-${t.id}-cost`)}>${money(t.cost_usd)}${t.max_budget_usd ? ` / ${money(t.max_budget_usd)}` : ""}</div>` : "";
   const waits = tree.waits.length ? `<div class="waits small">waits for ${tree.waits.map(id => {
     const d = tree.byId.get(id);
-    return `<span class="mono"${d ? ` title="${esc(d.title)} (${esc(label(stateOf(d)))})"` : ""}>${esc(id)}</span>`;
+    return `<span class="mono"${tip("waits", `task-${t.id}-waits-${id}`, d ? `${d.title} (${label(stateOf(d))})` : "")}>${esc(id)}</span>`;
   }).join(", ")}</div>` : "";
-  const epic = t.progress ? progressBar(t.progress) + disclosure(t, tree) : "";
+  const epic = t.progress ? progressBar(t.progress, t.id) + disclosure(t, tree) : "";
   const state = stateOf(t);
   return `<tr${tree.depth ? ` class="nested" style="--depth:${Math.min(tree.depth, 4)}"` : ""}>
     <td class="id">${t.id}</td>
     <td class="main"><div class="tree"><div class="title">${esc(t.title)}</div>${desc}${why}${waits}${sub ? `<div class="sub">${sub}</div>` : ""}${epic}</div></td>
-    <td class="st">${statusChip(state, state === "running")}${t.priority != null ? ` <span class="chip" title="Priority ${t.priority}: lower runs first">P${t.priority}</span>` : ""}${t.repair && ["ready","running"].includes(state) ? ` <span class="chip" title="This run only resolves a merge conflict">repair</span>` : ""}${t.cancel_requested ? `<div class="small">cancelling…</div>` : ""}<div class="small">${ago(t.updated_at)}</div></td>
-    <td class="num small">${t.progress && !t.attempts ? "" : `<div>${t.attempts} ${t.attempts === 1 ? "try" : "tries"}</div>`}${cost}${t.model ? `<div class="mono">${esc(t.model)}</div>` : ""}${t.account ? `<div title="Agent account of the latest attempt">${esc(t.account)}</div>` : ""}</td>
+    <td class="st">${statusChip(state, state === "running", `task-${t.id}-status`, state === "failed" && t.last_error ? `Last error: ${t.last_error.slice(0, 400)}${t.last_error.length > 400 ? "…" : ""}` : "")}${t.priority != null ? ` <span class="chip"${tip("priority", `task-${t.id}-priority`)}>P${t.priority}</span>` : ""}${t.repair && ["ready","running"].includes(state) ? ` <span class="chip"${tip("repair", `task-${t.id}-repair`)}>repair</span>` : ""}${t.cancel_requested ? `<div class="small"${tip("cancelling", `task-${t.id}-cancelling`)}>cancelling…</div>` : ""}<div class="small">${ago(t.updated_at)}</div></td>
+    <td class="num small">${t.progress && !t.attempts ? "" : `<div${tip("tries", `task-${t.id}-tries`)}>${t.attempts} ${t.attempts === 1 ? "try" : "tries"}</div>`}${cost}${t.model ? `<div class="mono"${tip("model", `task-${t.id}-model`)}>${esc(t.model)}</div>` : ""}${t.account ? `<div${tip("account", `task-${t.id}-account`)}>${esc(t.account)}</div>` : ""}</td>
     <td class="act"><div class="actions">${actionsFor(t)}</div></td></tr>`;
 }
 
@@ -702,15 +794,15 @@ async function refresh() {
       }).join(""));
       document.documentElement.style.setProperty("--head-h", document.querySelector("header").offsetHeight + "px");
       const repoName = st.repo.split(/[\\/]/).pop();
-      render("configMeta", `<span><b>${esc(repoName)}</b></span><span>base <b>${esc(st.base)}</b></span>` +
-        `<span>agent <b>${esc(st.provider)}</b> (${esc(st.permissions)}) × ${st.max_parallel}</span>` +
-        `<span>isolation <b>${esc(st.isolation)}</b>${st.chain ? " · chained" : ""}</span>`);
+      render("configMeta", `<span><b>${esc(repoName)}</b></span><span${tip("base", "meta-base")}>base <b>${esc(st.base)}</b></span>` +
+        `<span${tip("agent", "meta-agent")}>agent <b>${esc(st.provider)}</b> (${esc(st.permissions)}) × ${st.max_parallel}</span>` +
+        `<span${tip("isolation", "meta-isolation")}>isolation <b>${esc(st.isolation)}</b>${st.chain ? " · chained" : ""}</span>`);
       render("meta", `<span><b>${esc(repoName)}</b></span>` +
-        `<span>${st.active.length} running${st.train_running ? " · <b>train running</b>" : ""}</span>` +
-        `<span>spent <b>$${st.spend.last_24h.toFixed(2)}</b>/24h${st.spend.daily_budget > 0 ? ` of $${st.spend.daily_budget.toFixed(2)}` : ""}</span>` +
-        (st.budget_paused ? `<span><b>${esc(st.budget_paused)}</b></span>` : "") +
-        (st.accounts_exhausted ? `<span title="${esc(st.accounts_exhausted)}"><b>all ${esc(st.provider)} accounts are out of usage</b></span>` : "") +
-        (st.reports.failed ? `<span title="forgetrain connector status"><b>${st.reports.failed} ticket report(s) failed</b></span>` : "") +
+        `<span${tip("running", "meta-running")}>${st.active.length} running${st.train_running ? " · <b>train running</b>" : ""}</span>` +
+        `<span${tip("spend", "meta-spend")}>spent <b>$${st.spend.last_24h.toFixed(2)}</b>/24h${st.spend.daily_budget > 0 ? ` of $${st.spend.daily_budget.toFixed(2)}` : ""}</span>` +
+        (st.budget_paused ? `<span${tip("budgetPaused", "meta-budget")}><b>${esc(st.budget_paused)}</b></span>` : "") +
+        (st.accounts_exhausted ? `<span${tip("accountsExhausted", "meta-accounts", st.accounts_exhausted)}><b>all ${esc(st.provider)} accounts are out of usage</b></span>` : "") +
+        (st.reports.failed ? `<span${tip("reports", "meta-reports")}><b>${st.reports.failed} ticket report(s) failed</b></span>` : "") +
         (st.shutting_down ? `<span><b>stopping…</b></span>` : ""));
       document.title = `ForgeTrain · ${st.project || repoName}` + (st.active.length ? ` (${st.active.length} running)` : "");
       activeAgents = projects.reduce((n, p) => n + p.active, 0);
@@ -725,7 +817,7 @@ async function refresh() {
         // Counted like the filters match, so an epic counts under the status its row shows.
         const n = tasks.filter(t => filterState(t) === s).length;
         const cls = ["count", n ? "" : "zero", s === "failed" && n ? "alert" : ""].join(" ");
-        return `<button class="${cls}" data-filter="${s}" title="Show only ${esc(label(s))}">
+        return `<button class="${cls}" data-filter="${s}"${tip(`task:${s}`, `count-${s}`, "Select to show only these tasks.")}>
           <span class="n">${n}</span><span class="l"><span class="dot" style="background:var(--s-${s})"></span>${esc(label(s))}</span></button>`;
       }).join(""));
       if (firstLoad) { $("newWrap").open = total === 0; firstLoad = false; }
@@ -738,7 +830,7 @@ async function refresh() {
       renderAccounts(accounts, st);
       if (openAcct) { const m = document.querySelector(`details.menu[data-menu="${openAcct}"]`); if (m) m.open = true; }
       render("trains", trains.length ? trains.slice(0, 8).map(t => `<div class="item">
-        <div class="top"><span class="mono">${t.id}</span>${trainChip(t.status)}</div>
+        <div class="top"><span class="mono">${t.id}</span>${trainChip(t.status, t.id)}</div>
         <div class="mono small">${esc(t.branch)}</div>
         <div class="small">${t.details ? esc(t.details) + " · " : ""}${ago(t.created_at)}</div>
         ${t.parent ? `<div class="small">stacked on <span class="mono">${esc(t.parent)}</span></div>` : ""}
@@ -776,7 +868,7 @@ function updateLive() {
   $("liveText").textContent = !lastOk ? (lastError ? "offline" : "connecting")
     : stale ? `offline · last update ${Math.round(age / 1000)}s ago`
     : "live";
-  live.title = lastOk ? `Updated ${new Date(lastOk).toLocaleTimeString()}; refreshes every ${POLL_MS / 1000}s` : "";
+  live.dataset.tipMore = lastOk ? `Updated ${new Date(lastOk).toLocaleTimeString()}; refreshes every ${POLL_MS / 1000}s.` : "";
   const off = $("offline");
   if (updating) return; // the update flow owns the banner
   off.hidden = !(stale && lastError);
@@ -805,11 +897,12 @@ function until(ts) {
   if (s < 86400) return `resets in ${Math.round(s / 3600)}h`;
   return `resets in ${Math.round(s / 86400)}d`;
 }
-function meter(label, w, detail) {
+function meter(label, w, key, id, detail) {
   if (!w) return "";
   const p = Math.max(0, Math.min(100, w.used_pct));
   const cls = p >= 90 ? "full" : p >= 70 ? "warn" : "";
-  return `<div class="meter" title="${p.toFixed(0)}% used${w.resets_at ? " · " + until(w.resets_at) : ""}${detail ? " · " + esc(detail) : ""}"><span>${label}</span>` +
+  const more = [`${p.toFixed(0)}% used`, until(w.resets_at), detail].filter(Boolean).join(" · ");
+  return `<div class="meter"${tip(key, id, more)}><span>${label}</span>` +
     `<span class="bar" role="progressbar" aria-label="${label} usage" aria-valuenow="${p.toFixed(0)}" aria-valuemin="0" aria-valuemax="100"><span class="${cls}" style="width:${p}%"></span></span>` +
     `<b>${p.toFixed(0)}%</b></div>`;
 }
@@ -819,26 +912,26 @@ function renderAccounts(list, st) {
   const mine = list.filter(a => a.provider === st.provider && a.usage.status === "available");
   const next = mine.sort((a, b) => ((b.usage.remaining_pct ?? 50) - 10 * b.running) - ((a.usage.remaining_pct ?? 50) - 10 * a.running))[0];
   const hasProvider = list.some(a => a.provider === st.provider);
-  render("acctNote", list.length ? (hasProvider ? `this project: ${esc(st.provider)}` : `${esc(st.provider)} uses its current login`) : "");
+  render("acctNote", list.length ? (hasProvider ? `<span${tip("accountPick", "acct-pick")}>this project: ${esc(st.provider)}</span>` : `${esc(st.provider)} uses its current login`) : "");
   render("accounts", list.length ? list.map(a => {
     const u = a.usage, off = !a.enabled;
     const source = u.source === "live" ? "reported by " + (PROVIDER_NAMES[a.provider] || a.provider) : u.source === "local" ? "estimated from ForgeTrain runs" : "usage unknown";
     const bad = !["available", "disabled"].includes(u.status);
     return `<div class="acct ${off ? "off" : ""}">
-      <div class="top"><span class="name">${esc(a.name)}</span><span class="chip">${esc(PROVIDER_NAMES[a.provider] || a.provider)}</span>
-        ${next && next.id === a.id ? `<span class="chip next" title="The next ${esc(st.provider)} run of this project uses this account">next run</span>` : ""}
-        ${a.running ? `<span class="chip">${a.running} running</span>` : ""}
+      <div class="top"><span class="name">${esc(a.name)}</span><span class="chip"${tip("accountProvider", `acct-${a.id}-provider`)}>${esc(PROVIDER_NAMES[a.provider] || a.provider)}</span>
+        ${next && next.id === a.id ? `<span class="chip next"${tip("accountPick", `acct-${a.id}-next`, `The next ${st.provider} run of this project uses this account.`)}>next run</span>` : ""}
+        ${a.running ? `<span class="chip"${tip("accountRunning", `acct-${a.id}-running`)}>${a.running} running</span>` : ""}
         <div class="spacer"></div>
         <details class="menu" data-menu="acct-${a.id}"><summary aria-label="Actions for account ${esc(a.name)}">More</summary><div class="pop">
           <button data-acct="${a.id}" data-acct-act="${a.enabled ? "disable" : "enable"}">${a.enabled ? "Disable" : "Enable"}<span class="hint">${a.enabled ? "Stop using it for new runs" : "Use it again"}</span></button>
           <button data-acct="${a.id}" data-acct-act="limit" data-limit="${a.weekly_limit ?? ""}">Weekly allowance…<span class="hint">Tokens per week, when the provider does not report usage</span></button>
           <button data-acct="${a.id}" data-acct-act="remove" data-name="${esc(a.name)}">Remove<span class="hint">Its login files are kept</span></button>
         </div></details></div>
-      ${meter("5 hours", u.five_hour)}${meter("week", u.weekly)}
-      <div class="foot small"><span class="${bad ? "status-bad" : ""}">${esc(u.status)}</span>
+      ${meter("5 hours", u.five_hour, "usageFive", `acct-${a.id}-five`)}${meter("week", u.weekly, "usageWeek", `acct-${a.id}-week`)}
+      <div class="foot small"><span class="${bad ? "status-bad" : ""}"${tip("accountStatus", `acct-${a.id}-status`)}>${esc(u.status)}</span>
         ${u.weekly && until(u.weekly.resets_at) ? `<span>week ${until(u.weekly.resets_at)}</span>` : ""}
-        <span>${fmtTokens(u.tokens_7d)} tokens in 7 days${u.cost_7d > 0 ? " · $" + u.cost_7d.toFixed(2) : ""}</span>
-        <span title="${esc(u.note || "")}">${esc(source)}${u.plan ? " · " + esc(u.plan) : ""}</span></div>
+        <span${tip("accountTokens", `acct-${a.id}-tokens`)}>${fmtTokens(u.tokens_7d)} tokens in 7 days${u.cost_7d > 0 ? " · $" + u.cost_7d.toFixed(2) : ""}</span>
+        <span${tip("usageSource", `acct-${a.id}-source`, u.note)}>${esc(source)}${u.plan ? " · " + esc(u.plan) : ""}</span></div>
       ${u.status === "needs login" && a.login_command ? `<div class="small">Log in on the server's computer: <code class="cmd">${esc(a.login_command)}</code> <button class="link" data-copy="${esc(a.login_command)}">copy</button></div>` : ""}
       ${u.note && u.source !== "live" && u.status !== "needs login" ? `<div class="small">${esc(u.note)}</div>` : ""}
     </div>`;
@@ -851,10 +944,11 @@ async function loadProviders(force) {
   providersAt = Date.now();
   try {
     const list = await api("/api/providers");
-    const access = { free: `<span class="chip free" title="Works without any account">free · no account</span>`,
-      free_account: `<span class="chip tier" title="Free tier with a free account">free tier</span>`, paid: `<span class="chip">paid</span>` };
+    const chip = (cls, key, id, text) => `<span class="chip ${cls}"${tip(key, `provider-${id}`)}>${text}</span>`;
+    const access = { free: (id) => chip("free", "free", id, "free · no account"),
+      free_account: (id) => chip("tier", "freeTier", id, "free tier"), paid: (id) => chip("", "paid", id, "paid") };
     render("providers", list.map(p => `<div class="prov">
-      <span><b>${esc(p.name)}</b> ${access[p.access] || ""}</span>
+      <span><b>${esc(p.name)}</b> ${access[p.access]?.(p.id) || ""}</span>
       ${p.installed ? `<span class="small">installed</span>`
         : p.installing ? `<span class="small">installing…</span>`
         : p.install_command ? `<button data-install="${p.id}" data-cmd="${esc(p.install_command)}">Install</button>` : ""}
@@ -987,17 +1081,17 @@ function renderSystem(s) {
   const ram = `${fmtBytes(m.used)} of ${fmtBytes(m.total)} used, ${fmtBytes(m.available)} available`;
   render("sysNote", esc(s.hostname || ""));
   render("system",
-    meter("CPU", { used_pct: s.cpu.usage_percent }, `${s.cpu.count} CPUs`) +
+    meter("CPU", { used_pct: s.cpu.usage_percent }, "cpu", "sys-cpu", `${s.cpu.count} CPUs`) +
     `<div class="small">${s.cpu.count} CPUs${load ? ` · load ${load.map(l => l.toFixed(2)).join(" ")}` : ""}</div>` +
-    meter("RAM", pct(m.used, m.total), ram) + `<div class="small">${ram}</div>` +
-    (w.total ? meter("Swap", pct(w.used, w.total), `${fmtBytes(w.used)} of ${fmtBytes(w.total)}`) : "") +
+    meter("RAM", pct(m.used, m.total), "ram", "sys-ram", ram) + `<div class="small">${ram}</div>` +
+    (w.total ? meter("Swap", pct(w.used, w.total), "swap", "sys-swap", `${fmtBytes(w.used)} of ${fmtBytes(w.total)}`) : "") +
     s.projects.map(p => `<div class="group"><b class="name" title="${esc(p.repo)}">${esc(p.name)}</b>` +
-      (p.disk ? meter("Disk", pct(p.disk.total - p.disk.free, p.disk.total), p.disk.mount) +
+      (p.disk ? meter("Disk", pct(p.disk.total - p.disk.free, p.disk.total), "disk", `sys-disk-${p.name}`, p.disk.mount) +
         `<div class="small">${fmtBytes(p.disk.free)} free of ${fmtBytes(p.disk.total)}</div>` : `<div class="small">disk space unknown</div>`) +
-      `<div class="small">worktrees ${p.worktrees_bytes == null ? "measuring…" : fmtBytes(p.worktrees_bytes)}</div></div>`).join("") +
+      `<div class="small"${tip("worktrees", `sys-worktrees-${p.name}`)}>worktrees ${p.worktrees_bytes == null ? "measuring…" : fmtBytes(p.worktrees_bytes)}</div></div>`).join("") +
     (s.agents.length ? `<div class="group"><b class="name">Running tasks</b>` + s.agents.map(a =>
-      `<div class="small" title="${a.processes} process(es)"><span class="mono">${esc(a.task)}</span> ${esc(a.project)} · CPU ${a.cpu_percent.toFixed(0)}% · ${fmtBytes(a.memory)}</div>`).join("") + `</div>` : "") +
-    `<div class="group small"><div>ForgeTrain v${esc(s.server.version)} · up ${duration(s.server.uptime_seconds)}${s.server.memory != null ? ` · uses ${fmtBytes(s.server.memory)}` : ""}</div>` +
+      `<div class="small"${tip("agentUse", `sys-agent-${a.project}-${a.task}`, `${a.processes} process(es)`)}><span class="mono">${esc(a.task)}</span> ${esc(a.project)} · CPU ${a.cpu_percent.toFixed(0)}% · ${fmtBytes(a.memory)}</div>`).join("") + `</div>` : "") +
+    `<div class="group small"><div${tip("server", "sys-server")}>ForgeTrain v${esc(s.server.version)} · up ${duration(s.server.uptime_seconds)}${s.server.memory != null ? ` · uses ${fmtBytes(s.server.memory)}` : ""}</div>` +
     (s.os ? `<div>${esc(s.os)}</div>` : "") + `</div>`);
 }
 // Its own, slower loop. It waits for the first refresh, which asks for the API token if one is needed.
@@ -1079,42 +1173,43 @@ function openTab(name) {
 
 // ---------------------------------------------------------------- settings
 const SAVE_TIMEOUT_MS = 90000; // saving waits for running agents to stop
-// [key, label, help, minimum of a number]; the control follows from the value and its allowed options.
+// [key, label, minimum of a number]; the control follows from the value and its allowed options, and the
+// description comes from the server.
 // A setting the server offers that is not listed here is shown, under its key, in its table's section.
 const SETTING_GROUPS = [
   ["Project", [
-    ["project.keep_worktrees", "Keep worktrees", "Task worktrees kept once done: failed (for inspection), all or none. Branches are always kept."],
+    ["project.keep_worktrees", "Keep worktrees"],
   ]],
   ["Agent", [
-    ["agent.provider", "Agent", "Coding agent CLI that runs the tasks. \"custom\" needs agent.executable in ForgeTrain.toml."],
-    ["agent.model", "Model", "Default model, e.g. opus. Empty uses the agent's own default."],
-    ["agent.permissions", "Permissions", "edit: change files only. auto: may also run commands. full: no approvals at all."],
-    ["agent.timeout_minutes", "Time limit per run (minutes)", "An agent running longer is stopped and the attempt fails. 0 = no limit.", 0],
-    ["agent.max_budget_usd", "Budget per task (USD)", "Spending limit over all attempts of a task (Claude Code only). 0 = no limit.", 0],
-    ["agent.daily_budget_usd", "Daily budget (USD)", "No new attempts once this was spent in the last 24 hours. 0 = no limit.", 0],
+    ["agent.provider", "Agent"],
+    ["agent.model", "Model"],
+    ["agent.permissions", "Permissions"],
+    ["agent.timeout_minutes", "Time limit per run (minutes)", 0],
+    ["agent.max_budget_usd", "Budget per task (USD)", 0],
+    ["agent.daily_budget_usd", "Daily budget (USD)", 0],
   ]],
   ["Validation", [
-    ["validation.flaky_retries", "Retries of a failing check", "Run a failing check again this many times before blaming a task.", 0],
+    ["validation.flaky_retries", "Retries of a failing check", 0],
   ]],
   ["Integration", [
-    ["integration.batch_size", "Tasks per train", "Maximum completed tasks validated together.", 1],
-    ["integration.chain", "Chain trains", "Build each train on the previous accepted candidate until it lands in the base."],
-    ["integration.isolation", "Finding the culprit", "When a train fails: bisect (fewest runs), linear (one task at a time), parallel (each task alone) or none (reject the batch)."],
-    ["integration.union_files", "Append-only files", "One pattern per line, e.g. CHANGELOG.md. Trains solve their conflicts by keeping both sides."],
-    ["integration.conflict_repair", "Repair conflicts", "Let an agent resolve only the conflict markers of a conflicting task before redoing it from scratch."],
-    ["integration.repair_model", "Repair model", "Model of conflict repairs. Empty uses the cheapest model of the agent."],
-    ["integration.repair_budget_usd", "Budget per repair (USD)", "Spending limit of one conflict repair. 0 = no limit.", 0],
+    ["integration.batch_size", "Tasks per train", 1],
+    ["integration.chain", "Chain trains"],
+    ["integration.isolation", "Finding the culprit"],
+    ["integration.union_files", "Append-only files"],
+    ["integration.conflict_repair", "Repair conflicts"],
+    ["integration.repair_model", "Repair model"],
+    ["integration.repair_budget_usd", "Budget per repair (USD)", 0],
   ]],
   ["Scheduler", [
-    ["scheduler.avoid_overlap", "Avoid overlapping tasks", "Start other tasks before one expected to touch the same files as a running task or a finished one that has not landed."],
-    ["project.max_parallel", "Agents at the same time", "How many tasks run in parallel. More is faster, but needs more CPU, memory and usage allowance.", 1],
-    ["integration.auto_train", "Start trains automatically", "Integrate completed tasks without pressing Run train."],
+    ["scheduler.avoid_overlap", "Avoid overlapping tasks"],
+    ["project.max_parallel", "Agents at the same time", 1],
+    ["integration.auto_train", "Start trains automatically"],
   ]],
   ["Server", [
-    ["server.poll_seconds", "Scheduler interval (seconds)", "How often the server looks for work to start.", 1],
+    ["server.poll_seconds", "Scheduler interval (seconds)", 1],
   ]],
 ];
-let settings = null; // { project, values, options } as shown in the form
+let settings = null; // { project, values, options, help } as shown in the form
 let saving = false, settingsSeq = 0; // answers to requests older than the latest change are ignored
 const settingId = (key) => "set-" + key.replace(".", "-");
 
@@ -1123,27 +1218,28 @@ function settingGroups(values) {
   const listed = new Set(SETTING_GROUPS.flatMap(([, fields]) => fields.map(f => f[0])));
   for (const key of Object.keys(values).filter(k => !listed.has(k))) {
     const table = key.split(".")[0];
-    (groups.find(([group]) => group.toLowerCase() === table) || groups[0])[1].push([key, key, "", 0]);
+    (groups.find(([group]) => group.toLowerCase() === table) || groups[0])[1].push([key, key, 0]);
   }
   return groups.filter(([, fields]) => fields.length);
 }
 
-function settingField([key, name, help, min], value, options) {
+function settingField([key, name, min], value, options, help) {
   const id = settingId(key), attrs = `id="${id}" data-key="${key}" aria-describedby="${id}-help"`;
-  let control;
+  // The description is also in a hidden element, so the control is described without opening the tooltip.
+  const more = [help, Array.isArray(value) ? "One pattern per line." : ""].filter(Boolean).join("\n");
+  const about = `<button type="button" class="help" aria-label="About ${esc(name)}"${tip("", `${id}-about`, more)}>?</button>`
+    + `<span id="${id}-help" hidden>${esc(more)}</span>`;
   if (typeof value === "boolean") {
-    control = `<label class="check"><input type="checkbox" ${attrs}${value ? " checked" : ""}> ${esc(name)}</label>`;
-  } else {
-    const input = options
-      ? `<select ${attrs}>${options.map(o => `<option${o === value ? " selected" : ""}>${esc(o)}</option>`).join("")}</select>`
-      : Array.isArray(value)
-        ? `<textarea ${attrs} data-list autocomplete="off" spellcheck="false">${esc(value.join("\n"))}</textarea>`
-        : typeof value === "number"
-          ? `<input type="number" ${attrs} value="${value}" min="${min}" step="${key.endsWith("_usd") ? "any" : 1}">`
-          : `<input type="text" ${attrs} value="${esc(value)}" autocomplete="off" spellcheck="false">`;
-    control = `<label class="field">${esc(name)} ${input}</label>`;
+    return `<div class="setting"><div class="field-head"><label class="check"><input type="checkbox" ${attrs}${value ? " checked" : ""}> ${esc(name)}</label>${about}</div></div>`;
   }
-  return `<div class="setting">${control}<span class="small" id="${id}-help">${esc(help)}</span></div>`;
+  const input = options
+    ? `<select ${attrs}>${options.map(o => `<option${o === value ? " selected" : ""}>${esc(o)}</option>`).join("")}</select>`
+    : Array.isArray(value)
+      ? `<textarea ${attrs} data-list placeholder="one pattern per line" autocomplete="off" spellcheck="false">${esc(value.join("\n"))}</textarea>`
+      : typeof value === "number"
+        ? `<input type="number" ${attrs} value="${value}" min="${min}" step="${key.endsWith("_usd") ? "any" : 1}">`
+        : `<input type="text" ${attrs} value="${esc(value)}" autocomplete="off" spellcheck="false">`;
+  return `<div class="setting"><div class="field-head"><label for="${id}">${esc(name)}</label>${about}</div>${input}</div>`;
 }
 
 function settingsError(message) {
@@ -1173,10 +1269,10 @@ function updateSettingsButtons() {
 }
 
 function showSettings(name, s) {
-  settings = { project: name, values: s.values, options: s.options };
+  settings = { project: name, values: s.values, options: s.options, help: s.help || {} };
   $("settingsTitle").textContent = name ? `Settings · ${name}` : "Settings";
   render("settingsFields", settingGroups(s.values).map(([group, fields]) =>
-    `<fieldset><legend>${group}</legend>${fields.map(f => settingField(f, s.values[f[0]], s.options[f[0]])).join("")}</fieldset>`).join(""));
+    `<fieldset><legend>${group}</legend>${fields.map(f => settingField(f, s.values[f[0]], s.options[f[0]], settings.help[f[0]])).join("")}</fieldset>`).join(""));
   updateSettingsButtons();
 }
 
@@ -1215,7 +1311,7 @@ async function saveSettings(ev) {
   if (saving || !target) return;
   for (const el of changedFields()) {
     const value = fieldValue(el);
-    if (value === null) { settingsError(`${el.closest("label").textContent.trim()}: enter a number.`); el.focus(); return; }
+    if (value === null) { settingsError(`${el.labels[0].textContent.trim()}: enter a number.`); el.focus(); return; }
     changes[el.dataset.key] = value;
   }
   if (!Object.keys(changes).length) return;
@@ -1266,6 +1362,110 @@ function openLog(url, title) {
   logTarget = { url }; $("logTitle").textContent = title; $("logBody").textContent = "Loading…";
   $("logDlg").showModal(); loadLog().then(() => { const p = $("logBody"); p.scrollTop = p.scrollHeight; });
 }
+
+// ---------------------------------------------------------------- tooltip
+// One tooltip for the whole page, for every element with data-tip or data-tip-more. It shows on hover,
+// keyboard focus and tap, closes with Escape, and follows its element across re-renders.
+const TIP_SELECTOR = "[data-tip],[data-tip-more]";
+const TIP_DELAY_MS = 150;
+let tipAnchor = null, tipDismissed = null, tipShowTimer = null, tipHideTimer = null, tipPointer = "mouse";
+function tipElement(id) { return document.querySelector(`[data-tip-id="${CSS.escape(id)}"]`); }
+function describe(el, on) {
+  const ids = (el.getAttribute("aria-describedby") || "").split(" ").filter(i => i && i !== "tooltip");
+  if (on) ids.push("tooltip");
+  if (ids.length) el.setAttribute("aria-describedby", ids.join(" ")); else el.removeAttribute("aria-describedby");
+}
+function showTip(el) {
+  clearTimeout(tipShowTimer); clearTimeout(tipHideTimer);
+  const text = [HELP[el.dataset.tip], el.dataset.tipMore].filter(Boolean).join("\n");
+  if (!text || el.dataset.tipId === tipDismissed) return;
+  if (tipAnchor && tipAnchor !== el) describe(tipAnchor, false);
+  tipAnchor = el;
+  const box = $("tooltip");
+  if (box.textContent !== text) box.textContent = text;
+  box.hidden = false;
+  describe(el, true);
+  placeTip();
+}
+function hideTip() {
+  clearTimeout(tipShowTimer); clearTimeout(tipHideTimer);
+  if (tipAnchor) describe(tipAnchor, false);
+  tipAnchor = null;
+  $("tooltip").hidden = true;
+}
+// Below the element, or above it when there is more room there; always inside the viewport.
+function placeTip() {
+  if (!tipAnchor) return;
+  if (!tipAnchor.getClientRects().length) { hideTip(); return; }
+  const box = $("tooltip"), a = tipAnchor.getBoundingClientRect(), gap = 6, edge = 8;
+  const width = document.documentElement.clientWidth, height = document.documentElement.clientHeight;
+  box.style.left = box.style.top = "0px";
+  const w = box.offsetWidth, h = box.offsetHeight;
+  const below = a.bottom + gap + h <= height - edge || height - a.bottom >= a.top;
+  const clamp = (v, max) => Math.max(edge, Math.min(v, max));
+  box.style.left = clamp(a.left + a.width / 2 - w / 2, width - w - edge) + "px";
+  box.style.top = clamp(below ? a.bottom + gap : a.top - gap - h, height - h - edge) + "px";
+}
+function leaveTip() {
+  clearTimeout(tipShowTimer); clearTimeout(tipHideTimer);
+  tipHideTimer = setTimeout(() => { if (!tipAnchor?.matches(":focus-visible")) hideTip(); }, TIP_DELAY_MS);
+}
+document.addEventListener("pointerdown", (ev) => { tipPointer = ev.pointerType; }, true);
+document.addEventListener("pointerover", (ev) => {
+  if (ev.pointerType === "touch") return;
+  if (ev.target.closest("#tooltip")) { clearTimeout(tipHideTimer); return; }
+  const el = ev.target.closest(TIP_SELECTOR);
+  if (el?.dataset.tipId !== tipDismissed) tipDismissed = null;
+  if (!el) { leaveTip(); return; }
+  clearTimeout(tipShowTimer); clearTimeout(tipHideTimer);
+  if (el !== tipAnchor) tipShowTimer = setTimeout(() => { if (el.isConnected) showTip(el); }, tipAnchor ? 0 : TIP_DELAY_MS);
+});
+document.documentElement.addEventListener("pointerleave", (ev) => { if (ev.pointerType !== "touch") leaveTip(); });
+document.addEventListener("focusin", (ev) => {
+  if (ev.target.dataset.tipId !== tipDismissed) tipDismissed = null;
+  if (ev.target.matches(TIP_SELECTOR) && ev.target.matches(":focus-visible")) showTip(ev.target);
+});
+// Checked a moment later: a re-render blurs the focused element and focuses its replacement.
+document.addEventListener("focusout", () => setTimeout(() => {
+  if (tipAnchor && document.activeElement !== tipAnchor && !tipAnchor.matches(":hover") && !$("tooltip").matches(":hover")) hideTip();
+}));
+document.addEventListener("click", (ev) => {
+  if (ev.target.closest("#tooltip")) return;
+  const el = ev.target.closest(TIP_SELECTOR);
+  if (!el) { if (tipPointer === "touch") hideTip(); return; }
+  if (tipPointer === "touch" || el.classList.contains("help")) { tipDismissed = null; showTip(el); }
+});
+document.addEventListener("keydown", (ev) => {
+  if (ev.key !== "Escape" || !tipAnchor) return;
+  // Only the tooltip closes; a menu or dialog behind it takes the next Escape.
+  ev.preventDefault(); ev.stopPropagation();
+  tipDismissed = tipAnchor.dataset.tipId;
+  hideTip();
+}, true);
+window.addEventListener("scroll", placeTip, { capture: true, passive: true });
+window.addEventListener("resize", placeTip);
+// Runs before the next paint, so a re-rendered element keeps its tooltip without flicker.
+new MutationObserver(() => {
+  if (!tipAnchor) return;
+  if (tipAnchor.isConnected) { placeTip(); return; }
+  const next = tipElement(tipAnchor.dataset.tipId);
+  if (next) showTip(next); else hideTip();
+}).observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ["hidden"] });
+
+// The status legend: the same explanations as the tooltips, in one place.
+function showLegend() {
+  const about = (key) => { const text = HELP[key].replace(/^[^:]+: /, ""); return text[0].toUpperCase() + text.slice(1); };
+  const list = (kind, statuses, chip) => `<dl>${statuses.map(s =>
+    `<dt><span class="status"><span class="dot" style="background:var(--s-${chip(s)})"></span>${esc(label(s))}</span></dt>` +
+    `<dd>${esc(about(`${kind}:${s}`))}</dd>`).join("")}</dl>`;
+  const trains = Object.keys(HELP).filter(k => k.startsWith("train:")).map(k => k.slice(6));
+  render("legendBody", `<h3>Task statuses</h3>${list("task", [...STATUSES, "blocked"], s => s)}` +
+    `<h3>Train statuses</h3>${list("train", trains, s => TRAIN_COLORS[s] || "failed")}`);
+  hideTip();
+  $("legendDlg").showModal();
+}
+$("legendBtn").onclick = showLegend;
+$("legendClose").onclick = () => $("legendDlg").close();
 
 document.addEventListener("click", (ev) => {
   // Close an open action menu when clicking elsewhere.
@@ -1333,7 +1533,7 @@ document.addEventListener("keydown", (ev) => {
   if (ev.key === "Escape") document.querySelectorAll("details.menu[open]").forEach(m => { m.open = false; m.querySelector("summary").focus(); });
 });
 $("statusChips").innerHTML = STATUSES.map(s =>
-  `<button type="button" data-chip="${s}" aria-pressed="false"><span class="dot" style="background:var(--s-${s})"></span>${esc(label(s))}</button>`).join("");
+  `<button type="button" data-chip="${s}" aria-pressed="false" data-tip="task:${s}" data-tip-id="chip-${s}"><span class="dot" style="background:var(--s-${s})"></span>${esc(label(s))}</button>`).join("");
 $("search").addEventListener("input", () => setView({ q: $("search").value }));
 $("sort").addEventListener("change", () => setView({ sort: $("sort").value }));
 $("resetFilters").onclick = () => setView(parseView(() => null));

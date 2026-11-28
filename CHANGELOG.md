@@ -8,6 +8,11 @@ configuration keys but existing `ForgeTrain.toml` files keep working.
 Makes the pipeline work for large projects (slow test suites, remote-first workflows) without workarounds.
 
 ### Added
+- **Contextual help in the dashboard**: tooltips (hover, keyboard focus or tap; Esc closes them) explain
+  task and train statuses, epic progress, priority, tries, cost, account usage windows and how an account
+  is picked, server resources and, behind a `?`, every setting. A *Status legend* link in the task list
+  collects the status explanations. Setting descriptions come from the config documentation and are
+  returned as `help` by `GET /api/settings`.
 - **Conflict-aware scheduling** (`scheduler.avoid_overlap`, on by default): every task records the files its
   branch changed (shown in `task show`, the API and the dashboard). The server starts other ready tasks
   before one expected to touch the same files (paths named in its title or description, files of its earlier
