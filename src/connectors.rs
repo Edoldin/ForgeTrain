@@ -249,6 +249,7 @@ fn ticket_id(req: &Value) -> Result<String> {
 /// enterprise hosts and proxies are whatever `gh` is configured with.
 mod github {
     use super::*;
+    use crate::github as account;
     use std::collections::{HashMap, HashSet};
     use std::process::{Command, Stdio};
 
@@ -539,13 +540,23 @@ mod github {
     }
 
     fn run_gh(repo: &Path, args: &[&str]) -> Result<String> {
-        let gh =
-            which::which("gh").map_err(|_| anyhow!("GitHub CLI 'gh' not found on PATH (https://cli.github.com)"))?;
+        let gh = account::program().ok_or_else(|| {
+            anyhow!(
+                "GitHub is not linked: the GitHub CLI 'gh' is not installed ({}); {}",
+                account::install_hint(),
+                account::LINK_HINT
+            )
+        })?;
         let mut cmd = Command::new(gh);
-        cmd.current_dir(repo).args(args).stdin(Stdio::null());
+        cmd.current_dir(repo).args(args).stdin(Stdio::null()).envs(account::child_env());
         let out = cmd.output().context("running gh")?;
         if !out.status.success() {
-            bail!("gh {} failed: {}", args.first().unwrap_or(&""), String::from_utf8_lossy(&out.stderr).trim());
+            let what = args.first().unwrap_or(&"");
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            if account::is_auth_error(out.status.code(), &stderr) {
+                bail!("GitHub is not linked: {} (gh {what} needs a valid login)", account::LINK_HINT);
+            }
+            bail!("gh {what} failed: {}", stderr.trim());
         }
         Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
     }

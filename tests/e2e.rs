@@ -27,8 +27,36 @@ fn ft(dir: &Path, args: &[&str]) -> Output {
         .env_remove("FORGETRAIN_TOKEN")
         .env("FORGETRAIN_HOME", home_for(dir))
         .env("FORGETRAIN_UPDATE_API", "http://127.0.0.1:9/no-update-checks-in-tests")
+        // Never the real GitHub CLI or the developer's GitHub account.
+        .env("FORGETRAIN_GH", home_for(dir).join("no-gh"))
+        .env_remove("GH_TOKEN")
+        .env_remove("GITHUB_TOKEN")
         .output()
         .expect("run forgetrain")
+}
+
+/// `ft` with the fake GitHub CLI, whose state is kept in `state`.
+fn ft_gh(dir: &Path, state: &Path, args: &[&str]) -> Output {
+    let name = if cfg!(windows) { "fake-gh.cmd" } else { "fake-gh.sh" };
+    Command::new(BIN)
+        .current_dir(dir)
+        .args(args)
+        .env_remove("FORGETRAIN_TOKEN")
+        .env("FORGETRAIN_HOME", home_for(dir))
+        .env("FORGETRAIN_UPDATE_API", "http://127.0.0.1:9/no-update-checks-in-tests")
+        .env("FORGETRAIN_GH", PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests").join("fixtures").join(name))
+        .env("FAKE_GH_STATE", state)
+        .env_remove("GH_TOKEN")
+        .env_remove("GITHUB_TOKEN")
+        .env("TEST_TOKEN_GOOD", "ghp_good")
+        .env("TEST_TOKEN_NOSCOPE", "ghp_noscope")
+        .env("TEST_TOKEN_BAD", "ghp_wrong")
+        .output()
+        .expect("run forgetrain")
+}
+
+fn text(out: &Output) -> String {
+    format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr))
 }
 
 /// Per-test home for the shared server, so tests never join a real server (or each other's).
@@ -1840,4 +1868,138 @@ fn split_over_http_runs_in_the_background() {
     assert!(tasks(&r.root).iter().all(|t| t["status"] == "backlog"));
     let (code, body) = http(&url, "POST", &path, None, Some("{}"));
     assert!(code >= 400 && body.contains("already"), "{code} {body}");
+}
+
+fn github_status(root: &Path, state: &Path) -> Value {
+    let out = ft_gh(root, state, &["github", "status", "--json"]);
+    assert!(out.status.success(), "{}", text(&out));
+    serde_json::from_slice(&out.stdout).unwrap()
+}
+
+#[test]
+fn github_links_with_gh_or_a_validated_token() {
+    let r = setup(1, "[integration]\ncreate_pr = true\n");
+    let state = tempfile::tempdir().unwrap();
+    let state = state.path();
+    let token_file = home_for(&r.root).join("github-token");
+
+    let s = github_status(&r.root, state);
+    assert_eq!((s["gh_installed"].as_bool(), s["logged_in"].as_bool()), (Some(true), Some(false)), "{s}");
+    assert_eq!((s["version"].as_str(), s["host"].as_str()), (Some("9.9.9"), Some("github.com")), "{s}");
+    assert!(s["token_source"].is_null(), "{s}");
+    assert_eq!(s["error"], "not logged in to github.com");
+    let doctor = text(&ft_gh(&r.root, state, &["doctor"]));
+    assert!(doctor.contains("[FAIL] github: GitHub: not linked"), "{doctor}");
+    assert!(doctor.contains("link GitHub in Options"), "{doctor}");
+
+    // gh's own login.
+    std::fs::write(state.join("logged-in"), "").unwrap();
+    let s = github_status(&r.root, state);
+    assert_eq!((s["user"].as_str(), s["token_source"].as_str()), (Some("octocat"), Some("gh")), "{s}");
+    assert_eq!(s["scopes"], serde_json::json!(["gist", "repo", "read:org"]));
+    let doctor = text(&ft_gh(&r.root, state, &["doctor"]));
+    assert!(doctor.contains("[ ok ] github: GitHub: linked to github.com as octocat"), "{doctor}");
+
+    // A rejected token is neither stored nor printed.
+    let out = ft_gh(&r.root, state, &["github", "token", "--env", "TEST_TOKEN_BAD"]);
+    assert!(!out.status.success());
+    assert!(text(&out).contains("the token was not accepted") && text(&out).contains("401"), "{}", text(&out));
+    assert!(!text(&out).contains("ghp_wrong"), "{}", text(&out));
+    assert!(!token_file.exists());
+
+    let out = ft_gh(&r.root, state, &["github", "token", "--env", "TEST_TOKEN_NOSCOPE"]);
+    assert!(text(&out).contains("missing scopes: repo, read:org"), "{}", text(&out));
+
+    let out = ft_gh(&r.root, state, &["github", "token", "--env", "TEST_TOKEN_GOOD"]);
+    assert!(out.status.success() && text(&out).contains("as token-user (token: stored"), "{}", text(&out));
+    assert!(!text(&out).contains("ghp_good"));
+    assert_eq!(std::fs::read_to_string(&token_file).unwrap(), "ghp_good");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(&token_file).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+    let status = text(&ft_gh(&r.root, state, &["github", "status"]));
+    assert!(status.contains("token-user") && !status.contains("ghp_good"), "{status}");
+
+    // Logout removes the stored token first, then gh's own login.
+    assert!(text(&ft_gh(&r.root, state, &["github", "logout"])).contains("Removed the stored GitHub token"));
+    assert!(!token_file.exists() && state.join("logged-in").exists());
+    assert!(text(&ft_gh(&r.root, state, &["github", "logout"])).contains("Logged the GitHub CLI out"));
+    assert_eq!(github_status(&r.root, state)["logged_in"], false);
+
+    // Without gh.
+    let out = ft(&r.root, &["github", "status", "--json"]);
+    let s: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!((s["gh_installed"].as_bool(), s["logged_in"].as_bool()), (Some(false), Some(false)), "{s}");
+    assert!(s["error"].as_str().unwrap().contains("not installed"), "{s}");
+}
+
+#[test]
+fn github_connector_asks_to_link_github() {
+    let r = setup(1, "[[connectors]]\nname = \"github\"\nbuiltin = \"github\"\n");
+    let state = tempfile::tempdir().unwrap();
+    let out = text(&ft_gh(&r.root, state.path(), &["import"]));
+    assert!(out.contains("GitHub is not linked") && out.contains("link GitHub in Options"), "{out}");
+    assert!(!out.contains("To get started with GitHub CLI"), "{out}");
+    let out = text(&ft(&r.root, &["import"]));
+    assert!(out.contains("GitHub is not linked") && out.contains("not installed"), "{out}");
+    // The stored token reaches gh through the connector's processes.
+    assert!(ft_gh(&r.root, state.path(), &["github", "token", "--env", "TEST_TOKEN_GOOD"]).status.success());
+    let out = text(&ft_gh(&r.root, state.path(), &["import"]));
+    assert!(out.contains("github: 0 new task(s)"), "{out}");
+}
+
+#[test]
+fn server_links_github_from_the_dashboard_api() {
+    let r = setup(1, "[server]\nbind = \"127.0.0.1:0\"\n");
+    let state = tempfile::tempdir().unwrap();
+    let out = ft_gh(&r.root, state.path(), &["serve", "--detach", "--no-scheduler"]);
+    assert!(out.status.success(), "{}", text(&out));
+    struct Guard(PathBuf);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            ft(&self.0, &["stop", "--all"]);
+        }
+    }
+    let _guard = Guard(r.root.clone());
+    let url = server_url(&r.root);
+    let call = |method: &str, path: &str, body: Option<&str>| {
+        let (code, body) = http(&url, method, path, None, body);
+        (code, serde_json::from_str::<Value>(&body).unwrap_or(Value::Null))
+    };
+
+    let (code, s) = call("GET", "/api/github", None);
+    assert_eq!((code, s["logged_in"].as_bool()), (200, Some(false)), "{s}");
+    assert!(s["login"].is_null(), "{s}");
+
+    let (code, l) = call("POST", "/api/github/login", Some("{}"));
+    assert_eq!(code, 200, "{l}");
+    assert_eq!((l["running"].as_bool(), l["code"].as_str()), (Some(true), Some("ABCD-1234")), "{l}");
+    assert_eq!(l["url"], "https://github.com/login/device");
+    assert_eq!(call("GET", "/api/github", None).1["login"]["code"], "ABCD-1234");
+    std::fs::write(state.path().join("approve"), "").unwrap();
+    wait_for("the login to complete", Duration::from_secs(30), || {
+        call("GET", "/api/github/login", None).1["success"] == true
+    });
+    let s = call("GET", "/api/github", None).1;
+    assert_eq!((s["user"].as_str(), s["token_source"].as_str()), (Some("octocat"), Some("gh")), "{s}");
+
+    let (code, e) = call("POST", "/api/github/token", Some(r#"{"token": "ghp_wrong"}"#));
+    assert_eq!(code, 400, "{e}");
+    assert!(!e.to_string().contains("ghp_wrong"), "{e}");
+    let (code, s) = call("POST", "/api/github/token", Some(r#"{"token": " ghp_good\n"}"#));
+    assert_eq!((code, s["token_source"].as_str()), (200, Some("stored")), "{s}");
+    assert!(!s.to_string().contains("ghp_good"), "{s}");
+
+    for _ in 0..2 {
+        assert_eq!(call("POST", "/api/github/logout", Some("{}")).0, 200);
+    }
+    assert_eq!(call("GET", "/api/github", None).1["logged_in"], false);
+
+    // A pending login can be cancelled.
+    std::fs::remove_file(state.path().join("approve")).unwrap();
+    assert_eq!(call("POST", "/api/github/login", Some("{}")).1["running"], true);
+    assert_eq!(call("DELETE", "/api/github/login", None).1["cancelled"], true);
+    assert_eq!(call("GET", "/api/github/login", None).1["running"], false);
 }

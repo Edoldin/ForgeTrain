@@ -120,6 +120,11 @@ pub enum Commands {
         #[command(subcommand)]
         command: ProviderCommands,
     },
+    /// The GitHub account used for issues, pushes and pull requests
+    Github {
+        #[command(subcommand)]
+        command: GithubCommands,
+    },
     /// Run as an MCP server on stdio (for Claude Code, Codex, Cursor...)
     Mcp,
     /// Start the server automatically when you log in
@@ -260,6 +265,26 @@ pub enum AccountCommands {
 }
 
 #[derive(Subcommand)]
+pub enum GithubCommands {
+    /// Whether GitHub is linked, as whom and how
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Log in through the browser with the GitHub CLI (gh auth login)
+    Login,
+    /// Link with a personal access token (fine-grained or classic: repo, read:org, project as needed),
+    /// read from standard input
+    Token {
+        /// Read the token from this environment variable instead
+        #[arg(long, value_name = "VAR")]
+        env: Option<String>,
+    },
+    /// Remove the stored token or, without one, log the GitHub CLI out
+    Logout,
+}
+
+#[derive(Subcommand)]
 pub enum ProviderCommands {
     /// Agent CLIs, whether they are installed and how they are paid for
     List,
@@ -323,6 +348,9 @@ pub fn main(cli: Cli) -> Result<()> {
     if let Commands::Provider { command } = cli.command {
         return provider_cmd(command);
     }
+    if let Commands::Github { command } = cli.command {
+        return github_cmd(command);
+    }
     if let Commands::Projects { json } = cli.command {
         return projects(json);
     }
@@ -356,6 +384,7 @@ pub fn main(cli: Cli) -> Result<()> {
         }
         Commands::Stop { .. } => stop(&root),
         Commands::Projects { .. } => unreachable!(),
+        Commands::Github { .. } => unreachable!(),
         Commands::Open => {
             let v = server::running_server(&root)
                 .context("no server running for this repository; start it with 'forgetrain serve --detach'")?;
@@ -1060,6 +1089,81 @@ fn account_cmd(command: AccountCommands) -> Result<()> {
     Ok(())
 }
 
+fn github_cmd(command: GithubCommands) -> Result<()> {
+    use crate::github;
+    match command {
+        GithubCommands::Status { json } => {
+            let s = github::status();
+            if json {
+                println!("{}", serde_json::to_string_pretty(&s)?);
+                return Ok(());
+            }
+            match &s.version {
+                Some(v) => println!("gh: {v}"),
+                None if s.gh_installed => println!("gh: installed"),
+                None => println!("gh: not installed ({})", github::install_hint()),
+            }
+            println!("{}", github_summary(&s));
+            if !s.logged_in {
+                println!("To link it: {}", github::LINK_HINT);
+            }
+        }
+        GithubCommands::Login => {
+            github::login_interactive()?;
+            println!("{}", github_summary(&github::status()));
+        }
+        GithubCommands::Token { env } => {
+            let token = match env {
+                Some(var) => std::env::var(&var).with_context(|| format!("environment variable {var} is not set"))?,
+                None => {
+                    use std::io::{BufRead, IsTerminal};
+                    let stdin = std::io::stdin();
+                    if stdin.is_terminal() {
+                        eprintln!(
+                            "Paste a GitHub token (scopes: {}; project for project boards) and press Enter. \
+                             It will be visible:",
+                            github::REQUIRED_SCOPES.join(", ")
+                        );
+                    }
+                    let mut line = String::new();
+                    stdin.lock().read_line(&mut line)?;
+                    line
+                }
+            };
+            github::link_token(&token)?;
+            println!("{}", github_summary(&github::status()));
+        }
+        GithubCommands::Logout => {
+            println!("{}", github::logout()?);
+            let s = github::status();
+            if s.logged_in {
+                println!("{}", github_summary(&s));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// One line describing the GitHub link.
+fn github_summary(s: &crate::github::Status) -> String {
+    if !s.logged_in {
+        return format!("GitHub: not linked ({})", s.error.as_deref().unwrap_or("not logged in"));
+    }
+    let mut line = format!(
+        "GitHub: linked to {} as {} (token: {})",
+        s.host,
+        s.user.as_deref().unwrap_or("?"),
+        s.token_source.unwrap_or("gh")
+    );
+    if !s.scopes.is_empty() {
+        line.push_str(&format!(", scopes: {}", s.scopes.join(", ")));
+    }
+    if !s.missing_scopes.is_empty() {
+        line.push_str(&format!("; missing scopes: {}", s.missing_scopes.join(", ")));
+    }
+    line
+}
+
 fn provider_cmd(command: ProviderCommands) -> Result<()> {
     match command {
         ProviderCommands::List => {
@@ -1352,13 +1456,18 @@ fn doctor(root: &Path) -> Result<()> {
             Err(_) => line(Some(false), "remote", format!("remote '{remote}' not configured")),
         }
     }
-    if cfg.integration.create_pr {
-        match which::which("gh") {
-            Ok(_) => line(Some(true), "gh", "GitHub CLI found".into()),
-            Err(_) => {
-                line(Some(false), "gh", "create_pr = true requires the GitHub CLI (https://cli.github.com)".into())
-            }
-        }
+    // Pull requests and the github connector need the link; anything else only benefits from it.
+    let needs_github = cfg.integration.create_pr || cfg.connectors.iter().any(|c| c.builtin == "github");
+    let github = crate::github::status();
+    let problem = needs_github.then_some(false);
+    if !github.gh_installed {
+        let what =
+            format!("GitHub CLI 'gh' not installed ({}); {}", crate::github::install_hint(), github_summary(&github));
+        line(problem, "github", what);
+    } else if github.logged_in {
+        line(github.missing_scopes.is_empty().then_some(true), "github", github_summary(&github));
+    } else {
+        line(problem, "github", format!("{}; {}", github_summary(&github), crate::github::LINK_HINT));
     }
     for c in &cfg.connectors {
         let kind = if c.builtin.is_empty() { c.command.join(" ") } else { format!("builtin {}", c.builtin) };
@@ -1378,9 +1487,6 @@ fn doctor(root: &Path) -> Result<()> {
             }
             Err(e) => line(Some(false), &format!("connector {}", c.name), format!("{kind}: {e:#}")),
         }
-    }
-    if cfg.integration.create_pr && cfg.integration.delivery.is_empty() && which::which("gh").is_err() {
-        line(Some(false), "delivery", "create_pr = true uses the built-in github connector, which needs 'gh'".into());
     }
     match server::running_server(root) {
         Some(v) => line(Some(true), "server", format!("running at {}", v["url"].as_str().unwrap_or("?"))),

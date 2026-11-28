@@ -118,7 +118,8 @@ pub fn run(spec: Spec, should_stop: &dyn Fn() -> bool) -> Result<Outcome> {
         .current_dir(&spec.cwd)
         .stdout(Stdio::from(log.try_clone()?))
         .stderr(Stdio::from(log))
-        .stdin(if spec.stdin.is_some() { Stdio::piped() } else { Stdio::null() });
+        .stdin(if spec.stdin.is_some() { Stdio::piped() } else { Stdio::null() })
+        .envs(crate::github::child_env());
     for k in &spec.env_remove {
         cmd.env_remove(k);
     }
@@ -182,6 +183,7 @@ pub fn capture(
     use std::io::Read;
     let mut cmd = Command::new(program);
     cmd.args(args).current_dir(cwd).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    cmd.envs(crate::github::child_env());
     for (k, v) in env {
         cmd.env(k, v);
     }

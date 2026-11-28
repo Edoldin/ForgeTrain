@@ -6,6 +6,7 @@ use std::sync::OnceLock;
 fn base_cmd(cwd: &Path) -> Command {
     let mut c = Command::new("git");
     c.current_dir(cwd).stdin(Stdio::null()).env("GIT_TERMINAL_PROMPT", "0");
+    c.envs(crate::github::git_env());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;

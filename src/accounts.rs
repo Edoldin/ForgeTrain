@@ -685,6 +685,11 @@ pub fn install(id: &str, log: &Path) -> Result<std::process::Child> {
     if cmd.starts_with("npm ") && which::which("npm").is_err() {
         bail!("npm is not installed; install Node.js first (https://nodejs.org), then try again");
     }
+    spawn_shell(cmd, log, &[])
+}
+
+/// Run an installer command through the platform shell in the background; output goes to `log`.
+pub fn spawn_shell(cmd: &str, log: &Path, env: &[(String, String)]) -> Result<std::process::Child> {
     let out = crate::procs::open_log(log)?;
     let mut c = if cfg!(windows) {
         let mut c = std::process::Command::new("cmd");
@@ -695,6 +700,7 @@ pub fn install(id: &str, log: &Path) -> Result<std::process::Child> {
         c.args(["-c", cmd]);
         c
     };
+    c.envs(env.iter().map(|(k, v)| (k, v)));
     c.stdin(std::process::Stdio::null()).stdout(out.try_clone()?).stderr(out);
     c.spawn().with_context(|| format!("running '{cmd}'"))
 }
