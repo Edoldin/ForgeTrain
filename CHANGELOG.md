@@ -8,6 +8,10 @@ configuration keys but existing `ForgeTrain.toml` files keep working.
 Makes the pipeline work for large projects (slow test suites, remote-first workflows) without workarounds.
 
 ### Added
+- **Splitting tasks**: `forgetrain task split ID [--ready]` (`POST /api/tasks/{id}/split`, MCP
+  `forgetrain_split_task`, "Split" in the dashboard) runs the agent read-only on the integration tip and
+  creates one subtask per open point, with dependencies; points already done are recorded instead. With
+  `agent.retriage = true`, subtasks first verify their point is still open on the current base.
 - **Epics from tickets**: connectors may return an optional `parent` ticket id. The `github` connector
   fills it from sub-issues or `- [ ] #n` checklists, ticks the epic's boxes as subtasks land (closing it
   with `close_on_merged` only once all of them are closed) and, with `create_subissues = true`, creates

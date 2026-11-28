@@ -1656,3 +1656,101 @@ fn merged_branches_are_deleted_only_when_enabled() {
         }
     }
 }
+
+#[test]
+fn split_creates_subtasks_with_parent_and_dependencies() {
+    let r = setup(1, "");
+    let root = &r.root;
+    let first = ft_ok(root, &["task", "add", "Groundwork"]);
+    let first = first.split_whitespace().nth(2).unwrap().to_string();
+    let out = ft_ok(root, &["task", "add", "SPLIT billing", "--ready", "--depends-on", &first]);
+    let epic = out.split_whitespace().nth(2).unwrap().to_string();
+
+    let out = ft_ok(root, &["task", "split", &epic]);
+    assert!(out.contains("Created 2 subtask(s)") && out.contains("already done in abc1234: Old part"), "{out}");
+    let all = tasks(root);
+    let by_title = |title: &str| all.iter().find(|t| t["title"] == title).unwrap();
+    let (one, two) = (by_title("Part one"), by_title("Part two"));
+    assert!(!all.iter().any(|t| t["title"] == "Old part"));
+    for t in [one, two] {
+        assert_eq!(t["parent_id"], epic.as_str());
+        assert_eq!(t["status"], "backlog");
+    }
+    assert_eq!(one["priority"], 1);
+    assert_eq!(one["depends_on"], serde_json::json!([first]));
+    let mut deps: Vec<&str> = two["depends_on"].as_array().unwrap().iter().map(|d| d.as_str().unwrap()).collect();
+    deps.sort_unstable();
+    let mut expected = [first.as_str(), one["id"].as_str().unwrap()];
+    expected.sort_unstable();
+    assert_eq!(deps, expected);
+    let parent = all.iter().find(|t| t["id"] == epic.as_str()).unwrap();
+    assert_eq!((parent["status"].as_str(), parent["attempts"].as_i64()), (Some("ready"), Some(0)));
+    assert_eq!(parent["cost_usd"], 0.25);
+    let show = ft_ok(root, &["task", "show", &epic]);
+    assert!(show.contains("'Old part' is already done in abc1234"), "{show}");
+    // The agent's changes are discarded with its worktree.
+    assert_eq!(std::fs::read_to_string(root.join("README.md")).unwrap(), "test project\n");
+    assert!(!root.join(format!(".forgetrain/worktrees/split-{epic}")).exists());
+    let prompt = std::fs::read_to_string(root.join(format!(".forgetrain/logs/{epic}.split.prompt.md"))).unwrap();
+    assert!(prompt.contains(&format!("Still open at {}", git(root, &["rev-parse", "main"]))), "{prompt}");
+    // A task is split only once.
+    let again = ft(root, &["task", "split", &epic]);
+    assert!(!again.status.success() && String::from_utf8_lossy(&again.stderr).contains("already has subtasks"));
+}
+
+#[test]
+fn split_with_invalid_output_fails_cleanly() {
+    let r = setup(1, "");
+    let root = &r.root;
+    let id = add(root, "SPLIT-BAD billing");
+    let out = ft(root, &["task", "split", &id, "--ready"]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("no JSON array of subtasks"));
+    let all = tasks(root);
+    assert_eq!(all.len(), 1);
+    assert_eq!((all[0]["status"].as_str(), all[0]["cost_usd"].as_f64()), (Some("ready"), Some(0.25)));
+    let log = ft_ok(root, &["task", "log", &id]);
+    assert!(log.contains("I could not split this task") && log.contains("split failed"), "{log}");
+    assert!(!root.join(format!(".forgetrain/worktrees/split-{id}")).exists());
+}
+
+#[test]
+fn retriage_asks_subtasks_to_check_they_are_still_open() {
+    let r = setup(1, "");
+    let root = &r.root;
+    let config = std::fs::read_to_string(root.join("ForgeTrain.toml")).unwrap();
+    std::fs::write(root.join("ForgeTrain.toml"), config.replace("[agent]\n", "[agent]\nretriage = true\n")).unwrap();
+    let lone = add(root, "Lone task");
+    let epic = ft_ok(root, &["task", "add", "Epic"]);
+    let epic = epic.split_whitespace().nth(2).unwrap();
+    let out = ft_ok(root, &["task", "add", "ALREADY solved part", "--ready", "--parent", epic]);
+    let child = out.split_whitespace().nth(2).unwrap().to_string();
+    ft_ok(root, &["run", "--limit", "2"]);
+    assert_eq!(status_of(root, &child), "no_change");
+    let prompt = |id: &str| std::fs::read_to_string(root.join(format!(".forgetrain/logs/{id}.prompt.md"))).unwrap();
+    assert!(prompt(&child).contains("still open on the current base"));
+    assert!(!prompt(&lone).contains("still open on the current base"));
+}
+
+#[test]
+fn split_over_http_runs_in_the_background() {
+    let r = setup(1, "[server]\nbind = \"127.0.0.1:0\"\npoll_seconds = 1\n");
+    let id = ft_ok(&r.root, &["task", "add", "SPLIT api"]);
+    let id = id.split_whitespace().nth(2).unwrap().to_string();
+    ft_ok(&r.root, &["serve", "--detach"]);
+    struct Guard(PathBuf);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let _ = ft(&self.0, &["stop"]);
+        }
+    }
+    let _guard = Guard(r.root.clone());
+    let url = server_url(&r.root);
+    let path = format!("/api/tasks/{id}/split");
+    let (code, body) = http(&url, "POST", &path, None, Some("{}"));
+    assert_eq!(code, 200, "{body}");
+    wait_for("subtasks", Duration::from_secs(60), || tasks(&r.root).len() == 3);
+    assert!(tasks(&r.root).iter().all(|t| t["status"] == "backlog"));
+    let (code, body) = http(&url, "POST", &path, None, Some("{}"));
+    assert!(code >= 400 && body.contains("already"), "{code} {body}");
+}

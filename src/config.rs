@@ -133,6 +133,8 @@ pub struct AgentConfig {
     pub timeout_minutes: u64,
     /// Commit leftover changes after the agent exits successfully.
     pub auto_commit: bool,
+    /// Ask the agent of a subtask to first verify its point is still open on the current base.
+    pub retriage: bool,
     /// Project-specific text appended to every task prompt.
     pub instructions: String,
     /// File (relative to the repository root) whose contents are appended to every task prompt.
@@ -235,6 +237,7 @@ impl Default for AgentConfig {
             extra_args: vec![],
             timeout_minutes: 60,
             auto_commit: true,
+            retriage: false,
             instructions: String::new(),
             prompt_file: String::new(),
             model: String::new(),
@@ -494,6 +497,8 @@ extra_args = []
 #   appended to args, e.g. ["--model", "sonnet"]
 timeout_minutes = 60
 auto_commit = true
+retriage = false
+#   subtasks: first verify the point is still open on the current base
 instructions = ""
 #   text appended to every task prompt, e.g. "Do not run the GPU tests."
 prompt_file = ""

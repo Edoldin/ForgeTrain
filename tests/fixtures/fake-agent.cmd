@@ -3,6 +3,8 @@ rem Fake coding agent for ForgeTrain end-to-end tests. Behaviour depends on the 
 rem Like Claude Code with --output-format json, it ends with a JSON result line carrying the cost.
 more > prompt-received.txt
 set "T=%FORGETRAIN_TASK_TITLE%"
+if not "%T:SPLIT-BAD=%"=="%T%" goto splitbad
+if not "%T:SPLIT=%"=="%T%" goto split
 if not "%T:SLEEP=%"=="%T%" (ping -n 121 127.0.0.1 >NUL & goto done)
 if not "%T:FAIL=%"=="%T%" goto fail
 if not "%T:NOOP=%"=="%T%" (del prompt-received.txt & exit /b 0)
@@ -31,3 +33,12 @@ echo fake agent failing on purpose
 del prompt-received.txt
 echo {"type":"result","total_cost_usd":0.25,"is_error":true,"result":"fake agent failing on purpose"}
 exit /b 4
+:split
+del prompt-received.txt
+echo changed> README.md
+echo {"type":"result","total_cost_usd":0.25,"is_error":false,"result":"```json\n[{\"title\":\"Part one\",\"description\":\"Context: x\",\"priority\":1},{\"title\":\"Old part\",\"done_in\":\"abc1234\"},{\"title\":\"Part two\",\"description\":\"Context: y\",\"depends_on\":[0,1]}]\n```"}
+exit /b 0
+:splitbad
+del prompt-received.txt
+echo {"type":"result","total_cost_usd":0.25,"is_error":false,"result":"I could not split this task."}
+exit /b 0

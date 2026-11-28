@@ -4,6 +4,10 @@
 cat > prompt-received.txt
 result() { printf '{"type":"result","total_cost_usd":0.25,"is_error":%s,"result":"%s","usage":{"input_tokens":100,"output_tokens":20}}\n' "$1" "$2"; }
 case "$FORGETRAIN_TASK_TITLE" in
+  *SPLIT-BAD*) rm -f prompt-received.txt; result false 'I could not split this task.'; exit 0 ;;
+  *SPLIT*) rm -f prompt-received.txt; echo changed > README.md
+     printf '%s\n' '{"type":"result","total_cost_usd":0.25,"is_error":false,"result":"```json\n[{\"title\":\"Part one\",\"description\":\"Context: x\",\"priority\":1},{\"title\":\"Old part\",\"done_in\":\"abc1234\"},{\"title\":\"Part two\",\"description\":\"Context: y\",\"depends_on\":[0,1]}]\n```"}'
+     exit 0 ;;
   *SLEEP*) sleep 120 ;;
   *FAIL*) echo "fake agent failing on purpose"; rm -f prompt-received.txt; result true "fake agent failing on purpose"; exit 4 ;;
   *NOOP*) rm -f prompt-received.txt; exit 0 ;;
