@@ -25,6 +25,9 @@ pub struct NewSubtask {
     pub priority: Option<i64>,
     /// Positions, in the same list, of the subtasks this one depends on.
     pub depends_on: Vec<usize>,
+    /// See [`Task::execution`] and [`Task::execution_reason`].
+    pub execution: Option<&'static str>,
+    pub execution_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -74,6 +77,13 @@ pub struct Task {
     /// Files changed by any of its runs, to predict what the next one touches.
     #[serde(skip)]
     pub touched_files: Vec<String>,
+    /// Where it must run: local | cloud, or None to follow `agent.default_execution`.
+    pub execution: Option<String>,
+    /// Who decided `execution` (or that it can stay automatic) and why.
+    pub execution_reason: Option<String>,
+    /// Where its latest attempt ran, and why.
+    pub ran_on: Option<String>,
+    pub ran_reason: Option<String>,
     /// Tasks with subtasks only: status computed from them (see [`crate::epics::derived_status`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub derived_status: Option<String>,
@@ -175,7 +185,7 @@ pub struct Store {
     path: PathBuf,
 }
 
-const TASK_COLS: &str = "id,title,description,status,branch,workspace,head_commit,train_id,attempts,last_error,cancel_requested,created_at,updated_at,started_at,finished_at,start_commit,source,ext_id,ext_url,model,max_budget_usd,labels,cost_usd,account,priority,parent_id,(SELECT json_group_array(depends_on) FROM task_deps WHERE task_id=tasks.id),repair,repairs,files,touched_files";
+const TASK_COLS: &str = "id,title,description,status,branch,workspace,head_commit,train_id,attempts,last_error,cancel_requested,created_at,updated_at,started_at,finished_at,start_commit,source,ext_id,ext_url,model,max_budget_usd,labels,cost_usd,account,priority,parent_id,(SELECT json_group_array(depends_on) FROM task_deps WHERE task_id=tasks.id),repair,repairs,files,touched_files,execution,execution_reason,ran_on,ran_reason";
 
 fn map_task(r: &Row<'_>) -> rusqlite::Result<Task> {
     Ok(Task {
@@ -210,6 +220,10 @@ fn map_task(r: &Row<'_>) -> rusqlite::Result<Task> {
         repairs: r.get(28)?,
         files: json_list(r.get(29)?),
         touched_files: json_list(r.get(30)?),
+        execution: r.get(31)?,
+        execution_reason: r.get(32)?,
+        ran_on: r.get(33)?,
+        ran_reason: r.get(34)?,
         derived_status: None,
         progress: None,
     })
@@ -399,6 +413,10 @@ impl Store {
             ("tasks", "repairs", "INTEGER NOT NULL DEFAULT 0"),
             ("tasks", "files", "TEXT"),
             ("tasks", "touched_files", "TEXT"),
+            ("tasks", "execution", "TEXT"),
+            ("tasks", "execution_reason", "TEXT"),
+            ("tasks", "ran_on", "TEXT"),
+            ("tasks", "ran_reason", "TEXT"),
             ("events", "train_id", "TEXT"),
             ("trains", "parent", "TEXT"),
         ];
@@ -499,9 +517,18 @@ impl Store {
         }
         for (id, s) in ids.iter().zip(subtasks) {
             tx.execute(
-                "INSERT INTO tasks(id,title,description,status,priority,created_at,updated_at)
-                 VALUES(?1,?2,?3,?4,?5,?6,?6)",
-                params![id, s.title.trim(), s.description.trim(), status, s.priority, stamp],
+                "INSERT INTO tasks(id,title,description,status,priority,created_at,updated_at,execution,execution_reason)
+                 VALUES(?1,?2,?3,?4,?5,?6,?6,?7,?8)",
+                params![
+                    id,
+                    s.title.trim(),
+                    s.description.trim(),
+                    status,
+                    s.priority,
+                    stamp,
+                    s.execution,
+                    s.execution_reason
+                ],
             )?;
         }
         for (id, s) in ids.iter().zip(subtasks) {
@@ -877,6 +904,28 @@ impl Store {
         }
         c.execute("UPDATE tasks SET updated_at=?2 WHERE id=?1", params![t.id, now()])?;
         self.task(&t.id)
+    }
+
+    /// Set where the task runs (None: automatic) and why. Unless it is running, the record of where
+    /// its last attempt ran is cleared.
+    pub fn set_execution(&self, id: &str, execution: Option<&str>, reason: Option<&str>) -> Result<Task> {
+        let t = self.task(id)?;
+        self.conn()?.execute(
+            "UPDATE tasks SET execution=?2, execution_reason=?3, updated_at=?4,
+             ran_on=CASE WHEN status='running' THEN ran_on END,
+             ran_reason=CASE WHEN status='running' THEN ran_reason END WHERE id=?1",
+            params![t.id, execution, reason, now()],
+        )?;
+        self.task(&t.id)
+    }
+
+    /// Record where the current attempt runs.
+    pub fn set_ran(&self, id: &str, ran_on: &str, reason: &str) -> Result<()> {
+        self.conn()?.execute(
+            "UPDATE tasks SET ran_on=?2, ran_reason=?3, updated_at=?4 WHERE id=?1",
+            params![id, ran_on, reason, now()],
+        )?;
+        Ok(())
     }
 
     /// Record what an agent attempt cost.

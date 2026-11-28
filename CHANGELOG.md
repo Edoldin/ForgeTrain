@@ -8,6 +8,12 @@ configuration keys but existing `ForgeTrain.toml` files keep working.
 Makes the pipeline work for large projects (slow test suites, remote-first workflows) without workarounds.
 
 ### Added
+- **Local or cloud execution** (`agent.default_execution`, `local` by default): tasks can run in Claude Code
+  on the web or Codex cloud (needs a GitHub remote), and ForgeTrain brings the result into the task branch
+  for the usual checks and trains. Triage, or a cheap step at task start, keeps tasks that need this machine
+  (local binaries, hardware, local tools, files or credentials) local; `--execution local|cloud|auto`, MCP
+  and the dashboard set it per task. Without a usable cloud CLI the task runs locally with a
+  `cloud_fallback` event, and `doctor` says why.
 - **Contextual help in the dashboard**: tooltips (hover, keyboard focus or tap; Esc closes them) explain
   task and train statuses, epic progress, priority, tries, cost, account usage windows and how an account
   is picked, server resources and, behind a `?`, every setting. A *Status legend* link in the task list

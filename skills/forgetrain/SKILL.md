@@ -41,7 +41,7 @@ claude mcp add forgetrain -- forgetrain mcp
 ```
 
 Tools: `forgetrain_status`, `forgetrain_add_task`, `forgetrain_list_tasks`, `forgetrain_show_task`,
-`forgetrain_task_action` (ready, backlog, retry, retry-fresh, cancel, resolve), `forgetrain_split_task`, `forgetrain_list_trains`, `forgetrain_start_server`.
+`forgetrain_task_action` (ready, backlog, retry, retry-fresh, cancel, resolve, execution-local/cloud/auto), `forgetrain_split_task`, `forgetrain_list_trains`, `forgetrain_start_server`.
 
 ## 4. CLI equivalents
 
@@ -86,6 +86,16 @@ with `forgetrain connector test -- python3 my_connector.py`.
   `forgetrain_split_task`). A read-only agent creates them in the backlog (`--ready` queues them).
 - The agent only sees the title and description: include file paths, expected behaviour and how to verify it.
 - Tasks that touch the same lines will conflict in the train; the later one is rejected and can be retried on top of the new target.
+
+## Local or cloud
+
+Tasks run on this computer unless `agent.default_execution = "cloud"` (Claude Code on the web or Codex
+cloud; needs a GitHub remote, and `agent.cloud_environment` for Codex). Set `execution` (`--execution`,
+MCP `execution`) to `local` for a task that needs this machine (local binaries or game files, Windows,
+GPU or other hardware, local MCP tools, files outside the repository, local services or credentials), or
+`cloud` to send one there; leave it out to let ForgeTrain classify it. `forgetrain doctor` says whether
+the cloud is usable; otherwise tasks run locally with a `cloud_fallback` event. Cancelling a cloud task
+only stops waiting: neither CLI can cancel the session, and neither reports its cost.
 
 ## Results
 

@@ -299,6 +299,7 @@ button.help { flex: none; width: 18px; height: 18px; padding: 0; border-radius: 
           <label class="field wide">Parent
             <select id="parent"><option value="">None</option></select>
           </label>
+          <label class="field">Execution <select id="execution"><option value="">Auto</option><option value="local">Local</option><option value="cloud">Cloud</option></select></label>
           <label class="field wide">Depends on <input type="text" id="dependsOn" placeholder="task ids, comma separated" autocomplete="off" spellcheck="false"></label>
         </div>
         <div class="row" style="align-items:center">
@@ -465,6 +466,7 @@ const HELP = {
   progress: "Epic progress over its direct subtasks. Merged: landed in the base or needing no change. Integrable: passed a train, not landed yet. The epic's status is derived from its subtasks.",
   priority: "Priority: P0 is the most urgent and lower numbers run first. Tasks without a priority run last.",
   repair: "Repair: this run only resolves a merge conflict.",
+  execution: "Where the task runs: local (this computer) or cloud (the provider's cloud agent, from the GitHub remote). Tasks that need this computer run local.",
   cancelling: "Cancellation was requested; the agent is being stopped.",
   tries: "Tries: agent runs on this task so far, including conflict repairs.",
   cost: "Cost reported by the agent over all attempts. A second amount is the budget set on this task.",
@@ -547,6 +549,9 @@ const MENU = {
   cancel: ["Close", "Keep it in the history; it is not retried"],
   resolve: ["Mark as no change", "Already solved or not needed"],
   split: ["Split", "An agent breaks it into subtasks"],
+  "execution-local": ["Run on this computer", "For tasks that need its programs, hardware or files"],
+  "execution-cloud": ["Run in the cloud", "Use the provider's cloud agent"],
+  "execution-auto": ["Run where the project says", "Follow the default execution"],
 };
 function actionsFor(t) {
   const b = (a, text) => `<button data-id="${t.id}" data-act="${a}">${text}</button>`;
@@ -558,6 +563,9 @@ function actionsFor(t) {
   if (t.status === "failed") more.push("cancel");
   if (["failed","cancelled","backlog","ready"].includes(t.status)) more.push("resolve");
   if (["backlog","ready","failed"].includes(t.status) && !t.progress) more.push("split");
+  if (["backlog","ready","failed","cancelled","no_change"].includes(t.status) && !t.progress) {
+    more.push(...["local", "cloud", "auto"].filter(x => x !== (t.execution || "auto")).map(x => `execution-${x}`));
+  }
   if (more.length) {
     main.push(`<details class="menu" data-menu="${t.id}"><summary aria-label="More actions for ${t.id}">More</summary><div class="pop">` +
       more.map(a => `<button data-id="${t.id}" data-act="${a}">${MENU[a][0]}<span class="hint">${MENU[a][1]}</span></button>`).join("") +
@@ -637,6 +645,17 @@ function disclosure(t, { open, shown }) {
     `${shown ? "" : " disabled"}>${count}</button>${hidden ? `<span class="small">${hidden === total ? "all" : hidden} hidden by the filters</span>` : ""}</div>`;
 }
 
+let defaultExecution = "local"; // agent.default_execution, from /api/status
+// Where the latest attempt ran; before the first one, where the task is set to run.
+function executionChip(t) {
+  if (t.progress) return "";
+  const where = t.ran_on || t.execution || defaultExecution;
+  const why = t.ran_on ? t.ran_reason : t.execution_reason
+    ? (t.execution ? t.execution_reason : `Project default (${t.execution_reason})`) : t.execution ? "Set on the task" : "Project default";
+  return ` <span class="chip"${tip("execution", `task-${t.id}-execution`, why)}>${esc(where)}</span>` +
+    (why && why !== "Project default" ? `<div class="small">${esc(why.length > 90 ? why.slice(0, 90) + "…" : why)}</div>` : "");
+}
+
 function taskRow(t, tree) {
   const ticket = t.source ? (t.ext_url && /^https?:/.test(t.ext_url)
     ? `<a href="${esc(t.ext_url)}" target="_blank" rel="noopener">${esc(t.source)} #${esc(t.ext_id)}</a>`
@@ -658,7 +677,7 @@ function taskRow(t, tree) {
   return `<tr${tree.depth ? ` class="nested" style="--depth:${Math.min(tree.depth, 4)}"` : ""}>
     <td class="id">${t.id}</td>
     <td class="main"><div class="tree"><div class="title">${esc(t.title)}</div>${desc}${why}${waits}${sub ? `<div class="sub">${sub}</div>` : ""}${epic}</div></td>
-    <td class="st">${statusChip(state, state === "running", `task-${t.id}-status`, state === "failed" && t.last_error ? `Last error: ${t.last_error.slice(0, 400)}${t.last_error.length > 400 ? "…" : ""}` : "")}${t.priority != null ? ` <span class="chip"${tip("priority", `task-${t.id}-priority`)}>P${t.priority}</span>` : ""}${t.repair && ["ready","running"].includes(state) ? ` <span class="chip"${tip("repair", `task-${t.id}-repair`)}>repair</span>` : ""}${t.cancel_requested ? `<div class="small"${tip("cancelling", `task-${t.id}-cancelling`)}>cancelling…</div>` : ""}<div class="small">${ago(t.updated_at)}</div></td>
+    <td class="st">${statusChip(state, state === "running", `task-${t.id}-status`, state === "failed" && t.last_error ? `Last error: ${t.last_error.slice(0, 400)}${t.last_error.length > 400 ? "…" : ""}` : "")}${t.priority != null ? ` <span class="chip"${tip("priority", `task-${t.id}-priority`)}>P${t.priority}</span>` : ""}${t.repair && ["ready","running"].includes(state) ? ` <span class="chip"${tip("repair", `task-${t.id}-repair`)}>repair</span>` : ""}${executionChip(t)}${t.cancel_requested ? `<div class="small"${tip("cancelling", `task-${t.id}-cancelling`)}>cancelling…</div>` : ""}<div class="small">${ago(t.updated_at)}</div></td>
     <td class="num small">${t.progress && !t.attempts ? "" : `<div${tip("tries", `task-${t.id}-tries`)}>${t.attempts} ${t.attempts === 1 ? "try" : "tries"}</div>`}${cost}${t.model ? `<div class="mono"${tip("model", `task-${t.id}-model`)}>${esc(t.model)}</div>` : ""}${t.account ? `<div${tip("account", `task-${t.id}-account`)}>${esc(t.account)}</div>` : ""}</td>
     <td class="act"><div class="actions">${actionsFor(t)}</div></td></tr>`;
 }
@@ -784,6 +803,7 @@ async function refresh() {
         api("/api/projects"), api("/api/accounts"), api("/api/status"), api("/api/tasks"), api("/api/trains"), api("/api/events?limit=40"),
       ]);
       lastOk = Date.now(); lastError = "";
+      defaultExecution = st.default_execution || "local";
       if (!project) project = st.project;
       $("projects").hidden = projects.length < 2;
       render("projects", projects.map(p => {
@@ -1187,6 +1207,8 @@ const SETTING_GROUPS = [
     ["agent.timeout_minutes", "Time limit per run (minutes)", 0],
     ["agent.max_budget_usd", "Budget per task (USD)", 0],
     ["agent.daily_budget_usd", "Daily budget (USD)", 0],
+    ["agent.default_execution", "Where tasks run by default"],
+    ["agent.cloud_environment", "Codex cloud environment"],
   ]],
   ["Validation", [
     ["validation.flaky_retries", "Retries of a failing check", 0],
@@ -1603,10 +1625,11 @@ $("newTask").addEventListener("submit", async (ev) => {
     const labels = $("labels").value.split(",").map(s => s.trim()).filter(Boolean);
     if (labels.length) body.labels = labels;
     if ($("parent").value) body.parent_id = $("parent").value;
+    if ($("execution").value) body.execution = $("execution").value;
     const dependsOn = $("dependsOn").value.split(/[\s,]+/).filter(Boolean);
     if (dependsOn.length) body.depends_on = dependsOn;
     await api("/api/tasks", { method: "POST", body: JSON.stringify(body) });
-    for (const id of ["title", "desc", "model", "budget", "labels", "parent", "dependsOn"]) $(id).value = "";
+    for (const id of ["title", "desc", "model", "budget", "labels", "parent", "execution", "dependsOn"]) $(id).value = "";
     $("title").focus();
     refresh();
   } catch (e) { showError(e); }

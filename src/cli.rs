@@ -1,6 +1,6 @@
 use crate::config::{self, Config};
 use crate::engine::{self, Engine};
-use crate::store::Task;
+use crate::store::{Store, Task};
 use crate::{gitops, mcp, procs, server};
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
@@ -162,6 +162,9 @@ pub enum TaskCommands {
         /// Start only once this task is integrable, merged or no_change (repeatable)
         #[arg(long = "depends-on", value_name = "ID")]
         depends_on: Vec<String>,
+        /// Where it runs: local, or the provider's cloud; auto follows agent.default_execution
+        #[arg(long, value_name = "WHERE", value_parser = ["local", "cloud", "auto"])]
+        execution: Option<String>,
     },
     /// Change a task's model, budget, labels, priority, epic or dependencies ("" / 0 clears)
     Edit {
@@ -182,6 +185,9 @@ pub enum TaskCommands {
         /// Replace the dependencies (repeatable; pass --depends-on "" to clear)
         #[arg(long = "depends-on", value_name = "ID")]
         depends_on: Option<Vec<String>>,
+        /// Where it runs: local | cloud | auto (follow agent.default_execution)
+        #[arg(long, value_name = "WHERE", value_parser = ["local", "cloud", "auto"])]
+        execution: Option<String>,
     },
     /// Break a task into subtasks with a read-only triage agent
     Split {
@@ -577,8 +583,23 @@ fn init(repo: Option<&Path>, force: bool) -> Result<()> {
 fn task(root: &Path, command: TaskCommands) -> Result<()> {
     let e = Engine::open(root)?;
     match command {
-        TaskCommands::Add { title, description, ready, model, budget, labels, priority, parent, depends_on } => {
+        TaskCommands::Add {
+            title,
+            description,
+            ready,
+            model,
+            budget,
+            labels,
+            priority,
+            parent,
+            depends_on,
+            execution,
+        } => {
             let t = e.store.create_task(&title, &description, ready, parent.as_deref(), &depends_on)?;
+            let t = match execution.as_deref() {
+                Some(x) => set_execution(&e.store, &t.id, x)?,
+                None => t,
+            };
             let t = match priority {
                 Some(p) => e.store.set_priority(&t.id, Some(p))?,
                 None => t,
@@ -605,6 +626,9 @@ fn task(root: &Path, command: TaskCommands) -> Result<()> {
             if let Some(p) = t.priority {
                 println!("  priority {p}");
             }
+            if let Some(x) = &t.execution {
+                println!("  execution {x}");
+            }
             if let Some(p) = &t.parent_id {
                 println!("  subtask of {p}");
             }
@@ -615,10 +639,14 @@ fn task(root: &Path, command: TaskCommands) -> Result<()> {
                 println!("No server running; start one with 'forgetrain serve --detach' or run 'forgetrain run'.");
             }
         }
-        TaskCommands::Edit { id, model, budget, labels, priority, parent, depends_on } => {
+        TaskCommands::Edit { id, model, budget, labels, priority, parent, depends_on, execution } => {
             let links = parent.is_some() || depends_on.is_some();
-            if model.is_none() && budget.is_none() && labels.is_none() && priority.is_none() && !links {
-                bail!("nothing to change; pass --model, --budget, --label, --priority, --parent or --depends-on");
+            let other = priority.is_none() && execution.is_none() && !links;
+            if model.is_none() && budget.is_none() && labels.is_none() && other {
+                bail!(
+                    "nothing to change; pass --model, --budget, --label, --priority, --parent, --depends-on or \
+                     --execution"
+                );
             }
             // First, so that an unknown id or a cycle leaves the task untouched.
             let new_parent = parent.as_deref().map(|p| Some(p).filter(|p| !p.is_empty()));
@@ -630,6 +658,10 @@ fn task(root: &Path, command: TaskCommands) -> Result<()> {
             }
             if let Some(p) = priority {
                 e.store.set_priority(&id, (p >= 0).then_some(p))?;
+            }
+            if let Some(x) = execution.as_deref() {
+                let t = set_execution(&e.store, &id, x)?;
+                println!("Task {}: execution={}", t.id, t.execution.as_deref().unwrap_or("auto"));
             }
             let t = e.store.set_options(&id, model.as_deref(), budget, labels.as_deref())?;
             let (limits, total) = e.limits_for(&t);
@@ -715,6 +747,14 @@ fn task(root: &Path, command: TaskCommands) -> Result<()> {
             );
             if !t.labels.is_empty() {
                 println!("Labels:    {}", t.labels.join(", "));
+            }
+            println!(
+                "Execution: {}{}",
+                t.execution.as_deref().unwrap_or("auto"),
+                t.execution_reason.as_deref().map(|r| format!(" ({r})")).unwrap_or_default()
+            );
+            if let (Some(on), Some(why)) = (&t.ran_on, &t.ran_reason) {
+                println!("Ran on:    {on} ({why})");
             }
             if let (Some(src), Some(ext)) = (&t.source, &t.ext_id) {
                 println!("Ticket:    {src} #{ext} {}", t.ext_url.as_deref().unwrap_or(""));
@@ -1259,6 +1299,12 @@ fn open_browser(url: &str) {
     }
 }
 
+/// Apply a user's `--execution` choice to a task.
+pub fn set_execution(store: &Store, id: &str, value: &str) -> Result<Task> {
+    let choice = crate::cloud::choice(value)?;
+    store.set_execution(id, choice, choice.map(|_| "set by the user"))
+}
+
 fn doctor(root: &Path) -> Result<()> {
     let mut problems = 0;
     let mut line = |ok: Option<bool>, what: &str, detail: String| {
@@ -1406,6 +1452,24 @@ fn doctor(root: &Path) -> Result<()> {
         );
     } else if any_budget {
         line(Some(true), "budget", if budgets.is_empty() { "per route".into() } else { budgets.join(", ") });
+    }
+    match crate::cloud::Cloud::detect(&cfg, root) {
+        Ok(c) => line(
+            Some(true),
+            "cloud",
+            format!(
+                "{} via remote '{}' (default execution: {}); the CLI cannot cancel sessions or report their cost",
+                c.name(),
+                c.remote,
+                a.default_execution
+            ),
+        ),
+        Err(why) => line(
+            // Only a problem worth flagging when tasks are meant to go there.
+            (a.default_execution != "cloud").then_some(true),
+            "cloud",
+            format!("unavailable, tasks run locally: {why}"),
+        ),
     }
     let worktrees = std::fs::read_dir(cfg.work_root(root)).map(|d| d.count()).unwrap_or(0);
     line(

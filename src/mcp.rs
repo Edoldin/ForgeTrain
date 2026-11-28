@@ -36,7 +36,8 @@ fn tools() -> Value {
                     "labels": { "type": "array", "items": { "type": "string" }, "description": "Labels matched by [[agent.route]] rules" },
                     "priority": { "type": "integer", "description": "Lower runs first (0 = most urgent); omit for normal order" },
                     "parent_id": { "type": "string", "description": "Epic this is a subtask of. A task with subtasks is never run itself; its derived_status and progress follow them" },
-                    "depends_on": { "type": "array", "items": { "type": "string" }, "description": "Task ids that must be integrable, merged or no_change before this one starts" }
+                    "depends_on": { "type": "array", "items": { "type": "string" }, "description": "Task ids that must be integrable, merged or no_change before this one starts" },
+                    "execution": { "type": "string", "enum": ["local", "cloud", "auto"], "description": "Where it runs: local (needs this machine: local binaries, hardware, local tools or files), the provider's cloud agent, or auto (default)" }
                 },
                 "required": ["title"]
             }
@@ -48,12 +49,12 @@ fn tools() -> Value {
         },
         {
             "name": "forgetrain_task_action",
-            "description": "Change a task: ready (queue it), backlog, retry (keep previous work), retry-fresh (discard branch), cancel (also closes a failed task), resolve (close it as needing no change, e.g. already solved; optional reason).",
+            "description": "Change a task: ready (queue it), backlog, retry (keep previous work), retry-fresh (discard branch), cancel (also closes a failed task), resolve (close it as needing no change, e.g. already solved; optional reason), execution-local / execution-cloud / execution-auto (where it runs).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "id": { "type": "string" },
-                    "action": { "type": "string", "enum": ["ready", "backlog", "retry", "retry-fresh", "cancel", "resolve"] },
+                    "action": { "type": "string", "enum": ["ready", "backlog", "retry", "retry-fresh", "cancel", "resolve", "execution-local", "execution-cloud", "execution-auto"] },
                     "reason": { "type": "string", "description": "For resolve: why no change is needed" }
                 },
                 "required": ["id", "action"]
@@ -113,6 +114,7 @@ fn call(engine: &Engine, name: &str, args: &Value) -> Result<String> {
                     serde_json::from_value(v.clone()).map_err(|_| anyhow!("depends_on must be an array of task ids"))?
                 }
             };
+            let execution = s("execution").map(|x| crate::cloud::choice(&x)).transpose()?.flatten();
             let mut t = engine.store.create_task(
                 &title,
                 &s("description").unwrap_or_default(),
@@ -129,6 +131,9 @@ fn call(engine: &Engine, name: &str, args: &Value) -> Result<String> {
             if s("model").is_some() || budget.is_some() || !labels.is_empty() {
                 let labels = (!labels.is_empty()).then_some(labels.as_slice());
                 t = engine.store.set_options(&t.id, s("model").as_deref(), budget, labels)?;
+            }
+            if let Some(x) = execution {
+                t = crate::cli::set_execution(&engine.store, &t.id, x)?;
             }
             if let Some(p) = args.get("priority").and_then(Value::as_i64) {
                 t = engine.store.set_priority(&t.id, Some(p))?;
