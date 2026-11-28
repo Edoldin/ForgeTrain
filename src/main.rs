@@ -84,7 +84,7 @@ fn fetch_tasks(c:&Connection,status:Option<&str>)->Result<Vec<Task>>{
  let sql=if status.is_some(){"SELECT id,title,description,status,branch,workspace,created_at,updated_at FROM tasks WHERE status=?1 ORDER BY created_at"}else{"SELECT id,title,description,status,branch,workspace,created_at,updated_at FROM tasks ORDER BY created_at"};
  let mut st=c.prepare(sql)?;
  let mapper=|r:&rusqlite::Row<'_>|Ok(Task{id:r.get(0)?,title:r.get(1)?,description:r.get(2)?,status:r.get(3)?,branch:r.get(4)?,workspace:r.get(5)?,created_at:r.get(6)?,updated_at:r.get(7)?});
- let rows=if let Some(s)=status{st.query_map([s],mapper)?.collect::<rusqlite::Result<Vec<_>>>()?}else{st.query_map([],mapper)?.collect::<rusqlite::Result<Vec<_>>>()};
+ let rows=if let Some(s)=status{st.query_map([s],mapper)?.collect::<rusqlite::Result<Vec<_>>>()?}else{st.query_map([],mapper)?.collect::<rusqlite::Result<Vec<_>>>()?};
  Ok(rows?)
 }
 fn cmd(program:&str,args:&[&str],cwd:Option<&Path>)->Result<String>{
