@@ -1117,6 +1117,207 @@ fn server_restarts_itself_with_its_repositories() {
     assert_eq!(http(&url, "GET", "/api/health", None, None).0, 200);
 }
 
+/// Add a ready subtask of `parent` that depends on `deps`.
+fn add_sub(root: &Path, title: &str, parent: &str, deps: &[&str]) -> String {
+    let mut args = vec!["task", "add", title, "--ready", "--parent", parent];
+    for d in deps {
+        args.extend(["--depends-on", d]);
+    }
+    ft_ok(root, &args).split_whitespace().nth(2).unwrap().to_string()
+}
+
+fn task_by_id(root: &Path, id: &str) -> Value {
+    tasks(root).into_iter().find(|t| t["id"] == id).unwrap()
+}
+
+/// (derived status, done, failed, running) of an epic.
+fn epic_state(root: &Path, id: &str) -> (String, u64, u64, u64) {
+    let t = task_by_id(root, id);
+    let n = |k: &str| t["progress"][k].as_u64().unwrap();
+    (t["derived_status"].as_str().unwrap().to_string(), n("done"), n("failed"), n("running"))
+}
+
+fn state(derived: &str, done: u64, failed: u64) -> (String, u64, u64, u64) {
+    (derived.to_string(), done, failed, 0)
+}
+
+/// Repository with an epic imported from a ticket file; returns the epic's id.
+fn ticket_epic(max_parallel: usize) -> (Repo, String) {
+    let r = setup(max_parallel, "[integration]\nbatch_size = 10\n");
+    std::fs::create_dir(r.root.join("tickets")).unwrap();
+    std::fs::write(r.root.join("tickets/epic.md"), "# The epic\n").unwrap();
+    append_config(&r.root, "[[connectors]]\nname = \"todo\"\nbuiltin = \"files\"\nimport_as = \"ready\"\n");
+    ft_ok(&r.root, &["import"]);
+    let epic = tasks(&r.root)[0]["id"].as_str().unwrap().to_string();
+    (r, epic)
+}
+
+#[test]
+fn epic_runs_children_in_dependency_order_and_lands_when_all_do() {
+    let (r, epic) = ticket_epic(3);
+    let a = add_sub(&r.root, "Child A", &epic, &[]);
+    let b = add_sub(&r.root, "Child B", &epic, &[]);
+    let c = add_sub(&r.root, "Child C", &epic, &[&b]);
+    let t = task_by_id(&r.root, &c);
+    assert_eq!(t["parent_id"], epic.as_str());
+    assert_eq!(t["depends_on"], serde_json::json!([b]));
+    assert!(t.get("progress").is_none(), "only epics have progress: {t}");
+    assert_eq!(epic_state(&r.root, &epic), state("ready", 0, 0));
+
+    ft_ok(&r.root, &["run", "--limit", "10"]);
+    for id in [&a, &b] {
+        assert_eq!(status_of(&r.root, id), "completed");
+    }
+    // B is only completed: its dependents keep waiting, and the epic is neither completed nor done.
+    ft_ok(&r.root, &["run", "--limit", "10"]);
+    assert_eq!(status_of(&r.root, &c), "ready");
+    assert_eq!(task_by_id(&r.root, &c)["attempts"], 0);
+    assert_eq!(epic_state(&r.root, &epic), state("ready", 0, 0));
+
+    ft_ok(&r.root, &["train"]);
+    assert_eq!(status_of(&r.root, &b), "integrable");
+    assert_eq!(epic_state(&r.root, &epic), state("ready", 2, 0), "C is still open");
+    assert_eq!(task_by_id(&r.root, &epic)["progress"]["by_status"], serde_json::json!({"integrable": 2, "ready": 1}));
+
+    ft_ok(&r.root, &["run", "--limit", "10"]);
+    assert_eq!(status_of(&r.root, &c), "completed");
+    let files = git(&r.root, &["ls-tree", "--name-only", &format!("forgetrain/task-{c}")]);
+    assert!(files.contains(&format!("task-{b}.txt")), "C starts on top of its dependency: {files}");
+    ft_ok(&r.root, &["train"]);
+    assert_eq!(epic_state(&r.root, &epic), state("integrable", 3, 0));
+    assert_eq!(ticket_status(&r.root)["epic"]["event"], "integrable");
+    assert!(!r.root.join("tickets/done/epic.md").exists());
+
+    // The epic never ran an agent and kept its own status.
+    let t = task_by_id(&r.root, &epic);
+    assert_eq!((t["status"].as_str(), t["attempts"].as_i64()), (Some("ready"), Some(0)));
+    assert!(t["branch"].is_null());
+    assert!(!r.root.join(format!(".forgetrain/logs/{epic}.log")).exists());
+
+    let show = ft_ok(&r.root, &["task", "show", &epic]);
+    assert!(show.contains("Epic:      integrable") && show.contains("Progress:  3/3 done, 0 failed"), "{show}");
+    assert!(show.lines().any(|l| l.contains(&c) && l.contains("integrable") && l.contains("Child C")), "{show}");
+    let list = ft_ok(&r.root, &["task", "list"]);
+    assert!(list.contains("└ Child A") && list.contains("The epic  [3/3 done]"), "{list}");
+
+    let cands = git(
+        &r.root,
+        &["for-each-ref", "--sort=creatordate", "--format=%(refname:short)", "refs/heads/forgetrain/train-*"],
+    );
+    for cand in cands.lines() {
+        // The second candidate is stacked on the first, so merging both lands everything.
+        git(&r.root, &["merge", "-q", "--no-edit", cand]);
+    }
+    ft_ok(&r.root, &["sync"]);
+    assert_eq!(epic_state(&r.root, &epic), state("merged", 3, 0));
+    assert!(r.root.join("tickets/done/epic.md").exists(), "the ticket closes once every child landed");
+}
+
+#[test]
+fn failed_children_block_an_epic_and_no_change_counts_as_done() {
+    let (r, epic) = ticket_epic(2);
+    let bad = add_sub(&r.root, "FAIL child", &epic, &[]);
+    let waiting = add_sub(&r.root, "Waiting child", &epic, &[&bad]);
+    let solved = add_sub(&r.root, "ALREADY child", &epic, &[]);
+    // A dependency that needs no change is satisfied within the same batch.
+    let follow = add_sub(&r.root, "Follow-up child", &epic, &[&solved]);
+
+    let out = ft(&r.root, &["run", "--limit", "10"]);
+    assert_eq!(out.status.code(), Some(2), "{}", String::from_utf8_lossy(&out.stdout));
+    assert_eq!(status_of(&r.root, &bad), "failed");
+    assert_eq!(status_of(&r.root, &solved), "no_change");
+    assert_eq!(status_of(&r.root, &follow), "completed");
+    assert_eq!(status_of(&r.root, &waiting), "ready", "skipped, not failed");
+    assert_eq!(epic_state(&r.root, &epic), state("ready", 1, 1), "the follow-up is still open");
+
+    ft_ok(&r.root, &["train"]);
+    assert_eq!(epic_state(&r.root, &epic), state("blocked", 2, 1));
+    let ticket = ticket_status(&r.root);
+    assert_eq!(ticket["epic"]["event"], "failed");
+    assert!(ticket["epic"]["message"].as_str().unwrap().contains("blocked"), "{ticket}");
+    let out = ft(&r.root, &["task", "resolve", &epic]);
+    assert!(!out.status.success(), "an epic cannot be closed over open or failed subtasks");
+
+    ft_ok(&r.root, &["task", "resolve", &bad]);
+    assert_eq!(epic_state(&r.root, &epic), state("ready", 3, 0));
+    ft_ok(&r.root, &["run", "--limit", "10"]);
+    ft_ok(&r.root, &["train"]);
+    assert_eq!(status_of(&r.root, &waiting), "integrable");
+    assert_eq!(epic_state(&r.root, &epic), state("integrable", 4, 0));
+    assert_eq!(task_by_id(&r.root, &epic)["attempts"], 0);
+}
+
+#[test]
+fn dependency_and_parent_cycles_are_rejected() {
+    let r = setup(1, "");
+    let epic = add(&r.root, "Epic");
+    let a = add_sub(&r.root, "A", &epic, &[]);
+    let b = add_sub(&r.root, "B", &epic, &[&a]);
+    let c = add_sub(&r.root, "C", &epic, &[&b]);
+    let refused = |args: &[&str], why: &str| {
+        let out = ft(&r.root, args);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success() && err.contains(why), "{args:?}: {err}");
+    };
+    refused(&["task", "edit", &a, "--depends-on", &c], "cycle");
+    refused(&["task", "edit", &a, "--depends-on", &a], "cycle");
+    refused(&["task", "edit", &a, "--depends-on", &epic], "cycle");
+    refused(&["task", "edit", &epic, "--parent", &a], "cycle");
+    refused(&["task", "edit", &a, "--parent", &a], "own parent");
+    refused(&["task", "edit", &a, "--parent", "zzzz"], "unknown task");
+    refused(&["task", "add", "D", "--parent", &epic, "--depends-on", &epic], "cycle");
+    assert_eq!(tasks(&r.root).len(), 4, "a refused task is not created");
+    assert_eq!(task_by_id(&r.root, &a)["depends_on"], serde_json::json!([]));
+    assert!(task_by_id(&r.root, &epic)["parent_id"].is_null());
+
+    // Empty values clear the links.
+    ft_ok(&r.root, &["task", "edit", &c, "--parent", "", "--depends-on", ""]);
+    let t = task_by_id(&r.root, &c);
+    assert!(t["parent_id"].is_null() && t["depends_on"] == serde_json::json!([]), "{t}");
+}
+
+#[test]
+fn server_runs_dependent_children_with_automatic_trains() {
+    // A batch larger than the queue: the train must start although a (blocked) task is ready.
+    let r = setup(
+        2,
+        "[integration]\nbatch_size = 10\nauto_train = true\n\n[server]\nbind = \"127.0.0.1:0\"\npoll_seconds = 1\n",
+    );
+    ft_ok(&r.root, &["serve", "--detach"]);
+    struct Guard(PathBuf);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let _ = ft(&self.0, &["stop"]);
+        }
+    }
+    let _guard = Guard(r.root.clone());
+    let url = server_url(&r.root);
+    let post = |body: Value| {
+        let (code, body) = http(&url, "POST", "/api/tasks", None, Some(&body.to_string()));
+        assert_eq!(code, 200, "{body}");
+        serde_json::from_str::<Value>(&body).unwrap()["id"].as_str().unwrap().to_string()
+    };
+    let epic = post(serde_json::json!({ "title": "Epic", "ready": true }));
+    // Held back until both children exist.
+    let gate = post(serde_json::json!({ "title": "Gate" }));
+    let first = post(serde_json::json!({ "title": "First", "ready": true, "parent_id": epic, "depends_on": [gate] }));
+    let second =
+        post(serde_json::json!({ "title": "Second", "ready": true, "parent_id": epic, "depends_on": [first] }));
+    let (code, body) = http(&url, "POST", "/api/tasks", None, Some(r#"{"title":"x","parent_id":"zzzz"}"#));
+    assert_eq!(code, 400, "{body}");
+    ft_ok(&r.root, &["task", "resolve", &gate]);
+
+    wait_for("both children integrable", Duration::from_secs(90), || status_of(&r.root, &second) == "integrable");
+    let (_, body) = http(&url, "GET", "/api/tasks", None, None);
+    let all: Value = serde_json::from_str(&body).unwrap();
+    let find = |id: &str| all.as_array().unwrap().iter().find(|t| t["id"] == id).unwrap().clone();
+    assert_eq!(find(&second)["depends_on"], serde_json::json!([first]));
+    assert_eq!(find(&second)["parent_id"], epic.as_str());
+    let e = find(&epic);
+    assert_eq!((e["derived_status"].as_str(), e["progress"]["done"].as_u64()), (Some("integrable"), Some(2)));
+    assert_eq!(e["attempts"], 0);
+}
+
 #[test]
 fn tickets_import_oldest_first_and_priorities_order_the_queue() {
     let Some(py) = python() else {

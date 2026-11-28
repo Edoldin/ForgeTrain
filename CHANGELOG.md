@@ -32,6 +32,11 @@ Makes the pipeline work for large projects (slow test suites, remote-first workf
 - **Project prompt text**: `agent.instructions` and `agent.prompt_file`. The prompt lists the task checks
   and tells the agent not to run the full train suite, even if repository guidance says so.
 - API: `POST /api/trains/{id}/drop`, `POST /api/sync`. Dashboard: merged column, train states, drop button.
+- **Epics and dependencies**: `task add/edit --parent` and `--depends-on` (API and `forgetrain_add_task`:
+  `parent_id`, `depends_on`). A ready task waits until its dependencies are `integrable`, `merged` or
+  `no_change`. A task with subtasks is never run; it has a `derived_status` (including `blocked`) and
+  `progress` counts, and reports its ticket as those change (`merged` once every subtask landed). Cycles
+  are refused. `task show` and `task list` show the hierarchy. Connectors receive `task.parent_id`.
 
 - **Ticket connectors** (`[[connectors]]`): import tickets as tasks, report progress back, and deliver
   candidates as pull/merge requests (`integration.delivery`). There is one small language-agnostic protocol

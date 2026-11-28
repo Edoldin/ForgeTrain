@@ -1,5 +1,6 @@
+use crate::epics::{self, Graph, Progress};
 use anyhow::{Result, anyhow, bail};
-use rusqlite::{Connection, OptionalExtension, Row, params};
+use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -49,6 +50,23 @@ pub struct Task {
     pub account: Option<String>,
     /// Scheduling priority: lower runs first; tasks without one run after prioritized ones.
     pub priority: Option<i64>,
+    /// Epic this task is a subtask of.
+    pub parent_id: Option<String>,
+    /// Tasks that must be integrable, merged or no_change before this one starts.
+    pub depends_on: Vec<String>,
+    /// Tasks with subtasks only: status computed from them (see [`crate::epics::derived_status`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub derived_status: Option<String>,
+    /// Tasks with subtasks only: counts over them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub progress: Option<Progress>,
+}
+
+impl Task {
+    /// The derived status of an epic, the stored one for other tasks.
+    pub fn effective_status(&self) -> &str {
+        self.derived_status.as_deref().unwrap_or(&self.status)
+    }
 }
 
 /// A pending progress report for a ticket connector.
@@ -137,7 +155,7 @@ pub struct Store {
     path: PathBuf,
 }
 
-const TASK_COLS: &str = "id,title,description,status,branch,workspace,head_commit,train_id,attempts,last_error,cancel_requested,created_at,updated_at,started_at,finished_at,start_commit,source,ext_id,ext_url,model,max_budget_usd,labels,cost_usd,account,priority";
+const TASK_COLS: &str = "id,title,description,status,branch,workspace,head_commit,train_id,attempts,last_error,cancel_requested,created_at,updated_at,started_at,finished_at,start_commit,source,ext_id,ext_url,model,max_budget_usd,labels,cost_usd,account,priority,parent_id,(SELECT json_group_array(depends_on) FROM task_deps WHERE task_id=tasks.id)";
 
 fn map_task(r: &Row<'_>) -> rusqlite::Result<Task> {
     Ok(Task {
@@ -166,7 +184,104 @@ fn map_task(r: &Row<'_>) -> rusqlite::Result<Task> {
         cost_usd: r.get(22)?,
         account: r.get(23)?,
         priority: r.get(24)?,
+        parent_id: r.get(25)?,
+        depends_on: sorted_ids(r.get(26)?),
+        derived_status: None,
+        progress: None,
     })
+}
+
+fn sorted_ids(json: String) -> Vec<String> {
+    let mut ids: Vec<String> = serde_json::from_str(&json).unwrap_or_default();
+    ids.sort();
+    ids
+}
+
+/// Full id of the task matching `id` (a full id or unique prefix).
+fn resolve_id(c: &Connection, id: &str) -> Result<String> {
+    let mut st = c.prepare("SELECT id FROM tasks WHERE id LIKE ?1 || '%' LIMIT 2")?;
+    let mut found = st.query_map([id], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    match found.len() {
+        0 => Err(anyhow!("unknown task '{id}'")),
+        1 => Ok(found.remove(0)),
+        _ => Err(anyhow!("task id prefix '{id}' is ambiguous")),
+    }
+}
+
+fn has_epics(c: &Connection) -> Result<bool> {
+    Ok(c.prepare("SELECT 1 FROM tasks WHERE parent_id IS NOT NULL LIMIT 1")?.exists([])?)
+}
+
+fn load_graph(c: &Connection) -> Result<Graph> {
+    let mut st = c.prepare(
+        "SELECT id, status, parent_id,
+            (SELECT json_group_array(depends_on) FROM task_deps WHERE task_id=tasks.id),
+            EXISTS(SELECT 1 FROM trains WHERE trains.id=tasks.train_id AND trains.status='running')
+         FROM tasks ORDER BY created_at, rowid",
+    )?;
+    let nodes = st
+        .query_map([], |r| {
+            Ok(epics::Node {
+                id: r.get(0)?,
+                status: r.get(1)?,
+                parent_id: r.get(2)?,
+                depends_on: sorted_ids(r.get(3)?),
+                integrating: r.get(4)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(Graph::new(nodes))
+}
+
+/// Change the parent (`Some(None)` or an empty id clears it) and/or replace the dependencies of
+/// task `id`. Fails, leaving the caller's transaction to be rolled back, on unknown ids and cycles.
+fn apply_links(c: &Connection, id: &str, parent: Option<Option<&str>>, depends_on: Option<&[String]>) -> Result<()> {
+    if let Some(parent) = parent {
+        let parent = match parent.map(str::trim).filter(|p| !p.is_empty()) {
+            Some(p) => Some(resolve_id(c, p)?),
+            None => None,
+        };
+        if let Some(p) = &parent {
+            if p == id {
+                bail!("task {id} cannot be its own parent");
+            }
+            let (status, current): (String, bool) = c.query_row(
+                "SELECT status, EXISTS(SELECT 1 FROM tasks WHERE id=?2 AND parent_id=?1) FROM tasks WHERE id=?1",
+                params![p, id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            // A task with work of its own in flight or integrated cannot turn into a container.
+            if !current && matches!(status.as_str(), "running" | "completed" | "integrable" | "merged") {
+                bail!(
+                    "task {p} is '{status}' and cannot get subtasks (only backlog, ready, failed, cancelled \
+                     or no_change tasks can)"
+                );
+            }
+        }
+        c.execute("UPDATE tasks SET parent_id=?2, updated_at=?3 WHERE id=?1", params![id, parent, now()])?;
+    }
+    if let Some(list) = depends_on {
+        c.execute("DELETE FROM task_deps WHERE task_id=?1", [id])?;
+        for dep in list.iter().map(|d| d.trim()).filter(|d| !d.is_empty()) {
+            let dep = resolve_id(c, dep)?;
+            if dep == id {
+                bail!("task {id} cannot depend on itself (that would be a cycle)");
+            }
+            c.execute("INSERT OR IGNORE INTO task_deps(task_id,depends_on) VALUES(?1,?2)", params![id, dep])?;
+        }
+        c.execute("UPDATE tasks SET updated_at=?2 WHERE id=?1", params![id, now()])?;
+    }
+    if let Some(cycle) = load_graph(c)?.cycle_through(id) {
+        bail!(
+            "that would create a cycle: {} (a task waits for its dependencies, an epic for its subtasks)",
+            cycle.join(" -> ")
+        );
+    }
+    Ok(())
+}
+
+fn links_note(t: &Task) -> String {
+    format!("parent={} depends_on=[{}]", t.parent_id.as_deref().unwrap_or("-"), t.depends_on.join(", "))
 }
 
 fn map_train(r: &Row<'_>) -> rusqlite::Result<Train> {
@@ -240,6 +355,9 @@ impl Store {
             ("tasks", "cost_usd", "REAL NOT NULL DEFAULT 0"),
             ("tasks", "account", "TEXT"),
             ("tasks", "priority", "INTEGER"),
+            ("tasks", "parent_id", "TEXT"),
+            // Last ticket report derived for an epic (see refresh_epics).
+            ("tasks", "epic_report", "TEXT"),
             ("events", "train_id", "TEXT"),
             ("trains", "parent", "TEXT"),
         ];
@@ -262,7 +380,10 @@ impl Store {
              CREATE TABLE IF NOT EXISTS costs (
                 id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT NOT NULL, attempt INTEGER NOT NULL,
                 model TEXT, cost_usd REAL NOT NULL, created_at TEXT NOT NULL);
-             CREATE INDEX IF NOT EXISTS idx_costs_time ON costs(created_at);",
+             CREATE INDEX IF NOT EXISTS idx_costs_time ON costs(created_at);
+             CREATE INDEX IF NOT EXISTS idx_tasks_parent ON tasks(parent_id);
+             CREATE TABLE IF NOT EXISTS task_deps (
+                task_id TEXT NOT NULL, depends_on TEXT NOT NULL, PRIMARY KEY(task_id, depends_on));",
         )?;
         Ok(())
     }
@@ -276,6 +397,19 @@ impl Store {
     }
 
     pub fn add_task(&self, title: &str, description: &str, ready: bool) -> Result<Task> {
+        self.create_task(title, description, ready, None, &[])
+    }
+
+    /// Add a task with its parent and dependencies in one step, so a running scheduler can never
+    /// start it before they are in place. Nothing is created if a link is invalid.
+    pub fn create_task(
+        &self,
+        title: &str,
+        description: &str,
+        ready: bool,
+        parent: Option<&str>,
+        depends_on: &[String],
+    ) -> Result<Task> {
         let title = title.trim();
         if title.is_empty() {
             bail!("task title cannot be empty");
@@ -283,17 +417,130 @@ impl Store {
         let id = short_id();
         let stamp = now();
         let status = if ready { "ready" } else { "backlog" };
-        self.conn()?.execute(
+        let mut c = self.conn()?;
+        let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
             "INSERT INTO tasks(id,title,description,status,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?5)",
             params![id, title, description, status, stamp],
         )?;
+        let linked = parent.is_some_and(|p| !p.trim().is_empty()) || depends_on.iter().any(|d| !d.trim().is_empty());
+        if linked {
+            apply_links(&tx, &id, Some(parent), Some(depends_on))?;
+        }
+        tx.commit()?;
         self.event(Some(&id), None, "created", &format!("{title} [{status}]"))?;
+        if linked {
+            self.event(Some(&id), None, "linked", &links_note(&self.task(&id)?))?;
+            self.refresh_epics(&id)?;
+        }
         self.task(&id)
+    }
+
+    /// Change a task's parent (`Some(None)` clears it) and/or replace its dependencies, atomically.
+    pub fn set_links(&self, id: &str, parent: Option<Option<&str>>, depends_on: Option<&[String]>) -> Result<Task> {
+        let mut c = self.conn()?;
+        let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let id = resolve_id(&tx, id)?;
+        apply_links(&tx, &id, parent, depends_on)?;
+        tx.commit()?;
+        self.event(Some(&id), None, "linked", &links_note(&self.task(&id)?))?;
+        self.refresh_epics(&id)?;
+        self.task(&id)
+    }
+
+    /// Make a task a subtask of `parent`, or detach it (None).
+    pub fn set_parent(&self, id: &str, parent: Option<&str>) -> Result<Task> {
+        self.set_links(id, Some(parent), None)
+    }
+
+    /// Replace the tasks this one depends on (empty clears them).
+    pub fn set_depends_on(&self, id: &str, depends_on: &[String]) -> Result<Task> {
+        self.set_links(id, None, Some(depends_on))
+    }
+
+    /// Direct subtasks, in creation order.
+    pub fn children(&self, id: &str) -> Result<Vec<Task>> {
+        let id = self.task(id)?.id;
+        let mut found: Vec<Task> = {
+            let c = self.conn()?;
+            let mut st =
+                c.prepare(&format!("SELECT {TASK_COLS} FROM tasks WHERE parent_id=?1 ORDER BY created_at, rowid"))?;
+            st.query_map([&id], map_task)?.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        self.annotate(&mut found)?;
+        Ok(found)
+    }
+
+    /// Ready tasks an agent may start now, in queue order: epics are never run, and tasks wait for
+    /// their dependencies.
+    pub fn runnable(&self) -> Result<Vec<Task>> {
+        let ready = self.tasks(Some("ready"))?;
+        if ready.is_empty() {
+            return Ok(ready);
+        }
+        let mut graph = load_graph(&self.conn()?)?;
+        Ok(ready.into_iter().filter(|t| !graph.is_container(&t.id) && graph.dependencies_satisfied(&t.id)).collect())
+    }
+
+    /// Fill in `derived_status` and `progress` of the epics among `tasks`.
+    fn annotate(&self, tasks: &mut [Task]) -> Result<()> {
+        let c = self.conn()?;
+        if tasks.is_empty() || !has_epics(&c)? {
+            return Ok(());
+        }
+        let mut graph = load_graph(&c)?;
+        for t in tasks {
+            if graph.is_container(&t.id) {
+                t.derived_status = Some(graph.status(&t.id));
+                t.progress = graph.progress(&t.id);
+            }
+        }
+        Ok(())
+    }
+
+    /// Record the derived status transitions of all epics after a change to task `trigger`, and
+    /// queue the matching reports for epics imported from a ticket.
+    pub fn refresh_epics(&self, trigger: &str) -> Result<()> {
+        let mut c = self.conn()?;
+        if !has_epics(&c)? {
+            return Ok(());
+        }
+        let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut graph = load_graph(&tx)?;
+        let train: Option<String> =
+            tx.query_row("SELECT train_id FROM tasks WHERE id=?1", [trigger], |r| r.get(0)).optional()?.flatten();
+        for id in graph.containers() {
+            let derived = graph.status(&id);
+            let (previous, imported): (Option<String>, bool) =
+                tx.query_row("SELECT epic_report, source IS NOT NULL FROM tasks WHERE id=?1", [&id], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })?;
+            let event = epics::report_event(&derived);
+            // Work in between two children keeps "started"; anything else may be reported again.
+            if event == previous.as_deref() || (event.is_none() && previous.as_deref() == Some("started")) {
+                continue;
+            }
+            tx.execute("UPDATE tasks SET epic_report=?2 WHERE id=?1", params![id, event])?;
+            let Some(event) = event else { continue };
+            tx.execute(
+                "INSERT INTO events(task_id,event,details,created_at) VALUES(?1,'epic',?2,?3)",
+                params![id, format!("derived status: {derived}"), now()],
+            )?;
+            // Cancelling is a change of the epic's own status, which is already reported.
+            if imported && event != "cancelled" {
+                tx.execute(
+                    "INSERT INTO outbox(task_id,event,train_id,created_at) VALUES(?1,?2,?3,?4)",
+                    params![id, event, train, now()],
+                )?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn tasks(&self, status: Option<&str>) -> Result<Vec<Task>> {
         let c = self.conn()?;
-        let rows = match status {
+        let mut rows = match status {
             Some(s) => {
                 let mut st =
                     // Queue order: priority first (lower = sooner, none = last), then creation order.
@@ -307,6 +554,7 @@ impl Store {
                 st.query_map([], map_task)?.collect::<rusqlite::Result<Vec<_>>>()?
             }
         };
+        self.annotate(&mut rows)?;
         Ok(rows)
     }
 
@@ -317,12 +565,23 @@ impl Store {
         let mut found = st.query_map([id], map_task)?.collect::<rusqlite::Result<Vec<_>>>()?;
         match found.len() {
             0 => Err(anyhow!("unknown task '{id}'")),
-            1 => Ok(found.remove(0)),
+            1 => {
+                self.annotate(&mut found)?;
+                Ok(found.remove(0))
+            }
             _ => Err(anyhow!("task id prefix '{id}' is ambiguous")),
         }
     }
 
     pub fn transition(&self, id: &str, to: &str, error: Option<&str>) -> Result<Task> {
+        let t = self.transition_requeuing(id, to, error)?;
+        self.refresh_epics(&t.id)?;
+        self.task(&t.id)
+    }
+
+    /// [`Store::transition`] without updating epics: for a failure that is requeued right away, so
+    /// that its epic is not reported as blocked in between.
+    pub fn transition_requeuing(&self, id: &str, to: &str, error: Option<&str>) -> Result<Task> {
         let t = self.task(id)?;
         if !transition_allowed(&t.status, to) {
             bail!("task {} cannot go from '{}' to '{}'", t.id, t.status, to);
@@ -354,12 +613,13 @@ impl Store {
         let stamp = now();
         let n = self.conn()?.execute(
             "UPDATE tasks SET status='running', attempts=attempts+1, started_at=?2, updated_at=?2, finished_at=NULL, cancel_requested=0
-             WHERE id=?1 AND status='ready'",
+             WHERE id=?1 AND status='ready' AND NOT EXISTS (SELECT 1 FROM tasks c WHERE c.parent_id=?1)",
             params![id, stamp],
         )?;
         if n == 1 {
             self.event(Some(id), None, "state", "ready -> running")?;
             self.enqueue_report(id, "running")?;
+            self.refresh_epics(id)?;
         }
         Ok(n == 1)
     }
@@ -780,6 +1040,37 @@ mod tests {
         assert!(!s.cancel_requested(&t.id));
         assert_eq!(s.task(&t.id).unwrap().last_error.as_deref(), Some("stop"));
         assert!(s.events(Some(&t.id), 50).unwrap().len() >= 4);
+    }
+
+    #[test]
+    fn links_are_validated_and_gate_the_queue() {
+        let (_d, s) = store();
+        let epic = s.add_task("Epic", "", true).unwrap();
+        let a = s.create_task("A", "", true, Some(&epic.id), &[]).unwrap();
+        let b = s.create_task("B", "", true, Some(&epic.id[..6]), std::slice::from_ref(&a.id)).unwrap();
+        assert_eq!(b.parent_id.as_deref(), Some(epic.id.as_str()));
+        assert_eq!(b.depends_on, std::slice::from_ref(&a.id));
+        assert_eq!(s.children(&epic.id).unwrap().len(), 2);
+        let runnable = || s.runnable().unwrap().into_iter().map(|t| t.id).collect::<Vec<_>>();
+        assert_eq!(runnable(), std::slice::from_ref(&a.id));
+        assert!(!s.claim(&epic.id).unwrap(), "an epic is never run");
+
+        let before = s.tasks(None).unwrap().len();
+        assert!(s.create_task("C", "", true, Some("nope"), &[]).is_err());
+        assert!(s.create_task("C", "", true, Some(&epic.id), std::slice::from_ref(&epic.id)).is_err());
+        assert_eq!(s.tasks(None).unwrap().len(), before, "invalid links create nothing");
+        assert!(s.set_depends_on(&a.id, std::slice::from_ref(&b.id)).is_err());
+        assert!(s.set_depends_on(&a.id, std::slice::from_ref(&a.id)).is_err());
+        assert!(s.set_parent(&epic.id, Some(&b.id)).is_err());
+        assert!(s.set_parent(&a.id, Some(&a.id)).is_err());
+        assert!(s.task(&a.id).unwrap().depends_on.is_empty(), "refused changes are rolled back");
+        assert_eq!(s.task(&epic.id).unwrap().parent_id, None);
+
+        s.transition(&a.id, "no_change", None).unwrap();
+        assert_eq!(runnable(), std::slice::from_ref(&b.id));
+        assert!(s.set_parent(&b.id, None).unwrap().parent_id.is_none());
+        assert_eq!(s.task(&epic.id).unwrap().derived_status.as_deref(), Some("merged"));
+        assert!(s.set_depends_on(&b.id, &[]).unwrap().depends_on.is_empty());
     }
 
     #[test]

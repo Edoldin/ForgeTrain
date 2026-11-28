@@ -1,8 +1,10 @@
 use crate::config::{self, Config};
 use crate::engine::{self, Engine};
+use crate::store::Task;
 use crate::{gitops, mcp, procs, server};
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -149,8 +151,14 @@ pub enum TaskCommands {
         /// Scheduling priority: lower runs first (0 = most urgent); tasks without one run last
         #[arg(long, value_name = "N")]
         priority: Option<i64>,
+        /// Make it a subtask of this epic (a task with subtasks is never run itself)
+        #[arg(long, value_name = "ID")]
+        parent: Option<String>,
+        /// Start only once this task is integrable, merged or no_change (repeatable)
+        #[arg(long = "depends-on", value_name = "ID")]
+        depends_on: Vec<String>,
     },
-    /// Change a task's model, budget or labels ("" / 0 clears)
+    /// Change a task's model, budget, labels, priority, epic or dependencies ("" / 0 clears)
     Edit {
         id: String,
         #[arg(long)]
@@ -163,6 +171,12 @@ pub enum TaskCommands {
         /// Scheduling priority (lower runs first); -1 clears it
         #[arg(long, value_name = "N", allow_negative_numbers = true)]
         priority: Option<i64>,
+        /// Move it under this epic; --parent "" detaches it
+        #[arg(long, value_name = "ID")]
+        parent: Option<String>,
+        /// Replace the dependencies (repeatable; pass --depends-on "" to clear)
+        #[arg(long = "depends-on", value_name = "ID")]
+        depends_on: Option<Vec<String>>,
     },
     /// List tasks
     List {
@@ -351,8 +365,11 @@ pub fn main(cli: Cli) -> Result<()> {
                 println!("Recovered {n} interrupted task(s).");
             }
             let results = e.run_batch(limit)?;
-            if results.is_empty() {
-                println!("No ready tasks. Add one with: forgetrain task add \"...\" --ready");
+            if results.is_empty() && e.store.runnable()?.is_empty() {
+                match e.store.count("ready")? {
+                    0 => println!("No ready tasks. Add one with: forgetrain task add \"...\" --ready"),
+                    n => println!("{n} ready task(s) cannot start yet: epics, or waiting for their dependencies."),
+                }
             }
             if train && !engine::shutting_down() {
                 print_train(e.train(None, false)?);
@@ -524,8 +541,8 @@ fn init(repo: Option<&Path>, force: bool) -> Result<()> {
 fn task(root: &Path, command: TaskCommands) -> Result<()> {
     let e = Engine::open(root)?;
     match command {
-        TaskCommands::Add { title, description, ready, model, budget, labels, priority } => {
-            let t = e.store.add_task(&title, &description, ready)?;
+        TaskCommands::Add { title, description, ready, model, budget, labels, priority, parent, depends_on } => {
+            let t = e.store.create_task(&title, &description, ready, parent.as_deref(), &depends_on)?;
             let t = match priority {
                 Some(p) => e.store.set_priority(&t.id, Some(p))?,
                 None => t,
@@ -552,13 +569,28 @@ fn task(root: &Path, command: TaskCommands) -> Result<()> {
             if let Some(p) = t.priority {
                 println!("  priority {p}");
             }
+            if let Some(p) = &t.parent_id {
+                println!("  subtask of {p}");
+            }
+            if !t.depends_on.is_empty() {
+                println!("  depends on {}", t.depends_on.join(", "));
+            }
             if ready && server::running_server(root).is_none() {
                 println!("No server running; start one with 'forgetrain serve --detach' or run 'forgetrain run'.");
             }
         }
-        TaskCommands::Edit { id, model, budget, labels, priority } => {
-            if model.is_none() && budget.is_none() && labels.is_none() && priority.is_none() {
-                bail!("nothing to change; pass --model, --budget, --label or --priority");
+        TaskCommands::Edit { id, model, budget, labels, priority, parent, depends_on } => {
+            let links = parent.is_some() || depends_on.is_some();
+            if model.is_none() && budget.is_none() && labels.is_none() && priority.is_none() && !links {
+                bail!("nothing to change; pass --model, --budget, --label, --priority, --parent or --depends-on");
+            }
+            // First, so that an unknown id or a cycle leaves the task untouched.
+            let new_parent = parent.as_deref().map(|p| Some(p).filter(|p| !p.is_empty()));
+            match (new_parent, depends_on.as_deref()) {
+                (Some(p), None) => drop(e.store.set_parent(&id, p)?),
+                (None, Some(d)) => drop(e.store.set_depends_on(&id, d)?),
+                (Some(p), Some(d)) => drop(e.store.set_links(&id, Some(p), Some(d))?),
+                (None, None) => {}
             }
             if let Some(p) = priority {
                 e.store.set_priority(&id, (p >= 0).then_some(p))?;
@@ -572,6 +604,13 @@ fn task(root: &Path, command: TaskCommands) -> Result<()> {
                 total.map(engine::usd).unwrap_or_else(|| "none".into()),
                 t.labels.join(", ")
             );
+            if links {
+                println!(
+                    "  parent={} depends_on=[{}]",
+                    t.parent_id.as_deref().unwrap_or("none"),
+                    t.depends_on.join(", ")
+                );
+            }
         }
         TaskCommands::List { status, json } => {
             let tasks = e.store.tasks(status.as_deref())?;
@@ -581,15 +620,48 @@ fn task(root: &Path, command: TaskCommands) -> Result<()> {
                 println!("No tasks.");
             } else {
                 println!("{:<9} {:<11} {:>3} {:>8}  TITLE", "ID", "STATUS", "TRY", "COST");
-                for t in tasks {
+                for (depth, t) in as_tree(&tasks) {
                     let cost = if t.cost_usd > 0.0 { format!("${:.2}", t.cost_usd) } else { "-".into() };
-                    println!("{:<9} {:<11} {:>3} {:>8}  {}", t.id, t.status, t.attempts, cost, t.title);
+                    let indent = match depth {
+                        0 => String::new(),
+                        d => format!("{}└ ", "  ".repeat(d - 1)),
+                    };
+                    let mut note = String::new();
+                    if let Some(p) = &t.progress {
+                        note.push_str(&format!("  [{}/{} done]", p.done, p.total));
+                    }
+                    // Filtered out of this list: say which epic it belongs to.
+                    if let Some(p) = t.parent_id.as_ref().filter(|_| depth == 0) {
+                        note.push_str(&format!("  [subtask of {p}]"));
+                    }
+                    println!(
+                        "{:<9} {:<11} {:>3} {:>8}  {indent}{}{note}",
+                        t.id,
+                        t.effective_status(),
+                        t.attempts,
+                        cost,
+                        t.title
+                    );
                 }
             }
         }
         TaskCommands::Show { id } => {
             let t = e.store.task(&id)?;
             println!("ID:        {}\nTitle:     {}\nStatus:    {}\nAttempts:  {}", t.id, t.title, t.status, t.attempts);
+            if let Some(d) = &t.derived_status {
+                println!("Epic:      {d} (derived from its subtasks)");
+            }
+            if let Some(p) = &t.parent_id {
+                println!("Parent:    {p}  {}", e.store.task(p)?.title);
+            }
+            if !t.depends_on.is_empty() {
+                let deps = t
+                    .depends_on
+                    .iter()
+                    .map(|d| Ok(format!("{d} ({})", e.store.task(d)?.effective_status())))
+                    .collect::<Result<Vec<_>>>()?;
+                println!("Depends:   {}", deps.join(", "));
+            }
             println!(
                 "Branch:    {}\nWorkspace: {}",
                 t.branch.as_deref().unwrap_or("-"),
@@ -618,6 +690,17 @@ fn task(root: &Path, command: TaskCommands) -> Result<()> {
             if !t.description.is_empty() {
                 println!("\n{}", t.description);
             }
+            if let Some(p) = &t.progress {
+                println!("\nSubtasks:");
+                for c in e.store.children(&t.id)? {
+                    println!("  {}  {:<11} {}", c.id, c.effective_status(), c.title);
+                }
+                let by_status = p.by_status.iter().map(|(s, n)| format!("{s} {n}")).collect::<Vec<_>>().join(", ");
+                println!(
+                    "Progress:  {}/{} done, {} failed, {} running ({by_status})",
+                    p.done, p.total, p.failed, p.running
+                );
+            }
             println!("\nHistory:");
             for ev in e.store.events(Some(&t.id), 50)?.into_iter().rev() {
                 println!("  {}  {:<16} {}", ev.created_at, ev.kind, ev.details);
@@ -641,6 +724,29 @@ fn task(root: &Path, command: TaskCommands) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Tasks with subtasks listed right under their epic, with their nesting depth. A task whose epic
+/// is not in the list stays at the top level.
+fn as_tree(tasks: &[Task]) -> Vec<(usize, &Task)> {
+    let listed: HashSet<&str> = tasks.iter().map(|t| t.id.as_str()).collect();
+    let mut children: HashMap<&str, Vec<&Task>> = HashMap::new();
+    let mut roots = vec![];
+    for t in tasks {
+        match t.parent_id.as_deref().filter(|p| listed.contains(p)) {
+            Some(p) => children.entry(p).or_default().push(t),
+            None => roots.push(t),
+        }
+    }
+    let mut out = vec![];
+    let mut stack: Vec<(usize, &Task)> = roots.into_iter().rev().map(|t| (0, t)).collect();
+    while let Some((depth, t)) = stack.pop() {
+        out.push((depth, t));
+        if let Some(c) = children.get(t.id.as_str()) {
+            stack.extend(c.iter().rev().map(|t| (depth + 1, *t)));
+        }
+    }
+    out
 }
 
 fn report(t: crate::store::Task) {

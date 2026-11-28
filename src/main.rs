@@ -4,6 +4,7 @@ mod cli;
 mod config;
 mod connectors;
 mod engine;
+mod epics;
 mod gitops;
 mod mcp;
 mod procs;

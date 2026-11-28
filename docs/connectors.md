@@ -123,6 +123,12 @@ Sent when a task created from one of your tickets reaches an event listed in `re
 | `failed` | the attempt failed or a train rejected it (`task.last_error` says why) |
 | `cancelled` | the task was cancelled |
 
+A task with subtasks (an epic) is never run; its events follow the status derived from the subtasks:
+`started` (work began), `integrable` (all integrated or needing no change), `merged` (all landed or needing
+no change), `failed` (blocked by a failed or cancelled subtask) and `cancelled` (the epic was cancelled).
+`task.status` then holds the derived status, which can be `blocked`. `task.parent_id` is the ForgeTrain id
+of a subtask's epic, or null.
+
 `message` is a ready-to-post sentence. Post it as a comment, or use `event` to move the ticket on a
 board, close it, add labels...
 

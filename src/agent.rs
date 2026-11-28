@@ -488,6 +488,10 @@ mod tests {
             cost_usd: 0.0,
             account: None,
             priority: None,
+            parent_id: None,
+            depends_on: vec![],
+            derived_status: None,
+            progress: None,
         }
     }
 
