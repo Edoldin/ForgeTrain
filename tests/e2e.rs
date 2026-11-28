@@ -21,7 +21,19 @@ fn git(dir: &Path, args: &[&str]) -> String {
 }
 
 fn ft(dir: &Path, args: &[&str]) -> Output {
-    Command::new(BIN).current_dir(dir).args(args).env_remove("FORGETRAIN_TOKEN").output().expect("run forgetrain")
+    Command::new(BIN)
+        .current_dir(dir)
+        .args(args)
+        .env_remove("FORGETRAIN_TOKEN")
+        .env("FORGETRAIN_HOME", home_for(dir))
+        .output()
+        .expect("run forgetrain")
+}
+
+/// Per-test home for the shared server, so tests never join a real server (or each other's).
+fn home_for(dir: &Path) -> PathBuf {
+    let repo = dir.ancestors().find(|d| d.join(".git").exists()).unwrap_or(dir);
+    repo.parent().unwrap_or(repo).join("ft-home")
 }
 
 fn ft_ok(dir: &Path, args: &[&str]) -> String {
@@ -52,6 +64,12 @@ struct Repo {
 fn setup(max_parallel: usize, extra: &str) -> Repo {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("project");
+    init_repo(&root, max_parallel, extra);
+    Repo { _dir: dir, root }
+}
+
+fn init_repo(root: &Path, max_parallel: usize, extra: &str) {
+    let root = root.to_path_buf();
     std::fs::create_dir_all(&root).unwrap();
     git(&root, &["init", "-q", "-b", "main"]);
     git(&root, &["config", "user.name", "Test"]);
@@ -63,7 +81,6 @@ fn setup(max_parallel: usize, extra: &str) -> Repo {
     let out = ft_ok(&root, &["init"]);
     assert!(out.contains("Created"), "{out}");
     write_config(&root, max_parallel, &format!("commands = [{:?}]", flag_check()), extra);
-    Repo { _dir: dir, root }
 }
 
 /// ForgeTrain.toml with the fake agent; `validation` is the body of the [validation] table.
@@ -279,7 +296,7 @@ fn server_schedules_trains_cancels_and_recovers() {
         "[integration]\nbatch_size = 1\nauto_train = true\n\n[server]\nbind = \"127.0.0.1:0\"\npoll_seconds = 1\n",
     );
     let out = ft_ok(&r.root, &["serve", "--detach"]);
-    assert!(out.contains("running in the background"), "{out}");
+    assert!(out.contains("is serving this repository"), "{out}");
     struct Guard(PathBuf);
     impl Drop for Guard {
         fn drop(&mut self) {
@@ -327,8 +344,14 @@ fn server_schedules_trains_cancels_and_recovers() {
 #[test]
 fn mcp_server_speaks_json_rpc() {
     let r = setup(1, "");
-    let mut child =
-        Command::new(BIN).current_dir(&r.root).arg("mcp").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    let mut child = Command::new(BIN)
+        .current_dir(&r.root)
+        .env("FORGETRAIN_HOME", home_for(&r.root))
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
     let mut stdin = child.stdin.take().unwrap();
     let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
     let mut rpc = |msg: &str| -> Value {
@@ -848,4 +871,58 @@ fn no_change_tasks_are_not_failures() {
 
 fn task_of(root: &Path, id: &str) -> Value {
     tasks(root).into_iter().find(|t| t["id"] == id).unwrap()
+}
+
+#[test]
+fn one_server_serves_several_repositories() {
+    let srv = "[integration]\nauto_train = false\n\n[server]\nbind = \"127.0.0.1:0\"\npoll_seconds = 1\n";
+    let a = setup(1, srv);
+    let b = a.root.parent().unwrap().join("other");
+    init_repo(&b, 1, srv);
+    struct Guard(PathBuf);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let _ = ft(&self.0, &["stop", "--all"]);
+        }
+    }
+    let _guard = Guard(a.root.clone());
+
+    ft_ok(&a.root, &["serve", "--detach"]);
+    let out = ft_ok(&b, &["serve", "--detach"]);
+    assert!(out.contains("?project=other"), "the second repository joins the same server: {out}");
+    let url = server_url(&a.root);
+    assert_eq!(server_url(&b), url, "one server for both");
+    let out = ft_ok(&a.root, &["projects"]);
+    assert!(out.contains("project") && out.contains("other"), "{out}");
+
+    // Each project has its own queue, scheduler and API scope.
+    let ta = add(&a.root, "Change in A");
+    let tb = add(&b, "Change in B");
+    wait_for("both run", Duration::from_secs(60), || {
+        status_of(&a.root, &ta) == "completed" && status_of(&b, &tb) == "completed"
+    });
+    let (code, body) = http(&url, "GET", "/api/tasks?project=other", None, None);
+    assert_eq!(code, 200);
+    assert!(body.contains(&tb) && !body.contains(&ta), "{body}");
+    let (code, body) = http(&url, "GET", "/api/status?project=nope", None, None);
+    assert_eq!(code, 404, "{body}");
+    let (_, body) = http(&url, "GET", "/api/projects", None, None);
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap().as_array().unwrap().len(), 2, "{body}");
+
+    // Stopping one repository leaves the server and the other one running.
+    let out = ft_ok(&a.root, &["stop"]);
+    assert!(out.contains("other repositories keep running"), "{out}");
+    assert!(!a.root.join(".forgetrain/server.json").exists());
+    let tb2 = add(&b, "Second change in B");
+    wait_for("B still served", Duration::from_secs(60), || status_of(&b, &tb2) == "completed");
+
+    // The server remembers what it served: restarting from A brings B back too.
+    ft_ok(&b, &["stop"]);
+    wait_for("server gone", Duration::from_secs(30), || !b.join(".forgetrain/server.json").exists());
+    ft_ok(&a.root, &["serve", "--detach"]);
+    wait_for("B reattached", Duration::from_secs(10), || b.join(".forgetrain/server.json").exists());
+    assert_eq!(server_url(&b), server_url(&a.root));
+    let out = ft_ok(&a.root, &["stop", "--all"]);
+    assert!(out.contains("Stopped"), "{out}");
+    assert!(!a.root.join(".forgetrain/server.json").exists() && !b.join(".forgetrain/server.json").exists());
 }

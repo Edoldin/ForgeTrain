@@ -72,6 +72,14 @@ Makes the pipeline work for large projects (slow test suites, remote-first workf
   (retry from scratch, close, mark as no change) live in a per-task menu, and on phones tasks become cards
   with every action reachable.
 
+- **One server for several repositories**: `forgetrain serve [--detach]` joins the server that is already
+  running instead of starting another one. Each repository keeps its own config, queue, scheduler, runner
+  lock and state. The dashboard has one tab per repository (`?project=NAME`), the API takes `?project=`
+  or `X-ForgeTrain-Project` (default: the first repository), and `GET/POST /api/projects` lists or adds
+  repositories. `forgetrain stop` detaches the current repository, `forgetrain stop --all` stops the
+  server, and `forgetrain projects` lists what it serves. The server remembers its repositories across
+  restarts. Its address, registry and log live in a per-user folder (`FORGETRAIN_HOME` overrides it).
+
 ### Changed
 - `create_pr = true` now delivers through the built-in github connector (same behaviour; PR bodies link
   imported GitHub issues with `Closes #n`).

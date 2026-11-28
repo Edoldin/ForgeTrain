@@ -1,9 +1,9 @@
 //! Long-running server: scheduler + HTTP API + embedded dashboard.
 
-use crate::engine::{self, Engine, SHUTDOWN};
+use crate::engine::{self, Engine, RunnerLock, SHUTDOWN};
 use crate::procs;
 use anyhow::{Context, Result, bail};
-use axum::extract::{Path as UrlPath, Query, Request, State};
+use axum::extract::{Extension, Path as UrlPath, Query, Request, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Response};
@@ -14,16 +14,29 @@ use serde_json::{Value, json};
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, RwLock, mpsc};
 use std::time::Duration;
 
 const DASHBOARD: &str = include_str!("../assets/dashboard.html");
 
-#[derive(Clone)]
-struct AppState {
-    engine: Arc<Engine>,
-    token: Option<String>,
+/// API paths that concern the whole server rather than one project.
+const HUB_PATHS: &[&str] = &["/api/health", "/api/projects", "/api/hub/shutdown"];
+
+/// One repository served by this process: its engine, scheduler and runner lock.
+pub struct Project {
+    pub name: String,
+    pub engine: Arc<Engine>,
     wake: mpsc::Sender<()>,
+    sched: Mutex<Option<std::thread::JoinHandle<()>>>,
+    lock: Mutex<Option<RunnerLock>>,
+}
+
+/// The server: several projects behind one address, dashboard and API.
+pub struct Hub {
+    projects: RwLock<Vec<Arc<Project>>>,
+    url: String,
+    token: Option<String>,
+    scheduler: bool,
 }
 
 struct ApiError(StatusCode, String);
@@ -61,10 +74,10 @@ fn is_loopback_host(host: &str) -> bool {
     matches!(name, "localhost" | "127.0.0.1" | "::1") || name.ends_with(".localhost")
 }
 
-async fn auth(State(st): State<AppState>, headers: HeaderMap, req: Request, next: Next) -> Response {
+async fn auth(State(hub): State<Arc<Hub>>, headers: HeaderMap, mut req: Request, next: Next) -> Response {
     let path = req.uri().path();
     if path.starts_with("/api/") && path != "/api/health" {
-        match &st.token {
+        match &hub.token {
             Some(token) => {
                 let given = headers
                     .get(header::AUTHORIZATION)
@@ -86,6 +99,28 @@ async fn auth(State(st): State<AppState>, headers: HeaderMap, req: Request, next
         }
     }
     let api = path.starts_with("/api/");
+    if api && !HUB_PATHS.contains(&path) {
+        // Pick the project: ?project=NAME or the X-ForgeTrain-Project header; default: the first one.
+        let wanted = req
+            .uri()
+            .query()
+            .and_then(|q| q.split('&').find_map(|kv| kv.strip_prefix("project=")))
+            .map(|v| v.to_string())
+            .or_else(|| headers.get("x-forgetrain-project").and_then(|v| v.to_str().ok()).map(str::to_string))
+            .filter(|v| !v.is_empty());
+        match hub.project(wanted.as_deref()) {
+            Some(p) => {
+                req.extensions_mut().insert(p);
+            }
+            None => {
+                let msg = match wanted {
+                    Some(w) => format!("unknown project '{w}'"),
+                    None => "no project is attached to this server".into(),
+                };
+                return ApiError(StatusCode::NOT_FOUND, msg).into_response();
+            }
+        }
+    }
     let mut resp = next.run(req).await;
     if api {
         // Live data: never let a browser or proxy serve a stale copy to the dashboard's polling.
@@ -102,9 +137,15 @@ async fn health() -> Json<Value> {
     Json(json!({ "ok": true, "version": env!("CARGO_PKG_VERSION") }))
 }
 
-async fn status(State(st): State<AppState>) -> ApiResult {
+async fn status(Extension(st): Extension<Arc<Project>>) -> ApiResult {
     let e = Arc::clone(&st.engine);
-    blocking(move || Ok(Json(status_json(&e)?))).await
+    let name = st.name.clone();
+    blocking(move || {
+        let mut v = status_json(&e)?;
+        v["project"] = json!(name);
+        Ok(Json(v))
+    })
+    .await
 }
 
 pub fn status_json(e: &Engine) -> Result<Value> {
@@ -130,7 +171,7 @@ pub fn status_json(e: &Engine) -> Result<Value> {
         "counts": counts,
         "active": e.active_tasks(),
         "train_running": e.train_running(),
-        "shutting_down": engine::shutting_down(),
+        "shutting_down": e.stopping(),
     }))
 }
 
@@ -139,7 +180,7 @@ struct ListQuery {
     status: Option<String>,
 }
 
-async fn list_tasks(State(st): State<AppState>, Query(q): Query<ListQuery>) -> ApiResult {
+async fn list_tasks(Extension(st): Extension<Arc<Project>>, Query(q): Query<ListQuery>) -> ApiResult {
     let e = Arc::clone(&st.engine);
     blocking(move || Ok(Json(json!(e.store.tasks(q.status.as_deref())?)))).await
 }
@@ -157,7 +198,7 @@ struct NewTask {
     labels: Vec<String>,
 }
 
-async fn add_task(State(st): State<AppState>, Json(body): Json<NewTask>) -> ApiResult {
+async fn add_task(Extension(st): Extension<Arc<Project>>, Json(body): Json<NewTask>) -> ApiResult {
     let e = Arc::clone(&st.engine);
     let t = blocking(move || {
         let t = e.store.add_task(&body.title, &body.description, body.ready)?;
@@ -172,7 +213,7 @@ async fn add_task(State(st): State<AppState>, Json(body): Json<NewTask>) -> ApiR
     Ok(Json(json!(t)))
 }
 
-async fn show_task(State(st): State<AppState>, UrlPath(id): UrlPath<String>) -> ApiResult {
+async fn show_task(Extension(st): Extension<Arc<Project>>, UrlPath(id): UrlPath<String>) -> ApiResult {
     let e = Arc::clone(&st.engine);
     blocking(move || {
         let t = e.store.task(&id)?;
@@ -182,7 +223,10 @@ async fn show_task(State(st): State<AppState>, UrlPath(id): UrlPath<String>) -> 
     .await
 }
 
-async fn task_log(State(st): State<AppState>, UrlPath(id): UrlPath<String>) -> std::result::Result<Response, ApiError> {
+async fn task_log(
+    Extension(st): Extension<Arc<Project>>,
+    UrlPath(id): UrlPath<String>,
+) -> std::result::Result<Response, ApiError> {
     let e = Arc::clone(&st.engine);
     let text = blocking(move || {
         let name = if id.starts_with("train-") { id } else { e.store.task(&id)?.id };
@@ -204,7 +248,11 @@ pub fn task_action(e: &Engine, id: &str, action: &str, reason: Option<&str>) -> 
     }
 }
 
-async fn act(State(st): State<AppState>, UrlPath((id, action)): UrlPath<(String, String)>, body: String) -> ApiResult {
+async fn act(
+    Extension(st): Extension<Arc<Project>>,
+    UrlPath((id, action)): UrlPath<(String, String)>,
+    body: String,
+) -> ApiResult {
     let e = Arc::clone(&st.engine);
     let reason = serde_json::from_str::<Value>(&body)
         .ok()
@@ -214,7 +262,7 @@ async fn act(State(st): State<AppState>, UrlPath((id, action)): UrlPath<(String,
     Ok(Json(json!(t)))
 }
 
-async fn list_trains(State(st): State<AppState>) -> ApiResult {
+async fn list_trains(Extension(st): Extension<Arc<Project>>) -> ApiResult {
     let e = Arc::clone(&st.engine);
     blocking(move || Ok(Json(json!(e.store.trains(50)?)))).await
 }
@@ -224,7 +272,7 @@ struct TrainReq {
     batch: Option<usize>,
 }
 
-async fn start_train(State(st): State<AppState>, body: Option<Json<TrainReq>>) -> ApiResult {
+async fn start_train(Extension(st): Extension<Arc<Project>>, body: Option<Json<TrainReq>>) -> ApiResult {
     let e = Arc::clone(&st.engine);
     if e.train_running() {
         return Err(ApiError(StatusCode::CONFLICT, "an integration train is already running".into()));
@@ -250,14 +298,14 @@ struct EventsQuery {
     limit: Option<usize>,
 }
 
-async fn drop_train(State(st): State<AppState>, UrlPath(id): UrlPath<String>) -> ApiResult {
+async fn drop_train(Extension(st): Extension<Arc<Project>>, UrlPath(id): UrlPath<String>) -> ApiResult {
     let e = Arc::clone(&st.engine);
     let dropped = blocking(move || e.drop_train(&id)).await?;
     let _ = st.wake.send(());
     Ok(Json(json!({ "dropped": dropped })))
 }
 
-async fn import(State(st): State<AppState>) -> ApiResult {
+async fn import(Extension(st): Extension<Arc<Project>>) -> ApiResult {
     let e = Arc::clone(&st.engine);
     let results = blocking(move || {
         let r = e.import_tickets(None)?;
@@ -281,7 +329,7 @@ async fn import(State(st): State<AppState>) -> ApiResult {
     Ok(Json(Value::Object(out)))
 }
 
-async fn sync(State(st): State<AppState>) -> ApiResult {
+async fn sync(Extension(st): Extension<Arc<Project>>) -> ApiResult {
     let e = Arc::clone(&st.engine);
     if e.train_running() {
         return Err(ApiError(StatusCode::CONFLICT, "an integration train is running".into()));
@@ -290,21 +338,65 @@ async fn sync(State(st): State<AppState>) -> ApiResult {
     Ok(Json(json!({ "merged": n })))
 }
 
-async fn events(State(st): State<AppState>, Query(q): Query<EventsQuery>) -> ApiResult {
+async fn events(Extension(st): Extension<Arc<Project>>, Query(q): Query<EventsQuery>) -> ApiResult {
     let e = Arc::clone(&st.engine);
     blocking(move || Ok(Json(json!(e.store.events(None, q.limit.unwrap_or(100).min(1000))?)))).await
 }
 
-async fn shutdown(State(st): State<AppState>) -> ApiResult {
-    SHUTDOWN.store(true, Ordering::SeqCst);
-    let _ = st.wake.send(());
-    Ok(Json(json!({ "stopping": true })))
+/// Detach this project from the server; the server exits when no project is left.
+async fn shutdown(State(hub): State<Arc<Hub>>, Extension(st): Extension<Arc<Project>>) -> ApiResult {
+    let last = hub.projects.read().unwrap().len() <= 1;
+    if last {
+        SHUTDOWN.store(true, Ordering::SeqCst);
+        let _ = st.wake.send(());
+        return Ok(Json(json!({ "stopping": true, "server": true })));
+    }
+    let name = st.name.clone();
+    tokio::task::spawn_blocking(move || hub.detach(&name, true));
+    Ok(Json(json!({ "stopping": true, "server": false })))
 }
 
-fn router(state: AppState) -> Router {
+async fn hub_shutdown() -> ApiResult {
+    SHUTDOWN.store(true, Ordering::SeqCst);
+    Ok(Json(json!({ "stopping": true, "server": true })))
+}
+
+async fn list_projects(State(hub): State<Arc<Hub>>) -> ApiResult {
+    let projects = hub.projects.read().unwrap().clone();
+    blocking(move || {
+        let mut out = vec![];
+        for p in projects {
+            let counts: serde_json::Map<String, Value> =
+                p.engine.store.counts()?.into_iter().map(|(k, v)| (k, json!(v))).collect();
+            out.push(json!({
+                "name": p.name,
+                "repo": p.engine.root.to_string_lossy(),
+                "counts": counts,
+                "active": p.engine.active_tasks().len(),
+                "train_running": p.engine.train_running(),
+            }));
+        }
+        Ok(Json(json!(out)))
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+struct AttachReq {
+    path: String,
+}
+
+async fn attach_project(State(hub): State<Arc<Hub>>, Json(body): Json<AttachReq>) -> ApiResult {
+    let p = blocking(move || hub.attach(Path::new(&body.path))).await?;
+    Ok(Json(json!({ "name": p.name, "repo": p.engine.root.to_string_lossy() })))
+}
+
+fn router(hub: Arc<Hub>) -> Router {
     Router::new()
         .route("/", get(dashboard))
         .route("/api/health", get(health))
+        .route("/api/projects", get(list_projects).post(attach_project))
+        .route("/api/hub/shutdown", post(hub_shutdown))
         .route("/api/status", get(status))
         .route("/api/tasks", get(list_tasks).post(add_task))
         .route("/api/tasks/{id}", get(show_task))
@@ -320,12 +412,204 @@ fn router(state: AppState) -> Router {
         .route("/api/import", post(import))
         .route("/api/events", get(events))
         .route("/api/shutdown", post(shutdown))
-        .layer(middleware::from_fn_with_state(state.clone(), auth))
-        .with_state(state)
+        .layer(middleware::from_fn_with_state(Arc::clone(&hub), auth))
+        .with_state(hub)
 }
 
 pub fn server_file(root: &Path) -> PathBuf {
     engine::state_dir(root).join("server.json")
+}
+
+/// Per-user directory of the shared server: its address and the projects it serves.
+/// `FORGETRAIN_HOME` overrides it (tests, several independent setups).
+pub fn hub_dir() -> PathBuf {
+    if let Some(d) = std::env::var_os("FORGETRAIN_HOME").filter(|d| !d.is_empty()) {
+        return PathBuf::from(d);
+    }
+    let env = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
+    if cfg!(windows) {
+        if let Some(d) = env("LOCALAPPDATA") {
+            return d.join("forgetrain");
+        }
+    } else if let Some(d) = env("XDG_STATE_HOME") {
+        return d.join("forgetrain");
+    }
+    match env("HOME").or_else(|| env("USERPROFILE")) {
+        Some(h) if cfg!(target_os = "macos") => h.join("Library/Application Support/forgetrain"),
+        Some(h) => h.join(".local/state/forgetrain"),
+        None => std::env::temp_dir().join("forgetrain"),
+    }
+}
+
+fn hub_file() -> PathBuf {
+    hub_dir().join("server.json")
+}
+
+fn registry_file() -> PathBuf {
+    hub_dir().join("projects.json")
+}
+
+#[derive(serde::Serialize, Deserialize, Clone)]
+struct Registered {
+    name: String,
+    path: PathBuf,
+}
+
+fn load_registry() -> Vec<Registered> {
+    std::fs::read_to_string(registry_file()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+}
+
+/// The shared server of this user, if one answers.
+pub fn running_hub() -> Option<Value> {
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(hub_file()).ok()?).ok()?;
+    match local_request(v["url"].as_str()?, "GET", "/api/health", None, None) {
+        Ok((200, _)) => Some(v),
+        _ => None,
+    }
+}
+
+/// Attach `root` to the running shared server. Returns its URL, or None when no server runs.
+pub fn attach_to_hub(root: &Path, token: Option<&str>) -> Result<Option<(String, String)>> {
+    let Some(hub) = running_hub() else { return Ok(None) };
+    let url = hub["url"].as_str().unwrap_or_default().to_string();
+    let body = json!({ "path": root.to_string_lossy() }).to_string();
+    let (code, resp) = local_request(&url, "POST", "/api/projects", token, Some(&body))?;
+    let v: Value = serde_json::from_str(&resp).unwrap_or(Value::Null);
+    match code {
+        200 => Ok(Some((url, v["name"].as_str().unwrap_or_default().to_string()))),
+        401 => bail!("the ForgeTrain server at {url} uses a different API token (server.token / FORGETRAIN_TOKEN)"),
+        _ => bail!(
+            "the ForgeTrain server at {url} could not add this repository: {}",
+            v["error"].as_str().unwrap_or(&resp)
+        ),
+    }
+}
+
+/// Dashboard URL of a repository's server, selecting its project.
+pub fn dashboard_url(info: &Value) -> String {
+    let base = info["url"].as_str().unwrap_or_default();
+    match info["project"].as_str() {
+        Some(p) => format!("{base}/?project={p}"),
+        None => format!("{base}/"),
+    }
+}
+
+impl Hub {
+    fn project(&self, name: Option<&str>) -> Option<Arc<Project>> {
+        let list = self.projects.read().unwrap();
+        match name {
+            Some(n) => list.iter().find(|p| p.name == n).cloned(),
+            None => list.first().cloned(),
+        }
+    }
+
+    fn save_registry(&self) {
+        let list: Vec<Registered> = self
+            .projects
+            .read()
+            .unwrap()
+            .iter()
+            .map(|p| Registered { name: p.name.clone(), path: p.engine.root.clone() })
+            .collect();
+        let _ = std::fs::create_dir_all(hub_dir());
+        let tmp = registry_file().with_extension("json.tmp");
+        if std::fs::write(&tmp, serde_json::to_string_pretty(&list).unwrap_or_default()).is_ok() {
+            let _ = std::fs::rename(&tmp, registry_file());
+        }
+    }
+
+    /// Start serving a repository: open it, take its runner lock, recover and schedule it.
+    pub fn attach(&self, root: &Path) -> Result<Arc<Project>> {
+        let root = std::fs::canonicalize(root).with_context(|| format!("no such directory: {}", root.display()))?;
+        let root = crate::cli::repo_root(Some(&root))?;
+        if let Some(p) = self.projects.read().unwrap().iter().find(|p| p.engine.root == root) {
+            return Ok(Arc::clone(p));
+        }
+        let engine = Engine::open(&root)?;
+        let lock = if self.scheduler { Some(engine.lock_runner()?) } else { None };
+        if let Some(l) = &lock {
+            let n = engine.recover(l)?;
+            if n > 0 {
+                println!("[{}] recovered {n} interrupted task(s)", root.display());
+            }
+        }
+        let engine = Arc::new(engine);
+        let (wake, wake_rx) = mpsc::channel::<()>();
+        let sched = self.scheduler.then(|| {
+            let e = Arc::clone(&engine);
+            let poll = Duration::from_secs(e.cfg.server.poll_seconds.max(1));
+            let auto = e.cfg.integration.auto_train;
+            std::thread::spawn(move || {
+                while !e.stopping() {
+                    if let Err(err) = e.tick(auto) {
+                        eprintln!("[forgetrain] {}: scheduler: {err:#}", e.root.display());
+                    }
+                    let _ = wake_rx.recv_timeout(poll);
+                }
+            })
+        });
+        let mut list = self.projects.write().unwrap();
+        let base = project_name(&root);
+        let mut name = base.clone();
+        let mut n = 2;
+        while list.iter().any(|p| p.name == name) {
+            name = format!("{base}-{n}");
+            n += 1;
+        }
+        std::fs::write(
+            server_file(&root),
+            serde_json::to_string_pretty(&json!({
+                "url": self.url, "pid": std::process::id(), "token_required": self.token.is_some(),
+                "version": env!("CARGO_PKG_VERSION"), "scheduler": self.scheduler, "project": name,
+            }))?,
+        )?;
+        let p = Arc::new(Project { name, engine, wake, sched: Mutex::new(sched), lock: Mutex::new(lock) });
+        list.push(Arc::clone(&p));
+        drop(list);
+        self.save_registry();
+        println!("Serving {} as project '{}'", p.engine.root.display(), p.name);
+        Ok(p)
+    }
+
+    /// Stop serving a project: its agents are stopped and their tasks requeued.
+    fn detach(&self, name: &str, forget: bool) {
+        let Some(p) = self.project(Some(name)) else { return };
+        p.engine.request_stop();
+        let _ = p.wake.send(());
+        if let Some(h) = p.sched.lock().unwrap().take() {
+            let _ = h.join();
+        }
+        p.engine.wait_idle(Duration::from_secs(60));
+        let _ = std::fs::remove_file(server_file(&p.engine.root));
+        p.lock.lock().unwrap().take();
+        if forget {
+            self.projects.write().unwrap().retain(|q| q.name != p.name);
+            self.save_registry();
+            println!("Stopped serving project '{}'", p.name);
+        }
+    }
+
+    fn wait_all_idle(&self) {
+        let list = self.projects.read().unwrap().clone();
+        for p in &list {
+            let _ = p.wake.send(());
+        }
+        for p in &list {
+            p.engine.wait_idle(Duration::from_secs(60));
+        }
+    }
+}
+
+/// Project name shown in the dashboard: the repository folder name.
+fn project_name(root: &Path) -> String {
+    let n: String = root
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "repo".into())
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') { c } else { '-' })
+        .collect();
+    if n.is_empty() { "repo".into() } else { n }
 }
 
 pub struct ServeOptions {
@@ -333,27 +617,27 @@ pub struct ServeOptions {
     pub scheduler: bool,
 }
 
-pub fn serve(engine: Engine, opts: ServeOptions) -> Result<()> {
-    let bind = opts.bind.unwrap_or_else(|| engine.cfg.server.bind.clone());
+/// Serve `root`. If this user's shared server is already running, the repository is added to it;
+/// otherwise a new server starts with `root` plus every project it served last time.
+pub fn serve(root: &Path, opts: ServeOptions) -> Result<()> {
+    let cfg = crate::config::Config::load(root)?;
+    let token = cfg.token();
+    if let Some((url, name)) = attach_to_hub(root, token.as_deref())? {
+        println!("Added {} to the ForgeTrain server at {url} (project '{name}').", root.display());
+        println!("Dashboard: {url}/?project={name}");
+        return Ok(());
+    }
+    let bind = opts.bind.unwrap_or_else(|| cfg.server.bind.clone());
     let addr: SocketAddr = bind
         .to_socket_addrs()
         .with_context(|| format!("invalid bind address '{bind}'"))?
         .next()
         .with_context(|| format!("cannot resolve '{bind}'"))?;
-    let token = engine.cfg.token();
     if !addr.ip().is_loopback() && token.is_none() {
         bail!(
             "refusing to listen on non-loopback address {addr} without an API token (set server.token or FORGETRAIN_TOKEN)"
         );
     }
-    let lock = if opts.scheduler { Some(engine.lock_runner()?) } else { None };
-    if let Some(l) = &lock {
-        let n = engine.recover(l)?;
-        if n > 0 {
-            println!("Recovered {n} interrupted task(s).");
-        }
-    }
-    let engine = Arc::new(engine);
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
     let listener = rt
         .block_on(tokio::net::TcpListener::bind(addr))
@@ -363,71 +647,67 @@ pub fn serve(engine: Engine, opts: ServeOptions) -> Result<()> {
         "http://{}",
         if local.ip().is_unspecified() { format!("127.0.0.1:{}", local.port()) } else { local.to_string() }
     );
-
-    let (wake_tx, wake_rx) = mpsc::channel::<()>();
-    let sched = if opts.scheduler {
-        let e = Arc::clone(&engine);
-        let poll = Duration::from_secs(e.cfg.server.poll_seconds.max(1));
-        let auto = e.cfg.integration.auto_train;
-        Some(std::thread::spawn(move || {
-            while !engine::shutting_down() {
-                if let Err(err) = e.tick(auto) {
-                    eprintln!("[forgetrain] scheduler: {err:#}");
-                }
-                let _ = wake_rx.recv_timeout(poll);
-            }
-        }))
-    } else {
-        None
-    };
-
+    let hub = Arc::new(Hub { projects: RwLock::new(vec![]), url: url.clone(), token, scheduler: opts.scheduler });
+    let remembered = load_registry(); // read before attaching rewrites it
+    let first = hub.attach(root)?;
+    for r in remembered {
+        if std::fs::canonicalize(&r.path).ok().as_deref() == Some(first.engine.root.as_path()) {
+            continue;
+        }
+        if let Err(e) = hub.attach(&r.path) {
+            eprintln!("[forgetrain] not serving {} ({}): {e:#}", r.path.display(), r.name);
+        }
+    }
+    std::fs::create_dir_all(hub_dir())?;
     std::fs::write(
-        server_file(&engine.root),
+        hub_file(),
         serde_json::to_string_pretty(&json!({
-            "url": url, "pid": std::process::id(), "token_required": token.is_some(),
-            "version": env!("CARGO_PKG_VERSION"), "scheduler": opts.scheduler
+            "url": url, "pid": std::process::id(), "token_required": hub.token.is_some(),
+            "version": env!("CARGO_PKG_VERSION"), "scheduler": opts.scheduler,
         }))?,
     )?;
-    println!("ForgeTrain {} serving {} ", env!("CARGO_PKG_VERSION"), engine.root.display());
+    println!("ForgeTrain {} serving {} project(s)", env!("CARGO_PKG_VERSION"), hub.projects.read().unwrap().len());
     println!("Dashboard: {url}/");
-    if token.is_some() {
+    if hub.token.is_some() {
         println!("API token required (Authorization: Bearer <token>).");
     }
     println!(
-        "Scheduler: {} (max_parallel = {}, auto_train = {}). Press Ctrl+C to stop.",
-        if opts.scheduler { "on" } else { "off" },
-        engine.cfg.project.max_parallel,
-        engine.cfg.integration.auto_train
+        "Scheduler: {}. Other repositories join with 'forgetrain serve --detach'. Press Ctrl+C to stop.",
+        if opts.scheduler { "on" } else { "off" }
     );
 
-    let state = AppState { engine: Arc::clone(&engine), token, wake: wake_tx.clone() };
-    let app = router(state);
-    let idle_engine = Arc::clone(&engine);
-    let wake = wake_tx.clone();
+    let app = router(Arc::clone(&hub));
+    let idle_hub = Arc::clone(&hub);
     let result = rt.block_on(async move {
         axum::serve(listener, app)
             .with_graceful_shutdown(async move {
-                while !engine::shutting_down() {
+                // Also stop when the last project was detached.
+                while !engine::shutting_down() && !idle_hub.projects.read().unwrap().is_empty() {
                     tokio::time::sleep(Duration::from_millis(200)).await;
                 }
-                let _ = wake.send(());
+                SHUTDOWN.store(true, Ordering::SeqCst);
                 println!("Stopping: waiting for running agents to be stopped and requeued...");
                 // Keep serving (dashboard shows "stopping") until agents are stopped.
-                let _ = tokio::task::spawn_blocking(move || idle_engine.wait_idle(Duration::from_secs(60))).await;
+                let _ = tokio::task::spawn_blocking(move || idle_hub.wait_all_idle()).await;
             })
             .await
     });
     SHUTDOWN.store(true, Ordering::SeqCst);
-    let _ = wake_tx.send(());
-    engine.wait_idle(Duration::from_secs(60));
-    if let Some(h) = sched {
-        let _ = h.join();
+    let names: Vec<String> = hub.projects.read().unwrap().iter().map(|p| p.name.clone()).collect();
+    for n in names {
+        hub.detach(&n, false);
     }
-    let _ = std::fs::remove_file(server_file(&engine.root));
-    drop(lock);
+    if running_hub_pid() == Some(std::process::id()) {
+        let _ = std::fs::remove_file(hub_file());
+    }
     result?;
     println!("ForgeTrain server stopped.");
     Ok(())
+}
+
+fn running_hub_pid() -> Option<u32> {
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(hub_file()).ok()?).ok()?;
+    v["pid"].as_u64().map(|p| p as u32)
 }
 
 /// Minimal HTTP/1.1 client for talking to a local server (no extra dependencies).

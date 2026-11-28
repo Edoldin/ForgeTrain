@@ -47,7 +47,7 @@ Tools: `forgetrain_status`, `forgetrain_add_task`, `forgetrain_list_tasks`, `for
 
 ```sh
 forgetrain task add "Title" -d "Self-contained description with acceptance criteria" --ready
-forgetrain serve --detach      # scheduler + dashboard in the background
+forgetrain serve --detach      # scheduler + dashboard in the background (joins the running server if any)
 forgetrain open                # dashboard in the browser
 forgetrain status
 forgetrain task show <id>      # history and last error
@@ -57,7 +57,8 @@ forgetrain task resolve <id> --reason "..."   # close a task that needs no chang
 forgetrain trains              # integration results and candidate branches
 forgetrain train --drop <id>   # discard a candidate the user will not merge
 forgetrain sync                # mark tasks whose changes landed in the base as merged
-forgetrain stop
+forgetrain stop                # stop serving this repository; --all stops the server
+forgetrain projects            # repositories served by the running server
 ```
 
 ## Tickets

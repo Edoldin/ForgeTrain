@@ -29,7 +29,8 @@ pub enum Commands {
         #[command(subcommand)]
         command: TaskCommands,
     },
-    /// Start the server: scheduler + dashboard + HTTP API
+    /// Start the server: scheduler + dashboard + HTTP API. One server serves all your repositories:
+    /// if it is already running, this repository is added to it
     Serve {
         /// Listen address (default: server.bind from ForgeTrain.toml)
         #[arg(long)]
@@ -37,12 +38,18 @@ pub enum Commands {
         /// Dashboard/API only; do not execute tasks
         #[arg(long)]
         no_scheduler: bool,
-        /// Run in the background (logs to .forgetrain/server.log)
+        /// Run in the background (logs to server.log in the per-user ForgeTrain directory)
         #[arg(long)]
         detach: bool,
     },
-    /// Stop the background server for this repository
-    Stop,
+    /// Stop serving this repository (the server exits when no repository is left)
+    Stop {
+        /// Stop the whole server, for every repository
+        #[arg(long)]
+        all: bool,
+    },
+    /// Repositories served by the running server
+    Projects,
     /// Open the dashboard in the browser
     Open,
     /// Run ready tasks once without the server, then exit
@@ -212,6 +219,12 @@ pub fn main(cli: Cli) -> Result<()> {
     if let Commands::Init { force } = cli.command {
         return init(cli.repo.as_deref(), force);
     }
+    if let Commands::Projects = cli.command {
+        return projects();
+    }
+    if let Commands::Stop { all: true } = cli.command {
+        return stop_all();
+    }
     let root = repo_root(cli.repo.as_deref())?;
     match cli.command {
         Commands::Init { .. } => unreachable!(),
@@ -224,24 +237,25 @@ pub fn main(cli: Cli) -> Result<()> {
             Ok(())
         }
         Commands::Serve { bind, no_scheduler, detach } => {
-            if detach {
-                if let Some(v) = server::running_server(&root) {
-                    println!("Already running at {}", v["url"].as_str().unwrap_or("?"));
-                    return Ok(());
-                }
-                let url = spawn_detached_with(&root, bind.as_deref(), no_scheduler)?;
-                println!("ForgeTrain server running in the background: {url}/");
-                println!("Logs: {}", engine::state_dir(&root).join("server.log").display());
-                println!("Stop with: forgetrain stop");
+            if let Some(v) = server::running_server(&root) {
+                println!("Already being served: {}", server::dashboard_url(&v));
                 return Ok(());
             }
-            server::serve(Engine::open(&root)?, server::ServeOptions { bind, scheduler: !no_scheduler })
+            if detach {
+                let url = spawn_detached_with(&root, bind.as_deref(), no_scheduler)?;
+                println!("ForgeTrain is serving this repository: {url}");
+                println!("Server log: {}", server::hub_dir().join("server.log").display());
+                println!("Stop with: forgetrain stop (this repository) or forgetrain stop --all");
+                return Ok(());
+            }
+            server::serve(&root, server::ServeOptions { bind, scheduler: !no_scheduler })
         }
-        Commands::Stop => stop(&root),
+        Commands::Stop { .. } => stop(&root),
+        Commands::Projects => unreachable!(),
         Commands::Open => {
             let v = server::running_server(&root)
                 .context("no server running for this repository; start it with 'forgetrain serve --detach'")?;
-            let url = format!("{}/", v["url"].as_str().unwrap_or(""));
+            let url = server::dashboard_url(&v);
             open_browser(&url);
             println!("{url}");
             Ok(())
@@ -544,9 +558,14 @@ pub fn spawn_detached(root: &Path) -> Result<String> {
 }
 
 fn spawn_detached_with(root: &Path, bind: Option<&str>, no_scheduler: bool) -> Result<String> {
-    Config::load(root)?;
+    let cfg = Config::load(root)?;
+    // One server for all repositories: join it when it is already running.
+    if let Some((url, name)) = server::attach_to_hub(root, cfg.token().as_deref())? {
+        return Ok(format!("{url}/?project={name}"));
+    }
     let exe = std::env::current_exe()?;
-    let log_path = engine::state_dir(root).join("server.log");
+    std::fs::create_dir_all(server::hub_dir())?;
+    let log_path = server::hub_dir().join("server.log");
     let log = procs::open_log(&log_path)?;
     let mut cmd = std::process::Command::new(exe);
     cmd.arg("--repo").arg(root).arg("serve");
@@ -581,7 +600,7 @@ fn spawn_detached_with(root: &Path, bind: Option<&str>, no_scheduler: bool) -> R
     for _ in 0..100 {
         std::thread::sleep(Duration::from_millis(100));
         if let Some(v) = server::running_server(root) {
-            return Ok(v["url"].as_str().unwrap_or("").to_string());
+            return Ok(server::dashboard_url(&v));
         }
         if let Ok(Some(status)) = child.try_wait() {
             bail!("server exited ({status}):\n{}", procs::tail(&log_path, 4000));
@@ -597,11 +616,22 @@ fn stop(root: &Path) -> Result<()> {
     };
     let url = v["url"].as_str().unwrap_or("").to_string();
     let token = Config::load(root)?.token();
-    let (code, body) = server::local_request(&url, "POST", "/api/shutdown", token.as_deref(), Some("{}"))?;
+    let path = match v["project"].as_str() {
+        Some(p) => format!("/api/shutdown?project={p}"),
+        None => "/api/shutdown".into(),
+    };
+    let (code, body) = server::local_request(&url, "POST", &path, token.as_deref(), Some("{}"))?;
     if code != 200 {
         bail!("server refused shutdown ({code}): {body}");
     }
-    println!("Stopping server at {url} (running agents are stopped and their tasks requeued)...");
+    let whole = serde_json::from_str::<serde_json::Value>(&body).map(|b| b["server"] != false).unwrap_or(true);
+    if whole {
+        println!("Stopping server at {url} (running agents are stopped and their tasks requeued)...");
+    } else {
+        println!(
+            "Stopping this repository on {url} (its agents are stopped and their tasks requeued; other repositories keep running)..."
+        );
+    }
     // The server removes server.json as its very last step.
     let file = server::server_file(root);
     let mut unreachable_since: Option<std::time::Instant> = None;
@@ -618,6 +648,57 @@ fn stop(root: &Path) -> Result<()> {
                 println!("Stopped (stale server file removed).");
                 return Ok(());
             }
+        }
+    }
+    bail!("server still running after 120s")
+}
+
+fn projects() -> Result<()> {
+    let Some(h) = server::running_hub() else {
+        println!("No ForgeTrain server is running. Start one with 'forgetrain serve --detach' in a repository.");
+        return Ok(());
+    };
+    let url = h["url"].as_str().unwrap_or_default();
+    let token = std::env::var("FORGETRAIN_TOKEN").ok();
+    let (code, body) = server::local_request(url, "GET", "/api/projects", token.as_deref(), None)?;
+    if code != 200 {
+        bail!("server answered {code}: {body}");
+    }
+    let list: Vec<serde_json::Value> = serde_json::from_str(&body)?;
+    println!("Server: {url}/");
+    println!("{:<24} {:>7} {:>6} {:>9} {:>6}  REPOSITORY", "PROJECT", "RUNNING", "READY", "COMPLETED", "FAILED");
+    for p in list {
+        let c = |k: &str| p["counts"][k].as_i64().unwrap_or(0);
+        println!(
+            "{:<24} {:>7} {:>6} {:>9} {:>6}  {}",
+            p["name"].as_str().unwrap_or("?"),
+            p["active"],
+            c("ready"),
+            c("completed"),
+            c("failed"),
+            p["repo"].as_str().unwrap_or("?")
+        );
+    }
+    Ok(())
+}
+
+fn stop_all() -> Result<()> {
+    let Some(h) = server::running_hub() else {
+        println!("No ForgeTrain server is running.");
+        return Ok(());
+    };
+    let url = h["url"].as_str().unwrap_or_default().to_string();
+    let token = std::env::var("FORGETRAIN_TOKEN").ok();
+    let (code, body) = server::local_request(&url, "POST", "/api/hub/shutdown", token.as_deref(), Some("{}"))?;
+    if code != 200 {
+        bail!("server refused shutdown ({code}): {body}");
+    }
+    println!("Stopping the server at {url} for every repository...");
+    for _ in 0..1200 {
+        std::thread::sleep(Duration::from_millis(100));
+        if server::running_hub().is_none() {
+            println!("Stopped.");
+            return Ok(());
         }
     }
     bail!("server still running after 120s")

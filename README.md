@@ -63,6 +63,15 @@ if `create_pr = true`) and merge it like any other contribution.
 
 To start the server automatically when you log in: `forgetrain service install`.
 
+**One server for all your repositories.** Run `forgetrain serve --detach` in another repository and it
+joins the server that is already running, under the same address. Every repository keeps its own
+`ForgeTrain.toml`, queue, agents, worktrees and state. The dashboard shows one tab per repository, and
+`forgetrain projects` lists them. `forgetrain stop` stops serving the current repository only, and the server exits
+when none is left. `forgetrain stop --all` stops everything. The server remembers its repositories and
+serves them all again the next time it starts, so a single `forgetrain service install` is enough. The
+server's address, list of repositories and log live in a per-user folder (`~/.local/state/forgetrain`,
+`%LOCALAPPDATA%\forgetrain` on Windows, or `FORGETRAIN_HOME`).
+
 ## Use it from your agent (MCP)
 
 ```sh
@@ -158,7 +167,8 @@ Restarting is safe. If the server dies, tasks left `running` are requeued on the
 | `forgetrain init [--force]` | Create `ForgeTrain.toml` (and git-exclude `.forgetrain/`) |
 | `forgetrain doctor` | Verify the setup: base freshness, agent permissions, checks per stage |
 | `forgetrain serve [--detach] [--bind ADDR] [--no-scheduler]` | Server: scheduler, dashboard, API |
-| `forgetrain stop` / `forgetrain open` | Stop the background server / open the dashboard |
+| `forgetrain stop [--all]` / `forgetrain open` | Stop serving this repository (or everything) / open its dashboard |
+| `forgetrain projects` | Repositories served by the running server |
 | `forgetrain task add TITLE [-d TEXT] [--ready] [--model M] [--budget USD] [--label L]` | Add a task |
 | `forgetrain task edit ID [--model M] [--budget USD] [--label L]` | Change model, budget or labels |
 | `forgetrain task list [--status S] [--json]` | List tasks |
@@ -237,7 +247,7 @@ delivery = ""                        # [[connectors]] name that opens PRs/MRs (i
 create_pr = false                    # shorthand for delivery through the built-in github connector
 
 [server]
-bind = "127.0.0.1:7878"
+bind = "127.0.0.1:7878"               # used by the repository that starts the server; others join it
 token = ""                           # required for non-loopback binds; or env FORGETRAIN_TOKEN
 poll_seconds = 5
 ```

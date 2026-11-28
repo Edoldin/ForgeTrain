@@ -40,6 +40,13 @@ header h1 span { color: var(--accent); }
 .live.stale { color: var(--s-failed); font-weight: 600; }
 .live.stale .dot { background: var(--s-failed); }
 
+.projects { display: flex; gap: 4px; padding: 0 20px; background: var(--panel); border-bottom: 1px solid var(--line); overflow-x: auto; position: sticky; top: var(--head-h, 56px); z-index: 4; }
+.projects button { border: 0; border-bottom: 2px solid transparent; border-radius: 0; background: none; padding: 9px 12px 8px; font-size: 13px; color: var(--muted); white-space: nowrap; display: inline-flex; gap: 8px; align-items: center; }
+.projects button:hover:not(:disabled) { color: var(--ink); border-color: transparent; border-bottom-color: var(--line); }
+.projects button[aria-current="true"] { color: var(--ink); font-weight: 600; border-bottom-color: var(--accent); }
+.projects .badge { font-size: 11px; font-weight: 600; font-variant-numeric: tabular-nums; padding: 0 6px; border-radius: 9px; line-height: 17px; }
+.projects .badge.run { background: color-mix(in srgb, var(--s-running) 16%, transparent); color: var(--s-running); }
+.projects .badge.bad { background: color-mix(in srgb, var(--s-failed) 16%, transparent); color: var(--s-failed); }
 main { max-width: 1240px; margin: 0 auto; padding: 18px 16px 60px; display: grid; gap: 18px; grid-template-columns: minmax(0, 1fr) 340px; align-items: start; }
 @media (max-width: 960px) { main { grid-template-columns: minmax(0, 1fr); } }
 section { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; min-width: 0; }
@@ -160,6 +167,7 @@ dialog pre { margin: 0; padding: 12px 14px; font-family: var(--mono); font-size:
   <button id="importBtn" hidden title="Import new tickets from the configured connectors">Import tickets</button>
   <button id="trainBtn" class="primary">Run train</button>
 </header>
+<nav class="projects" id="projects" aria-label="Repositories served by this server" hidden></nav>
 <main>
   <div class="banner warn" id="offline" hidden></div>
   <div class="banner" id="banner" role="alert" hidden></div>
@@ -212,6 +220,7 @@ const STATUSES = ["backlog","ready","running","completed","integrable","merged",
 const LABELS = { no_change: "no change" };
 const POLL_MS = 2500, TIMEOUT_MS = 8000, STALE_MS = 10000;
 const $ = (id) => document.getElementById(id);
+let project = new URLSearchParams(location.search).get("project");
 let filter = null, logTarget = null, lastOk = 0, lastError = "", inFlight = null, again = false, timer = null, firstLoad = true;
 
 function token() { try { return localStorage.getItem("forgetrain-token") || ""; } catch { return ""; } }
@@ -221,6 +230,7 @@ function setToken(t) { try { localStorage.setItem("forgetrain-token", t); } catc
 async function api(path, opts = {}) {
   const headers = { "Content-Type": "application/json" };
   if (token()) headers["Authorization"] = "Bearer " + token();
+  if (project) headers["X-ForgeTrain-Project"] = project;
   const ctl = new AbortController();
   const t = setTimeout(() => ctl.abort(), TIMEOUT_MS);
   let r;
@@ -314,10 +324,19 @@ async function refresh() {
   if (inFlight) { again = true; return inFlight; }
   inFlight = (async () => {
     try {
-      const [st, tasks, trains, events] = await Promise.all([
-        api("/api/status"), api("/api/tasks" + (filter ? "?status=" + filter : "")), api("/api/trains"), api("/api/events?limit=40"),
+      const [projects, st, tasks, trains, events] = await Promise.all([
+        api("/api/projects"), api("/api/status"), api("/api/tasks" + (filter ? "?status=" + filter : "")), api("/api/trains"), api("/api/events?limit=40"),
       ]);
       lastOk = Date.now(); lastError = "";
+      if (!project) project = st.project;
+      $("projects").hidden = projects.length < 2;
+      render("projects", projects.map(p => {
+        const running = p.active, failed = p.counts.failed || 0;
+        return `<button data-project="${esc(p.name)}" aria-current="${p.name === st.project}" title="${esc(p.repo)}">${esc(p.name)}` +
+          (running ? `<span class="badge run" title="${running} running">${running}</span>` : "") +
+          (failed ? `<span class="badge bad" title="${failed} failed">${failed}</span>` : "") + `</button>`;
+      }).join(""));
+      document.documentElement.style.setProperty("--head-h", document.querySelector("header").offsetHeight + "px");
       const repoName = st.repo.split(/[\\/]/).pop();
       render("meta", `<span><b>${esc(repoName)}</b></span><span>base <b>${esc(st.base)}</b></span>` +
         `<span>agent <b>${esc(st.provider)}</b> (${esc(st.permissions)}) × ${st.max_parallel}</span>` +
@@ -327,7 +346,7 @@ async function refresh() {
         (st.budget_paused ? `<span><b>${esc(st.budget_paused)}</b></span>` : "") +
         (st.reports.failed ? `<span title="forgetrain connector status"><b>${st.reports.failed} ticket report(s) failed</b></span>` : "") +
         (st.shutting_down ? `<span><b>stopping…</b></span>` : ""));
-      document.title = `ForgeTrain · ${repoName}` + (st.active.length ? ` (${st.active.length} running)` : "");
+      document.title = `ForgeTrain · ${st.project || repoName}` + (st.active.length ? ` (${st.active.length} running)` : "");
       const tb = $("trainBtn");
       tb.disabled = st.train_running || !st.counts.completed;
       tb.title = st.train_running ? "A train is already running"
@@ -364,6 +383,7 @@ async function refresh() {
         : `<div class="empty">Nothing has happened yet.</div>`);
     } catch (e) {
       lastError = e.message;
+      if (/^unknown project/.test(e.message)) { selectProject(null); again = true; } // it was detached
     } finally {
       inFlight = null;
       updateLive();
@@ -388,6 +408,14 @@ function updateLive() {
   if (!off.hidden) off.textContent = `Not updating: ${lastError}. Retrying automatically; is 'forgetrain serve' still running?`;
 }
 
+function selectProject(name) {
+  project = name; filter = null; firstLoad = true;
+  const u = new URL(location.href);
+  if (name) u.searchParams.set("project", name); else u.searchParams.delete("project");
+  history.replaceState(null, "", u);
+  for (const id of ["counts", "tasks", "trains", "events", "meta"]) $(id)._html = null;
+}
+
 // Poll on a self-scheduling loop (not setInterval) so slow answers never pile up.
 async function loop() {
   clearTimeout(timer);
@@ -402,7 +430,10 @@ window.addEventListener("online", () => loop());
 
 async function loadLog() {
   try {
-    const r = await fetch(logTarget.url, { cache: "no-store", headers: token() ? { Authorization: "Bearer " + token() } : {} });
+    const headers = {};
+    if (token()) headers.Authorization = "Bearer " + token();
+    if (project) headers["X-ForgeTrain-Project"] = project;
+    const r = await fetch(logTarget.url, { cache: "no-store", headers });
     const pre = $("logBody");
     const atBottom = pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 30;
     const text = (await r.text()) || "(no output yet)";
@@ -418,8 +449,9 @@ function openLog(url, title) {
 document.addEventListener("click", (ev) => {
   // Close an open action menu when clicking elsewhere.
   document.querySelectorAll("details.menu[open]").forEach(m => { if (!m.contains(ev.target)) m.open = false; });
-  const el = ev.target.closest("[data-act],[data-log],[data-trainlog],[data-droptrain],[data-filter]");
+  const el = ev.target.closest("[data-act],[data-log],[data-trainlog],[data-droptrain],[data-filter],[data-project]");
   if (!el) return;
+  if (el.dataset.project) { if (el.dataset.project !== project) { selectProject(el.dataset.project); refresh(); } return; }
   if (el.dataset.act) {
     el.closest("details.menu")?.removeAttribute("open");
     if (el.dataset.act === "resolve") {

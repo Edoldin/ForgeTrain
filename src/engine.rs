@@ -111,6 +111,8 @@ pub struct Engine {
     last_pause_note: Mutex<Option<Instant>>,
     importing: AtomicBool,
     reporting: AtomicBool,
+    /// Set when this project is detached from a running server (the server itself keeps going).
+    stop: AtomicBool,
 }
 
 /// Exclusive lock: only one process (server or CLI runner) executes tasks per repository.
@@ -139,11 +141,22 @@ impl Engine {
             last_pause_note: Mutex::new(None),
             importing: AtomicBool::new(false),
             reporting: AtomicBool::new(false),
+            stop: AtomicBool::new(false),
         })
     }
 
     pub fn log_path(&self, name: &str) -> PathBuf {
         state_dir(&self.root).join("logs").join(format!("{name}.log"))
+    }
+
+    /// True when this engine must wind down: process shutdown or detached from the server.
+    pub fn stopping(&self) -> bool {
+        shutting_down() || self.stop.load(Ordering::SeqCst)
+    }
+
+    /// Stop scheduling work for this project; running agents are stopped and their tasks requeued.
+    pub fn request_stop(&self) {
+        self.stop.store(true, Ordering::SeqCst);
     }
 
     pub fn lock_runner(&self) -> Result<RunnerLock> {
@@ -390,7 +403,7 @@ impl Engine {
         };
         self.store.set_workspace(id, &branch, &ws.to_string_lossy())?;
 
-        let stop = || shutting_down() || self.store.cancel_requested(id);
+        let stop = || self.stopping() || self.store.cancel_requested(id);
         let extra = self.prompt_extra();
         let prompt = agent::prompt(
             &task,
@@ -497,7 +510,7 @@ impl Engine {
     }
 
     fn stop_reason(&self) -> End {
-        if shutting_down() { End::Interrupted } else { End::Cancelled }
+        if self.stopping() { End::Interrupted } else { End::Cancelled }
     }
 
     fn validate(
@@ -772,7 +785,7 @@ impl Engine {
 
     /// Returns None when interrupted by shutdown.
     fn assemble(&self, ws: &Path, tasks: &[Task], log: &Path) -> Result<Option<Assembly>> {
-        let stop = || shutting_down();
+        let stop = || self.stopping();
         let floor = gitops::rev(ws, "HEAD")?;
         let mut out = Assembly { accepted: vec![], rejected: vec![], redundant: vec![], conflicted: HashSet::new() };
 
@@ -936,13 +949,13 @@ impl Engine {
                     scope.spawn(move || -> Result<()> {
                         loop {
                             let Some(t) = queue.lock().unwrap().pop_front() else { return Ok(()) };
-                            if shutting_down() {
+                            if self.stopping() {
                                 results.lock().unwrap().push((t, None));
                                 continue;
                             }
                             let r = match self.build(dir, floor, std::slice::from_ref(&t))? {
                                 Some(_) => Some(Err("merge conflict with the base".to_string())),
-                                None => match self.validate(dir, log, &|| shutting_down(), checks, stage)? {
+                                None => match self.validate(dir, log, &|| self.stopping(), checks, stage)? {
                                     Check::Pass => Some(Ok(())),
                                     Check::Fail(why, _) => Some(Err(why)),
                                     Check::Stopped => None,
@@ -1040,7 +1053,7 @@ impl Engine {
         }
         st.runs += 1;
         procs::log_line(st.log, &format!("--- test [{ids}]"));
-        let result = match self.validate(st.ws, st.log, &|| shutting_down(), checks, st.stage)? {
+        let result = match self.validate(st.ws, st.log, &|| self.stopping(), checks, st.stage)? {
             Check::Pass => true,
             Check::Stopped => return Ok(None),
             Check::Fail(why, _) => {
@@ -1361,7 +1374,7 @@ impl Engine {
     /// One scheduler step: start ready tasks up to the parallel limit, retire landed work,
     /// then maybe start a train.
     pub fn tick(self: &Arc<Self>, auto_train: bool) -> Result<()> {
-        if shutting_down() {
+        if self.stopping() {
             return Ok(());
         }
         let running = self.active.lock().unwrap().len();
@@ -1454,7 +1467,7 @@ impl Engine {
                 let q = Arc::clone(&queue);
                 std::thread::spawn(move || {
                     loop {
-                        if shutting_down() {
+                        if me.stopping() {
                             break;
                         }
                         if let Ok(Some(why)) = me.daily_budget_reached() {
