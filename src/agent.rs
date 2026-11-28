@@ -21,9 +21,10 @@ pub fn default_args(provider: &str, permissions: &str) -> Vec<String> {
     let v: Vec<&str> = match (provider, permissions) {
         // Print mode. edit: may change files only; auto: Claude decides which commands are safe to run;
         // full: no permission checks at all.
-        ("claude", "auto") => vec!["-p", "--permission-mode", "auto", "--output-format", "text"],
-        ("claude", "full") => vec!["-p", "--permission-mode", "bypassPermissions", "--output-format", "text"],
-        ("claude", _) => vec!["-p", "--permission-mode", "acceptEdits", "--output-format", "text"],
+        // JSON output carries the result text and the cost of the run (total_cost_usd).
+        ("claude", "auto") => vec!["-p", "--permission-mode", "auto", "--output-format", "json"],
+        ("claude", "full") => vec!["-p", "--permission-mode", "bypassPermissions", "--output-format", "json"],
+        ("claude", _) => vec!["-p", "--permission-mode", "acceptEdits", "--output-format", "json"],
         // Codex has no edit-only mode: edit/auto run commands inside its workspace sandbox.
         ("codex", "full") => vec!["exec", "--dangerously-bypass-approvals-and-sandbox", "-"],
         ("codex", _) => vec!["exec", "--full-auto", "-"],
@@ -32,9 +33,80 @@ pub fn default_args(provider: &str, permissions: &str) -> Vec<String> {
     v.into_iter().map(String::from).collect()
 }
 
-pub fn effective_args(cfg: &AgentConfig) -> Vec<String> {
+/// Per-attempt settings resolved by the engine.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct RunLimits {
+    pub model: Option<String>,
+    /// Remaining budget for this attempt (USD).
+    pub budget_usd: Option<f64>,
+}
+
+fn model_flags(provider: &str) -> &'static [&'static str] {
+    match provider {
+        "codex" => &["-m", "--model"],
+        "claude" => &["--model"],
+        _ => &[],
+    }
+}
+
+/// Arguments for one run: configured/default args, minus any model flag when a model is chosen
+/// for this task, plus the provider's model and budget flags.
+pub fn effective_args(cfg: &AgentConfig, limits: &RunLimits) -> Vec<String> {
     let base = if cfg.args.is_empty() { default_args(&cfg.provider, &cfg.permissions) } else { cfg.args.clone() };
-    base.into_iter().chain(cfg.extra_args.iter().cloned()).collect()
+    let all: Vec<String> = base.into_iter().chain(cfg.extra_args.iter().cloned()).collect();
+    let flags = model_flags(&cfg.provider);
+    let mut out = Vec::with_capacity(all.len() + 4);
+    let mut skip_next = false;
+    for a in all {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if limits.model.is_some() {
+            if flags.contains(&a.as_str()) {
+                skip_next = true;
+                continue;
+            }
+            if flags.iter().any(|f| a.starts_with(&format!("{f}="))) {
+                continue;
+            }
+        }
+        out.push(a);
+    }
+    if let (Some(m), Some(flag)) = (&limits.model, flags.first()) {
+        out.extend([flag.to_string(), m.clone()]);
+    }
+    if let (Some(b), "claude") = (limits.budget_usd, cfg.provider.as_str()) {
+        out.extend(["--max-budget-usd".to_string(), format!("{b:.4}")]);
+    }
+    out
+}
+
+/// Whether the provider enforces `--max-budget-usd` itself.
+pub fn enforces_budget(provider: &str) -> bool {
+    provider == "claude"
+}
+
+/// Result summary an agent printed as a JSON line (Claude Code `--output-format json`, or any agent
+/// printing `{"total_cost_usd": ..., "result": "...", "is_error": false}`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct AgentResult {
+    pub cost_usd: Option<f64>,
+    pub text: Option<String>,
+    pub is_error: bool,
+    pub subtype: Option<String>,
+}
+
+pub fn parse_result(output: &str) -> Option<AgentResult> {
+    output.lines().rev().map(str::trim).filter(|l| l.starts_with('{') && l.contains("total_cost_usd")).find_map(|l| {
+        let v: serde_json::Value = serde_json::from_str(l).ok()?;
+        Some(AgentResult {
+            cost_usd: v.get("total_cost_usd").and_then(serde_json::Value::as_f64),
+            text: v.get("result").and_then(serde_json::Value::as_str).map(str::to_string),
+            is_error: v.get("is_error").and_then(serde_json::Value::as_bool).unwrap_or(false),
+            subtype: v.get("subtype").and_then(serde_json::Value::as_str).map(str::to_string),
+        })
+    })
 }
 
 /// Resolve the agent executable on PATH (handles .exe/.cmd on Windows).
@@ -53,6 +125,7 @@ pub fn resolve(cfg: &AgentConfig, cwd: &Path) -> Result<PathBuf> {
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn spec(
     cfg: &AgentConfig,
     repo_root: &Path,
@@ -61,16 +134,19 @@ pub fn spec(
     prompt: &str,
     prompt_file: &Path,
     log: &Path,
+    limits: &RunLimits,
 ) -> Result<Spec> {
     let exe = resolve(cfg, repo_root)?;
     let mut s = Spec::new(exe, workspace, log);
-    s.args = effective_args(cfg).into_iter().map(Into::into).collect();
+    s.args = effective_args(cfg, limits).into_iter().map(Into::into).collect();
     s.stdin = Some(prompt.to_string());
     s.env = vec![
         ("FORGETRAIN_TASK_ID".into(), task.id.clone()),
         ("FORGETRAIN_TASK_TITLE".into(), task.title.clone()),
         ("FORGETRAIN_PROMPT_FILE".into(), prompt_file.to_string_lossy().into_owned()),
         ("FORGETRAIN_WORKSPACE".into(), workspace.to_string_lossy().into_owned()),
+        ("FORGETRAIN_MODEL".into(), limits.model.clone().unwrap_or_default()),
+        ("FORGETRAIN_BUDGET_USD".into(), limits.budget_usd.map(|b| format!("{b:.4}")).unwrap_or_default()),
     ];
     // Avoid nested-session detection when the server was started from inside an agent session.
     s.env_remove = vec!["CLAUDECODE".into(), "CLAUDE_CODE_ENTRYPOINT".into()];
@@ -180,7 +256,44 @@ mod tests {
             source: None,
             ext_id: None,
             ext_url: None,
+            model: None,
+            max_budget_usd: None,
+            labels: vec![],
+            cost_usd: 0.0,
         }
+    }
+
+    #[test]
+    fn model_and_budget_flags() {
+        let cfg =
+            AgentConfig { extra_args: vec!["--model".into(), "opus".into(), "--verbose".into()], ..Default::default() };
+        let none = RunLimits::default();
+        assert!(
+            effective_args(&cfg, &none).join(" ").contains("--model opus --verbose"),
+            "no override keeps extra_args"
+        );
+        let haiku = RunLimits { model: Some("haiku".into()), budget_usd: Some(0.5) };
+        let a = effective_args(&cfg, &haiku).join(" ");
+        assert!(!a.contains("opus") && a.contains("--verbose"), "{a}");
+        assert!(a.ends_with("--model haiku --max-budget-usd 0.5000"), "{a}");
+        let eq = AgentConfig { extra_args: vec!["--model=opus".into()], ..Default::default() };
+        assert!(!effective_args(&eq, &haiku).join(" ").contains("opus"));
+        let codex =
+            AgentConfig { provider: "codex".into(), extra_args: vec!["-m".into(), "o3".into()], ..Default::default() };
+        let c = effective_args(&codex, &haiku).join(" ");
+        assert!(c.ends_with("-m haiku") && !c.contains("o3") && !c.contains("budget"), "{c}");
+    }
+
+    #[test]
+    fn agent_result_is_parsed() {
+        let out = "progress...\n{\"type\":\"result\",\"subtype\":\"error_max_budget_usd\",\"is_error\":true,\"total_cost_usd\":0.0054}\n";
+        let r = parse_result(out).unwrap();
+        assert_eq!(r.cost_usd, Some(0.0054));
+        assert!(r.is_error);
+        assert_eq!(r.subtype.as_deref(), Some("error_max_budget_usd"));
+        assert!(parse_result("plain text output").is_none());
+        let ok = parse_result("{\"total_cost_usd\": 1.5, \"result\": \"done\"}").unwrap();
+        assert_eq!(ok.text.as_deref(), Some("done"));
     }
 
     #[test]
@@ -190,15 +303,19 @@ mod tests {
         assert!(a("claude", "auto").contains("--permission-mode auto"));
         assert!(a("claude", "full").contains("bypassPermissions"));
         assert_eq!(a("codex", "auto"), "exec --full-auto -");
+        assert!(a("claude", "edit").contains("--output-format json"));
         assert!(a("codex", "full").contains("--dangerously-bypass-approvals-and-sandbox"));
         let mut cfg = AgentConfig {
             permissions: "auto".into(),
             extra_args: vec!["--model".into(), "x".into()],
             ..Default::default()
         };
-        assert!(effective_args(&cfg).join(" ").ends_with("--permission-mode auto --output-format text --model x"));
+        let none = RunLimits::default();
+        assert!(
+            effective_args(&cfg, &none).join(" ").ends_with("--permission-mode auto --output-format json --model x")
+        );
         cfg.args = vec!["-p".into()];
-        assert_eq!(effective_args(&cfg), ["-p", "--model", "x"], "explicit args override the preset");
+        assert_eq!(effective_args(&cfg, &none), ["-p", "--model", "x"], "explicit args override the preset");
     }
 
     #[test]

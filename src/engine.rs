@@ -33,7 +33,8 @@ pub const REPORT_ATTEMPTS: i64 = 8;
 
 enum Check {
     Pass,
-    Fail(String),
+    /// (reason, command that failed)
+    Fail(String, String),
     Stopped,
 }
 
@@ -105,6 +106,7 @@ pub struct Engine {
     last_fetch: Mutex<Option<Instant>>,
     last_sync: Mutex<Option<Instant>>,
     last_import: Mutex<HashMap<String, Instant>>,
+    last_pause_note: Mutex<Option<Instant>>,
     importing: AtomicBool,
     reporting: AtomicBool,
 }
@@ -132,6 +134,7 @@ impl Engine {
             last_fetch: Mutex::new(None),
             last_sync: Mutex::new(None),
             last_import: Mutex::new(HashMap::new()),
+            last_pause_note: Mutex::new(None),
             importing: AtomicBool::new(false),
             reporting: AtomicBool::new(false),
         })
@@ -221,6 +224,7 @@ impl Engine {
                     if status == "integrable" { "landed in the base" } else { "changes already present in the base" };
                 self.store.transition(&t.id, "merged", None)?;
                 self.store.event(Some(&t.id), None, "merged", note)?;
+                self.retire_worktree(&t.id, "merged");
                 n += 1;
             }
         }
@@ -272,7 +276,59 @@ impl Engine {
                 "failed"
             }
         };
+        if matches!(final_status, "completed" | "cancelled" | "failed") {
+            self.retire_worktree(id, final_status);
+        }
         Ok(final_status.to_string())
+    }
+
+    /// Model and budget for the next attempt of `task`: task settings, then the first
+    /// `[[agent.route]]` whose labels match, then the agent defaults. Returns the limits for this
+    /// attempt and the task's total budget.
+    pub fn limits_for(&self, task: &Task) -> (agent::RunLimits, Option<f64>) {
+        let a = &self.cfg.agent;
+        let route = a.route.iter().find(|r| r.labels.iter().any(|l| task.labels.contains(l)));
+        let model = task
+            .model
+            .clone()
+            .or_else(|| route.map(|r| r.model.clone()).filter(|m| !m.is_empty()))
+            .or_else(|| Some(a.model.clone()).filter(|m| !m.trim().is_empty()));
+        let total = task
+            .max_budget_usd
+            .or_else(|| route.map(|r| r.max_budget_usd).filter(|b| *b > 0.0))
+            .or_else(|| Some(a.max_budget_usd).filter(|b| *b > 0.0));
+        let left = total.map(|t| (t - task.cost_usd).max(0.0));
+        (agent::RunLimits { model, budget_usd: left }, total)
+    }
+
+    /// Why new attempts are paused, if `agent.daily_budget_usd` is reached.
+    pub fn daily_budget_reached(&self) -> Result<Option<String>> {
+        let cap = self.cfg.agent.daily_budget_usd;
+        if cap <= 0.0 {
+            return Ok(None);
+        }
+        let spent = self.store.spend(Some(24))?;
+        Ok((spent >= cap).then(|| format!("daily budget reached: ${spent:.2} of ${cap:.2} spent in the last 24h")))
+    }
+
+    /// Remove a finished task's worktree according to `project.keep_worktrees` (the branch stays).
+    fn retire_worktree(&self, id: &str, status: &str) {
+        let keep = match self.cfg.project.keep_worktrees.as_str() {
+            "all" => true,
+            "none" => false,
+            _ => status == "failed",
+        };
+        if keep {
+            return;
+        }
+        if let Ok(t) = self.store.task(id)
+            && let Some(ws) = &t.workspace
+        {
+            let _g = self.git_lock.lock().unwrap();
+            if gitops::remove_worktree(&self.root, Path::new(ws)).is_ok() {
+                let _ = self.store.clear_workspace(id);
+            }
+        }
     }
 
     fn prompt_extra(&self) -> String {
@@ -342,11 +398,60 @@ impl Engine {
         );
         let prompt_file = state_dir(&self.root).join("logs").join(format!("{}.prompt.md", task.id));
         std::fs::write(&prompt_file, &prompt)?;
-        let spec = agent::spec(&self.cfg.agent, &self.root, &ws, &task, &prompt, &prompt_file, &log)?;
-        procs::log_line(&log, &format!("--- agent: {} {:?}", Path::new(&spec.program).display(), spec.args));
-        match procs::run(spec, &stop)? {
-            procs::Outcome::Exited(Some(0)) => {}
-            procs::Outcome::Exited(code) => match last_output_line(&log) {
+        let (limits, total_budget) = self.limits_for(&task);
+        if let Some(total) = total_budget
+            && task.cost_usd >= total
+        {
+            bail!(
+                "budget exhausted: {} of {} spent over {} attempt(s); raise it with \
+                 'forgetrain task edit {} --budget <usd>'",
+                usd(task.cost_usd),
+                usd(total),
+                task.attempts - 1,
+                task.id
+            );
+        }
+        let mut spec = agent::spec(&self.cfg.agent, &self.root, &ws, &task, &prompt, &prompt_file, &log, &limits)?;
+        spec.env.extend(self.cfg.project.env.iter().map(|(k, v)| (k.clone(), v.clone())));
+        procs::log_line(
+            &log,
+            &format!(
+                "--- agent: {} {:?}{}{}",
+                Path::new(&spec.program).display(),
+                spec.args,
+                limits.model.as_ref().map(|m| format!(" [model {m}]")).unwrap_or_default(),
+                limits.budget_usd.map(|b| format!(" [budget left {}]", usd(b))).unwrap_or_default()
+            ),
+        );
+        let offset = std::fs::metadata(&log).map(|m| m.len()).unwrap_or(0);
+        let outcome = procs::run(spec, &stop)?;
+        let result = agent::parse_result(&read_from(&log, offset));
+        if let Some(r) = &result {
+            if let Some(cost) = r.cost_usd {
+                self.store.add_cost(&task.id, task.attempts, limits.model.as_deref(), cost)?;
+            }
+            procs::log_line(
+                &log,
+                &format!(
+                    "--- agent result{}: {}",
+                    r.cost_usd.map(|c| format!(" (cost ${c:.4})")).unwrap_or_default(),
+                    r.text.as_deref().unwrap_or("").trim()
+                ),
+            );
+        }
+        let reported_error = result.as_ref().filter(|r| r.is_error).map(|r| {
+            if r.subtype.as_deref() == Some("error_max_budget_usd") {
+                format!(
+                    "agent stopped: the remaining budget ({}) is exhausted",
+                    usd(limits.budget_usd.unwrap_or_default())
+                )
+            } else {
+                r.text.clone().or_else(|| r.subtype.clone()).unwrap_or_else(|| "agent reported an error".into())
+            }
+        });
+        match outcome {
+            procs::Outcome::Exited(Some(0)) if reported_error.is_none() => {}
+            procs::Outcome::Exited(code) => match reported_error.or_else(|| last_output_line(&log)) {
                 Some(line) => bail!("agent exited with {}: {line}", fmt_code(code)),
                 None => bail!("agent exited with {} (see task log)", fmt_code(code)),
             },
@@ -367,7 +472,7 @@ impl Engine {
         }
         match self.validate(&ws, &log, &stop, self.cfg.validation.task_checks(), Stage::Task)? {
             Check::Pass => {}
-            Check::Fail(why) => bail!("{why}"),
+            Check::Fail(why, _) => bail!("{why}"),
             Check::Stopped => return Ok(self.stop_reason()),
         }
         Ok(End::Completed(gitops::rev(&ws, "HEAD")?))
@@ -391,6 +496,7 @@ impl Engine {
             loop {
                 procs::log_line(log, &format!("--- {} check: {command}", stage.env()));
                 let mut spec = procs::shell_spec(&v.shell, command, dir, log);
+                spec.env.extend(self.cfg.project.env.iter().map(|(k, v)| (k.clone(), v.clone())));
                 spec.env.push(("FORGETRAIN_STAGE".into(), stage.env().into()));
                 if v.timeout_minutes > 0 {
                     spec.timeout = Some(Duration::from_secs(v.timeout_minutes * 60));
@@ -410,7 +516,7 @@ impl Engine {
                     procs::Outcome::Cancelled => return Ok(Check::Stopped),
                 };
                 if attempt >= v.flaky_retries {
-                    return Ok(Check::Fail(failure));
+                    return Ok(Check::Fail(failure, command.clone()));
                 }
                 attempt += 1;
                 procs::log_line(log, &format!("--- {failure}; retrying ({attempt}/{})", v.flaky_retries));
@@ -671,8 +777,9 @@ impl Engine {
                 return Ok(Some(out));
             }
             Check::Stopped => return Ok(None),
-            Check::Fail(why) => why,
+            Check::Fail(why, cmd) => (why, cmd),
         };
+        let (why, failed_cmd) = why;
         procs::log_line(log, &format!("--- batch failed: {why}"));
 
         // 3. Find the culprits.
@@ -684,9 +791,12 @@ impl Engine {
             gitops::git(ws, &["reset", "--hard", "-q", &floor])?;
             return Ok(Some(out));
         }
-        let iso_checks: Vec<String> =
-            self.cfg.integration.isolation_checks.clone().unwrap_or_else(|| train_checks.to_vec());
+        // By default only the check that failed is re-run while looking for culprits; the checks that
+        // passed for the whole batch are re-run once, at the end, on the accepted set.
+        let explicit = self.cfg.integration.isolation_checks.clone();
+        let iso_checks: Vec<String> = explicit.clone().unwrap_or_else(|| vec![failed_cmd.clone()]);
         let same_checks = iso_checks.as_slice() == train_checks;
+        let known_to_fail = same_checks || iso_checks == [failed_cmd.clone()];
         let mut st = Isolation {
             ws,
             floor: floor.clone(),
@@ -697,9 +807,9 @@ impl Engine {
             rejected: vec![],
             last_failure: why.clone(),
             runs: 0,
-            stage: if same_checks { Stage::Train } else { Stage::Isolation },
+            stage: if explicit.is_some() && !same_checks { Stage::Isolation } else { Stage::Train },
         };
-        if same_checks {
+        if known_to_fail {
             st.memo.insert(Isolation::key(&merged), false);
         }
         procs::log_line(log, &format!("--- isolating culprits ({mode}) among {} task(s)", merged.len()));
@@ -722,6 +832,8 @@ impl Engine {
                 }
             }
             stopped
+        } else if mode == "parallel" {
+            self.isolate_parallel(&mut st, &merged, &iso_checks)?
         } else {
             self.bisect(&mut st, merged.clone(), &iso_checks)?
         };
@@ -748,7 +860,7 @@ impl Engine {
             match self.validate(ws, log, &stop, train_checks, Stage::Train)? {
                 Check::Pass => out.accepted = accepted,
                 Check::Stopped => return Ok(None),
-                Check::Fail(why) => {
+                Check::Fail(why, _) => {
                     let reason = format!(
                         "full train checks failed after isolation ({why}); the failure may come from an \
                          interaction between tasks or a flaky test"
@@ -762,6 +874,112 @@ impl Engine {
         }
         out.rejected.extend(rejected);
         Ok(Some(out))
+    }
+
+    /// isolation = "parallel": test every task alone on top of the floor, several at once in their
+    /// own worktrees; then check the passing ones together and bisect if they interact.
+    /// Returns true if stopped by shutdown.
+    fn isolate_parallel(&self, st: &mut Isolation, merged: &[Task], checks: &[String]) -> Result<bool> {
+        let workers = self.cfg.integration.isolation_workers.min(merged.len()).max(1);
+        let base_dir = st.ws.to_path_buf();
+        let dirs: Vec<PathBuf> =
+            (0..workers).map(|k| PathBuf::from(format!("{}-iso-{k}", base_dir.to_string_lossy()))).collect();
+        {
+            let _g = self.git_lock.lock().unwrap();
+            for d in &dirs {
+                gitops::add_detached_worktree(&self.root, d, &st.floor)?;
+            }
+        }
+        procs::log_line(st.log, &format!("--- testing {} task(s) alone, {workers} at a time", merged.len()));
+        let queue = Mutex::new(merged.iter().cloned().collect::<std::collections::VecDeque<Task>>());
+        // Per task: None = stopped by shutdown, Some(Err(reason)) = fails alone.
+        type Alone = Option<std::result::Result<(), String>>;
+        let results: Mutex<Vec<(Task, Alone)>> = Mutex::new(vec![]);
+        let floor = st.floor.clone();
+        let log = st.log.to_path_buf();
+        let stage = st.stage;
+        let outcome: Result<()> = std::thread::scope(|scope| {
+            let handles: Vec<_> = dirs
+                .iter()
+                .map(|dir| {
+                    let (queue, results, floor, log) = (&queue, &results, &floor, &log);
+                    scope.spawn(move || -> Result<()> {
+                        loop {
+                            let Some(t) = queue.lock().unwrap().pop_front() else { return Ok(()) };
+                            if shutting_down() {
+                                results.lock().unwrap().push((t, None));
+                                continue;
+                            }
+                            let r = match self.build(dir, floor, std::slice::from_ref(&t))? {
+                                Some(_) => Some(Err("merge conflict with the base".to_string())),
+                                None => match self.validate(dir, log, &|| shutting_down(), checks, stage)? {
+                                    Check::Pass => Some(Ok(())),
+                                    Check::Fail(why, _) => Some(Err(why)),
+                                    Check::Stopped => None,
+                                },
+                            };
+                            procs::log_line(
+                                log,
+                                &format!(
+                                    "--- alone [{}]: {}",
+                                    t.id,
+                                    match &r {
+                                        Some(Ok(())) => "pass",
+                                        Some(Err(_)) => "fail",
+                                        None => "stopped",
+                                    }
+                                ),
+                            );
+                            results.lock().unwrap().push((t, r));
+                        }
+                    })
+                })
+                .collect();
+            for h in handles {
+                h.join().map_err(|_| anyhow!("isolation worker panicked"))??;
+            }
+            Ok(())
+        });
+        {
+            let _g = self.git_lock.lock().unwrap();
+            for d in &dirs {
+                let _ = gitops::remove_worktree(&self.root, d);
+            }
+        }
+        outcome?;
+        let results = results.into_inner().unwrap();
+        st.runs += results.iter().filter(|(_, r)| r.is_some()).count();
+        if results.iter().any(|(_, r)| r.is_none()) {
+            return Ok(true);
+        }
+        let mut passing = vec![];
+        for (t, r) in results {
+            match r {
+                Some(Ok(())) => passing.push(t),
+                Some(Err(why)) => {
+                    procs::log_line(st.log, &format!("--- reject {}: {why}", t.id));
+                    st.rejected.push((t, why));
+                }
+                None => unreachable!(),
+            }
+        }
+        let passing = st.sorted(passing);
+        if passing.len() <= 1 {
+            st.accepted = passing;
+            return Ok(false);
+        }
+        // Each task passes alone; make sure they also pass together.
+        match self.iso_test(st, &passing, checks)? {
+            None => Ok(true),
+            Some(true) => {
+                st.accepted = passing;
+                Ok(false)
+            }
+            Some(false) => {
+                procs::log_line(st.log, "--- tasks pass alone but fail together; bisecting");
+                self.bisect(st, passing, checks)
+            }
+        }
     }
 
     /// Reset to `floor` and merge `set` in order. Returns the id of a conflicting task, if any.
@@ -795,7 +1013,7 @@ impl Engine {
         let result = match self.validate(st.ws, st.log, &|| shutting_down(), checks, st.stage)? {
             Check::Pass => true,
             Check::Stopped => return Ok(None),
-            Check::Fail(why) => {
+            Check::Fail(why, _) => {
                 st.last_failure = why;
                 false
             }
@@ -986,7 +1204,7 @@ impl Engine {
                     let ready = cfg.import_as == "ready";
                     if self
                         .store
-                        .import_ticket(&cfg.name, &t.id, t.url.as_deref(), &t.title, &description, ready)?
+                        .import_ticket(&cfg.name, &t.id, t.url.as_deref(), &t.title, &description, &t.labels, ready)?
                         .is_some()
                     {
                         n += 1;
@@ -1107,7 +1325,18 @@ impl Engine {
             return Ok(());
         }
         let running = self.active.lock().unwrap().len();
-        let free = self.cfg.project.max_parallel.saturating_sub(running);
+        let mut free = self.cfg.project.max_parallel.saturating_sub(running);
+        if free > 0
+            && let Some(why) = self.daily_budget_reached()?
+        {
+            free = 0;
+            let mut last = self.last_pause_note.lock().unwrap();
+            if last.is_none_or(|t| t.elapsed() >= Duration::from_secs(1800)) {
+                *last = Some(Instant::now());
+                eprintln!("[forgetrain] not starting new tasks: {why}");
+                let _ = self.store.event(None, None, "budget_paused", &why);
+            }
+        }
         if free > 0 {
             let active = self.active_tasks();
             for t in self.store.tasks(Some("ready"))?.into_iter().filter(|t| !active.contains(&t.id)).take(free) {
@@ -1188,6 +1417,10 @@ impl Engine {
                         if shutting_down() {
                             break;
                         }
+                        if let Ok(Some(why)) = me.daily_budget_reached() {
+                            println!("[forgetrain] not starting more tasks: {why}");
+                            break;
+                        }
                         let Some(id) = ({
                             let mut q = q.lock().unwrap();
                             if q.is_empty() { None } else { Some(q.remove(0)) }
@@ -1231,6 +1464,21 @@ pub fn task_json(t: &Task) -> Value {
         "train": t.train_id,
         "ticket": t.source.as_ref().map(|s| json!({ "connector": s, "id": t.ext_id, "url": t.ext_url })),
     })
+}
+
+/// Log contents written after byte `offset` (lossy UTF-8).
+fn read_from(path: &Path, offset: u64) -> String {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut f) = File::open(path) else { return String::new() };
+    let _ = f.seek(SeekFrom::Start(offset));
+    let mut buf = Vec::new();
+    let _ = f.read_to_end(&mut buf);
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
+/// Dollar amount with enough precision for small values.
+pub fn usd(v: f64) -> String {
+    if v != 0.0 && v.abs() < 0.01 { format!("${v:.4}") } else { format!("${v:.2}") }
 }
 
 fn short(sha: &str) -> &str {

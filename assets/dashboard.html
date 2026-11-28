@@ -92,6 +92,11 @@ dialog pre { margin: 0; padding: 12px 14px; font-family: var(--mono); font-size:
       <input type="text" id="title" placeholder="What should be done? e.g. Add input validation to the signup form" required maxlength="300">
       <textarea id="desc" placeholder="Details, constraints and acceptance criteria (optional, but agents do better with them)"></textarea>
       <div class="row">
+        <input type="text" id="model" placeholder="model (optional)" style="width:auto;flex:1;min-width:120px">
+        <input type="text" id="budget" placeholder="budget USD (optional)" inputmode="decimal" style="width:auto;flex:1;min-width:120px">
+        <input type="text" id="labels" placeholder="labels, comma separated" style="width:auto;flex:2;min-width:160px">
+      </div>
+      <div class="row">
         <label class="small"><input type="checkbox" id="ready" checked> Queue immediately</label>
         <div class="spacer"></div>
         <button class="primary" type="submit">Add task</button>
@@ -99,7 +104,7 @@ dialog pre { margin: 0; padding: 12px 14px; font-family: var(--mono); font-size:
     </form>
     <h2 id="tasksHead">Tasks</h2>
     <div class="table-wrap"><table>
-      <thead><tr><th>ID</th><th>Task</th><th>Status</th><th>Try</th><th></th></tr></thead>
+      <thead><tr><th>ID</th><th>Task</th><th>Status</th><th>Try · cost</th><th></th></tr></thead>
       <tbody id="tasks"></tbody>
     </table></div>
   </section>
@@ -183,6 +188,8 @@ async function refresh() {
       `<span>agent <b>${esc(st.provider)}</b> (${esc(st.permissions)}) × ${st.max_parallel}</span>` +
       `<span>isolation <b>${esc(st.isolation)}</b>${st.chain ? " · chained" : ""}</span>` +
       `<span>${st.active.length} running${st.train_running ? " · <b>train running</b>" : ""}</span>` +
+      `<span>spent <b>$${st.spend.last_24h.toFixed(2)}</b>/24h${st.spend.daily_budget > 0 ? ` of $${st.spend.daily_budget.toFixed(2)}` : ""}</span>` +
+      (st.budget_paused ? `<span><b>${esc(st.budget_paused)}</b></span>` : "") +
       (st.reports.failed ? `<span title="forgetrain connector status"><b>${st.reports.failed} ticket report(s) failed</b></span>` : "") +
       (st.shutting_down ? `<span><b>stopping…</b></span>` : "");
     document.title = `ForgeTrain · ${repoName}` + (st.active.length ? ` (${st.active.length} running)` : "");
@@ -198,7 +205,7 @@ async function refresh() {
         ${t.last_error && ["failed","cancelled","ready"].includes(t.status) ? `<div class="err">${esc(t.last_error)}</div>` : ""}
         ${t.branch ? `<div class="small mono">${esc(t.branch)}</div>` : ""}</td>
       <td>${statusChip(t.status, t.status === "running")}${t.cancel_requested ? `<div class="small">cancelling…</div>` : ""}<div class="small">${ago(t.updated_at)}</div></td>
-      <td class="small">${t.attempts}</td>
+      <td class="small">${t.attempts}${t.cost_usd > 0 ? `<div>$${t.cost_usd.toFixed(2)}${t.max_budget_usd ? ` / $${t.max_budget_usd.toFixed(2)}` : ""}</div>` : ""}${t.model ? `<div class="mono">${esc(t.model)}</div>` : ""}</td>
       <td><div class="actions">${actionsFor(t)}</div></td></tr>`).join("")
       : `<tr><td colspan="5" class="empty">${filter ? "No tasks with this status." : "No tasks yet. Add one above, or from your agent via the MCP server."}</td></tr>`;
     $("trains").innerHTML = trains.length ? trains.slice(0, 8).map(t => `<div class="item">
@@ -249,8 +256,14 @@ $("logDlg").addEventListener("close", () => logTarget = null);
 $("newTask").addEventListener("submit", async (ev) => {
   ev.preventDefault();
   try {
-    await api("/api/tasks", { method: "POST", body: JSON.stringify({ title: $("title").value, description: $("desc").value, ready: $("ready").checked }) });
-    $("title").value = ""; $("desc").value = ""; refresh();
+    const body = { title: $("title").value, description: $("desc").value, ready: $("ready").checked };
+    if ($("model").value.trim()) body.model = $("model").value.trim();
+    if ($("budget").value.trim()) body.max_budget_usd = parseFloat($("budget").value);
+    const labels = $("labels").value.split(",").map(s => s.trim()).filter(Boolean);
+    if (labels.length) body.labels = labels;
+    await api("/api/tasks", { method: "POST", body: JSON.stringify(body) });
+    for (const id of ["title", "desc", "model", "budget", "labels"]) $(id).value = "";
+    refresh();
   } catch (e) { showError(e); }
 });
 $("importBtn").onclick = async () => {

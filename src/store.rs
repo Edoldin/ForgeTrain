@@ -38,6 +38,13 @@ pub struct Task {
     pub source: Option<String>,
     pub ext_id: Option<String>,
     pub ext_url: Option<String>,
+    /// Model for this task (overrides routes and agent.model).
+    pub model: Option<String>,
+    /// Spending limit over all attempts (USD; overrides routes and agent.max_budget_usd).
+    pub max_budget_usd: Option<f64>,
+    pub labels: Vec<String>,
+    /// Agent cost reported so far, summed over attempts (USD).
+    pub cost_usd: f64,
 }
 
 /// A pending progress report for a ticket connector.
@@ -120,7 +127,7 @@ pub struct Store {
     path: PathBuf,
 }
 
-const TASK_COLS: &str = "id,title,description,status,branch,workspace,head_commit,train_id,attempts,last_error,cancel_requested,created_at,updated_at,started_at,finished_at,start_commit,source,ext_id,ext_url";
+const TASK_COLS: &str = "id,title,description,status,branch,workspace,head_commit,train_id,attempts,last_error,cancel_requested,created_at,updated_at,started_at,finished_at,start_commit,source,ext_id,ext_url,model,max_budget_usd,labels,cost_usd";
 
 fn map_task(r: &Row<'_>) -> rusqlite::Result<Task> {
     Ok(Task {
@@ -143,6 +150,10 @@ fn map_task(r: &Row<'_>) -> rusqlite::Result<Task> {
         source: r.get(16)?,
         ext_id: r.get(17)?,
         ext_url: r.get(18)?,
+        model: r.get(19)?,
+        max_budget_usd: r.get(20)?,
+        labels: r.get::<_, Option<String>>(21)?.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default(),
+        cost_usd: r.get(22)?,
     })
 }
 
@@ -211,6 +222,10 @@ impl Store {
             ("tasks", "source", "TEXT"),
             ("tasks", "ext_id", "TEXT"),
             ("tasks", "ext_url", "TEXT"),
+            ("tasks", "model", "TEXT"),
+            ("tasks", "max_budget_usd", "REAL"),
+            ("tasks", "labels", "TEXT"),
+            ("tasks", "cost_usd", "REAL NOT NULL DEFAULT 0"),
             ("events", "train_id", "TEXT"),
             ("trains", "parent", "TEXT"),
         ];
@@ -229,7 +244,11 @@ impl Store {
                 id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT NOT NULL, event TEXT NOT NULL,
                 train_id TEXT, created_at TEXT NOT NULL, sent_at TEXT, attempts INTEGER NOT NULL DEFAULT 0,
                 last_attempt_at TEXT, last_error TEXT);
-             CREATE INDEX IF NOT EXISTS idx_outbox_pending ON outbox(sent_at);",
+             CREATE INDEX IF NOT EXISTS idx_outbox_pending ON outbox(sent_at);
+             CREATE TABLE IF NOT EXISTS costs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT NOT NULL, attempt INTEGER NOT NULL,
+                model TEXT, cost_usd REAL NOT NULL, created_at TEXT NOT NULL);
+             CREATE INDEX IF NOT EXISTS idx_costs_time ON costs(created_at);",
         )?;
         Ok(())
     }
@@ -350,6 +369,7 @@ impl Store {
     }
 
     /// Create a task for an external ticket unless that ticket was already imported.
+    #[allow(clippy::too_many_arguments)]
     pub fn import_ticket(
         &self,
         source: &str,
@@ -357,6 +377,7 @@ impl Store {
         ext_url: Option<&str>,
         title: &str,
         description: &str,
+        labels: &[String],
         ready: bool,
     ) -> Result<Option<Task>> {
         let c = self.conn()?;
@@ -370,8 +391,64 @@ impl Store {
             "UPDATE tasks SET source=?2, ext_id=?3, ext_url=?4 WHERE id=?1",
             params![t.id, source, ext_id, ext_url],
         )?;
+        if !labels.is_empty() {
+            self.set_options(&t.id, None, None, Some(labels))?;
+        }
         self.event(Some(&t.id), None, "imported", &format!("{source} #{ext_id}"))?;
         Ok(Some(self.task(&t.id)?))
+    }
+
+    /// Set (or, with an empty string / zero, clear) the task's model, budget and labels.
+    pub fn set_options(
+        &self,
+        id: &str,
+        model: Option<&str>,
+        max_budget_usd: Option<f64>,
+        labels: Option<&[String]>,
+    ) -> Result<Task> {
+        let t = self.task(id)?;
+        let c = self.conn()?;
+        if let Some(m) = model {
+            let m = m.trim();
+            c.execute("UPDATE tasks SET model=?2 WHERE id=?1", params![t.id, (!m.is_empty()).then_some(m)])?;
+        }
+        if let Some(b) = max_budget_usd {
+            if !b.is_finite() || b < 0.0 {
+                bail!("budget must be a positive amount in USD (0 clears it)");
+            }
+            c.execute("UPDATE tasks SET max_budget_usd=?2 WHERE id=?1", params![t.id, (b > 0.0).then_some(b)])?;
+        }
+        if let Some(l) = labels {
+            let clean: Vec<String> = l.iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+            c.execute("UPDATE tasks SET labels=?2 WHERE id=?1", params![t.id, serde_json::to_string(&clean)?])?;
+        }
+        c.execute("UPDATE tasks SET updated_at=?2 WHERE id=?1", params![t.id, now()])?;
+        self.task(&t.id)
+    }
+
+    /// Record what an agent attempt cost.
+    pub fn add_cost(&self, id: &str, attempt: i64, model: Option<&str>, cost: f64) -> Result<()> {
+        let c = self.conn()?;
+        c.execute(
+            "INSERT INTO costs(task_id,attempt,model,cost_usd,created_at) VALUES(?1,?2,?3,?4,?5)",
+            params![id, attempt, model, cost, now()],
+        )?;
+        c.execute("UPDATE tasks SET cost_usd=cost_usd+?2 WHERE id=?1", params![id, cost])?;
+        Ok(())
+    }
+
+    /// Total agent spend (USD) in the last `hours` hours (or ever, with None).
+    pub fn spend(&self, hours: Option<i64>) -> Result<f64> {
+        let c = self.conn()?;
+        let v: Option<f64> = match hours {
+            Some(h) => {
+                let since = (chrono::Utc::now() - chrono::Duration::hours(h))
+                    .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+                c.query_row("SELECT SUM(cost_usd) FROM costs WHERE created_at >= ?1", [since], |r| r.get(0))?
+            }
+            None => c.query_row("SELECT SUM(cost_usd) FROM costs", [], |r| r.get(0))?,
+        };
+        Ok(v.unwrap_or(0.0))
     }
 
     fn enqueue_report(&self, task_id: &str, status: &str) -> Result<()> {

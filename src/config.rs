@@ -5,7 +5,8 @@ use std::path::{Path, PathBuf};
 pub const CONFIG_FILE: &str = "ForgeTrain.toml";
 
 pub const PERMISSIONS: &[&str] = &["edit", "auto", "full"];
-pub const ISOLATION: &[&str] = &["bisect", "linear", "none"];
+pub const ISOLATION: &[&str] = &["bisect", "linear", "parallel", "none"];
+pub const KEEP_WORKTREES: &[&str] = &["failed", "all", "none"];
 pub const BUILTIN_CONNECTORS: &[&str] = &["github", "files"];
 /// Task events reported to ticket connectors.
 pub const EVENTS: &[&str] = &["started", "completed", "integrable", "merged", "failed", "cancelled"];
@@ -73,6 +74,11 @@ pub struct ProjectConfig {
     pub work_dir: String,
     /// Maximum number of agents running at the same time.
     pub max_parallel: usize,
+    /// Which task worktrees to keep once a task is done: failed (for inspection) | all | none.
+    /// Branches are always kept; a retry recreates its worktree.
+    pub keep_worktrees: String,
+    /// Extra environment variables for agents and checks, e.g. a shared CARGO_TARGET_DIR.
+    pub env: std::collections::BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -96,6 +102,23 @@ pub struct AgentConfig {
     pub instructions: String,
     /// File (relative to the repository root) whose contents are appended to every task prompt.
     pub prompt_file: String,
+    /// Default model. Empty = the agent's own default (or whatever extra_args says).
+    pub model: String,
+    /// Default spending limit per task, summed over all its attempts (USD, 0 = none).
+    pub max_budget_usd: f64,
+    /// Do not start new attempts once this much was spent in the last 24 hours (USD, 0 = none).
+    pub daily_budget_usd: f64,
+    /// Model/budget rules by task label, first match wins (`[[agent.route]]`).
+    pub route: Vec<RouteConfig>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RouteConfig {
+    /// The rule applies when a task has any of these labels.
+    pub labels: Vec<String>,
+    pub model: String,
+    pub max_budget_usd: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -125,8 +148,10 @@ pub struct IntegrationConfig {
     pub chain: bool,
     /// How to find the culprit when a batch fails: bisect | linear | none.
     pub isolation: String,
-    /// Checks used while isolating culprits. Default: the train checks.
+    /// Checks used while isolating culprits. Default: only the train check that failed.
     pub isolation_checks: Option<Vec<String>>,
+    /// isolation = "parallel": worktrees testing tasks at the same time.
+    pub isolation_workers: usize,
     /// Requeue a task rejected for a merge conflict this many times, from scratch on top of the current code.
     pub conflict_retries: u32,
     /// Push successful candidate branches to `remote`.
@@ -158,6 +183,8 @@ impl Default for ProjectConfig {
             fetch: true,
             work_dir: ".forgetrain/worktrees".into(),
             max_parallel: 2,
+            keep_worktrees: "failed".into(),
+            env: Default::default(),
         }
     }
 }
@@ -173,6 +200,10 @@ impl Default for AgentConfig {
             auto_commit: true,
             instructions: String::new(),
             prompt_file: String::new(),
+            model: String::new(),
+            max_budget_usd: 0.0,
+            daily_budget_usd: 0.0,
+            route: vec![],
         }
     }
 }
@@ -189,6 +220,7 @@ impl Default for IntegrationConfig {
             chain: true,
             isolation: "bisect".into(),
             isolation_checks: None,
+            isolation_workers: 2,
             conflict_retries: 1,
             push: false,
             remote: "origin".into(),
@@ -249,7 +281,25 @@ impl Config {
             bail!("unknown agent.permissions '{}' (expected edit, auto or full)", self.agent.permissions);
         }
         if !ISOLATION.contains(&self.integration.isolation.as_str()) {
-            bail!("unknown integration.isolation '{}' (expected bisect, linear or none)", self.integration.isolation);
+            bail!(
+                "unknown integration.isolation '{}' (expected bisect, linear, parallel or none)",
+                self.integration.isolation
+            );
+        }
+        if self.integration.isolation_workers == 0 {
+            bail!("integration.isolation_workers must be at least 1");
+        }
+        if !KEEP_WORKTREES.contains(&self.project.keep_worktrees.as_str()) {
+            bail!("project.keep_worktrees must be \"failed\", \"all\" or \"none\"");
+        }
+        let budgets = [self.agent.max_budget_usd, self.agent.daily_budget_usd]
+            .into_iter()
+            .chain(self.agent.route.iter().map(|r| r.max_budget_usd));
+        if budgets.into_iter().any(|b| !b.is_finite() || b < 0.0) {
+            bail!("budgets must be zero (no limit) or positive amounts in USD");
+        }
+        if let Some(r) = self.agent.route.iter().find(|r| r.labels.is_empty()) {
+            bail!("every [[agent.route]] needs labels (model = \"{}\")", r.model);
         }
         if self.project.max_parallel == 0 {
             bail!("project.max_parallel must be at least 1");
@@ -314,6 +364,10 @@ fetch = true
 #   fetch the remote of `base` before creating worktrees and trains
 work_dir = ".forgetrain/worktrees"
 max_parallel = 2
+keep_worktrees = "failed"
+#   task worktrees kept once done: failed (for inspection) | all | none; branches are always kept
+# env = {{ CARGO_TARGET_DIR = "/home/me/.cache/forgetrain-target" }}
+#   extra environment for agents and checks, e.g. a build cache shared by all worktrees
 
 [agent]
 provider = "claude"
@@ -332,6 +386,17 @@ instructions = ""
 #   text appended to every task prompt, e.g. "Do not run the GPU tests."
 prompt_file = ""
 #   file with more prompt text, relative to the repository root
+model = ""
+#   default model, e.g. "opus"; empty = the agent's default
+max_budget_usd = 0
+#   spending limit per task over all its attempts (Claude Code only), 0 = none
+daily_budget_usd = 0
+#   stop starting attempts once this was spent in the last 24 hours, 0 = none
+# [[agent.route]]
+# labels = ["mechanical", "docs"]
+# model = "haiku"
+# max_budget_usd = 1.0
+#   first rule whose labels match the task wins; task-level --model / --budget override it
 
 [validation]
 commands = [{commands}]
@@ -352,9 +417,12 @@ auto_train = true
 chain = true
 #   stack new trains (and new tasks) on the previous accepted candidate until it lands in `base`
 isolation = "bisect"
-#   when a train fails: bisect (fewest runs) | linear (one task at a time) | none (reject the batch)
+#   when a train fails: bisect (fewest runs) | linear (one task at a time)
+#   | parallel (each task alone, several at once) | none (reject the batch)
 # isolation_checks = ["cargo test --lib"]
-#   cheaper checks used while looking for the culprit (default: train checks)
+#   checks used while looking for the culprit (default: only the train check that failed)
+isolation_workers = 2
+#   worktrees used at the same time by isolation = "parallel"
 conflict_retries = 1
 #   requeue a task rejected for a merge conflict, from scratch on top of the current code
 push = false
@@ -476,6 +544,29 @@ mod tests {
             "[[connectors]]\nname = \"x\"\nbuiltin = \"files\"\n[[connectors]]\nname = \"x\"\nbuiltin = \"files\"\n",
             "[[connectors]]\nname = \"x\"\nbuiltin = \"files\"\nreport = [\"exploded\"]\n",
             "[integration]\ndelivery = \"nope\"\n",
+        ] {
+            let cfg: Config = toml::from_str(bad).unwrap();
+            assert!(cfg.check().is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn models_budgets_and_routes() {
+        let cfg: Config = toml::from_str(
+            "[project]\nkeep_worktrees = \"none\"\nenv = { CARGO_TARGET_DIR = \"/tmp/t\" }\n\
+             [agent]\nmodel = \"opus\"\nmax_budget_usd = 5\ndaily_budget_usd = 40.5\n\
+             [[agent.route]]\nlabels = [\"mechanical\"]\nmodel = \"haiku\"\nmax_budget_usd = 0.5\n",
+        )
+        .unwrap();
+        cfg.check().unwrap();
+        assert_eq!(cfg.agent.max_budget_usd, 5.0, "integers are accepted as amounts");
+        assert_eq!(cfg.agent.route[0].model, "haiku");
+        assert_eq!(cfg.project.env["CARGO_TARGET_DIR"], "/tmp/t");
+        for bad in [
+            "[agent]\nmax_budget_usd = -1\n",
+            "[[agent.route]]\nmodel = \"x\"\n",
+            "[project]\nkeep_worktrees = \"some\"\n",
+            "[integration]\nisolation_workers = 0\n",
         ] {
             let cfg: Config = toml::from_str(bad).unwrap();
             assert!(cfg.check().is_err(), "{bad}");

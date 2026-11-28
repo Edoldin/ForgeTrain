@@ -15,6 +15,7 @@ Agents write the code. ForgeTrain runs the engineering process.
 - Ticket connectors: import from GitHub Issues, Jira, a folder of Markdown files or your own tracker,
   report progress back, open PRs/MRs. Write a connector once, in any language
 - Parallel agents with hard timeouts, cancellation and crash recovery
+- Model per task (or by label), spending limits per task and per day, real cost tracking
 - Autostart at login (systemd user service on Linux, Startup entry on Windows)
 
 ## Install
@@ -156,7 +157,8 @@ Restarting is safe. If the server dies, tasks left `running` are requeued on the
 | `forgetrain doctor` | Verify the setup: base freshness, agent permissions, checks per stage |
 | `forgetrain serve [--detach] [--bind ADDR] [--no-scheduler]` | Server: scheduler, dashboard, API |
 | `forgetrain stop` / `forgetrain open` | Stop the background server / open the dashboard |
-| `forgetrain task add TITLE [-d TEXT] [--ready]` | Add a task |
+| `forgetrain task add TITLE [-d TEXT] [--ready] [--model M] [--budget USD] [--label L]` | Add a task |
+| `forgetrain task edit ID [--model M] [--budget USD] [--label L]` | Change model, budget or labels |
 | `forgetrain task list [--status S] [--json]` | List tasks |
 | `forgetrain task show ID` / `task log ID` | Details and history / full log |
 | `forgetrain task ready\|backlog\|cancel ID` | Queue, unqueue, cancel (also stops a running agent) |
@@ -188,6 +190,8 @@ base = "origin/main"                 # ref tasks and trains start from (default:
 fetch = true                         # fetch the remote of `base` before worktrees and trains
 work_dir = ".forgetrain/worktrees"   # use a short absolute path on Windows for deep trees
 max_parallel = 2
+keep_worktrees = "failed"            # worktrees kept once a task is done: failed | all | none
+env = { CARGO_TARGET_DIR = "/home/me/.cache/ft-target" }  # extra env for agents and checks
 
 [agent]
 provider = "claude"                  # claude | codex | custom
@@ -199,6 +203,14 @@ timeout_minutes = 60
 auto_commit = true
 instructions = "Do not run the GPU tests; ForgeTrain runs them during integration."
 prompt_file = ""                     # more prompt text from a file in the repo
+model = "opus"                       # default model (empty = the agent's default)
+max_budget_usd = 5                   # per task, over all attempts (0 = no limit)
+daily_budget_usd = 100               # no new attempts once this was spent in 24h
+
+[[agent.route]]                      # first rule whose labels match the task wins
+labels = ["mechanical", "docs"]
+model = "haiku"
+max_budget_usd = 0.5
 
 [validation]
 commands = []                        # default for both stages
@@ -212,8 +224,9 @@ flaky_retries = 1                    # re-run a failing check once before blamin
 batch_size = 3
 auto_train = true                    # safe with chain = true
 chain = true                         # stack trains on the previous unlanded candidate
-isolation = "bisect"                 # bisect | linear | none
-isolation_checks = ["cargo test --workspace --lib"]  # cheaper checks to find culprits (default: train)
+isolation = "bisect"                 # bisect | linear | parallel | none
+isolation_checks = ["cargo test --workspace --lib"]  # default: only the train check that failed
+isolation_workers = 2                # worktrees used at the same time by isolation = "parallel"
 conflict_retries = 1                 # requeue a conflicting task from scratch on top of the candidate
 push = false
 remote = "origin"
@@ -232,10 +245,29 @@ checks on the accepted set. Every command gets `FORGETRAIN_STAGE=task|train|isol
 lists the task checks and tells the agent *not* to run the full train suite itself. That instruction takes
 precedence over repository guidance such as a CLAUDE.md that says "run all tests before finishing".
 
-**Isolation cost.** A failed batch of n tasks with one culprit costs about log2(n) extra runs with `bisect`
-and up to n-1 with `linear`. Results are memoised, so the batch's own failure is never re-run. With a slow
-suite, set `isolation_checks` to a fast subset that still catches most breakages, or `isolation = "none"`
-to reject the batch and retry the tasks individually later.
+**Isolation cost.** Only the train check that failed is re-run while looking for culprits. The checks that
+passed for the batch run once more at the end, on the accepted set. A failed batch of n tasks with one
+culprit then costs about log2(n) extra runs of that one check with `bisect`, and up to n-1 with `linear`.
+`parallel` tests every task alone at the same time in `isolation_workers` worktrees, so the wall time is
+one run per round, plus one run together. Results are memoised, so the batch's own failure is never re-run.
+With a slow suite you can also set `isolation_checks` to a fast subset, or use `isolation = "none"` to
+reject the batch and retry the tasks individually later.
+
+**Models and budgets.** The model for an attempt comes from the task (`task add/edit --model`), else the
+first `[[agent.route]]` whose labels match (labels come from `--label` or from imported tickets), else
+`agent.model`. A model chosen this way replaces any `--model` in `extra_args`. The budget follows the same
+precedence (`--budget`, route, `agent.max_budget_usd`) and covers all attempts of the task: each attempt
+gets what is left, and no attempt starts once it is spent. Claude Code reports its cost
+(`--output-format json`) and stops itself at `--max-budget-usd`, checking after each step, so a run can
+exceed the limit by the cost of one step. Other agents can report cost by printing a JSON line with
+`total_cost_usd`; ForgeTrain passes `FORGETRAIN_MODEL` and `FORGETRAIN_BUDGET_USD` to every agent.
+`forgetrain status`, `task list` and the dashboard show the spend.
+
+**Disk.** Each task worktree has its own build directory. Once a task is done its worktree is removed
+(`keep_worktrees = "failed"` keeps only failed ones for inspection; the branch always stays, and a retry
+recreates it). To share build output between worktrees, point the build cache at one place with
+`project.env`, for example `CARGO_TARGET_DIR` (worktrees then wait for each other's builds) or
+`RUSTC_WRAPPER = "sccache"` (shared cache, parallel builds).
 
 **Agent permissions.** The prompt is always sent on stdin.
 
@@ -286,7 +318,6 @@ To release, bump `version` in `Cargo.toml`, then tag `vX.Y.Z` and push the tag.
 ## Roadmap
 
 - GitHub Projects board sync, more built-in connectors (GitLab, Linear)
-- Model per task (and routing rules), per-task cost tracking and budgets
 - macOS and ARM builds
 - Optional container sandbox for agents
 

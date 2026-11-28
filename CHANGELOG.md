@@ -44,6 +44,21 @@ Makes the pipeline work for large projects (slow test suites, remote-first workf
   ticket links and an import button in the dashboard. Release archives include the protocol spec and the
   example connectors.
 
+- **Models per task**: `agent.model`, `[[agent.route]]` rules by label (e.g. `mechanical → haiku`), and
+  `task add/edit --model`. Imported tickets keep their labels. The chosen model replaces any `--model` in
+  `extra_args`; agents also get `FORGETRAIN_MODEL`.
+- **Budgets and cost tracking**: real cost per attempt from the agent's JSON result (Claude Code now runs
+  with `--output-format json`). Budget per task over all attempts (`--budget`, route or
+  `agent.max_budget_usd`), passed to Claude Code as `--max-budget-usd`; no attempt starts once it is spent.
+  `agent.daily_budget_usd` pauses new attempts. Spend is shown in `status`, `task list`, `task show` and
+  the dashboard.
+- **Disk**: finished tasks' worktrees are removed automatically (`project.keep_worktrees`, default
+  `failed`; branches are kept). `project.env` sets environment for agents and checks, e.g. a shared
+  `CARGO_TARGET_DIR` or `RUSTC_WRAPPER = "sccache"`.
+- **Cheaper isolation**: by default only the train check that failed is re-run while looking for culprits.
+  The others run once on the accepted set. New `isolation = "parallel"` tests tasks alone side by side
+  (`isolation_workers`).
+
 ### Changed
 - `create_pr = true` now delivers through the built-in github connector (same behaviour; PR bodies link
   imported GitHub issues with `Closes #n`).
