@@ -384,6 +384,8 @@ All endpoints are JSON. Send `Authorization: Bearer <token>` when a token is con
 | | |
 |---|---|
 | `GET /api/status` | Counts, running tasks, config summary |
+| `GET /api/settings` | Editable settings of the project (`values`, keyed `table.key`: `project.max_parallel`, `project.keep_worktrees`, `agent.provider`, `agent.model`, `agent.permissions`, `agent.timeout_minutes`, `agent.max_budget_usd`, `agent.daily_budget_usd`, `integration.batch_size`, `integration.auto_train`, `integration.isolation`, `integration.chain`, `validation.flaky_retries`, `server.poll_seconds`) and the allowed `options` of enumerations |
+| `POST /api/settings` `{"project.max_parallel": 3, ...}` | Change any of those settings: validated (400 if invalid), written to `ForgeTrain.toml` keeping comments, and applied by reloading the project; its running tasks are requeued |
 | `GET /api/tasks[?status=S]`, `POST /api/tasks` `{title, description, ready, parent_id?, depends_on?}` | List (with `parent_id`, `depends_on`; epics add `derived_status`, `progress`) / add |
 | `GET /api/tasks/{id}`, `GET /api/tasks/{id}/log` | Details + events / log text |
 | `POST /api/tasks/{id}/{ready\|backlog\|retry\|retry-fresh\|cancel}` | Actions |

@@ -431,6 +431,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "toml",
+ "toml_edit",
  "ureq",
  "uuid",
  "which",

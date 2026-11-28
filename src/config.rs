@@ -1,6 +1,8 @@
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
+use serde_json::Value as Json;
 use std::path::{Path, PathBuf};
+use toml_edit::{DocumentMut, Item};
 
 pub const CONFIG_FILE: &str = "ForgeTrain.toml";
 
@@ -10,6 +12,35 @@ pub const KEEP_WORKTREES: &[&str] = &["failed", "all", "none"];
 pub const BUILTIN_CONNECTORS: &[&str] = &["github", "files"];
 /// Task events reported to ticket connectors.
 pub const EVENTS: &[&str] = &["started", "completed", "integrable", "merged", "no_change", "failed", "cancelled"];
+
+/// Type of a setting that can be changed from the dashboard.
+#[derive(Debug, Clone, Copy)]
+pub enum SettingKind {
+    Text,
+    /// Whole number, zero or more.
+    Count,
+    /// Amount in USD.
+    Amount,
+    Flag,
+}
+
+/// Settings the dashboard and `/api/settings` may change, as "table.key".
+pub const SETTINGS: &[(&str, SettingKind)] = &[
+    ("project.max_parallel", SettingKind::Count),
+    ("project.keep_worktrees", SettingKind::Text),
+    ("agent.provider", SettingKind::Text),
+    ("agent.model", SettingKind::Text),
+    ("agent.permissions", SettingKind::Text),
+    ("agent.timeout_minutes", SettingKind::Count),
+    ("agent.max_budget_usd", SettingKind::Amount),
+    ("agent.daily_budget_usd", SettingKind::Amount),
+    ("integration.batch_size", SettingKind::Count),
+    ("integration.auto_train", SettingKind::Flag),
+    ("integration.isolation", SettingKind::Text),
+    ("integration.chain", SettingKind::Flag),
+    ("validation.flaky_retries", SettingKind::Count),
+    ("server.poll_seconds", SettingKind::Count),
+];
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -347,6 +378,77 @@ impl Config {
         Ok(())
     }
 
+    /// Current values of [`SETTINGS`], keyed "table.key".
+    pub fn settings(&self) -> serde_json::Map<String, Json> {
+        let all = serde_json::to_value(self).unwrap_or_default();
+        SETTINGS
+            .iter()
+            .map(|(key, _)| (key.to_string(), all.pointer(&format!("/{}", key.replace('.', "/"))).cloned().into()))
+            .collect()
+    }
+
+    /// Allowed values of the settings that are enumerations.
+    pub fn setting_options() -> Json {
+        let providers: Vec<&str> = crate::agent::PROVIDERS.iter().copied().chain(["custom"]).collect();
+        serde_json::json!({
+            "project.keep_worktrees": KEEP_WORKTREES,
+            "agent.provider": providers,
+            "agent.permissions": PERMISSIONS,
+            "integration.isolation": ISOLATION,
+        })
+    }
+
+    /// Apply `changes` (a subset of [`SETTINGS`]) to the text of a config file, keeping its comments
+    /// and formatting. Fails unless the result passes [`Config::check`].
+    pub fn edit_settings(text: &str, changes: &serde_json::Map<String, Json>) -> Result<(String, Self)> {
+        let mut doc: DocumentMut = text.parse().with_context(|| format!("parsing {CONFIG_FILE}"))?;
+        for (key, new) in changes {
+            let Some((_, kind)) = SETTINGS.iter().find(|(k, _)| k == key) else {
+                bail!("unknown setting '{key}'");
+            };
+            let mut value: toml_edit::Value = match kind {
+                SettingKind::Text => new.as_str().with_context(|| format!("{key} must be a text value"))?.into(),
+                SettingKind::Flag => new.as_bool().with_context(|| format!("{key} must be true or false"))?.into(),
+                SettingKind::Count => i64::from(
+                    new.as_u64()
+                        .and_then(|n| u32::try_from(n).ok())
+                        .with_context(|| format!("{key} must be a whole number from 0 to {}", u32::MAX))?,
+                )
+                .into(),
+                // Whole amounts stay integers, as in the file written by `init`.
+                SettingKind::Amount => match new.as_i64() {
+                    Some(n) => n.into(),
+                    None => new.as_f64().with_context(|| format!("{key} must be a number"))?.into(),
+                },
+            };
+            let (table, name) = key.split_once('.').context("setting without a table")?;
+            let table = doc
+                .entry(table)
+                .or_insert_with(toml_edit::table)
+                .as_table_like_mut()
+                .with_context(|| format!("[{table}] in {CONFIG_FILE} is not a table"))?;
+            match table.get_mut(name) {
+                Some(item) => {
+                    // Keep a comment written on the same line.
+                    if let Some(old) = item.as_value() {
+                        *value.decor_mut() = old.decor().clone();
+                    }
+                    *item = Item::Value(value);
+                }
+                None => {
+                    table.insert(name, Item::Value(value));
+                }
+            }
+        }
+        let mut out = doc.to_string();
+        if text.contains("\r\n") {
+            out = out.replace("\r\n", "\n").replace('\n', "\r\n");
+        }
+        let cfg: Config = toml::from_str(&out).with_context(|| format!("invalid {CONFIG_FILE}"))?;
+        cfg.check()?;
+        Ok((out, cfg))
+    }
+
     pub fn work_root(&self, root: &Path) -> PathBuf {
         let p = PathBuf::from(&self.project.work_dir);
         if p.is_absolute() { p } else { root.join(p) }
@@ -583,6 +685,47 @@ mod tests {
         ] {
             let cfg: Config = toml::from_str(bad).unwrap();
             assert!(cfg.check().is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn settings_edits_keep_comments_and_are_validated() {
+        let text = Config::render_template("main", "", &["cargo test".into()])
+            .replace("max_parallel = 2", "max_parallel = 2 # agents");
+        let current = toml::from_str::<Config>(&text).unwrap().settings();
+        assert_eq!(current.len(), SETTINGS.len());
+        assert!(current.values().all(|v| !v.is_null()), "{current:?}");
+
+        let change = |json: &str| serde_json::from_str::<serde_json::Map<String, Json>>(json).unwrap();
+        let (out, cfg) =
+            Config::edit_settings(&text, &change(r#"{"project.max_parallel": 5, "agent.max_budget_usd": 2.5}"#))
+                .unwrap();
+        assert_eq!(
+            out,
+            text.replace("max_parallel = 2 # agents", "max_parallel = 5 # agents")
+                .replace("max_budget_usd = 0\n#   spending", "max_budget_usd = 2.5\n#   spending")
+        );
+        assert_eq!((cfg.project.max_parallel, cfg.agent.max_budget_usd), (5, 2.5));
+
+        let (same, _) = Config::edit_settings(&text, &change(r#"{"project.max_parallel": 2}"#)).unwrap();
+        assert_eq!(same, text);
+
+        // Missing tables and keys are added.
+        let (out, cfg) = Config::edit_settings("# mine\r\n", &change(r#"{"integration.chain": false}"#)).unwrap();
+        assert!(!cfg.integration.chain);
+        assert!(out.contains("# mine\r\n") && out.contains("chain = false\r\n"), "{out:?}");
+
+        for bad in [
+            r#"{"integration.isolation": "nope"}"#,
+            r#"{"project.max_parallel": 0}"#,
+            r#"{"project.max_parallel": -1}"#,
+            r#"{"project.max_parallel": "3"}"#,
+            r#"{"agent.daily_budget_usd": -2}"#,
+            r#"{"integration.auto_train": 1}"#,
+            r#"{"agent.provider": "custom"}"#,
+            r#"{"agent.executable": "sh"}"#,
+        ] {
+            assert!(Config::edit_settings(&text, &change(bad)).is_err(), "{bad}");
         }
     }
 

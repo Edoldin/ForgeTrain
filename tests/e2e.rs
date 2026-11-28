@@ -360,6 +360,54 @@ fn server_schedules_trains_cancels_and_recovers() {
 }
 
 #[test]
+fn server_settings_are_saved_and_applied_without_a_restart() {
+    let r = setup(1, "[integration]\nauto_train = false\n\n[server]\nbind = \"127.0.0.1:0\"\npoll_seconds = 1\n");
+    let file = r.root.join("ForgeTrain.toml");
+    let commented = std::fs::read_to_string(&file)
+        .unwrap()
+        .replace("max_parallel = 1\n", "# How many agents.\nmax_parallel = 1 # mind the RAM\n");
+    std::fs::write(&file, commented).unwrap();
+    ft_ok(&r.root, &["serve", "--detach"]);
+    struct Guard(PathBuf);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let _ = ft(&self.0, &["stop"]);
+        }
+    }
+    let _guard = Guard(r.root.clone());
+    let url = server_url(&r.root);
+    let get = |path: &str| {
+        let (code, body) = http(&url, "GET", path, None, None);
+        assert_eq!(code, 200, "{body}");
+        serde_json::from_str::<Value>(&body).unwrap()
+    };
+
+    let s = get("/api/settings");
+    assert_eq!(s["values"]["project.max_parallel"], 1, "{s}");
+    assert_eq!(s["values"]["integration.auto_train"], false, "{s}");
+    assert!(s["options"]["integration.isolation"].as_array().unwrap().contains(&"bisect".into()), "{s}");
+
+    // Saving requeues the running task, which the reloaded project picks up again.
+    let sleeper = add(&r.root, "SLEEP reload");
+    wait_for("sleeper running", Duration::from_secs(30), || status_of(&r.root, &sleeper) == "running");
+    let (code, body) = http(&url, "POST", "/api/settings", None, Some(r#"{"project.max_parallel":3}"#));
+    assert_eq!(code, 200, "{body}");
+    assert_eq!(get("/api/status")["max_parallel"], 3);
+    assert_eq!(get("/api/settings")["values"]["project.max_parallel"], 3);
+    let events = get(&format!("/api/tasks/{sleeper}"))["events"].to_string();
+    assert!(events.contains("requeued"), "{events}");
+    wait_for("sleeper runs again", Duration::from_secs(30), || status_of(&r.root, &sleeper) == "running");
+    let saved = std::fs::read_to_string(&file).unwrap();
+    assert!(saved.contains("# How many agents.\nmax_parallel = 3 # mind the RAM\n"), "{saved}");
+
+    let (code, body) = http(&url, "POST", "/api/settings", None, Some(r#"{"integration.isolation":"nope"}"#));
+    assert_eq!(code, 400, "{body}");
+    assert!(body.contains("unknown integration.isolation 'nope'"), "{body}");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), saved);
+    assert_eq!(server_url(&r.root), url, "the same server keeps serving");
+}
+
+#[test]
 fn server_reports_system_resources() {
     let r = setup(1, "[integration]\nauto_train = false\n\n[server]\nbind = \"127.0.0.1:0\"\npoll_seconds = 1\n");
     ft_ok(&r.root, &["serve", "--detach"]);
