@@ -48,6 +48,12 @@ pub enum Commands {
         #[arg(long)]
         all: bool,
     },
+    /// Update ForgeTrain to the latest GitHub release (the running server restarts on it)
+    Update {
+        /// Only report whether an update is available
+        #[arg(long)]
+        check: bool,
+    },
     /// Repositories served by the running server
     Projects {
         #[arg(long)]
@@ -281,6 +287,9 @@ pub fn main(cli: Cli) -> Result<()> {
     if let Commands::Init { force } = cli.command {
         return init(cli.repo.as_deref(), force);
     }
+    if let Commands::Update { check } = cli.command {
+        return update_cmd(check);
+    }
     if let Commands::Account { command } = cli.command {
         return account_cmd(command);
     }
@@ -447,7 +456,7 @@ pub fn main(cli: Cli) -> Result<()> {
             Ok(())
         }
         Commands::Connector { command } => connector_cmd(&root, command),
-        Commands::Account { .. } | Commands::Provider { .. } => unreachable!(),
+        Commands::Account { .. } | Commands::Provider { .. } | Commands::Update { .. } => unreachable!(),
         Commands::Doctor => doctor(&root),
         Commands::Service { command } => service(&root, command),
     }
@@ -632,7 +641,23 @@ fn spawn_detached_with(root: &Path, bind: Option<&str>, no_scheduler: bool) -> R
     if let Some((url, name)) = server::attach_to_hub(root, cfg.token().as_deref())? {
         return Ok(format!("{url}/?project={name}"));
     }
-    let exe = std::env::current_exe()?;
+    let log_path = server::hub_dir().join("server.log");
+    let mut child = spawn_server(root, bind, no_scheduler)?;
+    for _ in 0..100 {
+        std::thread::sleep(Duration::from_millis(100));
+        if let Some(v) = server::running_server(root) {
+            return Ok(server::dashboard_url(&v));
+        }
+        if let Ok(Some(status)) = child.try_wait() {
+            bail!("server exited ({status}):\n{}", procs::tail(&log_path, 4000));
+        }
+    }
+    bail!("server did not become ready in 10s; see {}", log_path.display())
+}
+
+/// Start `forgetrain serve` for `root` as a background process (logs to the per-user server.log).
+pub fn spawn_server(root: &Path, bind: Option<&str>, no_scheduler: bool) -> Result<std::process::Child> {
+    let exe = crate::update::self_exe()?;
     std::fs::create_dir_all(server::hub_dir())?;
     let log_path = server::hub_dir().join("server.log");
     let log = procs::open_log(&log_path)?;
@@ -665,17 +690,7 @@ fn spawn_detached_with(root: &Path, bind: Option<&str>, no_scheduler: bool) -> R
         // inherited it, that caller would never see EOF and hang.
         win::disinherit_std_handles();
     }
-    let mut child = cmd.spawn().context("starting background server")?;
-    for _ in 0..100 {
-        std::thread::sleep(Duration::from_millis(100));
-        if let Some(v) = server::running_server(root) {
-            return Ok(server::dashboard_url(&v));
-        }
-        if let Ok(Some(status)) = child.try_wait() {
-            bail!("server exited ({status}):\n{}", procs::tail(&log_path, 4000));
-        }
-    }
-    bail!("server did not become ready in 10s; see {}", log_path.display())
+    cmd.spawn().context("starting background server")
 }
 
 fn stop(root: &Path) -> Result<()> {
@@ -755,6 +770,48 @@ fn projects(json: bool) -> Result<()> {
             c("failed"),
             p["repo"].as_str().unwrap_or("?")
         );
+    }
+    Ok(())
+}
+
+fn update_cmd(check_only: bool) -> Result<()> {
+    let info = crate::update::check(true);
+    if let Some(e) = &info.error {
+        bail!("cannot check for updates: {e}");
+    }
+    let latest = info.latest.clone().unwrap_or_default();
+    if !info.available {
+        println!("ForgeTrain {} is up to date (latest release: {latest}).", info.current);
+        return Ok(());
+    }
+    println!("ForgeTrain {latest} is available (installed: {}).", info.current);
+    if check_only {
+        println!("Update with: forgetrain update");
+        return Ok(());
+    }
+    let exe = crate::update::install(&latest)?;
+    println!("Installed {latest} at {}.", exe.display());
+    if let Some(h) = server::running_hub() {
+        let url = h["url"].as_str().unwrap_or_default().to_string();
+        let token = std::env::var("FORGETRAIN_TOKEN").ok();
+        let (code, body) = server::local_request(&url, "POST", "/api/hub/restart", token.as_deref(), Some("{}"))?;
+        if code != 200 {
+            bail!(
+                "updated, but the server at {url} refused to restart ({code}): {body}; restart it with 'forgetrain stop --all' and 'forgetrain serve --detach'"
+            );
+        }
+        println!("Restarting the server at {url} (running agents are stopped and their tasks requeued)...");
+        let want = latest.trim_start_matches('v').to_string();
+        for _ in 0..1200 {
+            std::thread::sleep(Duration::from_millis(100));
+            if let Ok((200, b)) = server::local_request(&url, "GET", "/api/health", None, None)
+                && b.contains(&format!("\"{want}\""))
+            {
+                println!("Server running {latest}.");
+                return Ok(());
+            }
+        }
+        println!("The server has not come back yet; check {}", server::hub_dir().join("server.log").display());
     }
     Ok(())
 }
@@ -1054,7 +1111,11 @@ fn doctor(root: &Path) -> Result<()> {
     {
         let mine: Vec<_> = views.iter().filter(|v| v.account.provider == cfg.agent.provider).collect();
         if mine.is_empty() {
-            line(None, "accounts", format!("none: {} uses its current login (forgetrain account add)", cfg.agent.provider));
+            line(
+                None,
+                "accounts",
+                format!("none: {} uses its current login (forgetrain account add)", cfg.agent.provider),
+            );
         } else {
             let usable = mine.iter().filter(|v| v.usage.status == "available").count();
             let desc = mine
@@ -1203,7 +1264,7 @@ fn slug(root: &Path) -> String {
 
 fn service(root: &Path, command: ServiceCommands) -> Result<()> {
     Config::load(root)?;
-    let exe = std::env::current_exe()?;
+    let exe = crate::update::self_exe()?;
     let name = format!("forgetrain-{}", slug(root));
     platform_service(root, &exe, &name, command)
 }
@@ -1272,7 +1333,7 @@ fn platform_service(root: &Path, exe: &Path, name: &str, command: ServiceCommand
             let text = format!(
                 "[Unit]\nDescription=ForgeTrain server for {root}\nAfter=network-online.target\n\n\
                  [Service]\nType=simple\nWorkingDirectory={root}\nExecStart=\"{exe}\" --repo \"{root}\" serve\n\
-                 Environment=\"PATH={path}\"\nRestart=on-failure\nRestartSec=5\nKillMode=mixed\nTimeoutStopSec=90\n\n\
+                 Environment=\"PATH={path}\"\nEnvironment=FORGETRAIN_SUPERVISED=1\nRestart=on-failure\nRestartSec=5\nKillMode=mixed\nTimeoutStopSec=90\n\n\
                  [Install]\nWantedBy=default.target\n",
                 root = root.display(),
                 exe = exe.display(),

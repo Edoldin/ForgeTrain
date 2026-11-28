@@ -26,6 +26,7 @@ fn ft(dir: &Path, args: &[&str]) -> Output {
         .args(args)
         .env_remove("FORGETRAIN_TOKEN")
         .env("FORGETRAIN_HOME", home_for(dir))
+        .env("FORGETRAIN_UPDATE_API", "http://127.0.0.1:9/no-update-checks-in-tests")
         .output()
         .expect("run forgetrain")
 }
@@ -1000,4 +1001,118 @@ fn runs_use_the_account_with_most_usage_left() {
     ft_ok(&r.root, &["account", "remove", "fresh"]);
     ft_ok(&r.root, &["run"]);
     assert_eq!(status_of(&r.root, &w), "completed", "without accounts the default login is used");
+}
+
+/// Minimal static file server for a fake release (GET only).
+fn serve_dir(dir: PathBuf) -> String {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for mut s in listener.incoming().flatten() {
+            let mut line = String::new();
+            let mut r = BufReader::new(s.try_clone().unwrap());
+            if r.read_line(&mut line).is_err() {
+                continue;
+            }
+            loop {
+                let mut h = String::new();
+                if r.read_line(&mut h).unwrap_or(0) <= 2 {
+                    break;
+                }
+            }
+            let path = line.split_whitespace().nth(1).unwrap_or("/").trim_start_matches('/').to_string();
+            let resp = match std::fs::read(dir.join(&path)) {
+                Ok(body) => {
+                    let mut v =
+                        format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len())
+                            .into_bytes();
+                    v.extend(body);
+                    v
+                }
+                Err(_) => b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+            };
+            let _ = s.write_all(&resp);
+        }
+    });
+    url
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn update_installs_a_verified_release() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("ft-home");
+    // A copy of the binary, so the update does not replace the one cargo built.
+    let bin = dir.path().join("bin/forgetrain");
+    std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
+    std::fs::copy(BIN, &bin).unwrap();
+    // Fake release v9.9.9 whose "binary" only reports its version.
+    let rel = dir.path().join("release");
+    let pkg = rel.join("forgetrain-linux-x86_64");
+    std::fs::create_dir_all(&pkg).unwrap();
+    std::fs::write(pkg.join("forgetrain"), "#!/bin/sh\necho forgetrain 9.9.9\n").unwrap();
+    let st = Command::new("tar")
+        .args(["-czf", "forgetrain-linux-x86_64.tar.gz", "forgetrain-linux-x86_64"])
+        .current_dir(&rel)
+        .status()
+        .unwrap();
+    assert!(st.success());
+    std::fs::write(rel.join("latest.json"), r#"{"tag_name":"v9.9.9","html_url":"https://example.invalid/r"}"#).unwrap();
+    let url = serve_dir(rel.clone());
+    let run = |args: &[&str]| {
+        Command::new(&bin)
+            .args(args)
+            .env("FORGETRAIN_HOME", &home)
+            .env("FORGETRAIN_UPDATE_API", format!("{url}/latest.json"))
+            .env("FORGETRAIN_DOWNLOAD_BASE", &url)
+            .output()
+            .unwrap()
+    };
+    let text = |o: &Output| format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+
+    let out = run(&["update", "--check"]);
+    assert!(text(&out).contains("v9.9.9 is available"), "{}", text(&out));
+
+    // A wrong checksum aborts without touching the installed binary.
+    std::fs::write(rel.join("SHA256SUMS"), format!("{}  forgetrain-linux-x86_64.tar.gz\n", "0".repeat(64))).unwrap();
+    let out = run(&["update"]);
+    assert!(!out.status.success() && text(&out).contains("checksum mismatch"), "{}", text(&out));
+    assert!(text(&run(&["--version"])).contains("0."), "binary unchanged");
+
+    let sums = Command::new("sha256sum").arg("forgetrain-linux-x86_64.tar.gz").current_dir(&rel).output().unwrap();
+    std::fs::write(rel.join("SHA256SUMS"), &sums.stdout).unwrap();
+    let out = run(&["update"]);
+    assert!(out.status.success() && text(&out).contains("Installed v9.9.9"), "{}", text(&out));
+    assert_eq!(text(&run(&["--version"])).trim(), "forgetrain 9.9.9");
+}
+
+#[test]
+fn server_restarts_itself_with_its_repositories() {
+    let r = setup(1, "[server]\nbind = \"127.0.0.1:0\"\npoll_seconds = 1\n");
+    struct Guard(PathBuf);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let _ = ft(&self.0, &["stop", "--all"]);
+        }
+    }
+    let _guard = Guard(r.root.clone());
+    ft_ok(&r.root, &["serve", "--detach"]);
+    let url = server_url(&r.root);
+    let pid = |root: &Path| -> u64 {
+        serde_json::from_str::<Value>(
+            &std::fs::read_to_string(root.join(".forgetrain/server.json")).unwrap_or_default(),
+        )
+        .map(|v| v["pid"].as_u64().unwrap_or(0))
+        .unwrap_or(0)
+    };
+    let before = pid(&r.root);
+    let (code, _) = http(&url, "GET", "/api/update", None, None);
+    assert_eq!(code, 200);
+    let (code, body) = http(&url, "POST", "/api/hub/restart", None, Some("{}"));
+    assert_eq!(code, 200, "{body}");
+    wait_for("restarted", Duration::from_secs(60), || {
+        let p = pid(&r.root);
+        p != 0 && p != before && server_url(&r.root) == url
+    });
+    assert_eq!(http(&url, "GET", "/api/health", None, None).0, 200);
 }

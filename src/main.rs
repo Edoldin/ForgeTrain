@@ -9,6 +9,7 @@ mod mcp;
 mod procs;
 mod server;
 mod store;
+mod update;
 
 use clap::Parser;
 use std::sync::atomic::Ordering;
@@ -25,6 +26,7 @@ fn default_sigpipe() {
 }
 
 fn main() {
+    update::cleanup();
     let args = cli::Cli::parse();
     #[cfg(unix)]
     if !matches!(args.command, cli::Commands::Serve { .. }) {

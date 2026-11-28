@@ -20,7 +20,13 @@ use std::time::Duration;
 const DASHBOARD: &str = include_str!("../assets/dashboard.html");
 
 /// API paths that concern the whole server rather than one project.
-const HUB_PATHS: &[&str] = &["/api/health", "/api/projects", "/api/hub/shutdown"];
+const HUB_PATHS: &[&str] = &["/api/health", "/api/projects", "/api/hub/shutdown", "/api/hub/restart"];
+
+/// Set when the server should start again after stopping (after an update).
+static RESTART: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Exit code asking a supervisor (systemd unit with FORGETRAIN_SUPERVISED=1) to restart us.
+const RESTART_EXIT_CODE: i32 = 75;
 
 /// One repository served by this process: its engine, scheduler and runner lock.
 pub struct Project {
@@ -36,6 +42,7 @@ pub struct Hub {
     projects: RwLock<Vec<Arc<Project>>>,
     /// Provider CLIs being installed from the dashboard.
     installs: Mutex<std::collections::HashMap<String, std::process::Child>>,
+    updating: std::sync::atomic::AtomicBool,
     url: String,
     token: Option<String>,
     scheduler: bool,
@@ -101,7 +108,10 @@ async fn auth(State(hub): State<Arc<Hub>>, headers: HeaderMap, mut req: Request,
         }
     }
     let api = path.starts_with("/api/");
-    let hub_wide = HUB_PATHS.contains(&path) || path.starts_with("/api/accounts") || path.starts_with("/api/providers");
+    let hub_wide = HUB_PATHS.contains(&path)
+        || path.starts_with("/api/accounts")
+        || path.starts_with("/api/providers")
+        || path.starts_with("/api/update");
     if api && !hub_wide {
         // Pick the project: ?project=NAME or the X-ForgeTrain-Project header; default: the first one.
         let wanted = req
@@ -455,6 +465,48 @@ async fn install_status(State(hub): State<Arc<Hub>>, UrlPath(id): UrlPath<String
     Ok(Json(v))
 }
 
+async fn update_info(Query(q): Query<RefreshQuery>) -> ApiResult {
+    let force = q.refresh.is_some_and(|r| r != "0");
+    blocking(move || Ok(Json(json!(crate::update::check(force))))).await
+}
+
+/// Install the latest release over this executable, then restart the server on it.
+async fn update_now(State(hub): State<Arc<Hub>>) -> ApiResult {
+    if hub.updating.swap(true, Ordering::SeqCst) {
+        return Err(ApiError(StatusCode::CONFLICT, "an update is already in progress".into()));
+    }
+    let result = blocking(move || {
+        let info = crate::update::check(true);
+        if let Some(e) = info.error {
+            bail!("cannot check for updates: {e}");
+        }
+        let latest = info.latest.clone().unwrap_or_default();
+        if !info.available {
+            bail!("already up to date ({})", info.current);
+        }
+        crate::update::install(&latest)?;
+        Ok(latest)
+    })
+    .await;
+    let tag = match result {
+        Ok(t) => t,
+        Err(e) => {
+            hub.updating.store(false, Ordering::SeqCst);
+            return Err(e);
+        }
+    };
+    println!("Updated to {tag}; restarting.");
+    RESTART.store(true, Ordering::SeqCst);
+    SHUTDOWN.store(true, Ordering::SeqCst);
+    Ok(Json(json!({ "updated": tag, "restarting": true })))
+}
+
+async fn hub_restart() -> ApiResult {
+    RESTART.store(true, Ordering::SeqCst);
+    SHUTDOWN.store(true, Ordering::SeqCst);
+    Ok(Json(json!({ "restarting": true })))
+}
+
 async fn hub_shutdown() -> ApiResult {
     SHUTDOWN.store(true, Ordering::SeqCst);
     Ok(Json(json!({ "stopping": true, "server": true })))
@@ -496,6 +548,8 @@ fn router(hub: Arc<Hub>) -> Router {
         .route("/api/health", get(health))
         .route("/api/projects", get(list_projects).post(attach_project))
         .route("/api/hub/shutdown", post(hub_shutdown))
+        .route("/api/hub/restart", post(hub_restart))
+        .route("/api/update", get(update_info).post(update_now))
         .route("/api/accounts", get(list_accounts).post(add_account))
         .route("/api/accounts/{id}", post(update_account).delete(remove_account))
         .route("/api/providers", get(list_providers))
@@ -753,6 +807,7 @@ pub fn serve(root: &Path, opts: ServeOptions) -> Result<()> {
     let hub = Arc::new(Hub {
         projects: RwLock::new(vec![]),
         installs: Mutex::new(Default::default()),
+        updating: Default::default(),
         url: url.clone(),
         token,
         scheduler: opts.scheduler,
@@ -802,6 +857,7 @@ pub fn serve(root: &Path, opts: ServeOptions) -> Result<()> {
             .await
     });
     SHUTDOWN.store(true, Ordering::SeqCst);
+    let first_root = hub.projects.read().unwrap().first().map(|p| p.engine.root.clone());
     let names: Vec<String> = hub.projects.read().unwrap().iter().map(|p| p.name.clone()).collect();
     for n in names {
         hub.detach(&n, false);
@@ -810,6 +866,17 @@ pub fn serve(root: &Path, opts: ServeOptions) -> Result<()> {
         let _ = std::fs::remove_file(hub_file());
     }
     result?;
+    if RESTART.load(Ordering::SeqCst) {
+        if std::env::var_os("FORGETRAIN_SUPERVISED").is_some() {
+            println!("ForgeTrain server stopped; exiting with {RESTART_EXIT_CODE} so the service restarts it.");
+            std::process::exit(RESTART_EXIT_CODE);
+        }
+        let root = first_root.unwrap_or_else(|| root.to_path_buf());
+        let bind = local.to_string();
+        crate::cli::spawn_server(&root, Some(&bind), !opts.scheduler).context("restarting the server")?;
+        println!("ForgeTrain server restarted in the background.");
+        return Ok(());
+    }
     println!("ForgeTrain server stopped.");
     Ok(())
 }

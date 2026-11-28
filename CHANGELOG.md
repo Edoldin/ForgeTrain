@@ -92,6 +92,12 @@ Makes the pipeline work for large projects (slow test suites, remote-first workf
   read from each CLI's JSON output. `forgetrain provider list|install` and an *Install* button in the
   dashboard (free providers are marked).
 
+- **Self-update**: `forgetrain update [--check]` and an *Update to vX* button in the dashboard header
+  install the latest GitHub release. The archive is checked against `SHA256SUMS`, and the new binary must
+  run before it replaces the current one. Then the server restarts on it with all its repositories, and
+  running agents are requeued. A systemd service is restarted by systemd. On platforms without prebuilt
+  binaries, it points to `cargo install`.
+
 ### Changed
 - `create_pr = true` now delivers through the built-in github connector (same behaviour; PR bodies link
   imported GitHub issues with `Closes #n`).

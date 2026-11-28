@@ -221,6 +221,7 @@ Restarting is safe. If the server dies, tasks left `running` are requeued on the
 | `forgetrain service install\|uninstall\|status` | Autostart at login |
 | `forgetrain mcp` | MCP server on stdio |
 | `forgetrain account list\|add\|login\|enable\|disable\|limit\|remove` | Agent accounts and their usage |
+| `forgetrain update [--check]` | Install the latest release from GitHub (verified); the server restarts on it |
 | `forgetrain provider list\|install ID` | Agent CLIs: installed, free or paid; install one |
 
 Task and train ids can be shortened to any unique prefix. All commands accept `--repo PATH`.

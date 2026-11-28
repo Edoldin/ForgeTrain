@@ -35,6 +35,8 @@ header h1 span { color: var(--accent); }
 .meta { color: var(--muted); font-size: 13px; display: flex; flex-wrap: wrap; gap: 4px 16px; }
 .meta b { color: var(--ink); font-weight: 600; }
 .spacer { flex: 1; }
+button.update { border-color: var(--s-integrable); color: var(--s-integrable); font-weight: 600; }
+button.update:hover:not(:disabled) { border-color: var(--s-integrable); background: color-mix(in srgb, var(--s-integrable) 10%, transparent); }
 .live { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); white-space: nowrap; font-variant-numeric: tabular-nums; }
 .live .dot { background: var(--s-integrable); }
 .live.stale { color: var(--s-failed); font-weight: 600; }
@@ -195,6 +197,8 @@ dialog pre { margin: 0; padding: 12px 14px; font-family: var(--mono); font-size:
   <div class="meta" id="meta">Connecting…</div>
   <div class="spacer"></div>
   <span class="live" id="live" role="status" aria-live="polite"><span class="dot"></span><span id="liveText">connecting</span></span>
+  <span class="small" id="version"></span>
+  <button id="updateBtn" class="update" hidden></button>
   <button id="importBtn" hidden title="Import new tickets from the configured connectors">Import tickets</button>
   <button id="trainBtn" class="primary">Run train</button>
 </header>
@@ -406,6 +410,7 @@ async function refresh() {
         (st.reports.failed ? `<span title="forgetrain connector status"><b>${st.reports.failed} ticket report(s) failed</b></span>` : "") +
         (st.shutting_down ? `<span><b>stopping…</b></span>` : ""));
       document.title = `ForgeTrain · ${st.project || repoName}` + (st.active.length ? ` (${st.active.length} running)` : "");
+      activeAgents = projects.reduce((n, p) => n + p.active, 0);
       const tb = $("trainBtn");
       tb.disabled = st.train_running || !st.counts.completed;
       tb.title = st.train_running ? "A train is already running"
@@ -452,6 +457,7 @@ async function refresh() {
     }
     if (logTarget) loadLog();
     loadProviders(false);
+    loadUpdate(false);
     if (again) { again = false; await refresh(); }
   })();
   return inFlight;
@@ -467,6 +473,7 @@ function updateLive() {
     : "live";
   live.title = lastOk ? `Updated ${new Date(lastOk).toLocaleTimeString()}; refreshes every ${POLL_MS / 1000}s` : "";
   const off = $("offline");
+  if (updating) return; // the update flow owns the banner
   off.hidden = !(stale && lastError);
   if (!off.hidden) off.textContent = `Not updating: ${lastError}. Retrying automatically; is 'forgetrain serve' still running?`;
 }
@@ -563,6 +570,49 @@ async function watchInstall(id) {
   }
 }
 
+// ---------------------------------------------------------------- updates
+let updateInfo = null, updateAt = 0, activeAgents = 0, updating = false;
+async function loadUpdate(force) {
+  if (!force && Date.now() - updateAt < 60000) return;
+  updateAt = Date.now();
+  try {
+    updateInfo = await api("/api/update" + (force ? "?refresh=1" : ""));
+    const u = updateInfo, b = $("updateBtn");
+    render("version", `v${esc(u.current)} · <button class="link" id="checkUpdate" title="${u.checked_at ? "Last checked " + new Date(u.checked_at).toLocaleString() : ""}">check for updates</button>`);
+    b.hidden = !(u.available && u.supported);
+    b.textContent = `Update to ${u.latest}`;
+    b.title = u.release_url ? `Release notes: ${u.release_url}` : "";
+    if (force) {
+      if (u.error) showError(new Error("Cannot check for updates: " + u.error));
+      else if (!u.available) showError(new Error(`ForgeTrain ${u.current} is up to date.`));
+      else if (!u.supported) showError(new Error(`${u.latest} is available, but there is no prebuilt binary for this platform; update with cargo install.`));
+    }
+  } catch (e) { if (force) showError(e); }
+}
+async function runUpdate() {
+  const u = updateInfo;
+  const agents = activeAgents ? ` ${activeAgents} running agent(s) will be stopped and their tasks requeued.` : "";
+  if (!confirm(`Update ForgeTrain from ${u.current} to ${u.latest}? The release is downloaded from GitHub, verified, and the server restarts on it.${agents}`)) return;
+  const b = $("updateBtn"); b.disabled = true; b.textContent = "Updating…"; updating = true;
+  const off = $("offline");
+  off.hidden = false; off.textContent = `Downloading and installing ForgeTrain ${u.latest}…`;
+  try {
+    await api("/api/update", { method: "POST", body: "{}" });
+  } catch (e) {
+    updating = false; off.hidden = true; b.disabled = false; b.textContent = `Update to ${u.latest}`; showError(e); return;
+  }
+  off.textContent = `Installed ${u.latest}. Restarting the server; this page reloads when it is back…`;
+  const want = u.latest.replace(/^v/, "");
+  for (let i = 0; i < 180; i++) {
+    await new Promise(r => setTimeout(r, 1000));
+    try {
+      const h = await (await fetch("/api/health", { cache: "no-store" })).json();
+      if (h.version === want) { location.reload(); return; }
+    } catch {}
+  }
+  off.textContent = "The server has not come back after 3 minutes. Check the server log, or start it again with 'forgetrain serve --detach'.";
+}
+
 // Poll on a self-scheduling loop (not setInterval) so slow answers never pile up.
 async function loop() {
   clearTimeout(timer);
@@ -641,6 +691,8 @@ document.addEventListener("keydown", (ev) => {
   if (ev.key === "Escape") document.querySelectorAll("details.menu[open]").forEach(m => { m.open = false; m.querySelector("summary").focus(); });
 });
 $("provPanel").addEventListener("toggle", () => loadProviders(true));
+$("updateBtn").onclick = runUpdate;
+document.addEventListener("click", (ev) => { if (ev.target.id === "checkUpdate") loadUpdate(true); });
 document.querySelectorAll('input[name="aMode"]').forEach(r => r.addEventListener("change", () => {
   const mode = document.querySelector('input[name="aMode"]:checked').value;
   $("aKeyWrap").hidden = mode !== "api_key";

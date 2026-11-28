@@ -36,7 +36,7 @@ impl<'a> Connector<'a> {
 
     fn program(&self) -> Result<(PathBuf, Vec<OsString>)> {
         if !self.cfg.builtin.trim().is_empty() {
-            let exe = std::env::current_exe()?;
+            let exe = crate::update::self_exe()?;
             return Ok((exe, vec!["connector".into(), "builtin".into(), self.cfg.builtin.trim().into()]));
         }
         let (first, rest) = self.cfg.command.split_first().ok_or_else(|| anyhow!("connector has no command"))?;
