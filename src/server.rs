@@ -179,6 +179,7 @@ pub fn status_json(e: &Engine) -> Result<Value> {
         "repo": e.root.to_string_lossy(),
         "target_branch": e.cfg.project.target_branch,
         "provider": e.cfg.agent.provider,
+        "default_execution": e.cfg.agent.default_execution,
         "max_parallel": e.cfg.project.max_parallel,
         "auto_train": e.cfg.integration.auto_train,
         "base": e.cfg.project.base_ref(),
@@ -243,11 +244,14 @@ struct NewTask {
     parent_id: Option<String>,
     #[serde(default)]
     depends_on: Vec<String>,
+    execution: Option<String>,
 }
 
 async fn add_task(Extension(st): Extension<Arc<Project>>, Json(body): Json<NewTask>) -> ApiResult {
     let e = Arc::clone(&st.engine);
     let t = blocking(move || {
+        // Checked first, so that a bad value creates nothing.
+        let execution = body.execution.as_deref().map(crate::cloud::choice).transpose()?.flatten();
         let mut t = e.store.create_task(
             &body.title,
             &body.description,
@@ -255,6 +259,9 @@ async fn add_task(Extension(st): Extension<Arc<Project>>, Json(body): Json<NewTa
             body.parent_id.as_deref(),
             &body.depends_on,
         )?;
+        if let Some(x) = execution {
+            t = crate::cli::set_execution(&e.store, &t.id, x)?;
+        }
         if let Some(p) = body.priority {
             t = e.store.set_priority(&t.id, Some(p))?;
         }
@@ -300,7 +307,13 @@ pub fn task_action(e: &Engine, id: &str, action: &str, reason: Option<&str>) -> 
         "retry-fresh" => e.retry(id, true),
         "cancel" => e.store.request_cancel(id),
         "resolve" => e.resolve(id, reason),
-        other => bail!("unknown action '{other}' (ready, backlog, retry, retry-fresh, cancel, resolve)"),
+        "execution-local" | "execution-cloud" | "execution-auto" => {
+            crate::cli::set_execution(&e.store, id, action.trim_start_matches("execution-"))
+        }
+        other => bail!(
+            "unknown action '{other}' (ready, backlog, retry, retry-fresh, cancel, resolve, execution-local, \
+             execution-cloud, execution-auto)"
+        ),
     }
 }
 

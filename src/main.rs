@@ -1,6 +1,7 @@
 mod accounts;
 mod agent;
 mod cli;
+mod cloud;
 mod config;
 mod connectors;
 mod engine;

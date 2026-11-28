@@ -17,6 +17,9 @@ pub struct Point {
     pub depends_on: Option<Vec<usize>>,
     /// Commit that already did this point on the base; such points create no subtask.
     pub done_in: Option<String>,
+    /// The subtask needs this machine (see [`crate::cloud::NEEDS_LOCAL_RULE`]), and why.
+    pub needs_local: Option<bool>,
+    pub local_reason: Option<String>,
 }
 
 impl Point {
@@ -42,6 +45,7 @@ pub fn prompt(task: &Task, sha: &str, extra: &str) -> String {
          - \"depends_on\" holds the 0-based positions, in your array, of the subtasks that must be finished \
          first. No cycles.\n\
          - \"priority\" is an optional integer, 0 or more; lower runs first.\n\
+         - Set \"needs_local\" on every subtask, with a short \"local_reason\" when true. {rule}\n\
          - Each description is self-contained and follows this template:\n\
          Context: <why this point exists>\n\
          Where (files): <paths>\n\
@@ -51,9 +55,11 @@ pub fn prompt(task: &Task, sha: &str, extra: &str) -> String {
          Your final message must be ONLY a JSON array (do not write a plan file or ask for approval), with one \
          object per point:\n\
          [{{\"title\": <string>, \"description\": <string>, \"priority\": <optional integer>, \
-         \"depends_on\": [<positions>], \"done_in\": <commit, only for points already done>}}]\n",
+         \"depends_on\": [<positions>], \"done_in\": <commit, only for points already done>, \
+         \"needs_local\": <true or false>, \"local_reason\": <string, when true>}}]\n",
         id = task.id,
         title = task.title,
+        rule = crate::cloud::NEEDS_LOCAL_RULE,
     );
     if !extra.trim().is_empty() {
         p.push_str(&format!(
@@ -151,6 +157,16 @@ mod tests {
         assert_eq!(p.iter().map(|p| p.title.as_str()).collect::<Vec<_>>(), ["A", "B", "C"]);
         assert_eq!(p[1].depends_on.as_deref(), Some(&[0][..]));
         assert_eq!((p[1].priority, p[1].done_in(), p[2].done_in()), (Some(1), None, Some("abc123")));
+    }
+
+    #[test]
+    fn parses_whether_a_subtask_needs_this_machine() {
+        let p = parse(
+            "[{\"title\":\"A\",\"description\":\"d\",\"needs_local\":true,\"local_reason\":\"GPU\"},\
+                       {\"title\":\"B\",\"description\":\"d\"}]",
+        )
+        .unwrap();
+        assert_eq!((p[0].needs_local, p[0].local_reason.as_deref(), p[1].needs_local), (Some(true), Some("GPU"), None));
     }
 
     #[test]

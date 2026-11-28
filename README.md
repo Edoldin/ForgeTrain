@@ -344,6 +344,42 @@ What remains is handled according to what the task conflicts with:
     redone from scratch while `conflict_retries` allows (repairs do not count), and the agent is told
     which files conflicted. Otherwise it fails and its branch keeps the previous work.
 
+## Local or cloud
+
+Each attempt of a task runs either on this computer or in the provider's cloud agent:
+
+- `agent.default_execution = "local" | "cloud"` (default `local`; also in the Options tab) applies to
+  tasks on *auto*.
+- A task that needs this computer (running or inspecting local binaries or game files, Windows, a GPU or
+  other hardware, local MCP tools such as reverse-engineering tools, files outside the repository, local
+  services or credentials) runs local. `task split` classifies its subtasks; with `cloud` as the default,
+  any other auto task is first classified by a cheap read-only agent run. If that fails, the task runs
+  local.
+- `forgetrain task add|edit --execution local|cloud|auto` (also MCP and the dashboard) overrides both.
+  `auto` forgets an earlier classification.
+
+`task show` and the dashboard say where each task runs and why. Cloud execution needs a GitHub remote (the
+one of `project.base`, else `integration.remote`) with push access, and a logged-in CLI. ForgeTrain pushes
+the task branch, starts the session, checks it every `agent.cloud_poll_seconds` (up to
+`agent.timeout_minutes`), brings the work into the local task branch, deletes the remote copy and runs the
+usual task checks and trains. Conflict repairs and splits always run local.
+
+| Provider | Start | Result |
+|---|---|---|
+| `claude` ([Claude Code on the web](https://code.claude.com/docs/en/claude-code-on-the-web)) | `claude --cloud "<prompt>"` | The CLI has no status command: the session is told to push the task branch (or its own `claude/` branch) with a marker line in the last commit message, which ForgeTrain waits for. A session that never pushes it ends with the time limit. |
+| `codex` ([Codex cloud](https://developers.openai.com/codex/cloud)) | `codex cloud exec --env <id> --branch <branch>` (set `agent.cloud_environment`) | `codex cloud status` is polled and `codex cloud diff` is applied to the task branch (Codex pushes no branch). |
+
+Limits of both CLIs:
+
+- **No cancel**: cancelling a task (or stopping ForgeTrain) stops waiting and logs the session URL; stop
+  the session in the web UI. A task interrupted this way starts a new session when it runs again.
+- **No cost or usage report**: cloud runs count against your plan but not against ForgeTrain budgets, and
+  `agent.model`, routes and permissions do not apply to them.
+
+Other providers have no usable cloud CLI. Whenever the cloud cannot be used (provider, remote, CLI,
+environment, push or session start), the task runs local with a `cloud_fallback` event, and
+`forgetrain doctor` reports why.
+
 ## CLI
 
 | Command | |
@@ -353,8 +389,8 @@ What remains is handled according to what the task conflicts with:
 | `forgetrain serve [--detach] [--bind ADDR] [--no-scheduler]` | Server: scheduler, dashboard, API |
 | `forgetrain stop [--all]` / `forgetrain open` | Stop serving this repository (or everything) / open its dashboard |
 | `forgetrain projects` | Repositories served by the running server |
-| `forgetrain task add TITLE [-d TEXT] [--ready] [--model M] [--budget USD] [--label L] [--priority N] [--parent ID] [--depends-on ID]` | Add a task, optionally as a subtask and after other tasks |
-| `forgetrain task edit ID [--model M] [--budget USD] [--label L] [--priority N] [--parent ID] [--depends-on ID]` | Change model, budget, labels, priority, epic or dependencies (`""` clears) |
+| `forgetrain task add TITLE [-d TEXT] [--ready] [--model M] [--budget USD] [--label L] [--priority N] [--parent ID] [--depends-on ID] [--execution local\|cloud\|auto]` | Add a task, optionally as a subtask and after other tasks |
+| `forgetrain task edit ID [--model M] [--budget USD] [--label L] [--priority N] [--parent ID] [--depends-on ID] [--execution local\|cloud\|auto]` | Change model, budget, labels, priority, epic, dependencies (`""` clears) or where it runs |
 | `forgetrain task split ID [--ready]` | Break a task into subtasks with a read-only agent |
 | `forgetrain task list [--status S] [--json]` | List tasks, subtasks indented under their epic |
 | `forgetrain task show ID` / `task log ID` | Details, dependencies, subtasks with progress, history / full log |
@@ -508,11 +544,11 @@ All endpoints are JSON. Send `Authorization: Bearer <token>` when a token is con
 | | |
 |---|---|
 | `GET /api/status` | Counts, running tasks, config summary |
-| `GET /api/settings` | Editable settings of the project (`values`, keyed `table.key`: `project.max_parallel`, `project.keep_worktrees`, `agent.provider`, `agent.model`, `agent.permissions`, `agent.timeout_minutes`, `agent.max_budget_usd`, `agent.daily_budget_usd`, `integration.batch_size`, `integration.auto_train`, `integration.isolation`, `integration.chain`, `integration.union_files` (a list), `integration.conflict_repair`, `integration.repair_model`, `integration.repair_budget_usd`, `validation.flaky_retries`, `scheduler.avoid_overlap`, `server.poll_seconds`) and the allowed `options` of enumerations |
+| `GET /api/settings` | Editable settings of the project (`values`, keyed `table.key`: `project.max_parallel`, `project.keep_worktrees`, `agent.provider`, `agent.model`, `agent.permissions`, `agent.timeout_minutes`, `agent.max_budget_usd`, `agent.daily_budget_usd`, `agent.default_execution`, `agent.cloud_environment`, `integration.batch_size`, `integration.auto_train`, `integration.isolation`, `integration.chain`, `integration.union_files` (a list), `integration.conflict_repair`, `integration.repair_model`, `integration.repair_budget_usd`, `validation.flaky_retries`, `scheduler.avoid_overlap`, `server.poll_seconds`) and the allowed `options` of enumerations |
 | `POST /api/settings` `{"project.max_parallel": 3, ...}` | Change any of those settings: validated (400 if invalid), written to `ForgeTrain.toml` keeping comments, and applied by reloading the project; its running tasks are requeued |
-| `GET /api/tasks[?status=S]`, `POST /api/tasks` `{title, description, ready, parent_id?, depends_on?}` | List (with `parent_id`, `depends_on`; epics add `derived_status`, `progress`) / add |
+| `GET /api/tasks[?status=S]`, `POST /api/tasks` `{title, description, ready, parent_id?, depends_on?, execution?}` | List (with `parent_id`, `depends_on`, `execution`, `execution_reason`, `ran_on`, `ran_reason`; epics add `derived_status`, `progress`) / add |
 | `GET /api/tasks/{id}`, `GET /api/tasks/{id}/log` | Details + events / log text |
-| `POST /api/tasks/{id}/{ready\|backlog\|retry\|retry-fresh\|cancel}` | Actions |
+| `POST /api/tasks/{id}/{ready\|backlog\|retry\|retry-fresh\|cancel\|resolve\|execution-local\|execution-cloud\|execution-auto}` | Actions |
 | `POST /api/tasks/{id}/split` `{ready?}` | Split into subtasks in the background; the result is in the task's history and log |
 | `GET /api/trains`, `POST /api/trains` `{batch?}`, `GET /api/trains/{id}/log` | Trains |
 | `POST /api/trains/{id}/drop`, `POST /api/sync` | Drop a candidate / detect landed tasks |

@@ -600,6 +600,10 @@ mod tests {
             priority: None,
             parent_id: None,
             depends_on: vec![],
+            execution: None,
+            execution_reason: None,
+            ran_on: None,
+            ran_reason: None,
             derived_status: None,
             progress: None,
         }

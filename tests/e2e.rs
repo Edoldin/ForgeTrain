@@ -2174,3 +2174,81 @@ fn server_links_github_from_the_dashboard_api() {
     assert_eq!(call("DELETE", "/api/github/login", None).1["cancelled"], true);
     assert_eq!(call("GET", "/api/github/login", None).1["running"], false);
 }
+
+#[cfg(unix)]
+#[test]
+fn execution_placement_routes_between_this_machine_and_the_cloud() {
+    let r = setup(1, "");
+    let root = &r.root;
+    let fake = fixture_agent().with_file_name("fake-cloud.sh");
+    let cfg = format!(
+        "[project]\ntarget_branch = \"main\"\nmax_parallel = 1\n\n\
+         [agent]\nprovider = \"claude\"\nexecutable = {}\ntimeout_minutes = 5\n\
+         default_execution = \"cloud\"\ncloud_poll_seconds = 1\n\n\
+         [validation]\ncommands = [{:?}]\n",
+        toml_str(&fake),
+        flag_check()
+    );
+    std::fs::write(root.join("ForgeTrain.toml"), &cfg).unwrap();
+    let add = |title: &str, extra: &[&str]| {
+        let out = ft_ok(root, &[&["task", "add", title, "--ready"], extra].concat());
+        out.split_whitespace().nth(2).unwrap().to_string()
+    };
+
+    // Without a GitHub remote the cloud is unavailable: the task runs here, and says why.
+    let offline = add("Offline", &["--execution", "cloud"]);
+    ft_ok(root, &["run", "--limit", "10"]);
+    assert_eq!(status_of(root, &offline), "completed");
+    assert_eq!(field(root, &offline, "ran_on"), "local");
+    assert!(events_of(root, &offline, "cloud_fallback")[0].contains("GitHub remote"));
+    assert!(ft_ok(root, &["doctor"]).contains("cloud: unavailable"));
+
+    // A "GitHub" remote that git rewrites to a local bare repository.
+    let remote = root.parent().unwrap().join("remote.git");
+    git(root.parent().unwrap(), &["init", "-q", "--bare", "-b", "main", &remote.to_string_lossy()]);
+    let github = "https://github.com/example/project.git";
+    git(root, &["remote", "add", "origin", github]);
+    git(root, &["config", &format!("url.{}.insteadOf", remote.to_string_lossy()), github]);
+    assert!(ft_ok(root, &["doctor"]).contains("cloud: Claude Code on the web"));
+
+    let auto = add("Plain change", &[]);
+    let hardware = add("Measure ON-HARDWARE", &[]);
+    let pinned = add("Pinned here", &["--execution", "local"]);
+    let refused = add("NOCLOUD change", &[]);
+    let solved = add("ALREADY done", &[]);
+    ft_ok(root, &["run", "--limit", "10"]);
+
+    for id in [&auto, &hardware, &pinned, &refused] {
+        assert_eq!(status_of(root, id), "completed", "{}", ft_ok(root, &["task", "show", id]));
+    }
+    // Automatic and not needing this machine: the default, with the pushed branch as the task branch.
+    assert_eq!(field(root, &auto, "ran_on"), "cloud");
+    assert_eq!(field(root, &auto, "execution"), Value::Null);
+    let branch = format!("forgetrain/task-{auto}");
+    assert_eq!(git(root, &["show", &format!("{branch}:cloud-task-{auto}.txt")]), "done in the cloud");
+    assert!(events_of(root, &auto, "cloud_started")[0].contains("session_fake"));
+    // Needing this machine overrides the default.
+    assert_eq!(field(root, &hardware, "execution"), "local");
+    assert_eq!(field(root, &hardware, "ran_on"), "local");
+    assert!(field(root, &hardware, "execution_reason").as_str().unwrap().contains("fake verdict"));
+    // A task set by the user is not classified.
+    assert_eq!(field(root, &pinned, "ran_on"), "local");
+    assert!(events_of(root, &pinned, "classified").is_empty());
+    assert_eq!(field(root, &refused, "ran_on"), "local");
+    assert!(events_of(root, &refused, "cloud_fallback")[0].contains("not enabled"));
+    assert_eq!(status_of(root, &solved), "no_change");
+
+    ft_ok(root, &["task", "edit", &hardware, "--execution", "auto"]);
+    assert_eq!(field(root, &hardware, "execution"), Value::Null);
+
+    // Codex cloud pushes nothing: its diff becomes the task branch. It needs an environment id.
+    let codex = cfg.replace("\"claude\"", "\"codex\"");
+    std::fs::write(root.join("ForgeTrain.toml"), &codex).unwrap();
+    assert!(ft_ok(root, &["doctor"]).contains("agent.cloud_environment"));
+    std::fs::write(root.join("ForgeTrain.toml"), codex.replace("[agent]", "[agent]\ncloud_environment = \"env1\""))
+        .unwrap();
+    let diffed = add("Codex change", &["--execution", "cloud"]);
+    ft_ok(root, &["run", "--limit", "10"]);
+    assert_eq!(status_of(root, &diffed), "completed", "{}", ft_ok(root, &["task", "show", &diffed]));
+    assert_eq!(git(root, &["show", &format!("forgetrain/task-{diffed}:codex.txt")]), "done in codex cloud");
+}

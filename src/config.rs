@@ -59,6 +59,8 @@ pub const SETTINGS: &[(&str, SettingKind)] = &[
     ("agent.timeout_minutes", SettingKind::Count),
     ("agent.max_budget_usd", SettingKind::Amount),
     ("agent.daily_budget_usd", SettingKind::Amount),
+    ("agent.default_execution", SettingKind::Text),
+    ("agent.cloud_environment", SettingKind::Text),
     ("integration.batch_size", SettingKind::Count),
     ("integration.auto_train", SettingKind::Flag),
     ("integration.isolation", SettingKind::Text),
@@ -178,6 +180,13 @@ pub struct AgentConfig {
     pub max_budget_usd: f64,
     /// Do not start new attempts once this much was spent in the last 24 hours (USD, 0 = none).
     pub daily_budget_usd: f64,
+    /// Where tasks that do not need this machine run: local | cloud (Claude Code on the web or Codex cloud;
+    /// needs a GitHub remote). Tasks classified as needing this machine run local.
+    pub default_execution: String,
+    /// Codex cloud environment id cloud tasks run in (see `codex cloud`). Codex only.
+    pub cloud_environment: String,
+    /// Seconds between checks on a task running in the cloud.
+    pub cloud_poll_seconds: u64,
     /// Model/budget rules by task label, first match wins (`[[agent.route]]`).
     pub route: Vec<RouteConfig>,
 }
@@ -294,6 +303,9 @@ impl Default for AgentConfig {
             model: String::new(),
             max_budget_usd: 0.0,
             daily_budget_usd: 0.0,
+            default_execution: "local".into(),
+            cloud_environment: String::new(),
+            cloud_poll_seconds: 30,
             route: vec![],
         }
     }
@@ -383,6 +395,9 @@ impl Config {
         if !PERMISSIONS.contains(&self.agent.permissions.as_str()) {
             bail!("unknown agent.permissions '{}' (expected edit, auto or full)", self.agent.permissions);
         }
+        if !["local", "cloud"].contains(&self.agent.default_execution.as_str()) {
+            bail!("unknown agent.default_execution '{}' (expected local or cloud)", self.agent.default_execution);
+        }
         if !ISOLATION.contains(&self.integration.isolation.as_str()) {
             bail!(
                 "unknown integration.isolation '{}' (expected bisect, linear, parallel or none)",
@@ -463,6 +478,7 @@ impl Config {
             "project.keep_worktrees": KEEP_WORKTREES,
             "agent.provider": providers,
             "agent.permissions": PERMISSIONS,
+            "agent.default_execution": ["local", "cloud"],
             "integration.isolation": ISOLATION,
         })
     }
@@ -591,6 +607,11 @@ max_budget_usd = 0
 #   spending limit per task over all its attempts (Claude Code only), 0 = none
 daily_budget_usd = 0
 #   stop starting attempts once this was spent in the last 24 hours, 0 = none
+default_execution = "local"
+#   local | cloud: where tasks that do not need this machine run (cloud needs a GitHub remote)
+cloud_environment = ""
+#   Codex cloud environment id (see `codex cloud`); Codex only
+cloud_poll_seconds = 30
 # [[agent.route]]
 # labels = ["mechanical", "docs"]
 # model = "haiku"

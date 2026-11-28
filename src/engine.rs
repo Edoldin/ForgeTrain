@@ -1,5 +1,6 @@
 //! Orchestration core: task execution, validation, integration trains, recovery and scheduling.
 
+use crate::cloud::{self, Cloud, Poll, Work};
 use crate::config::{AgentConfig, Config, ConnectorConfig};
 use crate::connectors::Connector;
 use crate::epics::Progress;
@@ -131,6 +132,22 @@ impl Stage {
             Stage::Isolation => "isolation",
         }
     }
+}
+
+enum Placement {
+    /// Where (local | cloud) and why.
+    Run(&'static str, String),
+    Deferred(String),
+    Stopped,
+}
+
+enum CloudRun {
+    /// The work is in the task worktree; holds the session's answer.
+    Done(String),
+    /// No cloud session was started: run locally instead.
+    Unavailable(String),
+    Deferred(String),
+    Stopped,
 }
 
 /// Outcome of assembling a train.
@@ -757,6 +774,7 @@ impl Engine {
         let branch = format!("forgetrain/task-{}", task.id);
         let ws = self.cfg.work_root(&self.root).join(&task.id);
         if let Some(work) = &task.repair {
+            self.store.set_ran(id, cloud::LOCAL, "conflicts are repaired on this machine")?;
             return self.repair(id, work, &branch, &ws, &log);
         }
         let fresh = !gitops::branch_exists(&self.root, &branch);
@@ -785,6 +803,14 @@ impl Engine {
 
         let stop = || self.stopping() || self.store.cancel_requested(id);
         let extra = self.prompt_extra();
+        // Where this attempt runs; classifying may spend part of the task's budget.
+        let (place, why) = match self.placement(&task, &log, &stop)? {
+            Placement::Run(place, why) => (place, why),
+            Placement::Deferred(why) => return Ok(End::Deferred(why)),
+            Placement::Stopped => return Ok(self.stop_reason()),
+        };
+        self.store.set_ran(id, place, &why)?;
+        let task = self.store.task(id)?;
         let prompt = agent::prompt(
             &task,
             &agent::PromptContext {
@@ -812,15 +838,37 @@ impl Engine {
                 task.id
             );
         }
-        let run = match self.run_agent(&self.cfg.agent, &task, &ws, &prompt, &prompt_file, &log, limits, &stop)? {
-            AgentRun::Deferred(why) => return Ok(End::Deferred(why)),
-            AgentRun::LimitHit(why) => return Ok(End::Deferred(format!("{why}; requeued for another account"))),
-            AgentRun::Ran(run) => run,
-        };
-        if !run.check(&log, self.cfg.agent.timeout_minutes)? {
-            return Ok(self.stop_reason());
+        let mut in_cloud = None;
+        if place == cloud::CLOUD {
+            match self.run_cloud(&task, &ws, &branch, &prompt, &log, &stop)? {
+                CloudRun::Done(said) => in_cloud = Some(said),
+                CloudRun::Deferred(why) => return Ok(End::Deferred(why)),
+                CloudRun::Stopped => return Ok(self.stop_reason()),
+                CloudRun::Unavailable(why) => {
+                    procs::log_line(&log, &format!("--- cloud unavailable, running locally: {why}"));
+                    self.store.event(Some(id), None, "cloud_fallback", &why)?;
+                    self.store.set_ran(id, cloud::LOCAL, &format!("fell back from cloud: {why}"))?;
+                }
+            }
         }
-        let AgentOutput { result, offset, .. } = *run;
+        // What the agent answered, and where its output starts in the log.
+        let (said, offset) = match in_cloud {
+            Some(said) => (Some(said), 0),
+            None => {
+                let run =
+                    match self.run_agent(&self.cfg.agent, &task, &ws, &prompt, &prompt_file, &log, limits, &stop)? {
+                        AgentRun::Deferred(why) => return Ok(End::Deferred(why)),
+                        AgentRun::LimitHit(why) => {
+                            return Ok(End::Deferred(format!("{why}; requeued for another account")));
+                        }
+                        AgentRun::Ran(run) => run,
+                    };
+                if !run.check(&log, self.cfg.agent.timeout_minutes)? {
+                    return Ok(self.stop_reason());
+                }
+                (run.result.and_then(|r| r.text), run.offset)
+            }
+        };
 
         if gitops::is_dirty(&ws)? {
             if self.cfg.agent.auto_commit {
@@ -831,11 +879,11 @@ impl Engine {
             }
         }
         if gitops::commits_ahead(&ws, &start, "HEAD")? == 0 {
-            let said = result.as_ref().and_then(|r| r.text.clone()).unwrap_or_else(|| read_from(&log, offset));
-            if let Some(reason) = agent::no_change_reason(&said) {
+            let answer = said.clone().unwrap_or_else(|| read_from(&log, offset));
+            if let Some(reason) = agent::no_change_reason(&answer) {
                 return Ok(End::NoChange(reason));
             }
-            match result.as_ref().and_then(|r| r.text.as_deref()).map(excerpt).filter(|t| !t.is_empty()) {
+            match said.as_deref().map(excerpt).filter(|t| !t.is_empty()) {
                 Some(text) => bail!(
                     "agent finished without producing any change (if that is right, mark it with \
                      'forgetrain task resolve {}'); the agent said: {text}",
@@ -850,6 +898,205 @@ impl Engine {
             Check::Stopped => return Ok(self.stop_reason()),
         }
         Ok(End::Completed(gitops::rev(&ws, "HEAD")?))
+    }
+
+    // ---------------------------------------------------------------- placement and cloud
+
+    /// Decide where this attempt of `task` runs. An automatic task not classified yet is classified
+    /// first, but only when the answer matters: the default is cloud and the cloud is usable.
+    fn placement(&self, task: &Task, log: &Path, stop: &dyn Fn() -> bool) -> Result<Placement> {
+        let default = self.cfg.agent.default_execution.as_str();
+        let mut task = task.clone();
+        if task.execution.is_none() && task.execution_reason.is_none() && default == cloud::CLOUD {
+            if let Err(why) = Cloud::detect(&self.cfg, &self.root) {
+                self.store.event(Some(&task.id), None, "cloud_fallback", &why)?;
+                procs::log_line(log, &format!("--- cloud unavailable, running locally: {why}"));
+                return Ok(Placement::Run(cloud::LOCAL, format!("fell back from cloud: {why}")));
+            }
+            match self.classify(&task, log, stop) {
+                Ok(Ok((needs_local, why))) => {
+                    let (execution, reason) = cloud::classified("classification", needs_local, why.as_deref());
+                    procs::log_line(log, &format!("--- {reason}"));
+                    self.store.event(Some(&task.id), None, "classified", &reason)?;
+                    task = self.store.set_execution(&task.id, execution, Some(&reason))?;
+                }
+                Ok(Err(stopped)) => return Ok(stopped),
+                // When in doubt, this machine: it can do everything.
+                Err(_) if stop() => return Ok(Placement::Stopped),
+                Err(e) => {
+                    let why = format!("could not classify the task: {e:#}");
+                    procs::log_line(log, &format!("--- {why}"));
+                    self.store.event(Some(&task.id), None, "classify_failed", &why)?;
+                    return Ok(Placement::Run(cloud::LOCAL, why));
+                }
+            }
+        }
+        let (place, why) = cloud::route(task.execution.as_deref(), task.execution_reason.as_deref(), default);
+        Ok(Placement::Run(place, why))
+    }
+
+    /// Ask a cheap read-only agent, in a throwaway worktree, whether the task needs this machine.
+    /// `Ok(Err(_))` means the attempt cannot go on now.
+    fn classify(
+        &self,
+        task: &Task,
+        log: &Path,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<std::result::Result<(bool, Option<String>), Placement>> {
+        let prompt = cloud::classify_prompt(task);
+        let prompt_file = state_dir(&self.root).join("logs").join(format!("{}.classify.prompt.md", task.id));
+        std::fs::write(&prompt_file, &prompt)?;
+        let ws = self.cfg.work_root(&self.root).join(format!("classify-{}", task.id));
+        {
+            let _g = self.git_lock.lock().unwrap();
+            let (tip, _) = self.integration_tip()?;
+            gitops::add_detached_worktree(&self.root, &ws, &tip).context("creating classification worktree")?;
+        }
+        let cfg = agent::read_only(&self.cfg.agent);
+        let (mut limits, _) = self.limits_for(task);
+        if let Some(model) = agent::cheap_model(&cfg.provider) {
+            limits.model = Some(model.to_string());
+        }
+        let run = self.run_agent(&cfg, task, &ws, &prompt, &prompt_file, log, limits, stop);
+        {
+            let _g = self.git_lock.lock().unwrap();
+            if let Err(e) = gitops::remove_worktree(&self.root, &ws) {
+                procs::log_line(log, &format!("--- forgetrain: could not remove the classification worktree: {e:#}"));
+            }
+        }
+        let run = match run? {
+            AgentRun::Deferred(why) | AgentRun::LimitHit(why) => return Ok(Err(Placement::Deferred(why))),
+            AgentRun::Ran(run) => run,
+        };
+        if !run.check(log, cfg.timeout_minutes)? {
+            return Ok(Err(Placement::Stopped));
+        }
+        let said = run.result.and_then(|r| r.text).unwrap_or_else(|| {
+            let output = read_from(log, run.offset);
+            split::unwrap_message(&output).unwrap_or(output)
+        });
+        Ok(Ok(cloud::parse_classification(&said)?))
+    }
+
+    /// Run an attempt in the provider's cloud: publish the task branch, start a session, wait for its
+    /// work and bring it into the task worktree.
+    fn run_cloud(
+        &self,
+        task: &Task,
+        ws: &Path,
+        branch: &str,
+        prompt: &str,
+        log: &Path,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<CloudRun> {
+        let cloud = match Cloud::detect(&self.cfg, &self.root) {
+            Ok(c) => c,
+            Err(why) => return Ok(CloudRun::Unavailable(why)),
+        };
+        let mut env: Vec<(String, String)> = self.cfg.project.env.clone().into_iter().collect();
+        let mut account = None;
+        match accounts::Accounts::open_default()?.pick(&self.cfg.agent.provider)? {
+            accounts::Pick::Default => {}
+            accounts::Pick::Chosen(c) => {
+                env.extend(accounts::env_for(&c.0));
+                account = Some(c.0.name.clone());
+            }
+            accounts::Pick::Exhausted(why) => return Ok(CloudRun::Deferred(why)),
+        }
+        self.store.set_account(&task.id, account.as_deref())?;
+        if gitops::is_dirty(ws)? {
+            if !self.cfg.agent.auto_commit {
+                return Ok(CloudRun::Unavailable("the worktree has uncommitted changes".into()));
+            }
+            gitops::commit_all(ws, &format!("{}\n\nForgeTrain task {}", task.title, task.id))?;
+        }
+        let from = gitops::rev(ws, "HEAD")?;
+        let refspec = format!("{from}:refs/heads/{branch}");
+        if let Err(e) = gitops::git(ws, &["push", "--force", &cloud.remote, &refspec]) {
+            return Ok(CloudRun::Unavailable(format!("could not push the task branch: {e:#}")));
+        }
+        // The remote copy only serves the session; the task branch lives here.
+        let unpublish = || {
+            if let Err(e) = gitops::delete_remote_branch(&self.root, &cloud.remote, branch) {
+                procs::log_line(log, &format!("--- forgetrain: could not delete the remote task branch: {e:#}"));
+            }
+        };
+        let token = format!("{}-{}-{}", task.id, task.attempts, crate::store::short_id());
+        let scratch = state_dir(&self.root).join("logs").join(format!("{}.cloud", task.id));
+        let call = cloud::Call { cwd: ws, env: &env, scratch: &scratch, stop };
+        let session = match cloud.submit(&call, branch, &cloud.prompt(prompt, branch, &token)) {
+            Ok(s) => s,
+            Err(_) if stop() => return Ok(CloudRun::Stopped),
+            Err(e) => {
+                unpublish();
+                return Ok(CloudRun::Unavailable(format!("{e:#}")));
+            }
+        };
+        let note = format!("{} session {}: {}", cloud.name(), session.id, session.url);
+        procs::log_line(log, &format!("--- {note} (its cost is not reported to ForgeTrain)"));
+        self.store.event(Some(&task.id), None, "cloud_started", &note)?;
+
+        let started = std::time::Instant::now();
+        let limit = self.cfg.agent.timeout_minutes * 60;
+        let mut failures = 0;
+        let work = loop {
+            let wait = std::time::Instant::now();
+            while !stop() && wait.elapsed().as_secs() < self.cfg.agent.cloud_poll_seconds.max(1) {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            if stop() {
+                let note = format!(
+                    "stopped waiting for {}; the CLI cannot cancel it, stop it there if it is still running",
+                    session.url
+                );
+                procs::log_line(log, &format!("--- {note}"));
+                self.store.event(Some(&task.id), None, "cloud_abandoned", &note)?;
+                return Ok(CloudRun::Stopped);
+            }
+            match cloud.poll(&call, &session, branch, &from, &token) {
+                Ok(Poll::Running) => failures = 0,
+                Ok(Poll::Done(work)) => break work,
+                Ok(Poll::Failed(why)) => bail!("{why} (see {})", session.url),
+                Err(_) if stop() => continue,
+                Err(e) => {
+                    failures += 1;
+                    procs::log_line(log, &format!("--- could not check the cloud session: {e:#}"));
+                    if failures >= 20 {
+                        bail!("could not check the cloud session {}: {e:#}", session.url);
+                    }
+                }
+            }
+            if limit > 0 && started.elapsed().as_secs() >= limit {
+                bail!(
+                    "cloud session not finished after {} minutes (agent.timeout_minutes); see {}",
+                    self.cfg.agent.timeout_minutes,
+                    session.url
+                );
+            }
+        };
+        procs::log_line(log, "--- cloud session finished");
+        match work {
+            Work::Pushed { head, message } => {
+                if !gitops::is_ancestor(ws, &from, &head) {
+                    bail!("the branch pushed by {} does not build on {}", session.url, short(&from));
+                }
+                // An empty commit only carries the answer.
+                if !gitops::git_ok(ws, &["diff", "--quiet", &from, &head]) {
+                    gitops::git(ws, &["reset", "--hard", &head])?;
+                }
+                unpublish();
+                Ok(CloudRun::Done(message))
+            }
+            Work::Patch(diff) => {
+                let file = scratch.with_extension("patch");
+                std::fs::write(&file, diff)?;
+                gitops::git(ws, &["apply", "--index", "--3way", "--whitespace=nowarn", &file.to_string_lossy()])
+                    .with_context(|| format!("applying the diff of {}", session.url))?;
+                gitops::commit_all(ws, &format!("{}\n\nForgeTrain task {}", task.title, task.id))?;
+                unpublish();
+                Ok(CloudRun::Done(String::new()))
+            }
+        }
     }
 
     // ---------------------------------------------------------------- repair
@@ -1125,11 +1372,22 @@ impl Engine {
         let subtasks: Vec<NewSubtask> = points
             .iter()
             .filter(|p| p.done_in().is_none())
-            .map(|p| NewSubtask {
-                title: p.title.clone(),
-                description: p.description.clone().unwrap_or_default(),
-                priority: p.priority,
-                depends_on: p.depends_on.iter().flatten().filter_map(|&d| position[d]).collect(),
+            .map(|p| {
+                let (execution, execution_reason) = match p.needs_local {
+                    Some(needs) => {
+                        let (e, why) = cloud::classified("triage", needs, p.local_reason.as_deref());
+                        (e, Some(why))
+                    }
+                    None => (None, None),
+                };
+                NewSubtask {
+                    execution,
+                    execution_reason,
+                    title: p.title.clone(),
+                    description: p.description.clone().unwrap_or_default(),
+                    priority: p.priority,
+                    depends_on: p.depends_on.iter().flatten().filter_map(|&d| position[d]).collect(),
+                }
             })
             .collect();
         // Subtasks do not inherit their epic's dependencies, so each one gets them.

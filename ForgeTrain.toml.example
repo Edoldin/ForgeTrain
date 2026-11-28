@@ -39,6 +39,11 @@ max_budget_usd = 0
 #   spending limit per task over all its attempts (Claude Code only), 0 = none
 daily_budget_usd = 0
 #   stop starting attempts once this was spent in the last 24 hours, 0 = none
+default_execution = "local"
+#   local | cloud: where tasks that do not need this machine run (cloud needs a GitHub remote)
+cloud_environment = ""
+#   Codex cloud environment id (see `codex cloud`); Codex only
+cloud_poll_seconds = 30
 # [[agent.route]]
 # labels = ["mechanical", "docs"]
 # model = "haiku"
