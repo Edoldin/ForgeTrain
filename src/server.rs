@@ -210,12 +210,16 @@ struct NewTask {
     max_budget_usd: Option<f64>,
     #[serde(default)]
     labels: Vec<String>,
+    priority: Option<i64>,
 }
 
 async fn add_task(Extension(st): Extension<Arc<Project>>, Json(body): Json<NewTask>) -> ApiResult {
     let e = Arc::clone(&st.engine);
     let t = blocking(move || {
-        let t = e.store.add_task(&body.title, &body.description, body.ready)?;
+        let mut t = e.store.add_task(&body.title, &body.description, body.ready)?;
+        if let Some(p) = body.priority {
+            t = e.store.set_priority(&t.id, Some(p))?;
+        }
         if body.model.is_some() || body.max_budget_usd.is_some() || !body.labels.is_empty() {
             let labels = (!body.labels.is_empty()).then_some(body.labels.as_slice());
             return e.store.set_options(&t.id, body.model.as_deref(), body.max_budget_usd, labels);
@@ -598,7 +602,7 @@ pub fn hub_dir() -> PathBuf {
     }
 }
 
-fn hub_file() -> PathBuf {
+pub fn hub_file() -> PathBuf {
     hub_dir().join("server.json")
 }
 

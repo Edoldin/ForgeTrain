@@ -22,6 +22,8 @@ pub struct Ticket {
     pub body: String,
     pub url: Option<String>,
     pub labels: Vec<String>,
+    /// When the ticket was created (RFC 3339), used to import oldest first.
+    pub created_at: Option<String>,
 }
 
 pub struct Connector<'a> {
@@ -183,6 +185,7 @@ pub fn parse_tickets(r: &Value) -> Result<Vec<Ticket>> {
                 body: t.get("body").and_then(Value::as_str).unwrap_or("").to_string(),
                 url: t.get("url").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string),
                 labels,
+                created_at: t.get("created_at").and_then(Value::as_str).map(str::to_string),
             })
         })
         .collect()
@@ -268,7 +271,7 @@ mod github {
                     "--limit".into(),
                     limit,
                     "--json".into(),
-                    "number,title,body,url,labels".into(),
+                    "number,title,body,url,labels,createdAt".into(),
                 ];
                 for l in opts.get("labels").and_then(Value::as_array).into_iter().flatten() {
                     if let Some(l) = l.as_str() {
@@ -290,6 +293,7 @@ mod github {
                             "title": i["title"],
                             "body": i["body"],
                             "url": i["url"],
+                            "created_at": i["createdAt"],
                             "labels": i["labels"].as_array().into_iter().flatten().map(|l| l["name"].clone()).collect::<Vec<_>>(),
                         })
                     })

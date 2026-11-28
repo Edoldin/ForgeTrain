@@ -33,7 +33,8 @@ fn tools() -> Value {
                     "ready": { "type": "boolean", "description": "Queue for execution immediately (default true)" },
                     "model": { "type": "string", "description": "Model for this task, e.g. a cheaper one for mechanical work" },
                     "max_budget_usd": { "type": "number", "description": "Spending limit over all attempts" },
-                    "labels": { "type": "array", "items": { "type": "string" }, "description": "Labels matched by [[agent.route]] rules" }
+                    "labels": { "type": "array", "items": { "type": "string" }, "description": "Labels matched by [[agent.route]] rules" },
+                    "priority": { "type": "integer", "description": "Lower runs first (0 = most urgent); omit for normal order" }
                 },
                 "required": ["title"]
             }
@@ -102,6 +103,9 @@ fn call(engine: &Engine, name: &str, args: &Value) -> Result<String> {
             if s("model").is_some() || budget.is_some() || !labels.is_empty() {
                 let labels = (!labels.is_empty()).then_some(labels.as_slice());
                 t = engine.store.set_options(&t.id, s("model").as_deref(), budget, labels)?;
+            }
+            if let Some(p) = args.get("priority").and_then(Value::as_i64) {
+                t = engine.store.set_priority(&t.id, Some(p))?;
             }
             let mut out = format!("Created task {} [{}]: {}", t.id, t.status, t.title);
             if ready && server::running_server(&engine.root).is_none() {

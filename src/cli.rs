@@ -146,6 +146,9 @@ pub enum TaskCommands {
         /// Label used by [[agent.route]] rules (repeatable)
         #[arg(long = "label", value_name = "LABEL")]
         labels: Vec<String>,
+        /// Scheduling priority: lower runs first (0 = most urgent); tasks without one run last
+        #[arg(long, value_name = "N")]
+        priority: Option<i64>,
     },
     /// Change a task's model, budget or labels ("" / 0 clears)
     Edit {
@@ -157,6 +160,9 @@ pub enum TaskCommands {
         /// Replace the labels (repeatable; pass --label "" to clear)
         #[arg(long = "label", value_name = "LABEL")]
         labels: Option<Vec<String>>,
+        /// Scheduling priority (lower runs first); -1 clears it
+        #[arg(long, value_name = "N", allow_negative_numbers = true)]
+        priority: Option<i64>,
     },
     /// List tasks
     List {
@@ -518,8 +524,12 @@ fn init(repo: Option<&Path>, force: bool) -> Result<()> {
 fn task(root: &Path, command: TaskCommands) -> Result<()> {
     let e = Engine::open(root)?;
     match command {
-        TaskCommands::Add { title, description, ready, model, budget, labels } => {
+        TaskCommands::Add { title, description, ready, model, budget, labels, priority } => {
             let t = e.store.add_task(&title, &description, ready)?;
+            let t = match priority {
+                Some(p) => e.store.set_priority(&t.id, Some(p))?,
+                None => t,
+            };
             let t = if model.is_some() || budget.is_some() || !labels.is_empty() {
                 e.store.set_options(
                     &t.id,
@@ -539,13 +549,19 @@ fn task(root: &Path, command: TaskCommands) -> Result<()> {
                 limits.model.map(|m| format!("  model={m}")).unwrap_or_default(),
                 total.map(|b| format!("  budget={}", engine::usd(b))).unwrap_or_default()
             );
+            if let Some(p) = t.priority {
+                println!("  priority {p}");
+            }
             if ready && server::running_server(root).is_none() {
                 println!("No server running; start one with 'forgetrain serve --detach' or run 'forgetrain run'.");
             }
         }
-        TaskCommands::Edit { id, model, budget, labels } => {
-            if model.is_none() && budget.is_none() && labels.is_none() {
-                bail!("nothing to change; pass --model, --budget or --label");
+        TaskCommands::Edit { id, model, budget, labels, priority } => {
+            if model.is_none() && budget.is_none() && labels.is_none() && priority.is_none() {
+                bail!("nothing to change; pass --model, --budget, --label or --priority");
+            }
+            if let Some(p) = priority {
+                e.store.set_priority(&id, (p >= 0).then_some(p))?;
             }
             let t = e.store.set_options(&id, model.as_deref(), budget, labels.as_deref())?;
             let (limits, total) = e.limits_for(&t);
@@ -973,11 +989,21 @@ fn stop_all() -> Result<()> {
         bail!("server refused shutdown ({code}): {body}");
     }
     println!("Stopping the server at {url} for every repository...");
+    // The server removes its file as its very last step, after releasing every repository.
+    let mut unreachable_since: Option<std::time::Instant> = None;
     for _ in 0..1200 {
         std::thread::sleep(Duration::from_millis(100));
-        if server::running_hub().is_none() {
+        if !server::hub_file().exists() {
             println!("Stopped.");
             return Ok(());
+        }
+        if server::running_hub().is_none() {
+            let since = *unreachable_since.get_or_insert_with(std::time::Instant::now);
+            if since.elapsed() > Duration::from_secs(70) {
+                let _ = std::fs::remove_file(server::hub_file());
+                println!("Stopped (stale server file removed).");
+                return Ok(());
+            }
         }
     }
     bail!("server still running after 120s")

@@ -39,7 +39,8 @@ PROTOCOL = 1
 def fetch_tickets(options, repo):
     """Return the tickets ForgeTrain should turn into tasks.
 
-    Each ticket: {"id": str, "title": str, "body": str, "url": str | None, "labels": [str]}.
+    Each ticket: {"id": str, "title": str, "body": str, "url": str | None, "labels": [str],
+    "created_at": "RFC 3339 date" | None}.
     Return only tickets that are ready for an agent (e.g. filtered by label or status): ForgeTrain
     never imports the same id twice, so returning old tickets again is harmless.
     """
@@ -51,6 +52,7 @@ def fetch_tickets(options, repo):
             "body": t.get("body", ""),
             "url": t.get("url"),
             "labels": t.get("labels", []),
+            "created_at": t.get("created_at"),  # optional (RFC 3339): imports go oldest first
         }
         for t in store["tickets"]
         if t.get("status", "open") == "open"

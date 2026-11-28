@@ -376,7 +376,7 @@ function taskRow(t) {
   return `<tr>
     <td class="id">${t.id}</td>
     <td class="main"><div class="title">${esc(t.title)}</div>${desc}${why}${sub ? `<div class="sub">${sub}</div>` : ""}</td>
-    <td class="st">${statusChip(t.status, t.status === "running")}${t.cancel_requested ? `<div class="small">cancelling…</div>` : ""}<div class="small">${ago(t.updated_at)}</div></td>
+    <td class="st">${statusChip(t.status, t.status === "running")}${t.priority != null ? ` <span class="chip" title="Priority ${t.priority}: lower runs first">P${t.priority}</span>` : ""}${t.cancel_requested ? `<div class="small">cancelling…</div>` : ""}<div class="small">${ago(t.updated_at)}</div></td>
     <td class="num small"><div>${t.attempts} ${t.attempts === 1 ? "try" : "tries"}</div>${cost}${t.model ? `<div class="mono">${esc(t.model)}</div>` : ""}${t.account ? `<div title="Agent account of the latest attempt">${esc(t.account)}</div>` : ""}</td>
     <td class="act"><div class="actions">${actionsFor(t)}</div></td></tr>`;
 }

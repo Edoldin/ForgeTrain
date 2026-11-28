@@ -41,6 +41,9 @@ pub struct ConnectorConfig {
     /// Task events reported back to the ticket.
     pub report: Vec<String>,
     pub timeout_seconds: u64,
+    /// Labels that set the priority of imported tasks, most urgent first
+    /// (e.g. ["prio:P0", "prio:P1", "prio:P2"]); tickets with none of them run after those that have one.
+    pub priority_labels: Vec<String>,
     /// Connector-specific settings, passed through verbatim.
     pub options: toml::Table,
 }
@@ -56,6 +59,7 @@ impl Default for ConnectorConfig {
             poll_minutes: 5,
             report: EVENTS.iter().map(|s| s.to_string()).collect(),
             timeout_seconds: 120,
+            priority_labels: vec![],
             options: toml::Table::new(),
         }
     }

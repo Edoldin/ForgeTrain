@@ -487,6 +487,7 @@ mod tests {
             labels: vec![],
             cost_usd: 0.0,
             account: None,
+            priority: None,
         }
     }
 

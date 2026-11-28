@@ -1313,7 +1313,14 @@ impl Engine {
         let mut results = vec![];
         for cfg in self.cfg.connectors.iter().filter(|c| c.import && only.is_none_or(|n| n == c.name)) {
             let r = (|| {
-                let tickets = Connector::new(cfg, &self.root).list()?;
+                let mut tickets = Connector::new(cfg, &self.root).list()?;
+                // Oldest first, so the queue follows the order tickets were filed in.
+                if tickets.iter().all(|t| t.created_at.is_some()) {
+                    tickets.sort_by_cached_key(|t| {
+                        let c = t.created_at.as_deref().unwrap_or_default();
+                        chrono::DateTime::parse_from_rfc3339(c).map(|d| d.timestamp_millis()).unwrap_or(i64::MAX)
+                    });
+                }
                 let mut n = 0;
                 for t in tickets {
                     let mut description = t.body.trim().to_string();
@@ -1321,11 +1328,18 @@ impl Engine {
                         description.push_str(&format!("\n\nTicket: {u}"));
                     }
                     let ready = cfg.import_as == "ready";
-                    if self
-                        .store
-                        .import_ticket(&cfg.name, &t.id, t.url.as_deref(), &t.title, &description, &t.labels, ready)?
-                        .is_some()
-                    {
+                    if let Some(task) = self.store.import_ticket(
+                        &cfg.name,
+                        &t.id,
+                        t.url.as_deref(),
+                        &t.title,
+                        &description,
+                        &t.labels,
+                        ready,
+                    )? {
+                        if let Some(p) = cfg.priority_labels.iter().position(|l| t.labels.contains(l)) {
+                            self.store.set_priority(&task.id, Some(p as i64))?;
+                        }
                         n += 1;
                     }
                 }

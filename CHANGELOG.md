@@ -98,6 +98,11 @@ Makes the pipeline work for large projects (slow test suites, remote-first workf
   running agents are requeued. A systemd service is restarted by systemd. On platforms without prebuilt
   binaries, it points to `cargo install`.
 
+- **Queue order and priorities**: tickets are imported oldest first (connectors may send `created_at`; the
+  github connector does), and `priority_labels` on a connector turns labels such as `prio:P0` into task
+  priorities. Ready tasks, and completed tasks waiting for a train, are taken by priority, then by age.
+  `task add/edit --priority N`, `priority` in `POST /api/tasks`.
+
 ### Changed
 - `create_pr = true` now delivers through the built-in github connector (same behaviour; PR bodies link
   imported GitHub issues with `Closes #n`).

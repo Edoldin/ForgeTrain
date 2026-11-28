@@ -23,6 +23,7 @@ import_as = "backlog"              # "backlog": review imported tasks first; "re
 poll_minutes = 5                   # server: how often to look for new tickets
 report = ["started", "completed", "integrable", "merged", "no_change", "failed", "cancelled"]  # events sent back
 timeout_seconds = 120              # per request; the process tree is killed after it
+priority_labels = ["prio:P0", "prio:P1", "prio:P2"]   # optional: label -> priority (most urgent first)
 options = { labels = ["forgetrain"] }   # free-form, passed to the connector verbatim
 
 [integration]
@@ -89,7 +90,10 @@ Return the tickets that are ready to become tasks.
   ]}
 ```
 
-`id` (a string or number) and `title` are required. ForgeTrain never imports the same `(connector, id)`
+`id` (a string or number) and `title` are required. Optional `created_at` (RFC 3339): when every ticket
+has it, they are imported oldest first, so the queue follows the order they were filed in. Tasks run in
+queue order: by priority first (`priority_labels` of the connector maps ticket labels to priorities,
+most urgent first), then by creation. ForgeTrain never imports the same `(connector, id)`
 twice, so returning already-imported tickets is harmless. Filter by label, status or query in the
 connector, using `options`. The task description is the body plus a `Ticket: <url>` line.
 

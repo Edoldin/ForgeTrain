@@ -1116,3 +1116,55 @@ fn server_restarts_itself_with_its_repositories() {
     });
     assert_eq!(http(&url, "GET", "/api/health", None, None).0, 200);
 }
+
+#[test]
+fn tickets_import_oldest_first_and_priorities_order_the_queue() {
+    let Some(py) = python() else {
+        eprintln!("skipping: no Python 3 interpreter found");
+        return;
+    };
+    let r = setup(1, "");
+    let store = r.root.parent().unwrap().join("tracker.json");
+    // Listed newest first, like `gh issue list`.
+    std::fs::write(
+        &store,
+        r#"[{"id": "3", "title": "Docs P2", "labels": ["prio:P2"], "created_at": "2026-01-03T00:00:00Z"},
+            {"id": "2", "title": "No priority", "labels": [], "created_at": "2026-01-02T00:00:00Z"},
+            {"id": "1", "title": "Core P0", "labels": ["prio:P0"], "created_at": "2026-01-01T00:00:00Z"}]"#,
+    )
+    .unwrap();
+    let template = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("examples/connectors/template_connector.py");
+    append_config(
+        &r.root,
+        &format!(
+            "[[connectors]]\nname = \"tracker\"\ncommand = [{:?}, {}]\nimport_as = \"ready\"\nreport = []\n\
+             priority_labels = [\"prio:P0\", \"prio:P1\", \"prio:P2\"]\noptions = {{ file = {} }}\n",
+            py,
+            toml_str(&template),
+            toml_str(&store)
+        ),
+    );
+    ft_ok(&r.root, &["import"]);
+    let titles: Vec<String> = tasks(&r.root).iter().map(|t| t["title"].as_str().unwrap().to_string()).collect();
+    assert_eq!(titles, ["Core P0", "No priority", "Docs P2"], "imported in creation order");
+    let prio = |title: &str| tasks(&r.root).into_iter().find(|t| t["title"] == title).unwrap()["priority"].clone();
+    assert_eq!(prio("Core P0"), 0);
+    assert_eq!(prio("Docs P2"), 2);
+    assert!(prio("No priority").is_null());
+
+    // A manual urgent task jumps the queue; then P0, P2, and the unprioritized one last.
+    let urgent = ft_ok(&r.root, &["task", "add", "Urgent fix", "--ready", "--priority", "0"]);
+    assert!(urgent.contains("priority 0"), "{urgent}");
+    let mut order = vec![];
+    for _ in 0..4 {
+        ft_ok(&r.root, &["run", "--limit", "1"]);
+        let done: Vec<String> = tasks(&r.root)
+            .iter()
+            .filter(|t| t["status"] == "completed" && !order.contains(&t["title"].as_str().unwrap().to_string()))
+            .map(|t| t["title"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(done.len(), 1, "{done:?}");
+        order.push(done[0].clone());
+    }
+    assert_eq!(order, ["Core P0", "Urgent fix", "Docs P2", "No priority"]);
+}

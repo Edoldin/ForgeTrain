@@ -47,6 +47,8 @@ pub struct Task {
     pub cost_usd: f64,
     /// Agent account used by the latest attempt (see `forgetrain account`).
     pub account: Option<String>,
+    /// Scheduling priority: lower runs first; tasks without one run after prioritized ones.
+    pub priority: Option<i64>,
 }
 
 /// A pending progress report for a ticket connector.
@@ -135,7 +137,7 @@ pub struct Store {
     path: PathBuf,
 }
 
-const TASK_COLS: &str = "id,title,description,status,branch,workspace,head_commit,train_id,attempts,last_error,cancel_requested,created_at,updated_at,started_at,finished_at,start_commit,source,ext_id,ext_url,model,max_budget_usd,labels,cost_usd,account";
+const TASK_COLS: &str = "id,title,description,status,branch,workspace,head_commit,train_id,attempts,last_error,cancel_requested,created_at,updated_at,started_at,finished_at,start_commit,source,ext_id,ext_url,model,max_budget_usd,labels,cost_usd,account,priority";
 
 fn map_task(r: &Row<'_>) -> rusqlite::Result<Task> {
     Ok(Task {
@@ -163,6 +165,7 @@ fn map_task(r: &Row<'_>) -> rusqlite::Result<Task> {
         labels: r.get::<_, Option<String>>(21)?.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default(),
         cost_usd: r.get(22)?,
         account: r.get(23)?,
+        priority: r.get(24)?,
     })
 }
 
@@ -236,6 +239,7 @@ impl Store {
             ("tasks", "labels", "TEXT"),
             ("tasks", "cost_usd", "REAL NOT NULL DEFAULT 0"),
             ("tasks", "account", "TEXT"),
+            ("tasks", "priority", "INTEGER"),
             ("events", "train_id", "TEXT"),
             ("trains", "parent", "TEXT"),
         ];
@@ -292,7 +296,10 @@ impl Store {
         let rows = match status {
             Some(s) => {
                 let mut st =
-                    c.prepare(&format!("SELECT {TASK_COLS} FROM tasks WHERE status=?1 ORDER BY created_at, rowid"))?;
+                    // Queue order: priority first (lower = sooner, none = last), then creation order.
+                    c.prepare(&format!(
+                        "SELECT {TASK_COLS} FROM tasks WHERE status=?1 ORDER BY COALESCE(priority, 1000000), created_at, rowid"
+                    ))?;
                 st.query_map([s], map_task)?.collect::<rusqlite::Result<Vec<_>>>()?
             }
             None => {
@@ -559,6 +566,14 @@ impl Store {
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// Set (Some(Some(n))) or clear (Some(None)) the scheduling priority.
+    pub fn set_priority(&self, id: &str, priority: Option<i64>) -> Result<Task> {
+        let t = self.task(id)?;
+        self.conn()?
+            .execute("UPDATE tasks SET priority=?2, updated_at=?3 WHERE id=?1", params![t.id, priority, now()])?;
+        self.task(&t.id)
     }
 
     pub fn set_account(&self, id: &str, account: Option<&str>) -> Result<()> {
