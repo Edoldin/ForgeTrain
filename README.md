@@ -225,6 +225,9 @@ server could start it before you add one.
 - Dependencies apply only to the task they are set on: subtasks do not inherit their epic's, so set
   them on the subtasks. Another task may depend on an epic. Cycles are refused, including a subtask
   that depends on its own epic.
+- Connectors can import the hierarchy: the `github` one maps sub-issues and `- [ ] #n` checklists to
+  epics, ticks them as subtasks land and, with `create_subissues = true`, creates issues for subtasks you
+  add ([details](docs/connectors.md#built-in-connectors)).
 - Dependents build on their dependencies' changes through chained candidates (`chain = true`). With
   `chain = false` an `integrable` dependency is not yet part of the base a dependent starts from.
 

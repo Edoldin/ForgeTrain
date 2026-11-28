@@ -8,6 +8,10 @@ configuration keys but existing `ForgeTrain.toml` files keep working.
 Makes the pipeline work for large projects (slow test suites, remote-first workflows) without workarounds.
 
 ### Added
+- **Epics from tickets**: connectors may return an optional `parent` ticket id. The `github` connector
+  fills it from sub-issues or `- [ ] #n` checklists, ticks the epic's boxes as subtasks land (closing it
+  with `close_on_merged` only once all of them are closed) and, with `create_subissues = true`, creates
+  sub-issues for subtasks added to an imported issue.
 - **Checks per stage**: `validation.task` (every task, keep it fast) and `validation.train` (once per
   integration candidate). `validation.commands` remains the default for both. Every check receives
   `FORGETRAIN_STAGE=task|train|isolation`.
