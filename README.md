@@ -43,6 +43,12 @@ or [Codex](https://github.com/openai/codex).
 
 From source, pinned to a release: `cargo install --git https://github.com/Edoldin/ForgeTrain --tag v0.2.0`.
 
+**Updating.** `forgetrain update` installs the latest release (`--check` only reports whether there is
+one); the dashboard shows an *Update to vX* button. The archive is verified against the release's
+`SHA256SUMS`, the new binary must run before it replaces the current one, and a running server restarts on
+it with all its repositories, requeuing running agents. On platforms without prebuilt binaries, use
+`cargo install`.
+
 ## Quick start
 
 Inside the git repository you want agents to work on:
@@ -85,7 +91,8 @@ codex mcp add forgetrain -- forgetrain mcp           # Codex
 
 For other MCP clients, run `forgetrain mcp` (stdio) with the repository as working directory, or pass
 `--repo <path>`. Tools: `forgetrain_status`, `forgetrain_add_task`, `forgetrain_list_tasks`,
-`forgetrain_show_task`, `forgetrain_task_action`, `forgetrain_split_task`, `forgetrain_list_trains`, `forgetrain_start_server`.
+`forgetrain_show_task`, `forgetrain_task_action`, `forgetrain_split_task`,
+`forgetrain_import_tickets`, `forgetrain_list_trains`, `forgetrain_start_server`.
 
 An optional agent skill describing the workflow is in [`skills/forgetrain/SKILL.md`](skills/forgetrain/SKILL.md)
 (also shipped in each release archive).
@@ -388,7 +395,7 @@ environment, push or session start), the task runs local with a `cloud_fallback`
 | `forgetrain doctor` | Verify the setup: base freshness, agent permissions, checks per stage |
 | `forgetrain serve [--detach] [--bind ADDR] [--no-scheduler]` | Server: scheduler, dashboard, API |
 | `forgetrain stop [--all]` / `forgetrain open` | Stop serving this repository (or everything) / open its dashboard |
-| `forgetrain projects` | Repositories served by the running server |
+| `forgetrain projects [--json]` | Repositories served by the running server |
 | `forgetrain task add TITLE [-d TEXT] [--ready] [--model M] [--budget USD] [--label L] [--priority N] [--parent ID] [--depends-on ID] [--execution local\|cloud\|auto]` | Add a task, optionally as a subtask and after other tasks |
 | `forgetrain task edit ID [--model M] [--budget USD] [--label L] [--priority N] [--parent ID] [--depends-on ID] [--execution local\|cloud\|auto]` | Change model, budget, labels, priority, epic, dependencies (`""` clears) or where it runs |
 | `forgetrain task split ID [--ready]` | Break a task into subtasks with a read-only agent |
@@ -433,7 +440,7 @@ env = { CARGO_TARGET_DIR = "/home/me/.cache/ft-target" }  # extra env for agents
 
 [agent]
 provider = "claude"                  # claude | codex | gemini | grok | opencode | custom
-executable = ""                      # default: claude / codex from PATH
+executable = ""                      # default: the provider's CLI from PATH
 permissions = "auto"                 # edit | auto | full (see below)
 args = []                            # explicit args override `permissions`
 extra_args = ["--model", "sonnet"]
@@ -445,6 +452,9 @@ prompt_file = ""                     # more prompt text from a file in the repo
 model = "opus"                       # default model (empty = the agent's default)
 max_budget_usd = 5                   # per task, over all attempts (0 = no limit)
 daily_budget_usd = 100               # no new attempts once this was spent in 24h
+default_execution = "local"          # local | cloud, for tasks that do not need this machine
+cloud_environment = ""               # Codex cloud environment id (Codex only)
+cloud_poll_seconds = 30              # how often a cloud session is checked
 
 [[agent.route]]                      # first rule whose labels match the task wins
 labels = ["mechanical", "docs"]
@@ -533,6 +543,10 @@ exceed the limit by the cost of one step. Other agents can report cost by printi
 | `auto` | `-p --permission-mode auto`: may run commands it judges safe (tests, builds, tools) | `exec --full-auto -` (sandboxed) |
 | `full` | `-p --permission-mode bypassPermissions` | `exec --dangerously-bypass-approvals-and-sandbox -` |
 
+For the other providers, `edit` / `auto` / `full` mean: Gemini CLI `--approval-mode auto_edit` for `edit`
+and `yolo` otherwise; Grok Build adds `--always-approve` except with `edit`; OpenCode runs
+`run --format json` with every preset.
+
 `custom` agents use `executable` + `args` and receive `FORGETRAIN_TASK_ID`, `FORGETRAIN_TASK_TITLE`,
 `FORGETRAIN_PROMPT_FILE` and `FORGETRAIN_WORKSPACE`. Use `full` only on a machine and repository where
 unattended command execution is acceptable.
@@ -555,6 +569,8 @@ All endpoints are JSON. Send `Authorization: Bearer <token>` when a token is con
 | `POST /api/import` | Import new tickets from the connectors |
 | `GET /api/events?limit=N`, `GET /api/health`, `POST /api/shutdown` | Misc |
 | `GET /api/projects`, `POST /api/projects` `{path}`, `POST /api/hub/shutdown` | Repositories served by the server |
+| `GET /api/update[?refresh=1]`, `POST /api/update` | Latest release (`current`, `latest`, `available`, `supported`, `release_url`, `checked_at`, `error`) / install it and restart the server |
+| `POST /api/hub/restart` | Restart the server |
 | `GET /api/system` | Server resources: `hostname`, `os`, `cpu` (`count`, `usage_percent`, `load_average`, null on Windows), `memory` and `swap`, `server` (`version`, `uptime_seconds`, own `memory`), `projects` (`disk` `total`/`free` of the repository's volume, `worktrees_bytes`, measured in the background at most once a minute and null until the first result) and `agents` (processes, `cpu_percent` of the machine and `memory` of each running task's process tree). Sizes in bytes |
 | `GET /api/accounts[?refresh=1]`, `POST /api/accounts` `{name, provider, mode, api_key?, weekly_limit?}` | Agent accounts with usage / add |
 | `POST /api/accounts/{id}` `{enabled?, weekly_limit?}`, `DELETE /api/accounts/{id}` | Change / remove an account |
@@ -583,7 +599,8 @@ cargo clippy --all-targets
 
 The tests run on Linux and Windows. CI runs only when a `v*` tag is pushed: it tests on both platforms,
 builds the release binaries and publishes the GitHub Release (`.github/workflows/release.yml`).
-To release, bump `version` in `Cargo.toml`, then tag `vX.Y.Z` and push the tag.
+To release, bump `version` in `Cargo.toml` (and `Cargo.lock`), date the `CHANGELOG.md` section, then tag
+`vX.Y.Z` and push the tag.
 
 ## Roadmap
 

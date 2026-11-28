@@ -5,8 +5,8 @@ description: Queue coding tasks for autonomous agents with ForgeTrain, which run
 
 # ForgeTrain
 
-ForgeTrain is a local server that executes coding tasks with an agent CLI (Claude Code or Codex),
-one git worktree per task, validates each result with the project's test commands and merges
+ForgeTrain is a local server that executes coding tasks with an agent CLI (Claude Code, Codex, Gemini
+CLI, Grok Build, OpenCode or a custom one), one git worktree per task, validates each result with the project's test commands and merges
 passing tasks into a candidate branch (`forgetrain/train-*`). It never modifies the target branch.
 
 ## 1. Make sure it is installed
@@ -41,7 +41,8 @@ claude mcp add forgetrain -- forgetrain mcp
 ```
 
 Tools: `forgetrain_status`, `forgetrain_add_task`, `forgetrain_list_tasks`, `forgetrain_show_task`,
-`forgetrain_task_action` (ready, backlog, retry, retry-fresh, cancel, resolve, execution-local/cloud/auto), `forgetrain_split_task`, `forgetrain_list_trains`, `forgetrain_start_server`.
+`forgetrain_task_action` (ready, backlog, retry, retry-fresh, cancel, resolve, execution-local/cloud/auto), `forgetrain_split_task`,
+`forgetrain_import_tickets`, `forgetrain_list_trains`, `forgetrain_start_server`.
 
 ## 4. CLI equivalents
 
@@ -60,7 +61,10 @@ forgetrain sync                # mark tasks whose changes landed in the base as 
 forgetrain stop                # stop serving this repository; --all stops the server
 forgetrain projects            # repositories served by the running server
 forgetrain account list        # agent accounts and how much weekly usage each has left
+forgetrain account add NAME --provider claude   # then: forgetrain account login NAME
 forgetrain provider list       # agent CLIs (opencode has free models, no account needed)
+forgetrain provider install opencode
+forgetrain update --check      # newer release? without --check: install it (the server restarts)
 forgetrain github status       # GitHub link, needed for issues and pull requests
 ```
 
@@ -70,10 +74,17 @@ If a GitHub feature fails with "GitHub is not linked", ask the user to link it: 
 Options tab, `forgetrain github login` (they enter a one-time code in the browser) or
 `forgetrain github token` (they provide the token; never ask them to paste it into the chat).
 
+## Settings
+
+The dashboard's Options tab (`#options`) manages agent accounts and CLIs, GitHub, updates and the project
+and server settings, which it writes to `ForgeTrain.toml`. Ask the user before changing settings, installing
+agent CLIs or updating ForgeTrain (an update restarts the server and requeues running tasks).
+
 ## Tickets
 
 If `[[connectors]]` are configured, tasks can come from the tracker: `forgetrain import` (or the
-`forgetrain_import_tickets` MCP tool), and progress is reported back automatically. To connect a new
+`forgetrain_import_tickets` MCP tool), and progress is reported back automatically. The `github` connector
+imports sub-issues and issue checklists as epics. To connect a new
 tracker, copy `examples/connectors/template_connector.py` (protocol in `docs/connectors.md`) and check it
 with `forgetrain connector test -- python3 my_connector.py`.
 
@@ -85,7 +96,10 @@ with `forgetrain connector test -- python3 my_connector.py`.
 - To break a large task into subtasks automatically: `forgetrain task split <id>` (MCP
   `forgetrain_split_task`). A read-only agent creates them in the backlog (`--ready` queues them).
 - The agent only sees the title and description: include file paths, expected behaviour and how to verify it.
-- Tasks that touch the same lines will conflict in the train; the later one is rejected and can be retried on top of the new target.
+- The scheduler (`scheduler.avoid_overlap`) delays tasks expected to touch the same files as unlanded work,
+  so name the file paths in the description. A task that still conflicts in a train is deferred to a later
+  train (conflict with the same batch) or rejected and requeued: an agent first repairs only the conflict
+  markers (`integration.conflict_repair`), else the task is redone (`integration.conflict_retries`).
 
 ## Local or cloud
 

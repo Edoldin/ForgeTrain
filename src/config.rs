@@ -567,6 +567,8 @@ impl Config {
         let commands = validation.iter().map(|c| format!("{c:?}")).collect::<Vec<_>>().join(", ");
         format!(
             r#"# ForgeTrain configuration. Reference: https://github.com/Edoldin/ForgeTrain#configuration
+# The dashboard's Options tab edits most settings. See also the commands `forgetrain account` (several
+# logins per provider), `provider` (agent CLIs), `github` (link your account) and `update`.
 
 [project]
 target_branch = "{target_branch}"
@@ -680,10 +682,16 @@ poll_seconds = 5
 # [[connectors]]
 # name = "issues"
 # builtin = "github"
+# import = true
 # import_as = "ready"
 #   backlog: review imported tasks first | ready: run them right away
+# poll_minutes = 5
+# timeout_seconds = 120
+# priority_labels = ["prio:P0", "prio:P1"]
+#   labels that set the priority of imported tasks, most urgent first
 # report = ["started", "integrable", "merged", "failed"]
-# options = {{ labels = ["forgetrain"], state = "open" }}
+# options = {{ labels = ["forgetrain"], state = "open", create_subissues = false }}
+#   github: create_subissues makes issues for subtasks added to an imported epic
 "#
         )
     }
@@ -726,6 +734,12 @@ mod tests {
         assert_eq!(cfg.integration.isolation, "bisect");
         assert!(cfg.integration.auto_train && cfg.integration.chain);
         assert!(!cfg.integration.delete_merged_branches);
+    }
+
+    #[test]
+    fn example_file_matches_template() {
+        let example = include_str!("../ForgeTrain.toml.example").replace("\r\n", "\n");
+        assert_eq!(example, Config::render_template("main", "", &["cargo test".into()]));
     }
 
     #[test]
