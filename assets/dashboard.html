@@ -12,6 +12,7 @@
   --accent: #c2410c; --accent-ink: #ffffff; --focus: #2563eb; --warn-bg: #fff4e5;
   --s-backlog: #8a8f96; --s-ready: #2563eb; --s-running: #c2410c; --s-completed: #0f766e;
   --s-integrable: #15803d; --s-merged: #7c3aed; --s-no_change: #0e7490; --s-failed: #b91c1c; --s-cancelled: #6b7280;
+  --s-blocked: var(--s-failed);
   --mono: ui-monospace, "SF Mono", "Cascadia Code", Menlo, Consolas, monospace;
 }
 @media (prefers-color-scheme: dark) {
@@ -120,6 +121,16 @@ td.num { font-variant-numeric: tabular-nums; white-space: nowrap; }
 .empty { color: var(--muted); padding: 22px 4px; text-align: center; overflow-wrap: anywhere; }
 .empty button { margin-left: 8px; }
 
+/* Epics: subtask rows are indented below their parent. */
+tr.nested .tree { margin-left: calc((var(--depth) - 1) * 22px + 4px); padding-left: 14px; border-left: 2px solid var(--line); }
+button.disclose { display: inline-flex; align-items: center; gap: 7px; font-size: 12px; padding: 2px 9px; margin-top: 6px; color: var(--muted); }
+button.disclose::before { content: ""; width: 6px; height: 6px; border-right: 2px solid currentColor; border-bottom: 2px solid currentColor; transform: rotate(-45deg); transition: transform .15s ease-out; }
+button.disclose[aria-expanded="true"]::before { transform: rotate(45deg); }
+.progress { display: flex; flex-wrap: wrap; gap: 4px 10px; align-items: center; margin-top: 6px; font-variant-numeric: tabular-nums; }
+.progress .bar { display: flex; flex: 0 1 180px; min-width: 100px; height: 6px; border-radius: 3px; background: var(--line); overflow: hidden; }
+.progress .bar span { height: 100%; }
+.waits { margin-top: 4px; overflow-wrap: anywhere; }
+
 /* Task filter bar */
 .filters { display: grid; gap: 8px; margin-bottom: 10px; }
 .statuses { display: flex; flex-wrap: wrap; gap: 4px; }
@@ -183,6 +194,9 @@ select { font: inherit; color: var(--ink); background: var(--field); border: 1px
   td.empty { grid-column: 1 / -1; }
   .statuses button { padding: 7px 12px; }
   .actions button, .menu > summary { padding: 8px 12px; font-size: 13px; }
+  tbody tr.nested { margin-left: calc(var(--depth) * 14px); padding-left: 10px; border-left: 2px solid var(--line); }
+  tr.nested .tree { margin: 0; padding: 0; border: 0; }
+  button.disclose { padding: 8px 12px; }
   .count { min-height: 52px; }
   details.new > summary .small { display: none; }
 }
@@ -220,7 +234,7 @@ dialog.settings form { display: flex; flex-direction: column; min-height: 0; }
 [hidden] { display: none !important; }
 .pulse { animation: pulse 1.4s ease-in-out infinite; }
 @keyframes pulse { 50% { opacity: .35; } }
-@media (prefers-reduced-motion: reduce) { .pulse { animation: none; } details.new > summary::before { transition: none; } }
+@media (prefers-reduced-motion: reduce) { .pulse { animation: none; } details.new > summary::before, button.disclose::before { transition: none; } }
 </style>
 </head>
 <body>
@@ -254,6 +268,12 @@ dialog.settings form { display: flex; flex-direction: column; min-height: 0; }
           <label class="field">Model <input type="text" id="model" placeholder="default"></label>
           <label class="field">Budget (USD) <input type="text" id="budget" placeholder="no limit" inputmode="decimal"></label>
           <label class="field wide">Labels <input type="text" id="labels" placeholder="comma separated"></label>
+        </div>
+        <div class="row">
+          <label class="field wide">Parent
+            <select id="parent"><option value="">None</option></select>
+          </label>
+          <label class="field wide">Depends on <input type="text" id="dependsOn" placeholder="task ids, comma separated" autocomplete="off" spellcheck="false"></label>
         </div>
         <div class="row" style="align-items:center">
           <label class="small"><input type="checkbox" id="ready" checked> Queue immediately</label>
@@ -420,7 +440,78 @@ function actionsFor(t) {
   return main.join("");
 }
 
-function taskRow(t) {
+// ---------------------------------------------------------------- epics and dependencies
+const DONE = ["integrable","merged","no_change"];
+// What a task is really doing: epics (tasks with subtasks) have a status derived from them.
+function stateOf(t) { return t.derived_status || t.status; }
+// "blocked" has no filter of its own: it counts and is filtered as failed.
+function filterState(t) { return stateOf(t) === "blocked" ? "failed" : stateOf(t); }
+// Expanded unless the user collapsed it. Kept in memory too, for browsers without storage.
+const epicsOpen = new Map();
+const epicKey = (id) => `forgetrain-epic:${viewProject}:${id}`;
+function epicOpen(id) {
+  const key = epicKey(id);
+  if (!epicsOpen.has(key)) {
+    let stored = null;
+    try { stored = localStorage.getItem(key); } catch {}
+    epicsOpen.set(key, stored !== "closed");
+  }
+  return epicsOpen.get(key);
+}
+function toggleEpic(id) {
+  const key = epicKey(id), open = !epicOpen(id);
+  epicsOpen.set(key, open);
+  try { localStorage.setItem(key, open ? "open" : "closed"); } catch {}
+  renderTasks();
+}
+// The unfinished dependencies of a task that has not done its work yet (same rule as the scheduler).
+function waitingFor(t, byId) {
+  if (!["backlog","ready","failed","cancelled"].includes(t.status)) return [];
+  // A task (or a subtask of it) in a train that is still being assembled cannot be built on yet.
+  const integrating = (d) => runningTrains.has(d.train_id) || allTasks.some(c => c.parent_id === d.id && integrating(c));
+  return (t.depends_on || []).filter(id => { const d = byId.get(id); return !d || !DONE.includes(stateOf(d)) || integrating(d); });
+}
+function progressBar(p) {
+  const n = (s) => p.by_status[s] || 0;
+  const merged = n("merged") + n("no_change"), integrable = n("integrable");
+  const text = [`${merged}/${p.total} merged`, integrable ? `${integrable} integrable` : "",
+    p.running ? `${p.running} running` : "", p.failed ? `${p.failed} failed` : ""].filter(Boolean).join(" · ");
+  const part = (count, s) => count ? `<span style="width:${count / p.total * 100}%;background:var(--s-${s})"></span>` : "";
+  return `<div class="progress"><span class="bar" role="progressbar" aria-label="Subtask progress" aria-valuemin="0" aria-valuemax="${p.total}" aria-valuenow="${merged}" aria-valuetext="${text}">` +
+    part(merged, "merged") + part(integrable, "integrable") + part(p.running, "running") + part(p.failed, "failed") +
+    `</span><span class="small">${text}</span></div>`;
+}
+// Rows in display order. Every match brings its epics along (as context), at the place of the
+// first match inside them; collapsed epics keep their subtasks out.
+function treeRows(matches, byId) {
+  const roots = [], children = new Map(), placed = new Set();
+  for (const match of matches) {
+    const chain = [];
+    for (let t = match; t; t = byId.get(t.parent_id)) chain.unshift(t);
+    for (const t of chain) {
+      if (placed.has(t.id)) continue;
+      placed.add(t.id);
+      if (!byId.has(t.parent_id)) roots.push(t);
+      else if (children.has(t.parent_id)) children.get(t.parent_id).push(t);
+      else children.set(t.parent_id, [t]);
+    }
+  }
+  const rows = (t, depth) => {
+    const subtasks = children.get(t.id) || [];
+    const open = !!t.progress && epicOpen(t.id);
+    return taskRow(t, { depth, open, shown: subtasks.length, waits: waitingFor(t, byId), byId }) +
+      (open ? subtasks.map(c => rows(c, depth + 1)).join("") : "");
+  };
+  return roots.map(t => rows(t, 0)).join("");
+}
+function disclosure(t, { open, shown }) {
+  const total = t.progress.total, hidden = total - shown;
+  const count = `${total} ${total === 1 ? "subtask" : "subtasks"}`;
+  return `<div class="sub"><button type="button" class="disclose" data-epic="${t.id}" aria-expanded="${open && shown > 0}" aria-label="${count} of ${esc(t.title)}"` +
+    `${shown ? "" : " disabled"}>${count}</button>${hidden ? `<span class="small">${hidden === total ? "all" : hidden} hidden by the filters</span>` : ""}</div>`;
+}
+
+function taskRow(t, tree) {
   const ticket = t.source ? (t.ext_url && /^https?:/.test(t.ext_url)
     ? `<a href="${esc(t.ext_url)}" target="_blank" rel="noopener">${esc(t.source)} #${esc(t.ext_id)}</a>`
     : `<span class="small">${esc(t.source)} #${esc(t.ext_id)}</span>`) : "";
@@ -430,11 +521,17 @@ function taskRow(t) {
   const sub = [ticket, t.branch ? `<span class="mono small">${esc(t.branch)}</span>` : "",
     t.attempts > 0 ? `<button class="link" data-log="${t.id}" data-name="${esc(t.title)}">View log</button>` : ""].filter(Boolean).join("");
   const cost = t.cost_usd > 0 ? `<div>${money(t.cost_usd)}${t.max_budget_usd ? ` / ${money(t.max_budget_usd)}` : ""}</div>` : "";
-  return `<tr>
+  const waits = tree.waits.length ? `<div class="waits small">waits for ${tree.waits.map(id => {
+    const d = tree.byId.get(id);
+    return `<span class="mono"${d ? ` title="${esc(d.title)} (${esc(label(stateOf(d)))})"` : ""}>${esc(id)}</span>`;
+  }).join(", ")}</div>` : "";
+  const epic = t.progress ? progressBar(t.progress) + disclosure(t, tree) : "";
+  const state = stateOf(t);
+  return `<tr${tree.depth ? ` class="nested" style="--depth:${Math.min(tree.depth, 4)}"` : ""}>
     <td class="id">${t.id}</td>
-    <td class="main"><div class="title">${esc(t.title)}</div>${desc}${why}${sub ? `<div class="sub">${sub}</div>` : ""}</td>
-    <td class="st">${statusChip(t.status, t.status === "running")}${t.priority != null ? ` <span class="chip" title="Priority ${t.priority}: lower runs first">P${t.priority}</span>` : ""}${t.cancel_requested ? `<div class="small">cancelling…</div>` : ""}<div class="small">${ago(t.updated_at)}</div></td>
-    <td class="num small"><div>${t.attempts} ${t.attempts === 1 ? "try" : "tries"}</div>${cost}${t.model ? `<div class="mono">${esc(t.model)}</div>` : ""}${t.account ? `<div title="Agent account of the latest attempt">${esc(t.account)}</div>` : ""}</td>
+    <td class="main"><div class="tree"><div class="title">${esc(t.title)}</div>${desc}${why}${waits}${sub ? `<div class="sub">${sub}</div>` : ""}${epic}</div></td>
+    <td class="st">${statusChip(state, state === "running")}${t.priority != null ? ` <span class="chip" title="Priority ${t.priority}: lower runs first">P${t.priority}</span>` : ""}${t.cancel_requested ? `<div class="small">cancelling…</div>` : ""}<div class="small">${ago(t.updated_at)}</div></td>
+    <td class="num small">${t.progress && !t.attempts ? "" : `<div>${t.attempts} ${t.attempts === 1 ? "try" : "tries"}</div>`}${cost}${t.model ? `<div class="mono">${esc(t.model)}</div>` : ""}${t.account ? `<div title="Agent account of the latest attempt">${esc(t.account)}</div>` : ""}</td>
     <td class="act"><div class="actions">${actionsFor(t)}</div></td></tr>`;
 }
 
@@ -449,7 +546,7 @@ const SORTS = {
   updated: (a, b) => b.updated_at.localeCompare(a.updated_at),
 };
 const VIEW_KEYS = ["status", "q", "sort"];
-let view = null, viewProject = null, allTasks = null;
+let view = null, viewProject = null, allTasks = null, runningTrains = new Set();
 
 // `get` returns the raw value of a view key, or null/undefined for its default.
 function parseView(get) {
@@ -524,7 +621,7 @@ function renderTasks() {
   for (const b of $("statusChips").children) b.setAttribute("aria-pressed", view.statuses.has(b.dataset.chip));
   for (const b of $("counts").children) b.setAttribute("aria-pressed", view.statuses.size === 1 && view.statuses.has(b.dataset.filter));
   const q = view.q.trim().toLowerCase();
-  const byStatus = (t) => view.statuses.has(t.status);
+  const byStatus = (t) => view.statuses.has(filterState(t));
   const bySearch = (t) => !q || matchesSearch(t, q);
   const rows = allTasks.filter(t => byStatus(t) && bySearch(t));
   if (view.sort === "newest") rows.reverse(); else rows.sort(SORTS[view.sort]);
@@ -532,10 +629,22 @@ function renderTasks() {
   render("tasksNote", total ? `${rows.length} of ${total} ${total === 1 ? "task" : "tasks"}` +
     (rows.length && rows.length < total ? ` · <button class="link" data-showall>show all</button>` : "") : "");
   const openMenu = document.querySelector("#tasks details.menu[open]")?.dataset.menu;
-  render("tasks", rows.length ? rows.map(taskRow).join("")
+  const focusedEpic = document.activeElement?.dataset.epic;
+  render("tasks", rows.length ? treeRows(rows, new Map(allTasks.map(t => [t.id, t])))
     : `<tr><td colspan="5" class="empty">${total ? `${emptyReason(byStatus, bySearch)} <button data-showall>Show all tasks</button>`
       : "No tasks yet. Add one above, import tickets, or ask your coding agent through the MCP server."}</td></tr>`);
   if (openMenu) { const m = document.querySelector(`details.menu[data-menu="${openMenu}"]`); if (m) m.open = true; }
+  if (focusedEpic) document.querySelector(`#tasks [data-epic="${focusedEpic}"]`)?.focus({ preventScroll: true });
+}
+// Tasks that can take subtasks. The chosen one stays listed, so a late change is reported by the
+// server instead of silently dropping the parent.
+function renderParents() {
+  const el = $("parent"), chosen = el.value;
+  const options = allTasks.filter(t => t.id === chosen || !["running","completed","integrable","merged"].includes(t.status)).reverse();
+  render("parent", `<option value="">None</option>` + options.map(t =>
+    `<option value="${t.id}">${t.id} · ${esc(t.title.slice(0, 60))}${t.title.length > 60 ? "…" : ""}</option>`).join(""));
+  el.value = chosen;
+  if (el.selectedIndex < 0) el.value = "";
 }
 
 async function refresh() {
@@ -576,15 +685,18 @@ async function refresh() {
       $("importBtn").hidden = !st.connectors.some(c => c.import);
       const total = STATUSES.reduce((n, s) => n + (st.counts[s] || 0), 0);
       render("counts", STATUSES.map(s => {
-        const n = st.counts[s] ?? 0;
+        // Counted like the filters match, so an epic counts under the status its row shows.
+        const n = tasks.filter(t => filterState(t) === s).length;
         const cls = ["count", n ? "" : "zero", s === "failed" && n ? "alert" : ""].join(" ");
         return `<button class="${cls}" data-filter="${s}" title="Show only ${esc(label(s))}">
           <span class="n">${n}</span><span class="l"><span class="dot" style="background:var(--s-${s})"></span>${esc(label(s))}</span></button>`;
       }).join(""));
       if (firstLoad) { $("newWrap").open = total === 0; firstLoad = false; }
       allTasks = tasks;
+      runningTrains = new Set(trains.filter(t => t.status === "running").map(t => t.id));
       useProjectView(st.project);
       renderTasks();
+      renderParents();
       const openAcct = document.querySelector("#accounts details.menu[open]")?.dataset.menu;
       renderAccounts(accounts, st);
       if (openAcct) { const m = document.querySelector(`details.menu[data-menu="${openAcct}"]`); if (m) m.open = true; }
@@ -638,7 +750,8 @@ function selectProject(name) {
   for (const k of VIEW_KEYS) u.searchParams.delete(k); // the next project has its own filters
   if (name) u.searchParams.set("project", name); else u.searchParams.delete("project");
   history.replaceState(null, "", u);
-  for (const id of ["counts", "tasks", "trains", "events", "meta"]) $(id)._html = null;
+  for (const id of ["counts", "tasks", "trains", "events", "meta", "parent"]) $(id)._html = null;
+  $("parent").innerHTML = `<option value="">None</option>`; $("dependsOn").value = ""; // ids of the previous project
 }
 
 // ---------------------------------------------------------------- accounts and providers
@@ -934,8 +1047,9 @@ function openLog(url, title) {
 document.addEventListener("click", (ev) => {
   // Close an open action menu when clicking elsewhere.
   document.querySelectorAll("details.menu[open]").forEach(m => { if (!m.contains(ev.target)) m.open = false; });
-  const el = ev.target.closest("[data-act],[data-log],[data-trainlog],[data-droptrain],[data-filter],[data-chip],[data-showall],[data-project],[data-acct],[data-install],[data-copy]");
+  const el = ev.target.closest("[data-act],[data-log],[data-trainlog],[data-droptrain],[data-filter],[data-chip],[data-showall],[data-project],[data-acct],[data-install],[data-copy],[data-epic]");
   if (!el) return;
+  if (el.dataset.epic) { toggleEpic(el.dataset.epic); return; }
   if (el.dataset.copy) { navigator.clipboard?.writeText(el.dataset.copy).then(() => { el.textContent = "copied"; setTimeout(() => el.textContent = "copy", 1500); }).catch(() => {}); return; }
   if (el.dataset.install) {
     if (confirm(`Install ${PROVIDER_NAMES[el.dataset.install] || el.dataset.install} on the server's computer by running:\n\n${el.dataset.cmd}`)) {
@@ -1031,8 +1145,11 @@ $("newTask").addEventListener("submit", async (ev) => {
     if (budget) body.max_budget_usd = parseFloat(budget);
     const labels = $("labels").value.split(",").map(s => s.trim()).filter(Boolean);
     if (labels.length) body.labels = labels;
+    if ($("parent").value) body.parent_id = $("parent").value;
+    const dependsOn = $("dependsOn").value.split(/[\s,]+/).filter(Boolean);
+    if (dependsOn.length) body.depends_on = dependsOn;
     await api("/api/tasks", { method: "POST", body: JSON.stringify(body) });
-    for (const id of ["title", "desc", "model", "budget", "labels"]) $(id).value = "";
+    for (const id of ["title", "desc", "model", "budget", "labels", "parent", "dependsOn"]) $(id).value = "";
     $("title").focus();
     refresh();
   } catch (e) { showError(e); }
