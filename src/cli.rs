@@ -102,6 +102,16 @@ pub enum Commands {
         #[command(subcommand)]
         command: ConnectorCommands,
     },
+    /// Agent accounts: several logins per provider; each run uses the one with the most usage left
+    Account {
+        #[command(subcommand)]
+        command: AccountCommands,
+    },
+    /// Agent CLIs: which are installed, which are free, install one
+    Provider {
+        #[command(subcommand)]
+        command: ProviderCommands,
+    },
     /// Run as an MCP server on stdio (for Claude Code, Codex, Cursor...)
     Mcp,
     /// Start the server automatically when you log in
@@ -176,6 +186,55 @@ pub enum TaskCommands {
 }
 
 #[derive(Subcommand)]
+pub enum AccountCommands {
+    /// Accounts with their usage (weekly and 5-hour windows)
+    List {
+        /// Fetch live usage now instead of using the last minutes' cache
+        #[arg(long)]
+        refresh: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Add an account. By default it gets its own login (then run 'forgetrain account login NAME')
+    Add {
+        name: String,
+        /// claude | codex | gemini | grok
+        #[arg(long)]
+        provider: String,
+        /// Use the CLI's current login instead of a new one
+        #[arg(long, conflicts_with_all = ["api_key_env", "home"])]
+        current: bool,
+        /// Use an API key read from this environment variable (stored in ForgeTrain's account file)
+        #[arg(long, value_name = "VAR", conflicts_with = "home")]
+        api_key_env: Option<String>,
+        /// Existing configuration directory for this account (e.g. another ~/.claude)
+        #[arg(long)]
+        home: Option<PathBuf>,
+        /// Weekly token allowance, for providers that do not report usage (gemini, grok, API keys)
+        #[arg(long, value_name = "TOKENS")]
+        weekly_limit: Option<i64>,
+    },
+    /// Log an account in (runs the provider's login with the account's configuration directory)
+    Login { name: String },
+    /// Stop using an account (it stays configured)
+    Disable { name: String },
+    /// Use an account again
+    Enable { name: String },
+    /// Set or clear (0) the weekly token allowance
+    Limit { name: String, tokens: i64 },
+    /// Remove an account from ForgeTrain (its login files are kept)
+    Remove { name: String },
+}
+
+#[derive(Subcommand)]
+pub enum ProviderCommands {
+    /// Agent CLIs, whether they are installed and how they are paid for
+    List,
+    /// Install a provider's CLI (e.g. 'opencode', free without an account)
+    Install { id: String },
+}
+
+#[derive(Subcommand)]
 pub enum ConnectorCommands {
     /// List configured connectors and what they support
     List,
@@ -221,6 +280,12 @@ pub fn main(cli: Cli) -> Result<()> {
     }
     if let Commands::Init { force } = cli.command {
         return init(cli.repo.as_deref(), force);
+    }
+    if let Commands::Account { command } = cli.command {
+        return account_cmd(command);
+    }
+    if let Commands::Provider { command } = cli.command {
+        return provider_cmd(command);
     }
     if let Commands::Projects { json } = cli.command {
         return projects(json);
@@ -382,6 +447,7 @@ pub fn main(cli: Cli) -> Result<()> {
             Ok(())
         }
         Commands::Connector { command } => connector_cmd(&root, command),
+        Commands::Account { .. } | Commands::Provider { .. } => unreachable!(),
         Commands::Doctor => doctor(&root),
         Commands::Service { command } => service(&root, command),
     }
@@ -693,6 +759,151 @@ fn projects(json: bool) -> Result<()> {
     Ok(())
 }
 
+fn pct(v: Option<f64>) -> String {
+    v.map(|p| format!("{p:.0}%")).unwrap_or_else(|| "-".into())
+}
+
+fn account_cmd(command: AccountCommands) -> Result<()> {
+    use crate::accounts::{Accounts, NewAccount, login_command, login_program};
+    let s = Accounts::open_default()?;
+    match command {
+        AccountCommands::List { refresh, json } => {
+            let views = s.views(refresh)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&views)?);
+                return Ok(());
+            }
+            if views.is_empty() {
+                println!("No accounts. Without accounts each provider uses its CLI's current login.");
+                println!("Add one: forgetrain account add work --provider claude");
+                return Ok(());
+            }
+            println!(
+                "{:<16} {:<8} {:>6} {:>6} {:>10}  {:<7} STATUS",
+                "ACCOUNT", "PROVIDER", "5H", "WEEK", "TOKENS 7D", "SOURCE"
+            );
+            for v in views {
+                let u = &v.usage;
+                println!(
+                    "{:<16} {:<8} {:>6} {:>6} {:>10}  {:<7} {}{}",
+                    v.account.name,
+                    v.account.provider,
+                    pct(u.five_hour.as_ref().map(|w| w.used_pct)),
+                    pct(u.weekly.as_ref().map(|w| w.used_pct)),
+                    u.tokens_7d,
+                    u.source,
+                    u.status,
+                    u.note.as_deref().map(|n| format!(" ({n})")).unwrap_or_default()
+                );
+            }
+            println!("\n5H/WEEK = share of the window already used. Each run picks the account with the most left.");
+        }
+        AccountCommands::Add { name, provider, current, api_key_env, home, weekly_limit } => {
+            let api_key = match &api_key_env {
+                Some(var) => {
+                    Some(std::env::var(var).with_context(|| format!("environment variable {var} is not set"))?)
+                }
+                None => None,
+            };
+            let mode = if current {
+                "default"
+            } else if api_key.is_some() {
+                "api_key"
+            } else {
+                "login"
+            };
+            let a = s.add(&NewAccount {
+                name,
+                provider,
+                mode: mode.into(),
+                api_key,
+                weekly_limit,
+                home: home.map(|h| h.to_string_lossy().into_owned()),
+            })?;
+            println!("Added {} account '{}'.", a.provider, a.name);
+            if let Some(h) = &a.home {
+                println!("Configuration directory: {h}");
+            }
+            if !crate::accounts::login_ready(&a)
+                && let Some(cmd) = login_command(&a)
+            {
+                println!("Log it in with: {cmd}");
+            }
+        }
+        AccountCommands::Login { name } => {
+            let a = s.get(&name)?;
+            let (prog, args) = login_program(&a);
+            let exe = which::which(&prog)
+                .with_context(|| format!("'{prog}' is not installed (forgetrain provider install {})", a.provider))?;
+            println!(
+                "Logging in {} account '{}'. Follow the instructions of {prog}; quit it when you are done.",
+                a.provider, a.name
+            );
+            let st = std::process::Command::new(exe)
+                .args(&args)
+                .envs(crate::accounts::env_for(&a))
+                .status()
+                .with_context(|| format!("running {prog}"))?;
+            let ready = crate::accounts::login_ready(&s.get(&name)?);
+            println!("{}", if ready { "Logged in." } else { "No login found yet for this account." });
+            if !st.success() && !ready {
+                bail!("{prog} exited with {st}");
+            }
+        }
+        AccountCommands::Disable { name } => {
+            println!("Account '{}' disabled.", s.update(&name, Some(false), None)?.name)
+        }
+        AccountCommands::Enable { name } => println!("Account '{}' enabled.", s.update(&name, Some(true), None)?.name),
+        AccountCommands::Limit { name, tokens } => {
+            let a = s.update(&name, None, Some(Some(tokens)))?;
+            match a.weekly_limit {
+                Some(l) => println!("Account '{}': weekly allowance {l} tokens.", a.name),
+                None => println!("Account '{}': no weekly allowance.", a.name),
+            }
+        }
+        AccountCommands::Remove { name } => println!("Removed account '{}'.", s.remove(&name)?.name),
+    }
+    Ok(())
+}
+
+fn provider_cmd(command: ProviderCommands) -> Result<()> {
+    match command {
+        ProviderCommands::List => {
+            println!("{:<10} {:<10} {:<13} NOTES", "PROVIDER", "INSTALLED", "ACCESS");
+            for p in crate::accounts::providers() {
+                let access = match p.access {
+                    "free" => "free",
+                    "free_account" => "free tier*",
+                    _ => "paid",
+                };
+                println!(
+                    "{:<10} {:<10} {:<13} {}",
+                    p.id,
+                    if p.installed.is_some() { "yes" } else { "no" },
+                    access,
+                    p.access_note
+                );
+            }
+            println!("\n* needs a (free) account. Install one with: forgetrain provider install <provider>");
+        }
+        ProviderCommands::Install { id } => {
+            let log = server::hub_dir().join(format!("install-{id}.log"));
+            let mut child = crate::accounts::install(&id, &log)?;
+            println!("Installing {id}...");
+            let st = child.wait()?;
+            print!("{}", procs::tail(&log, 8 * 1024));
+            if !st.success() {
+                bail!("installation failed ({st}); log: {}", log.display());
+            }
+            match crate::accounts::providers().into_iter().find(|p| p.id == id).and_then(|p| p.installed) {
+                Some(path) => println!("Installed: {path}"),
+                None => println!("Finished, but '{id}' is not on PATH yet; open a new terminal."),
+            }
+        }
+    }
+    Ok(())
+}
+
 fn stop_all() -> Result<()> {
     let Some(h) = server::running_hub() else {
         println!("No ForgeTrain server is running.");
@@ -837,6 +1048,30 @@ fn doctor(root: &Path) -> Result<()> {
         models.push(format!("[{}] -> {}", r.labels.join(", "), what.join(" ")));
     }
     line(Some(true), "models", models.join("; "));
+    if crate::accounts::ACCOUNT_PROVIDERS.contains(&cfg.agent.provider.as_str())
+        && let Ok(store) = crate::accounts::Accounts::open_default()
+        && let Ok(views) = store.views(false)
+    {
+        let mine: Vec<_> = views.iter().filter(|v| v.account.provider == cfg.agent.provider).collect();
+        if mine.is_empty() {
+            line(None, "accounts", format!("none: {} uses its current login (forgetrain account add)", cfg.agent.provider));
+        } else {
+            let usable = mine.iter().filter(|v| v.usage.status == "available").count();
+            let desc = mine
+                .iter()
+                .map(|v| {
+                    format!(
+                        "{} ({}{})",
+                        v.account.name,
+                        v.usage.status,
+                        v.usage.remaining_pct.map(|r| format!(", {r:.0}% left")).unwrap_or_default()
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            line(Some(usable > 0), "accounts", desc);
+        }
+    }
     let budgets = [
         (a.max_budget_usd > 0.0).then(|| format!("${:.2} per task", a.max_budget_usd)),
         (a.daily_budget_usd > 0.0).then(|| format!("${:.2} per 24h", a.daily_budget_usd)),

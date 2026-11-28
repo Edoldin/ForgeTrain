@@ -59,6 +59,8 @@ forgetrain train --drop <id>   # discard a candidate the user will not merge
 forgetrain sync                # mark tasks whose changes landed in the base as merged
 forgetrain stop                # stop serving this repository; --all stops the server
 forgetrain projects            # repositories served by the running server
+forgetrain account list        # agent accounts and how much weekly usage each has left
+forgetrain provider list       # agent CLIs (opencode has free models, no account needed)
 ```
 
 ## Tickets

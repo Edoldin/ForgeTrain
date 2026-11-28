@@ -3,7 +3,7 @@
 use crate::config::{Config, ConnectorConfig};
 use crate::connectors::Connector;
 use crate::store::{OutboxItem, Store, Task, Train, short_id};
-use crate::{agent, gitops, procs};
+use crate::{accounts, agent, gitops, procs};
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -42,6 +42,8 @@ enum End {
     Completed(String),
     /// The agent reported that the task needs no change (reason).
     NoChange(String),
+    /// Not run now (no agent account has usage left); back to ready.
+    Deferred(String),
     Cancelled,
     Interrupted,
 }
@@ -279,6 +281,12 @@ impl Engine {
                 procs::log_line(&log, &format!("=== forgetrain: no change needed: {reason} ==="));
                 "no_change"
             }
+            Ok(End::Deferred(why)) => {
+                self.store.transition(id, "ready", Some(&why))?;
+                self.store.event(Some(id), None, "deferred", &why)?;
+                procs::log_line(&log, &format!("=== forgetrain: not run now: {why} ==="));
+                "ready"
+            }
             Ok(End::Cancelled) => {
                 self.store.transition(id, "cancelled", Some("cancelled by user"))?;
                 procs::log_line(&log, "=== forgetrain: task cancelled ===");
@@ -431,8 +439,36 @@ impl Engine {
                 task.id
             );
         }
+        let mut limits = limits;
+        if limits.model.is_none() && self.cfg.agent.provider == "opencode" {
+            // OpenCode without a configured model: use one of its free models (no account needed).
+            limits.model = accounts::opencode_free_model();
+        }
+        // Agent account: the one of this provider with the most usage left.
+        let mut account: Option<(accounts::Account, accounts::Usage)> = None;
+        if accounts::ACCOUNT_PROVIDERS.contains(&self.cfg.agent.provider.as_str()) {
+            match accounts::Accounts::open_default()?.pick(&self.cfg.agent.provider)? {
+                accounts::Pick::Default => {}
+                accounts::Pick::Chosen(c) => account = Some(*c),
+                accounts::Pick::Exhausted(why) => return Ok(End::Deferred(why)),
+            }
+        }
+        let _running = account.as_ref().map(|(a, _)| accounts::RunGuard::new(&a.id));
+        self.store.set_account(&task.id, account.as_ref().map(|(a, _)| a.name.as_str()))?;
         let mut spec = agent::spec(&self.cfg.agent, &self.root, &ws, &task, &prompt, &prompt_file, &log, &limits)?;
         spec.env.extend(self.cfg.project.env.iter().map(|(k, v)| (k.clone(), v.clone())));
+        if let Some((a, u)) = &account {
+            spec.env.extend(accounts::env_for(a));
+            procs::log_line(
+                &log,
+                &format!(
+                    "--- account: {} ({}{})",
+                    a.name,
+                    a.provider,
+                    u.remaining_pct.map(|r| format!(", {r:.0}% of its usage left")).unwrap_or_default()
+                ),
+            );
+        }
         procs::log_line(
             &log,
             &format!(
@@ -445,7 +481,18 @@ impl Engine {
         );
         let offset = std::fs::metadata(&log).map(|m| m.len()).unwrap_or(0);
         let outcome = procs::run(spec, &stop)?;
-        let result = agent::parse_result(&read_from(&log, offset));
+        let output = read_from(&log, offset);
+        let result = agent::parse_result(&output);
+        if let Some((a, _)) = &account {
+            let tokens = agent::parse_tokens(&output).unwrap_or(0);
+            let cost = result.as_ref().and_then(|r| r.cost_usd).unwrap_or(0.0);
+            let project = self.root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            if let Err(e) =
+                accounts::Accounts::open_default().and_then(|s| s.record(&a.id, &project, &task.id, tokens, cost))
+            {
+                procs::log_line(&log, &format!("--- forgetrain: could not record account usage: {e:#}"));
+            }
+        }
         if let Some(r) = &result {
             if let Some(cost) = r.cost_usd {
                 self.store.add_cost(&task.id, task.attempts, limits.model.as_deref(), cost)?;
@@ -469,6 +516,29 @@ impl Engine {
                 r.text.clone().or_else(|| r.subtype.clone()).unwrap_or_else(|| "agent reported an error".into())
             }
         });
+        // The account ran out of usage: park it and run the task again on another account.
+        if let Some((a, u)) = &account
+            && !matches!(outcome, procs::Outcome::Exited(Some(0)) if reported_error.is_none())
+            && !matches!(outcome, procs::Outcome::Cancelled)
+        {
+            let said = reported_error.clone().or_else(|| last_output_line(&log)).unwrap_or_default();
+            if agent::is_usage_limit(&said) {
+                let until = [u.five_hour.as_ref(), u.weekly.as_ref()]
+                    .into_iter()
+                    .flatten()
+                    .filter(|w| w.used_pct >= 90.0)
+                    .filter_map(|w| w.resets_at.as_deref().and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok()))
+                    .map(|t| t.with_timezone(&chrono::Utc))
+                    .min()
+                    .unwrap_or_else(|| chrono::Utc::now() + chrono::Duration::hours(1));
+                accounts::Accounts::open_default()?.block(&a.id, until, &said)?;
+                return Ok(End::Deferred(format!(
+                    "account '{}' hit its usage limit ({}); requeued for another account",
+                    a.name,
+                    said.chars().take(160).collect::<String>()
+                )));
+            }
+        }
         match outcome {
             procs::Outcome::Exited(Some(0)) if reported_error.is_none() => {}
             procs::Outcome::Exited(code) => match reported_error.or_else(|| last_output_line(&log)) {
@@ -1390,6 +1460,18 @@ impl Engine {
                 let _ = self.store.event(None, None, "budget_paused", &why);
             }
         }
+        if free > 0
+            && self.store.count("ready")? > 0
+            && let Some(why) = self.accounts_exhausted()
+        {
+            free = 0;
+            let mut last = self.last_pause_note.lock().unwrap();
+            if last.is_none_or(|t| t.elapsed() >= Duration::from_secs(1800)) {
+                *last = Some(Instant::now());
+                eprintln!("[forgetrain] not starting new tasks: {why}");
+                let _ = self.store.event(None, None, "accounts_exhausted", &why);
+            }
+        }
         if free > 0 {
             let active = self.active_tasks();
             for t in self.store.tasks(Some("ready"))?.into_iter().filter(|t| !active.contains(&t.id)).take(free) {
@@ -1495,6 +1577,17 @@ impl Engine {
             let _ = h.join();
         }
         ids.iter().map(|id| Ok((id.clone(), self.store.task(id)?.status))).collect()
+    }
+
+    /// Why no agent account can take a task now, when accounts are configured and all are used up.
+    pub fn accounts_exhausted(&self) -> Option<String> {
+        if !accounts::ACCOUNT_PROVIDERS.contains(&self.cfg.agent.provider.as_str()) {
+            return None;
+        }
+        match accounts::Accounts::open_default().and_then(|a| a.pick(&self.cfg.agent.provider)) {
+            Ok(accounts::Pick::Exhausted(why)) => Some(why),
+            _ => None,
+        }
     }
 
     pub fn wait_idle(&self, max: Duration) {

@@ -45,6 +45,8 @@ pub struct Task {
     pub labels: Vec<String>,
     /// Agent cost reported so far, summed over attempts (USD).
     pub cost_usd: f64,
+    /// Agent account used by the latest attempt (see `forgetrain account`).
+    pub account: Option<String>,
 }
 
 /// A pending progress report for a ticket connector.
@@ -133,7 +135,7 @@ pub struct Store {
     path: PathBuf,
 }
 
-const TASK_COLS: &str = "id,title,description,status,branch,workspace,head_commit,train_id,attempts,last_error,cancel_requested,created_at,updated_at,started_at,finished_at,start_commit,source,ext_id,ext_url,model,max_budget_usd,labels,cost_usd";
+const TASK_COLS: &str = "id,title,description,status,branch,workspace,head_commit,train_id,attempts,last_error,cancel_requested,created_at,updated_at,started_at,finished_at,start_commit,source,ext_id,ext_url,model,max_budget_usd,labels,cost_usd,account";
 
 fn map_task(r: &Row<'_>) -> rusqlite::Result<Task> {
     Ok(Task {
@@ -160,6 +162,7 @@ fn map_task(r: &Row<'_>) -> rusqlite::Result<Task> {
         max_budget_usd: r.get(20)?,
         labels: r.get::<_, Option<String>>(21)?.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default(),
         cost_usd: r.get(22)?,
+        account: r.get(23)?,
     })
 }
 
@@ -232,6 +235,7 @@ impl Store {
             ("tasks", "max_budget_usd", "REAL"),
             ("tasks", "labels", "TEXT"),
             ("tasks", "cost_usd", "REAL NOT NULL DEFAULT 0"),
+            ("tasks", "account", "TEXT"),
             ("events", "train_id", "TEXT"),
             ("trains", "parent", "TEXT"),
         ];
@@ -320,7 +324,7 @@ impl Store {
         let c = self.conn()?;
         let changed = c.execute(
             "UPDATE tasks SET status=?2, updated_at=?3,
-                last_error = CASE WHEN ?2 IN ('failed','cancelled','no_change') THEN ?4 WHEN ?2='ready' THEN last_error ELSE NULL END,
+                last_error = CASE WHEN ?2 IN ('failed','cancelled','no_change') THEN ?4 WHEN ?2='ready' THEN COALESCE(?4, last_error) ELSE NULL END,
                 cancel_requested = 0,
                 finished_at = CASE WHEN ?2 IN ('completed','failed','cancelled','integrable','merged','no_change') THEN ?3 ELSE finished_at END
              WHERE id=?1 AND status=?5",
@@ -555,6 +559,11 @@ impl Store {
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    pub fn set_account(&self, id: &str, account: Option<&str>) -> Result<()> {
+        self.conn()?.execute("UPDATE tasks SET account=?2 WHERE id=?1", params![id, account])?;
+        Ok(())
     }
 
     pub fn set_start(&self, id: &str, start: &str) -> Result<()> {

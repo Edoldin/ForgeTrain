@@ -86,6 +86,38 @@ For other MCP clients, run `forgetrain mcp` (stdio) with the repository as worki
 An optional agent skill describing the workflow is in [`skills/forgetrain/SKILL.md`](skills/forgetrain/SKILL.md)
 (also shipped in each release archive).
 
+## Agents and accounts
+
+| provider | CLI | cost | usage shown |
+|---|---|---|---|
+| `claude` | Claude Code | subscription or API key | live: 5-hour and weekly windows |
+| `codex` | Codex | ChatGPT plan or API key | live: 5-hour and weekly windows |
+| `gemini` | Gemini CLI | API key | tokens counted by ForgeTrain |
+| `grok` | Grok Build (xAI) | free tier with an account, or API key | tokens counted by ForgeTrain |
+| `opencode` | OpenCode | **free models, no account needed** | tokens counted by ForgeTrain |
+
+`forgetrain provider list` shows which are installed. `forgetrain provider install opencode` (or the
+**Install** button in the dashboard's *Agent CLIs* panel) installs one. With `provider = "opencode"` and no
+`model`, ForgeTrain picks one of OpenCode's free models.
+
+**Several accounts per provider.** If you have more than one subscription (two Claude Max accounts, a
+personal and a work ChatGPT plan...), add them all. Each run uses the account with the most usage left:
+
+```sh
+forgetrain account add work --provider claude      # own login directory (CLAUDE_CONFIG_DIR)
+forgetrain account login work                      # log it in once
+forgetrain account add main --provider claude --current   # the login this computer already has
+forgetrain account add keyed --provider grok --api-key-env XAI_API_KEY --weekly-limit 2000000
+forgetrain account list                            # 5-hour / weekly usage of each account
+```
+
+Claude and Codex report their own 5-hour and weekly usage. For the others, set a weekly token allowance;
+ForgeTrain counts the tokens of every run against it. When an agent hits a usage limit, its account is
+paused until the window resets and the task is requeued on another account. When every account is out of
+usage, tasks wait in `ready`. Accounts belong to the user, so every repository served by the server
+shares them. Without any account, each CLI uses its current login as before. The dashboard shows them in
+*Agent accounts*, where you can also add, pause and remove them.
+
 ## Tickets and connectors
 
 Tasks can come from your tracker instead of being typed in. Connectors import tickets, report progress back
@@ -188,6 +220,8 @@ Restarting is safe. If the server dies, tasks left `running` are requeued on the
 | `forgetrain clean [--failed]` | Remove worktrees of finished tasks (branches are kept) |
 | `forgetrain service install\|uninstall\|status` | Autostart at login |
 | `forgetrain mcp` | MCP server on stdio |
+| `forgetrain account list\|add\|login\|enable\|disable\|limit\|remove` | Agent accounts and their usage |
+| `forgetrain provider list\|install ID` | Agent CLIs: installed, free or paid; install one |
 
 Task and train ids can be shortened to any unique prefix. All commands accept `--repo PATH`.
 
@@ -207,7 +241,7 @@ keep_worktrees = "failed"            # worktrees kept once a task is done: faile
 env = { CARGO_TARGET_DIR = "/home/me/.cache/ft-target" }  # extra env for agents and checks
 
 [agent]
-provider = "claude"                  # claude | codex | custom
+provider = "claude"                  # claude | codex | gemini | grok | opencode | custom
 executable = ""                      # default: claude / codex from PATH
 permissions = "auto"                 # edit | auto | full (see below)
 args = []                            # explicit args override `permissions`
@@ -308,6 +342,12 @@ All endpoints are JSON. Send `Authorization: Bearer <token>` when a token is con
 | `POST /api/trains/{id}/drop`, `POST /api/sync` | Drop a candidate / detect landed tasks |
 | `POST /api/import` | Import new tickets from the connectors |
 | `GET /api/events?limit=N`, `GET /api/health`, `POST /api/shutdown` | Misc |
+| `GET /api/projects`, `POST /api/projects` `{path}`, `POST /api/hub/shutdown` | Repositories served by the server |
+| `GET /api/accounts[?refresh=1]`, `POST /api/accounts` `{name, provider, mode, api_key?, weekly_limit?}` | Agent accounts with usage / add |
+| `POST /api/accounts/{id}` `{enabled?, weekly_limit?}`, `DELETE /api/accounts/{id}` | Change / remove an account |
+| `GET /api/providers`, `POST /api/providers/{id}/install`, `GET /api/providers/{id}/install` | Agent CLIs / install one / progress |
+
+Project-specific endpoints take `?project=NAME` (or `X-ForgeTrain-Project`); default: the first repository.
 
 ## Security
 

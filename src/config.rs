@@ -84,7 +84,7 @@ pub struct ProjectConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AgentConfig {
-    /// claude | codex | custom
+    /// claude | codex | gemini | grok | opencode | custom
     pub provider: String,
     /// Executable to run. Empty = provider default ("claude" / "codex").
     pub executable: String,
@@ -269,13 +269,15 @@ impl Config {
 
     pub fn check(&self) -> Result<()> {
         match self.agent.provider.as_str() {
-            "claude" | "codex" => {}
+            p if crate::agent::PROVIDERS.contains(&p) => {}
             "custom" => {
                 if self.agent.executable.trim().is_empty() {
                     bail!("agent.provider = \"custom\" requires agent.executable");
                 }
             }
-            other => bail!("unknown agent.provider '{other}' (expected claude, codex or custom)"),
+            other => {
+                bail!("unknown agent.provider '{other}' (expected claude, codex, gemini, grok, opencode or custom)")
+            }
         }
         if !PERMISSIONS.contains(&self.agent.permissions.as_str()) {
             bail!("unknown agent.permissions '{}' (expected edit, auto or full)", self.agent.permissions);
@@ -371,9 +373,9 @@ keep_worktrees = "failed"
 
 [agent]
 provider = "claude"
-#   claude | codex | custom
+#   claude | codex | gemini | grok | opencode | custom   (opencode has free models, no account needed)
 executable = ""
-#   empty = "claude" / "codex" from PATH
+#   empty = the provider's CLI from PATH
 permissions = "edit"
 #   edit: change files only | auto: may run commands (tests, tools) | full: no approvals at all
 args = []

@@ -11,12 +11,21 @@ pub fn default_executable(cfg: &AgentConfig) -> String {
     }
     match cfg.provider.as_str() {
         "codex" => "codex".into(),
+        "gemini" => "gemini".into(),
+        "grok" => "grok".into(),
+        "opencode" => "opencode".into(),
         _ => "claude".into(),
     }
 }
 
+/// Providers with built-in defaults. "custom" runs any program.
+pub const PROVIDERS: &[&str] = &["claude", "codex", "gemini", "grok", "opencode"];
+
+/// Placeholder in agent arguments replaced by the prompt text (for CLIs that do not read stdin).
+pub const PROMPT_ARG: &str = "{prompt}";
+
 /// Default non-interactive arguments for a provider and permission preset.
-/// The prompt always arrives on stdin.
+/// The prompt arrives on stdin, and also replaces a `{prompt}` argument.
 pub fn default_args(provider: &str, permissions: &str) -> Vec<String> {
     let v: Vec<&str> = match (provider, permissions) {
         // Print mode. edit: may change files only; auto: Claude decides which commands are safe to run;
@@ -28,6 +37,18 @@ pub fn default_args(provider: &str, permissions: &str) -> Vec<String> {
         // Codex has no edit-only mode: edit/auto run commands inside its workspace sandbox.
         ("codex", "full") => vec!["exec", "--dangerously-bypass-approvals-and-sandbox", "-"],
         ("codex", _) => vec!["exec", "--full-auto", "-"],
+        // Gemini CLI: -p runs headless and is appended to the prompt read from stdin. It has no
+        // "safe commands only" mode, so auto runs every tool like full.
+        ("gemini", "edit") => {
+            vec!["-p", "Carry out the task above.", "--output-format", "json", "--approval-mode", "auto_edit"]
+        }
+        ("gemini", _) => vec!["-p", "Carry out the task above.", "--output-format", "json", "--approval-mode", "yolo"],
+        // Grok Build (xAI): headless with -p PROMPT (no stdin). edit has no exact equivalent: tools
+        // that need approval are refused.
+        ("grok", "edit") => vec!["-p", PROMPT_ARG, "--output-format", "json", "--no-auto-update"],
+        ("grok", _) => vec!["-p", PROMPT_ARG, "--output-format", "json", "--no-auto-update", "--always-approve"],
+        // OpenCode: `run` reads the prompt from stdin and runs tools without asking.
+        ("opencode", _) => vec!["run", "--format", "json"],
         _ => vec![],
     };
     v.into_iter().map(String::from).collect()
@@ -43,7 +64,7 @@ pub struct RunLimits {
 
 fn model_flags(provider: &str) -> &'static [&'static str] {
     match provider {
-        "codex" => &["-m", "--model"],
+        "codex" | "gemini" | "grok" | "opencode" => &["-m", "--model"],
         "claude" => &["--model"],
         _ => &[],
     }
@@ -125,7 +146,118 @@ pub fn no_change_reason(output: &str) -> Option<String> {
     })
 }
 
+/// Tokens an agent run consumed, read from its JSON output: Claude Code (`usage`), Codex
+/// (`token_count` events), Gemini CLI (`stats.models.*.tokens`) or any `usage`-like object.
+pub fn parse_tokens(output: &str) -> Option<u64> {
+    use serde_json::Value;
+    fn num(v: &Value, keys: &[&str]) -> u64 {
+        keys.iter().filter_map(|k| v.get(*k).and_then(Value::as_u64)).sum()
+    }
+    fn usage(v: &Value) -> Option<u64> {
+        // Claude Code result / generic OpenAI-style usage.
+        if let Some(u) = v.get("usage").filter(|u| u.is_object()) {
+            let n = num(
+                u,
+                &["input_tokens", "output_tokens", "cache_creation_input_tokens", "prompt_tokens", "completion_tokens"],
+            );
+            if n > 0 {
+                return Some(n);
+            }
+        }
+        // Codex --json: {"type":"token_count","info":{"total_token_usage":{...}}} (also nested in "msg").
+        for t in [v.get("info"), v.get("msg").and_then(|m| m.get("info"))].into_iter().flatten() {
+            if let Some(u) = t.get("total_token_usage") {
+                let n = num(u, &["input_tokens", "output_tokens"]);
+                if n > 0 {
+                    return Some(n);
+                }
+            }
+        }
+        // Gemini CLI: {"stats":{"models":{"<model>":{"tokens":{"prompt":..,"candidates":..,"total":..}}}}}
+        if let Some(models) = v.get("stats").and_then(|s| s.get("models")).and_then(Value::as_object) {
+            let n: u64 = models
+                .values()
+                .map(|m| {
+                    let t = &m["tokens"];
+                    t.get("total").and_then(Value::as_u64).unwrap_or_else(|| num(t, &["prompt", "candidates"]))
+                })
+                .sum();
+            if n > 0 {
+                return Some(n);
+            }
+        }
+        None
+    }
+    // OpenCode --format json: one step_finish event per model step, each with its own tokens.
+    let steps: Vec<Value> = output
+        .lines()
+        .map(str::trim)
+        .filter(|l| l.starts_with('{') && l.contains("step_finish"))
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .filter(|v| v["type"] == "step_finish")
+        .collect();
+    if !steps.is_empty() {
+        let n: u64 = steps.iter().map(|v| num(&v["part"]["tokens"], &["input", "output", "reasoning"])).sum();
+        return Some(n);
+    }
+    // The last line (or whole output) that parses as JSON and carries usage wins.
+    let whole = serde_json::from_str::<Value>(output.trim()).ok().and_then(|v| usage(&v));
+    whole.or_else(|| {
+        output
+            .lines()
+            .rev()
+            .map(str::trim)
+            .filter(|l| l.starts_with('{'))
+            .find_map(|l| serde_json::from_str::<Value>(l).ok().and_then(|v| usage(&v)))
+    })
+}
+
+/// Whether an agent's error says the account ran out of usage (rate or subscription limit).
+pub fn is_usage_limit(text: &str) -> bool {
+    let t = text.to_ascii_lowercase();
+    ["usage limit", "rate limit", "quota", "limit reached", "you've hit your", "resource_exhausted", "429"]
+        .iter()
+        .any(|k| t.contains(k))
+}
+
 pub fn parse_result(output: &str) -> Option<AgentResult> {
+    parse_claude_style(output).or_else(|| parse_events(output))
+}
+
+/// OpenCode `--format json` events: text parts, per-step cost and error events.
+fn parse_events(output: &str) -> Option<AgentResult> {
+    use serde_json::Value;
+    let events: Vec<Value> = output
+        .lines()
+        .map(str::trim)
+        .filter(|l| l.starts_with('{') && l.contains("\"sessionID\""))
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .collect();
+    if events.is_empty() {
+        return None;
+    }
+    let text = events.iter().rev().find(|e| e["type"] == "text").and_then(|e| e["part"]["text"].as_str());
+    let error = events.iter().find(|e| e["type"] == "error");
+    let cost: f64 =
+        events.iter().filter(|e| e["type"] == "step_finish").filter_map(|e| e["part"]["cost"].as_f64()).sum();
+    Some(AgentResult {
+        cost_usd: Some(cost),
+        text: match error {
+            Some(e) => Some(
+                e["error"]["data"]["message"]
+                    .as_str()
+                    .or_else(|| e["error"]["message"].as_str())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| e["error"].to_string()),
+            ),
+            None => text.map(str::to_string),
+        },
+        is_error: error.is_some(),
+        subtype: None,
+    })
+}
+
+fn parse_claude_style(output: &str) -> Option<AgentResult> {
     output.lines().rev().map(str::trim).filter(|l| l.starts_with('{') && l.contains("total_cost_usd")).find_map(|l| {
         let v: serde_json::Value = serde_json::from_str(l).ok()?;
         Some(AgentResult {
@@ -166,7 +298,11 @@ pub fn spec(
 ) -> Result<Spec> {
     let exe = resolve(cfg, repo_root)?;
     let mut s = Spec::new(exe, workspace, log);
-    s.args = effective_args(cfg, limits).into_iter().map(Into::into).collect();
+    s.args = effective_args(cfg, limits)
+        .into_iter()
+        .map(|a| if a.contains(PROMPT_ARG) { a.replace(PROMPT_ARG, prompt) } else { a })
+        .map(Into::into)
+        .collect();
     s.stdin = Some(prompt.to_string());
     s.env = vec![
         ("FORGETRAIN_TASK_ID".into(), task.id.clone()),
@@ -265,6 +401,45 @@ pub fn prompt(task: &Task, ctx: &PromptContext) -> String {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn token_usage_from_each_cli() {
+        let claude = r#"{"type":"result","total_cost_usd":0.1,"usage":{"input_tokens":10,"output_tokens":5,"cache_creation_input_tokens":100,"cache_read_input_tokens":9999}}"#;
+        assert_eq!(parse_tokens(claude), Some(115));
+        let codex = "{\"type\":\"other\"}\n{\"type\":\"token_count\",\"info\":{\"total_token_usage\":{\"input_tokens\":300,\"output_tokens\":20}}}";
+        assert_eq!(parse_tokens(codex), Some(320));
+        let gemini = "{\n \"response\": \"done\",\n \"stats\": {\"models\": {\"gemini-2.5-pro\": {\"tokens\": {\"prompt\": 70, \"candidates\": 7, \"total\": 80}}}}\n}";
+        assert_eq!(parse_tokens(gemini), Some(80));
+        assert_eq!(parse_tokens("plain text"), None);
+        let oc = concat!(
+            r#"{"type":"step_start","sessionID":"s","part":{}}"#,
+            "\n",
+            r#"{"type":"text","sessionID":"s","part":{"type":"text","text":"done FORGETRAIN: NO_CHANGE x"}}"#,
+            "\n",
+            r#"{"type":"step_finish","sessionID":"s","part":{"tokens":{"total":11000,"input":9000,"output":2,"reasoning":20,"cache":{"read":1800}},"cost":0}}"#,
+            "\n",
+            r#"{"type":"step_finish","sessionID":"s","part":{"tokens":{"input":100,"output":3,"reasoning":0},"cost":0.01}}"#
+        );
+        assert_eq!(parse_tokens(oc), Some(9125));
+        let r = parse_result(oc).unwrap();
+        assert_eq!(r.text.as_deref(), Some("done FORGETRAIN: NO_CHANGE x"));
+        assert_eq!(r.cost_usd, Some(0.01));
+        assert!(!r.is_error);
+        assert!(is_usage_limit("Claude AI usage limit reached|1700000000"));
+        assert!(!is_usage_limit("tests failed"));
+    }
+
+    #[test]
+    fn gemini_and_grok_defaults() {
+        let a = |p: &str, perm: &str| default_args(p, perm).join(" ");
+        assert!(a("gemini", "edit").contains("--approval-mode auto_edit"));
+        assert!(a("gemini", "auto").contains("--approval-mode yolo"));
+        assert!(a("grok", "full").contains("-p {prompt}") && a("grok", "full").contains("--always-approve"));
+        assert!(!a("grok", "edit").contains("--always-approve"));
+        let cfg = AgentConfig { provider: "gemini".into(), ..Default::default() };
+        let args = effective_args(&cfg, &RunLimits { model: Some("gemini-2.5-pro".into()), budget_usd: Some(1.0) });
+        assert!(args.join(" ").ends_with("-m gemini-2.5-pro"), "{args:?}");
+    }
+
+    #[test]
     fn no_change_marker() {
         use super::no_change_reason as r;
         assert_eq!(r("Checked.\nFORGETRAIN: NO_CHANGE fixed by abc123").as_deref(), Some("fixed by abc123"));
@@ -311,6 +486,7 @@ mod tests {
             max_budget_usd: None,
             labels: vec![],
             cost_usd: 0.0,
+            account: None,
         }
     }
 

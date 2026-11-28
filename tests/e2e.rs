@@ -932,3 +932,72 @@ fn one_server_serves_several_repositories() {
     assert!(!a.root.join(".forgetrain/server.json").exists() && !b.join(".forgetrain/server.json").exists());
     assert_eq!(ft_ok(&a.root, &["projects", "--json"]).trim(), "[]");
 }
+
+/// Codex-style account home with a recorded weekly usage.
+fn codex_home(dir: &Path, weekly_used: f64) {
+    let sessions = dir.join("sessions/2026/01/01");
+    std::fs::create_dir_all(&sessions).unwrap();
+    std::fs::write(dir.join("auth.json"), "{}").unwrap();
+    let resets = chrono_like_future();
+    std::fs::write(
+        sessions.join("rollout.jsonl"),
+        format!(
+            "{{\"type\":\"event_msg\",\"payload\":{{\"type\":\"token_count\",\"rate_limits\":{{\"primary\":{{\"used_percent\":5.0,\"window_minutes\":300,\"resets_at\":{resets}}},\"secondary\":{{\"used_percent\":{weekly_used},\"window_minutes\":10080,\"resets_at\":{resets}}},\"plan_type\":\"plus\"}}}}}}\n"
+        ),
+    )
+    .unwrap();
+}
+
+fn chrono_like_future() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() + 3 * 86400
+}
+
+#[test]
+fn runs_use_the_account_with_most_usage_left() {
+    let r = setup(1, "");
+    let cfg = std::fs::read_to_string(r.root.join("ForgeTrain.toml")).unwrap();
+    std::fs::write(r.root.join("ForgeTrain.toml"), cfg.replace("provider = \"custom\"", "provider = \"codex\""))
+        .unwrap();
+    let base = r.root.parent().unwrap();
+    let (a, b) = (base.join("codex-a"), base.join("codex-b"));
+    codex_home(&a, 95.0);
+    codex_home(&b, 10.0);
+    for (name, dir) in [("busy", &a), ("fresh", &b)] {
+        ft_ok(&r.root, &["account", "add", name, "--provider", "codex", "--home", dir.to_str().unwrap()]);
+    }
+    let out = ft_ok(&r.root, &["account", "list"]);
+    assert!(out.contains("busy") && out.contains("95%") && out.contains("10%"), "{out}");
+
+    // The run goes to the account with more weekly usage left, with its CODEX_HOME.
+    let t = add(&r.root, "Account change");
+    ft_ok(&r.root, &["run"]);
+    assert_eq!(status_of(&r.root, &t), "completed");
+    let file = git(&r.root, &["show", &format!("forgetrain/task-{t}:task-{t}.txt")]);
+    assert!(file.contains("account=fresh") && file.contains("codex-b"), "{file}");
+    assert_eq!(task_of(&r.root, &t)["account"], "fresh");
+    let list: Value = serde_json::from_str(&ft_ok(&r.root, &["account", "list", "--json"])).unwrap();
+    let fresh = list.as_array().unwrap().iter().find(|x| x["name"] == "fresh").unwrap();
+    assert_eq!(fresh["usage"]["tokens_7d"], 120, "tokens from the agent's JSON are recorded: {fresh}");
+
+    // An account that hits its limit is parked and the task goes back to the queue.
+    ft_ok(&r.root, &["account", "disable", "busy"]);
+    let l = add(&r.root, "LIMIT reached");
+    ft_ok(&r.root, &["run"]);
+    let task = task_of(&r.root, &l);
+    assert_eq!(task["status"], "ready", "{task}");
+    assert!(task["last_error"].as_str().unwrap().contains("hit its usage limit"), "{task}");
+    let out = ft_ok(&r.root, &["account", "list"]);
+    assert!(out.contains("limit reached until"), "{out}");
+
+    // With every account out of usage nothing runs; the task waits.
+    ft_ok(&r.root, &["task", "cancel", &l]);
+    let w = add(&r.root, "Waits for usage");
+    ft_ok(&r.root, &["run"]);
+    let task = task_of(&r.root, &w);
+    assert_eq!(task["status"], "ready", "{task}");
+    assert!(task["last_error"].as_str().unwrap().contains("no codex account has usage left"), "{task}");
+    ft_ok(&r.root, &["account", "remove", "busy"]);
+    ft_ok(&r.root, &["account", "remove", "fresh"]);
+    ft_ok(&r.root, &["run"]);
+    assert_eq!(status_of(&r.root, &w), "completed", "without accounts the default login is used");
+}

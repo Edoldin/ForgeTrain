@@ -7,20 +7,25 @@ if not "%T:SLEEP=%"=="%T%" (ping -n 121 127.0.0.1 >NUL & goto done)
 if not "%T:FAIL=%"=="%T%" goto fail
 if not "%T:NOOP=%"=="%T%" (del prompt-received.txt & exit /b 0)
 if not "%T:ALREADY=%"=="%T%" goto already
+if not "%T:LIMIT=%"=="%T%" goto limit
 if not "%T:FLAG-A=%"=="%T%" (echo a> a.flag& goto done)
 if not "%T:FLAG-B=%"=="%T%" (echo b> b.flag& goto done)
 if not "%T:CONFLICT=%"=="%T%" (echo %FORGETRAIN_TASK_ID%> shared.txt& goto done)
 move /Y prompt-received.txt task-%FORGETRAIN_TASK_ID%.txt >NUL
-echo model=%FORGETRAIN_MODEL% budget=%FORGETRAIN_BUDGET_USD% >> task-%FORGETRAIN_TASK_ID%.txt
+echo model=%FORGETRAIN_MODEL% budget=%FORGETRAIN_BUDGET_USD% account=%FORGETRAIN_ACCOUNT% home=%CODEX_HOME% >> task-%FORGETRAIN_TASK_ID%.txt
 :done
 if exist prompt-received.txt del prompt-received.txt
 echo fake agent done: %T%
-echo {"type":"result","total_cost_usd":0.25,"is_error":false,"result":"fake done"}
+echo {"type":"result","total_cost_usd":0.25,"is_error":false,"result":"fake done","usage":{"input_tokens":100,"output_tokens":20}}
 exit /b 0
 :already
 del prompt-received.txt
 echo {"type":"result","total_cost_usd":0.25,"is_error":false,"result":"Checked origin/main.\nFORGETRAIN: NO_CHANGE solved by abc1234"}
 exit /b 0
+:limit
+del prompt-received.txt
+echo {"type":"result","total_cost_usd":0.25,"is_error":true,"result":"Claude AI usage limit reached"}
+exit /b 1
 :fail
 echo fake agent failing on purpose
 del prompt-received.txt

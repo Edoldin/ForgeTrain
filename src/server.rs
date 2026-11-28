@@ -34,6 +34,8 @@ pub struct Project {
 /// The server: several projects behind one address, dashboard and API.
 pub struct Hub {
     projects: RwLock<Vec<Arc<Project>>>,
+    /// Provider CLIs being installed from the dashboard.
+    installs: Mutex<std::collections::HashMap<String, std::process::Child>>,
     url: String,
     token: Option<String>,
     scheduler: bool,
@@ -99,7 +101,8 @@ async fn auth(State(hub): State<Arc<Hub>>, headers: HeaderMap, mut req: Request,
         }
     }
     let api = path.starts_with("/api/");
-    if api && !HUB_PATHS.contains(&path) {
+    let hub_wide = HUB_PATHS.contains(&path) || path.starts_with("/api/accounts") || path.starts_with("/api/providers");
+    if api && !hub_wide {
         // Pick the project: ?project=NAME or the X-ForgeTrain-Project header; default: the first one.
         let wanted = req
             .uri()
@@ -168,6 +171,7 @@ pub fn status_json(e: &Engine) -> Result<Value> {
         "reports": { "pending": reports.0, "failed": reports.1 },
         "spend": { "last_24h": e.store.spend(Some(24))?, "total": e.store.spend(None)?, "daily_budget": e.cfg.agent.daily_budget_usd },
         "budget_paused": e.daily_budget_reached()?,
+        "accounts_exhausted": e.accounts_exhausted(),
         "counts": counts,
         "active": e.active_tasks(),
         "train_running": e.train_running(),
@@ -356,6 +360,101 @@ async fn shutdown(State(hub): State<Arc<Hub>>, Extension(st): Extension<Arc<Proj
     Ok(Json(json!({ "stopping": true, "server": false })))
 }
 
+#[derive(Deserialize)]
+struct RefreshQuery {
+    refresh: Option<String>,
+}
+
+async fn list_accounts(Query(q): Query<RefreshQuery>) -> ApiResult {
+    let force = q.refresh.is_some_and(|r| r != "0");
+    blocking(move || Ok(Json(json!(crate::accounts::Accounts::open_default()?.views(force)?)))).await
+}
+
+async fn add_account(Json(body): Json<crate::accounts::NewAccount>) -> ApiResult {
+    blocking(move || {
+        let s = crate::accounts::Accounts::open_default()?;
+        let a = s.add(&body)?;
+        Ok(Json(json!({ "account": a, "login_command": crate::accounts::login_command(&a) })))
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+struct AccountPatch {
+    enabled: Option<bool>,
+    /// Weekly token allowance; 0 or null clears it.
+    #[serde(default, deserialize_with = "double_option")]
+    weekly_limit: Option<Option<i64>>,
+}
+
+fn double_option<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Option<Option<i64>>, D::Error> {
+    Ok(Some(Option::<i64>::deserialize(d)?))
+}
+
+async fn update_account(UrlPath(id): UrlPath<String>, Json(body): Json<AccountPatch>) -> ApiResult {
+    blocking(move || {
+        Ok(Json(json!(crate::accounts::Accounts::open_default()?.update(&id, body.enabled, body.weekly_limit)?)))
+    })
+    .await
+}
+
+async fn remove_account(UrlPath(id): UrlPath<String>) -> ApiResult {
+    blocking(move || Ok(Json(json!({ "removed": crate::accounts::Accounts::open_default()?.remove(&id)?.name })))).await
+}
+
+async fn list_providers(State(hub): State<Arc<Hub>>) -> ApiResult {
+    let installing: Vec<String> = {
+        let mut m = hub.installs.lock().unwrap();
+        m.retain(|_, c| matches!(c.try_wait(), Ok(None)));
+        m.keys().cloned().collect()
+    };
+    blocking(move || {
+        let list: Vec<Value> = crate::accounts::providers()
+            .into_iter()
+            .map(|p| {
+                let mut v = json!(p);
+                v["installing"] = json!(installing.iter().any(|i| i == p.id));
+                v
+            })
+            .collect();
+        Ok(Json(json!(list)))
+    })
+    .await
+}
+
+fn install_log(id: &str) -> PathBuf {
+    hub_dir().join(format!("install-{id}.log"))
+}
+
+async fn install_provider(State(hub): State<Arc<Hub>>, UrlPath(id): UrlPath<String>) -> ApiResult {
+    let mut m = hub.installs.lock().unwrap();
+    if let Some(c) = m.get_mut(&id)
+        && matches!(c.try_wait(), Ok(None))
+    {
+        return Err(ApiError(StatusCode::CONFLICT, format!("{id} is already being installed")));
+    }
+    let log = install_log(&id);
+    let _ = std::fs::remove_file(&log);
+    let child = crate::accounts::install(&id, &log)?;
+    m.insert(id.clone(), child);
+    Ok(Json(json!({ "installing": true, "log": log.to_string_lossy() })))
+}
+
+async fn install_status(State(hub): State<Arc<Hub>>, UrlPath(id): UrlPath<String>) -> ApiResult {
+    let state = {
+        let mut m = hub.installs.lock().unwrap();
+        match m.get_mut(&id).map(|c| c.try_wait()) {
+            Some(Ok(None)) => json!({ "running": true }),
+            Some(Ok(Some(st))) => json!({ "running": false, "success": st.success(), "code": st.code() }),
+            _ => json!({ "running": false }),
+        }
+    };
+    let mut v = state;
+    v["log"] = json!(procs::tail(&install_log(&id), 16 * 1024));
+    v["installed"] = json!(crate::accounts::providers().iter().find(|p| p.id == id).and_then(|p| p.installed.clone()));
+    Ok(Json(v))
+}
+
 async fn hub_shutdown() -> ApiResult {
     SHUTDOWN.store(true, Ordering::SeqCst);
     Ok(Json(json!({ "stopping": true, "server": true })))
@@ -397,6 +496,10 @@ fn router(hub: Arc<Hub>) -> Router {
         .route("/api/health", get(health))
         .route("/api/projects", get(list_projects).post(attach_project))
         .route("/api/hub/shutdown", post(hub_shutdown))
+        .route("/api/accounts", get(list_accounts).post(add_account))
+        .route("/api/accounts/{id}", post(update_account).delete(remove_account))
+        .route("/api/providers", get(list_providers))
+        .route("/api/providers/{id}/install", get(install_status).post(install_provider))
         .route("/api/status", get(status))
         .route("/api/tasks", get(list_tasks).post(add_task))
         .route("/api/tasks/{id}", get(show_task))
@@ -647,7 +750,13 @@ pub fn serve(root: &Path, opts: ServeOptions) -> Result<()> {
         "http://{}",
         if local.ip().is_unspecified() { format!("127.0.0.1:{}", local.port()) } else { local.to_string() }
     );
-    let hub = Arc::new(Hub { projects: RwLock::new(vec![]), url: url.clone(), token, scheduler: opts.scheduler });
+    let hub = Arc::new(Hub {
+        projects: RwLock::new(vec![]),
+        installs: Mutex::new(Default::default()),
+        url: url.clone(),
+        token,
+        scheduler: opts.scheduler,
+    });
     let remembered = load_registry(); // read before attaching rewrites it
     let first = hub.attach(root)?;
     for r in remembered {

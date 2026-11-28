@@ -1,0 +1,806 @@
+//! Agent accounts: several logins per provider, their usage, and picking the one with the most
+//! usage left for each run.
+//!
+//! Accounts belong to the user, not to a repository: they live in the per-user ForgeTrain directory
+//! (`server::hub_dir()`), so every project served by the same server shares them.
+//!
+//! Each account is a separate configuration directory for its CLI (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`,
+//! `GEMINI_CLI_HOME`) or an API key (`XAI_API_KEY`...). Usage comes from the provider when it exposes
+//! it (Claude: OAuth usage endpoint; Codex: rate limits recorded in its session files) and otherwise
+//! from ForgeTrain's own ledger of tokens per run, compared with a weekly limit set by the user.
+
+use anyhow::{Context, Result, bail};
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::Serialize;
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::Duration;
+
+/// Providers that support several accounts.
+pub const ACCOUNT_PROVIDERS: &[&str] = &["claude", "codex", "gemini", "grok"];
+
+/// How often live usage is fetched again for an account.
+const LIVE_TTL_SECS: i64 = 120;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Account {
+    pub id: String,
+    pub name: String,
+    pub provider: String,
+    /// Configuration directory of the CLI for this account. None = the CLI's default login.
+    pub home: Option<String>,
+    /// API key, when the account is a key rather than a subscription login (never serialized).
+    #[serde(skip)]
+    pub api_key: Option<String>,
+    pub has_api_key: bool,
+    /// Weekly token allowance used when the provider does not report usage itself.
+    pub weekly_limit: Option<i64>,
+    pub enabled: bool,
+    pub blocked_until: Option<String>,
+    pub blocked_reason: Option<String>,
+    pub created_at: String,
+}
+
+/// One usage window reported by the provider.
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct Window {
+    pub used_pct: f64,
+    pub resets_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct Usage {
+    /// "live" (reported by the provider), "local" (ForgeTrain's ledger vs weekly_limit) or "none".
+    pub source: String,
+    pub five_hour: Option<Window>,
+    pub weekly: Option<Window>,
+    /// Tokens ForgeTrain recorded for this account in the last 7 days.
+    pub tokens_7d: i64,
+    pub cost_7d: f64,
+    pub runs_7d: i64,
+    /// Percent of the tightest window still available (None = unknown).
+    pub remaining_pct: Option<f64>,
+    /// Logged in / key present.
+    pub ready: bool,
+    pub status: String,
+    pub note: Option<String>,
+    pub plan: Option<String>,
+    pub checked_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AccountView {
+    #[serde(flatten)]
+    pub account: Account,
+    pub usage: Usage,
+    pub login_command: Option<String>,
+    pub running: usize,
+}
+
+/// The account chosen for a run.
+pub enum Pick {
+    /// No account configured for this provider: use the CLI's default login.
+    Default,
+    Chosen(Box<(Account, Usage)>),
+    /// Accounts exist but none has usage left.
+    Exhausted(String),
+}
+
+/// Runs in progress per account (this process), to spread parallel tasks.
+static RUNNING: Mutex<Option<HashMap<String, usize>>> = Mutex::new(None);
+
+pub fn running(id: &str) -> usize {
+    RUNNING.lock().unwrap().as_ref().and_then(|m| m.get(id).copied()).unwrap_or(0)
+}
+
+/// Marks a run on an account until dropped.
+pub struct RunGuard(String);
+
+impl RunGuard {
+    pub fn new(id: &str) -> Self {
+        *RUNNING.lock().unwrap().get_or_insert_with(HashMap::new).entry(id.to_string()).or_default() += 1;
+        RunGuard(id.to_string())
+    }
+}
+
+impl Drop for RunGuard {
+    fn drop(&mut self) {
+        if let Some(m) = RUNNING.lock().unwrap().as_mut()
+            && let Some(n) = m.get_mut(&self.0)
+        {
+            *n = n.saturating_sub(1);
+        }
+    }
+}
+
+pub struct Accounts {
+    path: PathBuf,
+}
+
+fn now() -> String {
+    Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+
+fn parse_time(s: &str) -> Option<DateTime<Utc>> {
+    DateTime::parse_from_rfc3339(s).ok().map(|d| d.with_timezone(&Utc))
+}
+
+const COLS: &str = "id,name,provider,home,api_key,weekly_limit,enabled,blocked_until,blocked_reason,created_at";
+
+fn row(r: &rusqlite::Row) -> rusqlite::Result<Account> {
+    let api_key: Option<String> = r.get(4)?;
+    Ok(Account {
+        id: r.get(0)?,
+        name: r.get(1)?,
+        provider: r.get(2)?,
+        home: r.get(3)?,
+        has_api_key: api_key.as_deref().is_some_and(|k| !k.is_empty()),
+        api_key,
+        weekly_limit: r.get(5)?,
+        enabled: r.get::<_, i64>(6)? == 1,
+        blocked_until: r.get(7)?,
+        blocked_reason: r.get(8)?,
+        created_at: r.get(9)?,
+    })
+}
+
+/// Input for a new account.
+#[derive(Debug, Default, Clone, serde::Deserialize)]
+pub struct NewAccount {
+    pub name: String,
+    pub provider: String,
+    /// "login" (new separate login, default), "default" (the CLI's current login) or "api_key".
+    #[serde(default)]
+    pub mode: String,
+    pub api_key: Option<String>,
+    pub weekly_limit: Option<i64>,
+    /// Existing configuration directory to use instead of a new one.
+    pub home: Option<String>,
+}
+
+impl Accounts {
+    pub fn open_default() -> Result<Self> {
+        Self::open(&crate::server::hub_dir().join("accounts.sqlite3"))
+    }
+
+    pub fn open(path: &Path) -> Result<Self> {
+        if let Some(d) = path.parent() {
+            std::fs::create_dir_all(d)?;
+        }
+        let a = Accounts { path: path.to_path_buf() };
+        a.conn()?.execute_batch(
+            "CREATE TABLE IF NOT EXISTS accounts (
+                id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, provider TEXT NOT NULL, home TEXT,
+                api_key TEXT, weekly_limit INTEGER, enabled INTEGER NOT NULL DEFAULT 1,
+                blocked_until TEXT, blocked_reason TEXT, live TEXT, live_at TEXT, created_at TEXT NOT NULL);
+             CREATE TABLE IF NOT EXISTS usage (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, account TEXT NOT NULL, at TEXT NOT NULL,
+                project TEXT, task TEXT, tokens INTEGER NOT NULL DEFAULT 0, cost REAL NOT NULL DEFAULT 0);
+             CREATE INDEX IF NOT EXISTS usage_account_at ON usage(account, at);",
+        )?;
+        restrict_permissions(path);
+        Ok(a)
+    }
+
+    fn conn(&self) -> Result<Connection> {
+        let c = Connection::open(&self.path).with_context(|| format!("opening {}", self.path.display()))?;
+        c.busy_timeout(Duration::from_secs(10))?;
+        Ok(c)
+    }
+
+    pub fn list(&self) -> Result<Vec<Account>> {
+        let c = self.conn()?;
+        let mut st = c.prepare(&format!("SELECT {COLS} FROM accounts ORDER BY provider, created_at"))?;
+        Ok(st.query_map([], row)?.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn get(&self, key: &str) -> Result<Account> {
+        let c = self.conn()?;
+        c.query_row(&format!("SELECT {COLS} FROM accounts WHERE id=?1 OR name=?1"), [key], row)
+            .optional()?
+            .with_context(|| format!("no account '{key}'"))
+    }
+
+    pub fn for_provider(&self, provider: &str) -> Result<Vec<Account>> {
+        Ok(self.list()?.into_iter().filter(|a| a.provider == provider).collect())
+    }
+
+    pub fn add(&self, new: &NewAccount) -> Result<Account> {
+        let name = new.name.trim();
+        if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')) {
+            bail!("account name must use letters, digits, '-', '_' or '.'");
+        }
+        if !ACCOUNT_PROVIDERS.contains(&new.provider.as_str()) {
+            bail!("provider '{}' does not support accounts (expected {})", new.provider, ACCOUNT_PROVIDERS.join(", "));
+        }
+        let id = uuid::Uuid::new_v4().simple().to_string()[..8].to_string();
+        let mode = if new.mode.is_empty() { "login" } else { new.mode.as_str() };
+        let (home, key) = match mode {
+            "default" => (None, None),
+            "api_key" => {
+                let k = new.api_key.as_deref().map(str::trim).filter(|k| !k.is_empty());
+                (None, Some(k.context("an API key is required")?.to_string()))
+            }
+            "login" => {
+                let dir = match new.home.as_deref().map(str::trim).filter(|h| !h.is_empty()) {
+                    Some(h) => PathBuf::from(h),
+                    None => crate::server::hub_dir().join("accounts").join(format!("{}-{name}", new.provider)),
+                };
+                std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+                (Some(dir.to_string_lossy().into_owned()), None)
+            }
+            other => bail!("unknown account mode '{other}' (login, default or api_key)"),
+        };
+        if new.provider == "grok" && key.is_none() && mode != "default" {
+            bail!("Grok accounts are API keys (XAI_API_KEY); use mode 'api_key' or 'default'");
+        }
+        let c = self.conn()?;
+        if c.query_row("SELECT 1 FROM accounts WHERE name=?1", [name], |_| Ok(())).optional()?.is_some() {
+            bail!("an account named '{name}' already exists");
+        }
+        c.execute(
+            "INSERT INTO accounts (id,name,provider,home,api_key,weekly_limit,enabled,created_at) VALUES (?1,?2,?3,?4,?5,?6,1,?7)",
+            params![id, name, new.provider, home, key, new.weekly_limit.filter(|l| *l > 0), now()],
+        )?;
+        self.get(&id)
+    }
+
+    pub fn update(&self, key: &str, enabled: Option<bool>, weekly_limit: Option<Option<i64>>) -> Result<Account> {
+        let a = self.get(key)?;
+        let c = self.conn()?;
+        if let Some(e) = enabled {
+            c.execute("UPDATE accounts SET enabled=?2 WHERE id=?1", params![a.id, e as i64])?;
+        }
+        if let Some(l) = weekly_limit {
+            c.execute("UPDATE accounts SET weekly_limit=?2 WHERE id=?1", params![a.id, l.filter(|l| *l > 0)])?;
+        }
+        self.get(&a.id)
+    }
+
+    pub fn remove(&self, key: &str) -> Result<Account> {
+        let a = self.get(key)?;
+        self.conn()?.execute("DELETE FROM accounts WHERE id=?1", [&a.id])?;
+        Ok(a)
+    }
+
+    /// Do not use this account until `until` (it hit a usage limit).
+    pub fn block(&self, id: &str, until: DateTime<Utc>, reason: &str) -> Result<()> {
+        self.conn()?.execute(
+            "UPDATE accounts SET blocked_until=?2, blocked_reason=?3, live_at=NULL WHERE id=?1",
+            params![id, until.to_rfc3339_opts(chrono::SecondsFormat::Secs, true), reason],
+        )?;
+        Ok(())
+    }
+
+    pub fn record(&self, id: &str, project: &str, task: &str, tokens: u64, cost: f64) -> Result<()> {
+        self.conn()?.execute(
+            "INSERT INTO usage (account,at,project,task,tokens,cost) VALUES (?1,?2,?3,?4,?5,?6)",
+            params![id, now(), project, task, tokens as i64, cost],
+        )?;
+        // Live data is stale after a run.
+        self.conn()?.execute("UPDATE accounts SET live_at=NULL WHERE id=?1", [id])?;
+        Ok(())
+    }
+
+    fn ledger(&self, id: &str) -> Result<(i64, f64, i64)> {
+        let since = (Utc::now() - ChronoDuration::days(7)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        Ok(self.conn()?.query_row(
+            "SELECT COALESCE(SUM(tokens),0), COALESCE(SUM(cost),0), COUNT(*) FROM usage WHERE account=?1 AND at>=?2",
+            params![id, since],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?)
+    }
+
+    /// Usage of an account. Live data is cached for a couple of minutes unless `force`.
+    pub fn usage(&self, a: &Account, force: bool) -> Result<Usage> {
+        let (tokens_7d, cost_7d, runs_7d) = self.ledger(&a.id)?;
+        let ready = login_ready(a);
+        let mut u = Usage { tokens_7d, cost_7d, runs_7d, ready, source: "none".into(), ..Default::default() };
+        if supports_live(&a.provider) && ready {
+            let c = self.conn()?;
+            let cached: Option<(Option<String>, Option<String>)> = c
+                .query_row("SELECT live, live_at FROM accounts WHERE id=?1", [&a.id], |r| Ok((r.get(0)?, r.get(1)?)))
+                .optional()?;
+            let fresh = cached
+                .as_ref()
+                .and_then(|(_, at)| at.as_deref().and_then(parse_time))
+                .is_some_and(|t| (Utc::now() - t).num_seconds() < LIVE_TTL_SECS);
+            let live: Value = if fresh && !force {
+                cached.and_then(|(l, _)| l).and_then(|l| serde_json::from_str(&l).ok()).unwrap_or(Value::Null)
+            } else {
+                let v = fetch_live(a).unwrap_or_else(|e| json!({ "error": format!("{e:#}") }));
+                c.execute("UPDATE accounts SET live=?2, live_at=?3 WHERE id=?1", params![a.id, v.to_string(), now()])?;
+                v
+            };
+            u.checked_at = Some(now());
+            if let Some(err) = live.get("error").and_then(Value::as_str) {
+                u.note = Some(err.to_string());
+            } else if !live.is_null() {
+                u.source = "live".into();
+                u.five_hour = window(&live["five_hour"]);
+                u.weekly = window(&live["weekly"]);
+                u.plan = live["plan"].as_str().map(str::to_string);
+            }
+        }
+        if u.source != "live"
+            && let Some(limit) = a.weekly_limit.filter(|l| *l > 0)
+        {
+            u.source = "local".into();
+            u.weekly = Some(Window { used_pct: (tokens_7d as f64 * 100.0 / limit as f64).min(100.0), resets_at: None });
+        }
+        let used = [u.five_hour.as_ref(), u.weekly.as_ref()]
+            .into_iter()
+            .flatten()
+            .filter(|w| w.resets_at.as_deref().and_then(parse_time).is_none_or(|t| t > Utc::now()))
+            .map(|w| w.used_pct)
+            .fold(None, |m: Option<f64>, x| Some(m.map_or(x, |m| m.max(x))));
+        u.remaining_pct = used.map(|x| (100.0 - x).max(0.0));
+        let blocked = a.blocked_until.as_deref().and_then(parse_time).filter(|t| *t > Utc::now());
+        u.status = if !a.enabled {
+            "disabled".into()
+        } else if !ready {
+            "needs login".into()
+        } else if let Some(t) = blocked {
+            format!("limit reached until {}", t.format("%Y-%m-%d %H:%M UTC"))
+        } else if u.remaining_pct.is_some_and(|r| r < 1.0) {
+            "exhausted".into()
+        } else {
+            "available".into()
+        };
+        Ok(u)
+    }
+
+    /// The enabled account of `provider` with the most usage left.
+    pub fn pick(&self, provider: &str) -> Result<Pick> {
+        let accounts: Vec<Account> = self.for_provider(provider)?.into_iter().filter(|a| a.enabled).collect();
+        if accounts.is_empty() {
+            return Ok(Pick::Default);
+        }
+        let mut best: Option<(f64, Account, Usage)> = None;
+        let mut why = vec![];
+        for a in accounts {
+            let u = self.usage(&a, false)?;
+            if u.status != "available" {
+                why.push(format!("{}: {}", a.name, u.status));
+                continue;
+            }
+            // Unknown usage ranks in the middle; parallel runs on one account spread to others.
+            let score = u.remaining_pct.unwrap_or(50.0) - 10.0 * running(&a.id) as f64;
+            if best.as_ref().is_none_or(|(s, _, _)| score > *s) {
+                best = Some((score, a, u));
+            }
+        }
+        Ok(match best {
+            Some((_, a, u)) => Pick::Chosen(Box::new((a, u))),
+            None => Pick::Exhausted(format!("no {provider} account has usage left ({})", why.join("; "))),
+        })
+    }
+
+    pub fn views(&self, force: bool) -> Result<Vec<AccountView>> {
+        self.list()?
+            .into_iter()
+            .map(|a| {
+                let usage = self.usage(&a, force)?;
+                Ok(AccountView { login_command: login_command(&a), running: running(&a.id), account: a, usage })
+            })
+            .collect()
+    }
+}
+
+fn window(v: &Value) -> Option<Window> {
+    let used = v.get("used_pct").and_then(Value::as_f64)?;
+    Some(Window { used_pct: used, resets_at: v.get("resets_at").and_then(Value::as_str).map(str::to_string) })
+}
+
+#[cfg(unix)]
+fn restrict_permissions(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+}
+
+#[cfg(not(unix))]
+fn restrict_permissions(_path: &Path) {}
+
+fn supports_live(provider: &str) -> bool {
+    matches!(provider, "claude" | "codex")
+}
+
+fn user_home() -> PathBuf {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// Configuration directory the CLI uses for this account.
+pub fn config_dir(a: &Account) -> PathBuf {
+    if let Some(h) = &a.home {
+        return PathBuf::from(h);
+    }
+    let env = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
+    match a.provider.as_str() {
+        "claude" => env("CLAUDE_CONFIG_DIR").unwrap_or_else(|| user_home().join(".claude")),
+        "codex" => env("CODEX_HOME").unwrap_or_else(|| user_home().join(".codex")),
+        "gemini" => env("GEMINI_CLI_HOME").unwrap_or_else(|| user_home().join(".gemini")),
+        _ => user_home().join(".grok"),
+    }
+}
+
+/// Environment that makes the provider's CLI use this account.
+pub fn env_for(a: &Account) -> Vec<(String, String)> {
+    let mut env = vec![];
+    if let Some(h) = &a.home {
+        let var = match a.provider.as_str() {
+            "claude" => "CLAUDE_CONFIG_DIR",
+            "codex" => "CODEX_HOME",
+            "gemini" => "GEMINI_CLI_HOME",
+            _ => "",
+        };
+        if !var.is_empty() {
+            env.push((var.to_string(), h.clone()));
+        }
+    }
+    if let Some(k) = a.api_key.as_deref().filter(|k| !k.is_empty()) {
+        let vars: &[&str] = match a.provider.as_str() {
+            "claude" => &["ANTHROPIC_API_KEY"],
+            "codex" => &["OPENAI_API_KEY", "CODEX_API_KEY"],
+            "gemini" => &["GEMINI_API_KEY"],
+            _ => &["XAI_API_KEY", "GROK_CODE_XAI_API_KEY"],
+        };
+        env.extend(vars.iter().map(|v| (v.to_string(), k.to_string())));
+    }
+    env.push(("FORGETRAIN_ACCOUNT".into(), a.name.clone()));
+    env
+}
+
+/// Whether the account can run: a key, or a login stored in its configuration directory.
+pub fn login_ready(a: &Account) -> bool {
+    if a.has_api_key {
+        return true;
+    }
+    let dir = config_dir(a);
+    match a.provider.as_str() {
+        // macOS keeps Claude's login in the keychain; trust the default login there.
+        "claude" => dir.join(".credentials.json").exists() || (cfg!(target_os = "macos") && a.home.is_none()),
+        "codex" => dir.join("auth.json").exists(),
+        "gemini" => {
+            dir.join("oauth_creds.json").exists() || std::env::var_os("GEMINI_API_KEY").is_some() && a.home.is_none()
+        }
+        "grok" => a.home.is_none() && (std::env::var_os("XAI_API_KEY").is_some() || user_home().join(".grok").exists()),
+        _ => false,
+    }
+}
+
+/// Command that logs this account in (run in a terminal on the server's machine).
+pub fn login_command(a: &Account) -> Option<String> {
+    if a.has_api_key {
+        return None;
+    }
+    let cli = match a.provider.as_str() {
+        "claude" => "claude /login",
+        "codex" => "codex login",
+        "gemini" => "gemini",
+        _ => "grok login",
+    };
+    Some(match (&a.home, a.provider.as_str()) {
+        (Some(_), _) => format!("forgetrain account login {}", a.name),
+        (None, _) => cli.to_string(),
+    })
+}
+
+/// Program and arguments that log an account in, with its environment.
+pub fn login_program(a: &Account) -> (String, Vec<String>) {
+    match a.provider.as_str() {
+        "claude" => ("claude".into(), vec!["/login".into()]),
+        "codex" => ("codex".into(), vec!["login".into()]),
+        "gemini" => ("gemini".into(), vec![]),
+        _ => ("grok".into(), vec!["login".into()]),
+    }
+}
+
+fn fetch_live(a: &Account) -> Result<Value> {
+    match a.provider.as_str() {
+        "claude" => claude_live(a),
+        "codex" => codex_live(a),
+        _ => Ok(Value::Null),
+    }
+}
+
+/// Claude subscription usage (5-hour and 7-day windows) from the OAuth usage endpoint Claude Code's
+/// /usage command uses. Reads the account's own login; nothing is sent anywhere else.
+fn claude_live(a: &Account) -> Result<Value> {
+    if a.has_api_key {
+        return Ok(Value::Null); // API keys are pay-as-you-go: no subscription windows
+    }
+    let file = config_dir(a).join(".credentials.json");
+    let creds: Value = serde_json::from_str(
+        &std::fs::read_to_string(&file).with_context(|| format!("no Claude login in {}", file.display()))?,
+    )?;
+    let oauth = &creds["claudeAiOauth"];
+    let token = oauth["accessToken"].as_str().context("no access token in the Claude login")?;
+    if let Some(exp) = oauth["expiresAt"].as_i64()
+        && exp < Utc::now().timestamp_millis()
+    {
+        bail!("login token expired; Claude Code renews it on its next run");
+    }
+    let mut resp = ureq::get("https://api.anthropic.com/api/oauth/usage")
+        .header("Authorization", &format!("Bearer {token}"))
+        .header("anthropic-beta", "oauth-2025-04-20")
+        .header("User-Agent", concat!("forgetrain/", env!("CARGO_PKG_VERSION")))
+        .config()
+        .timeout_global(Some(Duration::from_secs(15)))
+        .http_status_as_error(false)
+        .build()
+        .call()
+        .context("contacting the Claude usage endpoint")?;
+    let status = resp.status().as_u16();
+    let body: Value = resp.body_mut().read_json().unwrap_or(Value::Null);
+    if status != 200 {
+        bail!("Claude usage endpoint answered HTTP {status}");
+    }
+    let w = |v: &Value| {
+        v.get("utilization").and_then(Value::as_f64).map(|u| json!({ "used_pct": u, "resets_at": v.get("resets_at") }))
+    };
+    Ok(json!({
+        "five_hour": w(&body["five_hour"]),
+        "weekly": w(&body["seven_day"]),
+        "plan": oauth["subscriptionType"],
+    }))
+}
+
+/// Codex rate limits (primary = 5-hour, secondary = weekly) from the newest session file.
+fn codex_live(a: &Account) -> Result<Value> {
+    let dir = config_dir(a).join("sessions");
+    // Short or failed sessions may carry no rate limits: look back through the recent ones.
+    let limits = newest_jsonl(&dir, 30).into_iter().find_map(|file| {
+        crate::procs::tail(&file, 512 * 1024)
+            .lines()
+            .rev()
+            .filter(|l| l.contains("rate_limits"))
+            .find_map(|l| serde_json::from_str::<Value>(l).ok().and_then(|v| find_key(&v, "rate_limits")))
+            .filter(|v| v.is_object())
+    });
+    let Some(rl) = limits else { return Ok(Value::Null) };
+    let w = |v: &Value| {
+        let used = v.get("used_percent").and_then(Value::as_f64)?;
+        let resets = v.get("resets_at").and_then(Value::as_i64).and_then(|t| DateTime::from_timestamp(t, 0));
+        // An expired window has been reset since the session was recorded.
+        let used = if resets.is_some_and(|t| t < Utc::now()) { 0.0 } else { used };
+        Some(json!({ "used_pct": used, "resets_at": resets.map(|t| t.to_rfc3339()) }))
+    };
+    Ok(json!({ "five_hour": w(&rl["primary"]), "weekly": w(&rl["secondary"]), "plan": rl["plan_type"] }))
+}
+
+fn find_key(v: &Value, key: &str) -> Option<Value> {
+    match v {
+        Value::Object(m) => m.get(key).cloned().or_else(|| m.values().find_map(|x| find_key(x, key))),
+        Value::Array(a) => a.iter().find_map(|x| find_key(x, key)),
+        _ => None,
+    }
+}
+
+/// The `n` most recently modified .jsonl files under `dir`, newest first.
+fn newest_jsonl(dir: &Path, n: usize) -> Vec<PathBuf> {
+    let mut files: Vec<(std::time::SystemTime, PathBuf)> = vec![];
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&d) else { continue };
+        for e in entries.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else if p.extension().is_some_and(|x| x == "jsonl")
+                && let Ok(t) = e.metadata().and_then(|m| m.modified())
+            {
+                files.push((t, p));
+            }
+        }
+    }
+    files.sort_by_key(|f| std::cmp::Reverse(f.0));
+    files.into_iter().take(n).map(|(_, p)| p).collect()
+}
+
+// ---------------------------------------------------------------- provider catalog
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ProviderInfo {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub executable: &'static str,
+    pub installed: Option<String>,
+    /// "free" (no account needed), "free_account" (free tier with a free account) or "paid".
+    pub access: &'static str,
+    pub access_note: &'static str,
+    pub install_command: Option<String>,
+    pub accounts: bool,
+    pub live_usage: bool,
+}
+
+fn install_command(id: &str) -> Option<&'static str> {
+    if cfg!(windows) {
+        match id {
+            "claude" => Some("npm install -g @anthropic-ai/claude-code"),
+            "codex" => Some("npm install -g @openai/codex"),
+            "gemini" => Some("npm install -g @google/gemini-cli"),
+            "opencode" => Some("npm install -g opencode-ai"),
+            "grok" => Some(
+                "powershell -NoProfile -ExecutionPolicy Bypass -Command \"irm https://x.ai/cli/install.ps1 | iex\"",
+            ),
+            _ => None,
+        }
+    } else {
+        match id {
+            "claude" => Some("npm install -g @anthropic-ai/claude-code"),
+            "codex" => Some("npm install -g @openai/codex"),
+            "gemini" => Some("npm install -g @google/gemini-cli"),
+            "opencode" => Some("npm install -g opencode-ai"),
+            "grok" => Some("curl -fsSL https://x.ai/cli/install.sh | bash"),
+            _ => None,
+        }
+    }
+}
+
+pub fn providers() -> Vec<ProviderInfo> {
+    let entries: [(&str, &str, &str, &str, &str); 5] = [
+        ("claude", "Claude Code", "claude", "paid", "Claude Pro/Max subscription or an Anthropic API key"),
+        ("codex", "Codex", "codex", "paid", "ChatGPT plan or an OpenAI API key"),
+        (
+            "gemini",
+            "Gemini CLI",
+            "gemini",
+            "paid",
+            "Gemini API key (free personal Google logins moved to Antigravity CLI)",
+        ),
+        (
+            "grok",
+            "Grok Build",
+            "grok",
+            "free_account",
+            "Free tier with an xAI account (limits not published); API key for headless use",
+        ),
+        ("opencode", "OpenCode", "opencode", "free", "Free models (opencode/*-free) work without any account"),
+    ];
+    entries
+        .into_iter()
+        .map(|(id, name, exe, access, note)| ProviderInfo {
+            id,
+            name,
+            executable: exe,
+            installed: which::which(exe).ok().map(|p| p.to_string_lossy().into_owned()),
+            access,
+            access_note: note,
+            install_command: install_command(id).map(str::to_string),
+            accounts: ACCOUNT_PROVIDERS.contains(&id),
+            live_usage: supports_live(id),
+        })
+        .collect()
+}
+
+/// Start installing a provider's CLI in the background; output goes to `log`.
+pub fn install(id: &str, log: &Path) -> Result<std::process::Child> {
+    let cmd = install_command(id).with_context(|| format!("no installer known for '{id}'"))?;
+    if cmd.starts_with("npm ") && which::which("npm").is_err() {
+        bail!("npm is not installed; install Node.js first (https://nodejs.org), then try again");
+    }
+    let out = crate::procs::open_log(log)?;
+    let mut c = if cfg!(windows) {
+        let mut c = std::process::Command::new("cmd");
+        c.args(["/D", "/C", cmd]);
+        c
+    } else {
+        let mut c = std::process::Command::new("sh");
+        c.args(["-c", cmd]);
+        c
+    };
+    c.stdin(std::process::Stdio::null()).stdout(out.try_clone()?).stderr(out);
+    c.spawn().with_context(|| format!("running '{cmd}'"))
+}
+
+/// First free OpenCode model, preferring stronger families (the list changes over time).
+pub fn opencode_free_model() -> Option<String> {
+    static CACHE: Mutex<Option<(std::time::Instant, Option<String>)>> = Mutex::new(None);
+    let mut c = CACHE.lock().unwrap();
+    if let Some((t, m)) = c.as_ref()
+        && t.elapsed() < Duration::from_secs(3600)
+    {
+        return m.clone();
+    }
+    let exe = which::which("opencode").ok()?;
+    let args: Vec<std::ffi::OsString> = vec!["models".into(), "opencode".into()];
+    let out = crate::procs::capture(&exe, &args, Path::new("."), &[], "", Duration::from_secs(60)).ok()?;
+    let free: Vec<String> = out
+        .stdout
+        .lines()
+        .map(str::trim)
+        .filter(|l| l.starts_with("opencode/") && l.ends_with("-free"))
+        .map(String::from)
+        .collect();
+    let pick = ["deepseek", "glm", "minimax", "nemotron", "mimo"]
+        .iter()
+        .find_map(|f| free.iter().find(|m| m.contains(f)).cloned())
+        .or_else(|| free.first().cloned());
+    *c = Some((std::time::Instant::now(), pick.clone()));
+    pick
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn store() -> (tempfile::TempDir, Accounts) {
+        let d = tempfile::tempdir().unwrap();
+        let a = Accounts::open(&d.path().join("a.sqlite3")).unwrap();
+        (d, a)
+    }
+
+    #[test]
+    fn local_limits_rank_accounts() {
+        let (d, s) = store();
+        let mk = |name: &str, limit: i64| {
+            s.add(&NewAccount {
+                name: name.into(),
+                provider: "gemini".into(),
+                mode: "login".into(),
+                weekly_limit: Some(limit),
+                home: Some(d.path().join(name).to_string_lossy().into_owned()),
+                ..Default::default()
+            })
+            .unwrap()
+        };
+        let a = mk("a", 1000);
+        let b = mk("b", 1000);
+        for x in [&a, &b] {
+            std::fs::write(Path::new(x.home.as_ref().unwrap()).join("oauth_creds.json"), "{}").unwrap();
+        }
+        s.record(&a.id, "p", "t", 900, 0.0).unwrap();
+        s.record(&b.id, "p", "t", 100, 0.0).unwrap();
+        match s.pick("gemini").unwrap() {
+            Pick::Chosen(c) => {
+                let (acc, u) = *c;
+                assert_eq!(acc.name, "b");
+                assert_eq!(u.remaining_pct.map(|r| r.round()), Some(90.0));
+            }
+            _ => panic!("expected b"),
+        }
+        s.record(&b.id, "p", "t", 950, 0.0).unwrap();
+        match s.pick("gemini").unwrap() {
+            Pick::Chosen(c) => assert_eq!(c.0.name, "a"),
+            _ => panic!("expected a"),
+        }
+        s.record(&a.id, "p", "t", 200, 0.0).unwrap();
+        assert!(matches!(s.pick("gemini").unwrap(), Pick::Exhausted(_)));
+        assert!(matches!(s.pick("claude").unwrap(), Pick::Default));
+        s.block(&a.id, Utc::now() + ChronoDuration::hours(1), "limit").unwrap();
+        assert!(s.usage(&s.get("a").unwrap(), false).unwrap().status.starts_with("limit reached"));
+    }
+
+    #[test]
+    fn env_selects_the_account() {
+        let (d, s) = store();
+        let a = s
+            .add(&NewAccount {
+                name: "work".into(),
+                provider: "codex".into(),
+                home: Some(d.path().join("cx").to_string_lossy().into_owned()),
+                ..Default::default()
+            })
+            .unwrap();
+        let env = env_for(&a);
+        assert!(env.iter().any(|(k, v)| k == "CODEX_HOME" && v.ends_with("cx")));
+        let k = s
+            .add(&NewAccount {
+                name: "key".into(),
+                provider: "grok".into(),
+                mode: "api_key".into(),
+                api_key: Some("xai-1".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(env_for(&k).iter().any(|(k, v)| k == "XAI_API_KEY" && v == "xai-1"));
+        assert!(serde_json::to_string(&k).unwrap().find("xai-1").is_none(), "keys are never serialized");
+        assert!(s.add(&NewAccount { name: "work".into(), provider: "codex".into(), ..Default::default() }).is_err());
+    }
+}

@@ -81,6 +81,17 @@ Makes the pipeline work for large projects (slow test suites, remote-first workf
   restarts. Its address, registry and log live in a per-user folder (`FORGETRAIN_HOME` overrides it).
 - `forgetrain projects --json` prints the served repositories as JSON (`[]` when no server is running).
 
+- **Agent accounts**: several accounts per provider (`forgetrain account`, dashboard panel *Agent
+  accounts*). Each run uses the enabled account with the most usage left. Claude Code and Codex report
+  their 5-hour and weekly usage live (Claude's OAuth usage endpoint, Codex session rate limits); for
+  other providers, tokens are counted per run against a weekly allowance. An account that hits a usage
+  limit is paused until its window resets and the task is requeued on another one. When all are used up,
+  tasks wait. Accounts live in the per-user ForgeTrain folder and are shared by every repository.
+- **More agents**: `provider = "gemini"` (Gemini CLI), `"grok"` (xAI Grok Build) and `"opencode"`
+  (OpenCode; free models without an account, picked automatically when no model is set). Token usage is
+  read from each CLI's JSON output. `forgetrain provider list|install` and an *Install* button in the
+  dashboard (free providers are marked).
+
 ### Changed
 - `create_pr = true` now delivers through the built-in github connector (same behaviour; PR bodies link
   imported GitHub issues with `Closes #n`).
