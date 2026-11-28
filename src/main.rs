@@ -9,6 +9,7 @@ mod gitops;
 mod mcp;
 mod procs;
 mod server;
+mod split;
 mod store;
 mod sysmon;
 mod update;

@@ -301,6 +301,19 @@ pub fn task_action(e: &Engine, id: &str, action: &str, reason: Option<&str>) -> 
     }
 }
 
+/// Start splitting a task in the background; the outcome shows in its history and log.
+async fn split_task(Extension(st): Extension<Arc<Project>>, UrlPath(id): UrlPath<String>, body: String) -> ApiResult {
+    let ready = serde_json::from_str::<Value>(&body).ok().and_then(|v| v["ready"].as_bool()).unwrap_or(false);
+    let e = Arc::clone(&st.engine);
+    let job = blocking(move || e.split_begin(&id)).await?;
+    let task = json!(job.task);
+    let wake = st.wake.clone();
+    st.engine.spawn_split(job, ready, move || {
+        let _ = wake.send(());
+    });
+    Ok(Json(task))
+}
+
 async fn act(
     Extension(st): Extension<Arc<Project>>,
     UrlPath((id, action)): UrlPath<(String, String)>,
@@ -649,6 +662,7 @@ fn router(hub: Arc<Hub>) -> Router {
         .route("/api/tasks", get(list_tasks).post(add_task))
         .route("/api/tasks/{id}", get(show_task))
         .route("/api/tasks/{id}/log", get(task_log))
+        .route("/api/tasks/{id}/split", post(split_task))
         .route("/api/tasks/{id}/{action}", post(act))
         .route("/api/trains", get(list_trains).post(start_train))
         .route(

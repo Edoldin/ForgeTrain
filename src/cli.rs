@@ -178,6 +178,13 @@ pub enum TaskCommands {
         #[arg(long = "depends-on", value_name = "ID")]
         depends_on: Option<Vec<String>>,
     },
+    /// Break a task into subtasks with a read-only triage agent
+    Split {
+        id: String,
+        /// Queue the subtasks (otherwise they stay in the backlog)
+        #[arg(long)]
+        ready: bool,
+    },
     /// List tasks
     List {
         #[arg(long)]
@@ -713,6 +720,14 @@ fn task(root: &Path, command: TaskCommands) -> Result<()> {
         TaskCommands::Ready { id } => report(server::task_action(&e, &id, "ready", None)?),
         TaskCommands::Backlog { id } => report(server::task_action(&e, &id, "backlog", None)?),
         TaskCommands::Retry { id, fresh } => report(e.retry(&id, fresh)?),
+        TaskCommands::Split { id, ready } => {
+            let t = e.store.task(&id)?;
+            println!("Splitting task {}; follow it with 'forgetrain task log {}'...", t.id, t.id);
+            println!("{}", e.split(&t.id, ready)?.summary());
+            if ready && server::running_server(root).is_none() {
+                println!("No server running; start one with 'forgetrain serve --detach' or run 'forgetrain run'.");
+            }
+        }
         TaskCommands::Resolve { id, reason } => report(e.resolve(&id, reason.as_deref())?),
         TaskCommands::Cancel { id } => {
             let t = e.store.request_cancel(&id)?;

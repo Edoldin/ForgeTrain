@@ -60,6 +60,18 @@ fn tools() -> Value {
             }
         },
         {
+            "name": "forgetrain_split_task",
+            "description": "Split a large task into subtasks: a read-only agent checks it against the current code and creates one subtask per open point under it. Runs the agent and returns when it finishes (may take minutes).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string" },
+                    "ready": { "type": "boolean", "description": "Queue the subtasks (default false: they stay in the backlog)" }
+                },
+                "required": ["id"]
+            }
+        },
+        {
             "name": "forgetrain_import_tickets",
             "description": "Import new tickets from the configured ticket connectors (GitHub Issues, Jira, files...) as tasks.",
             "inputSchema": { "type": "object", "properties": { "connector": { "type": "string", "description": "Only this connector" } } }
@@ -139,6 +151,16 @@ fn call(engine: &Engine, name: &str, args: &Value) -> Result<String> {
             let action = s("action").ok_or_else(|| anyhow!("action is required"))?;
             let t = server::task_action(engine, &id, &action, s("reason").as_deref())?;
             Ok(format!("Task {} is now {}", t.id, t.status))
+        }
+        "forgetrain_split_task" => {
+            let id = s("id").ok_or_else(|| anyhow!("id is required"))?;
+            let ready = args.get("ready").and_then(Value::as_bool).unwrap_or(false);
+            let outcome = engine.split(&id, ready)?;
+            let mut out = outcome.summary();
+            if ready && server::running_server(&engine.root).is_none() {
+                out.push_str("\nNote: no ForgeTrain server is running; call forgetrain_start_server to execute them.");
+            }
+            Ok(out)
         }
         "forgetrain_list_trains" => Ok(pretty(json!(engine.store.trains(20)?))),
         "forgetrain_import_tickets" => {

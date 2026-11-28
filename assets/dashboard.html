@@ -402,6 +402,7 @@ const MENU = {
   "retry-fresh": ["Retry from scratch", "Discard its branch and start again"],
   cancel: ["Close", "Keep it in the history; it is not retried"],
   resolve: ["Mark as no change", "Already solved or not needed"],
+  split: ["Split", "An agent breaks it into subtasks"],
 };
 function actionsFor(t) {
   const b = (a, text) => `<button data-id="${t.id}" data-act="${a}">${text}</button>`;
@@ -412,6 +413,7 @@ function actionsFor(t) {
   if (["failed","cancelled","no_change"].includes(t.status)) { main.push(b("retry", "Retry")); more.push("retry-fresh"); }
   if (t.status === "failed") more.push("cancel");
   if (["failed","cancelled","backlog","ready"].includes(t.status)) more.push("resolve");
+  if (["backlog","ready","failed"].includes(t.status) && !t.progress) more.push("split");
   if (more.length) {
     main.push(`<details class="menu" data-menu="${t.id}"><summary aria-label="More actions for ${t.id}">More</summary><div class="pop">` +
       more.map(a => `<button data-id="${t.id}" data-act="${a}">${MENU[a][0]}<span class="hint">${MENU[a][1]}</span></button>`).join("") +
@@ -428,7 +430,7 @@ function taskRow(t) {
   const why = !t.last_error ? "" : t.status === "no_change" ? `<div class="note">${esc(t.last_error)}</div>`
     : ["failed","cancelled","ready"].includes(t.status) ? `<div class="err">${esc(t.last_error)}</div>` : "";
   const sub = [ticket, t.branch ? `<span class="mono small">${esc(t.branch)}</span>` : "",
-    t.attempts > 0 ? `<button class="link" data-log="${t.id}" data-name="${esc(t.title)}">View log</button>` : ""].filter(Boolean).join("");
+    t.attempts > 0 || t.cost_usd > 0 || t.progress ? `<button class="link" data-log="${t.id}" data-name="${esc(t.title)}">View log</button>` : ""].filter(Boolean).join("");
   const cost = t.cost_usd > 0 ? `<div>${money(t.cost_usd)}${t.max_budget_usd ? ` / ${money(t.max_budget_usd)}` : ""}</div>` : "";
   return `<tr>
     <td class="id">${t.id}</td>
@@ -965,6 +967,11 @@ document.addEventListener("click", (ev) => {
       if (reason !== null) act(el.dataset.id, "resolve", { reason });
     } else if (el.dataset.act === "cancel" && el.closest(".pop")) {
       if (confirm(`Close task ${el.dataset.id}? It stays in the history and is not retried.`)) act(el.dataset.id, "cancel");
+    } else if (el.dataset.act === "split") {
+      const id = el.dataset.id;
+      if (confirm(`Split task ${id}? An agent reads the code (without changing it) and creates subtasks in the backlog.`))
+        api(`/api/tasks/${id}/split`, { method: "POST", body: "{}" })
+          .then(() => { refresh(); openLog(`/api/tasks/${id}/log`, `Task ${id} · split`); }).catch(showError);
     } else act(el.dataset.id, el.dataset.act);
   }
   else if (el.dataset.log) openLog(`/api/tasks/${el.dataset.log}/log`, `Task ${el.dataset.log} · ${el.dataset.name}`);

@@ -2,6 +2,7 @@ use crate::epics::{self, Graph, Progress};
 use anyhow::{Result, anyhow, bail};
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use serde::Serialize;
+use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -14,6 +15,16 @@ pub fn now() -> String {
 
 pub fn short_id() -> String {
     uuid::Uuid::new_v4().simple().to_string()[..8].to_string()
+}
+
+/// A subtask to create with [`Store::create_subtasks`].
+#[derive(Debug, Clone)]
+pub struct NewSubtask {
+    pub title: String,
+    pub description: String,
+    pub priority: Option<i64>,
+    /// Positions, in the same list, of the subtasks this one depends on.
+    pub depends_on: Vec<usize>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -443,6 +454,70 @@ impl Store {
         self.task(&id)
     }
 
+    /// Create the subtasks of `parent` in one step (all or none), each also depending on
+    /// `shared_deps`. The parent must not have subtasks yet.
+    pub fn create_subtasks(
+        &self,
+        parent: &str,
+        subtasks: &[NewSubtask],
+        shared_deps: &[String],
+        ready: bool,
+    ) -> Result<Vec<Task>> {
+        let status = if ready { "ready" } else { "backlog" };
+        let stamp = now();
+        let ids: Vec<String> = subtasks.iter().map(|_| short_id()).collect();
+        let mut c = self.conn()?;
+        let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let parent = resolve_id(&tx, parent)?;
+        let has_children: bool =
+            tx.query_row("SELECT EXISTS(SELECT 1 FROM tasks WHERE parent_id=?1)", [&parent], |r| r.get(0))?;
+        if has_children {
+            bail!("task {parent} already has subtasks");
+        }
+        for (id, s) in ids.iter().zip(subtasks) {
+            tx.execute(
+                "INSERT INTO tasks(id,title,description,status,priority,created_at,updated_at)
+                 VALUES(?1,?2,?3,?4,?5,?6,?6)",
+                params![id, s.title.trim(), s.description.trim(), status, s.priority, stamp],
+            )?;
+        }
+        for (id, s) in ids.iter().zip(subtasks) {
+            let mut deps = shared_deps.to_vec();
+            for &d in &s.depends_on {
+                deps.push(ids.get(d).ok_or_else(|| anyhow!("invalid depends_on index {d}"))?.clone());
+            }
+            apply_links(&tx, id, Some(Some(&parent)), Some(&deps))?;
+        }
+        tx.commit()?;
+        for id in &ids {
+            let t = self.task(id)?;
+            self.event(Some(id), None, "created", &format!("{} [{status}]", t.title))?;
+            self.event(Some(id), None, "linked", &links_note(&t))?;
+        }
+        if let Some(id) = ids.first() {
+            self.refresh_epics(id)?;
+        }
+        ids.iter().map(|id| self.task(id)).collect()
+    }
+
+    fn split_lock_path(&self, id: &str) -> PathBuf {
+        self.path.with_file_name(format!("split-{id}.lock"))
+    }
+
+    /// Hold the right to split task `id` (full id) until the file is dropped. While it is held, the
+    /// task is not run. The lock goes away with the process, so a crash leaves nothing behind.
+    pub fn split_lock(&self, id: &str) -> Result<File> {
+        let f = File::options().create(true).truncate(false).write(true).open(self.split_lock_path(id))?;
+        if f.try_lock().is_err() {
+            bail!("task {id} is already being split");
+        }
+        Ok(f)
+    }
+
+    pub fn is_splitting(&self, id: &str) -> bool {
+        File::open(self.split_lock_path(id)).is_ok_and(|f| f.try_lock_shared().is_err())
+    }
+
     /// Change a task's parent (`Some(None)` clears it) and/or replace its dependencies, atomically.
     pub fn set_links(&self, id: &str, parent: Option<Option<&str>>, depends_on: Option<&[String]>) -> Result<Task> {
         let mut c = self.conn()?;
@@ -486,7 +561,10 @@ impl Store {
             return Ok(ready);
         }
         let mut graph = load_graph(&self.conn()?)?;
-        Ok(ready.into_iter().filter(|t| !graph.is_container(&t.id) && graph.dependencies_satisfied(&t.id)).collect())
+        Ok(ready
+            .into_iter()
+            .filter(|t| !graph.is_container(&t.id) && graph.dependencies_satisfied(&t.id) && !self.is_splitting(&t.id))
+            .collect())
     }
 
     /// Fill in `derived_status` and `progress` of the epics among `tasks`.
@@ -617,6 +695,9 @@ impl Store {
 
     /// Atomically claim a ready task for execution.
     pub fn claim(&self, id: &str) -> Result<bool> {
+        if self.is_splitting(id) {
+            return Ok(false);
+        }
         let stamp = now();
         let n = self.conn()?.execute(
             "UPDATE tasks SET status='running', attempts=attempts+1, started_at=?2, updated_at=?2, finished_at=NULL, cancel_requested=0

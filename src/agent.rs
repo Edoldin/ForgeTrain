@@ -103,6 +103,38 @@ pub fn effective_args(cfg: &AgentConfig, limits: &RunLimits) -> Vec<String> {
     out
 }
 
+/// `cfg` restricted to reading: Claude runs in plan mode and Codex in its read-only sandbox. Other
+/// providers have no such switch, so they only get told not to modify files (their changes are
+/// discarded either way).
+pub fn read_only(cfg: &AgentConfig) -> AgentConfig {
+    if !matches!(cfg.provider.as_str(), "claude" | "codex") {
+        return cfg.clone();
+    }
+    let base = if cfg.args.is_empty() { default_args(&cfg.provider, &cfg.permissions) } else { cfg.args.clone() };
+    let claude = cfg.provider == "claude";
+    let (switches, with_value): (&[&str], &[&str]) = if claude {
+        (&["--dangerously-skip-permissions", "--allow-dangerously-skip-permissions"], &["--permission-mode"])
+    } else {
+        (&["--full-auto", "--dangerously-bypass-approvals-and-sandbox", "--yolo"], &["--sandbox", "-s"])
+    };
+    let mut args = Vec::new();
+    let mut all = base.into_iter().chain(cfg.extra_args.iter().cloned());
+    while let Some(a) = all.next() {
+        if with_value.contains(&a.as_str()) {
+            all.next();
+        } else if !switches.contains(&a.as_str()) && !with_value.iter().any(|f| a.starts_with(&format!("{f}="))) {
+            args.push(a);
+        }
+    }
+    if claude {
+        args.extend(["--permission-mode".to_string(), "plan".to_string()]);
+    } else {
+        let at = args.iter().position(|a| a == "exec").map_or(0, |i| i + 1);
+        args.splice(at..at, ["--sandbox".to_string(), "read-only".to_string()]);
+    }
+    AgentConfig { args, extra_args: vec![], ..cfg.clone() }
+}
+
 /// Whether the provider enforces `--max-budget-usd` itself.
 pub fn enforces_budget(provider: &str) -> bool {
     provider == "claude"
@@ -330,6 +362,8 @@ pub struct PromptContext<'a> {
     pub extra: &'a str,
     /// The worktree was created from scratch (no previous attempt's work in it).
     pub fresh: bool,
+    /// A subtask with `agent.retriage`: verify the point is still open before working on it.
+    pub retriage: bool,
 }
 
 fn bullet_list(cmds: &[String]) -> String {
@@ -353,6 +387,13 @@ pub fn prompt(task: &Task, ctx: &PromptContext) -> String {
         title = task.title,
         desc = if task.description.trim().is_empty() { "(no further description)" } else { task.description.trim() },
     );
+    if ctx.retriage {
+        p.push_str(&format!(
+            "- This is a subtask split from a larger task. Before changing anything, verify that its point is \
+             still open on the current base. If it is not, change nothing and answer with the line \
+             `{NO_CHANGE_MARKER} <reason>`, naming in the reason the commit that solved it.\n"
+        ));
+    }
     if ctx.auto_commit {
         p.push_str(
             "- Leave your changes in the working tree or commit them; ForgeTrain commits anything left uncommitted.\n",
@@ -437,6 +478,27 @@ mod tests {
         let cfg = AgentConfig { provider: "gemini".into(), ..Default::default() };
         let args = effective_args(&cfg, &RunLimits { model: Some("gemini-2.5-pro".into()), budget_usd: Some(1.0) });
         assert!(args.join(" ").ends_with("-m gemini-2.5-pro"), "{args:?}");
+    }
+
+    #[test]
+    fn read_only_arguments() {
+        use super::{default_args, read_only};
+        use crate::config::AgentConfig;
+        let cfg = |provider: &str, permissions: &str, extra: &[&str]| AgentConfig {
+            provider: provider.into(),
+            permissions: permissions.into(),
+            extra_args: extra.iter().map(|s| s.to_string()).collect(),
+            ..Default::default()
+        };
+        let claude = read_only(&cfg("claude", "full", &["--dangerously-skip-permissions", "--permission-mode=auto"]));
+        assert_eq!(claude.args, ["-p", "--output-format", "json", "--permission-mode", "plan"]);
+        assert!(claude.extra_args.is_empty());
+        for permissions in ["edit", "full"] {
+            let codex = read_only(&cfg("codex", permissions, &["-s", "workspace-write"]));
+            assert_eq!(codex.args, ["exec", "--sandbox", "read-only", "-"]);
+        }
+        assert_eq!(read_only(&cfg("gemini", "edit", &[])).args, Vec::<String>::new());
+        assert!(!default_args("gemini", "edit").is_empty());
     }
 
     #[test]
@@ -563,6 +625,7 @@ mod tests {
                 auto_commit: true,
                 extra: "Never touch the GPU code.",
                 fresh: true,
+                retriage: false,
             },
         );
         assert!(p.contains("  cargo check"));
@@ -578,8 +641,12 @@ mod tests {
                 auto_commit: true,
                 extra: "",
                 fresh: false,
+                retriage: true,
             },
         );
         assert!(!same.contains("Do not run it yourself") && !same.contains("Project instructions"));
+        assert!(same.contains("still open on the current base") && !p.contains("still open on the current base"));
+        // An agent CLI echoing the prompt must not look like a no-change answer.
+        assert_eq!(no_change_reason(&same), None);
     }
 }

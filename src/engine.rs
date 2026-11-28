@@ -1,10 +1,10 @@
 //! Orchestration core: task execution, validation, integration trains, recovery and scheduling.
 
-use crate::config::{Config, ConnectorConfig};
+use crate::config::{AgentConfig, Config, ConnectorConfig};
 use crate::connectors::Connector;
 use crate::epics::Progress;
-use crate::store::{OutboxItem, Store, Task, Train, short_id};
-use crate::{accounts, agent, gitops, procs};
+use crate::store::{NewSubtask, OutboxItem, Store, Task, Train, short_id};
+use crate::{accounts, agent, gitops, procs, split};
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -47,6 +47,69 @@ enum End {
     Deferred(String),
     Cancelled,
     Interrupted,
+}
+
+enum AgentRun {
+    /// No agent account has usage left (why); try again later.
+    Deferred(String),
+    /// The chosen account ran out of usage during the run and was parked (what it said).
+    LimitHit(String),
+    Ran(Box<AgentOutput>),
+}
+
+/// What one agent process did.
+struct AgentOutput {
+    outcome: procs::Outcome,
+    result: Option<agent::AgentResult>,
+    /// The error the agent itself reported.
+    reported_error: Option<String>,
+    /// Where its output starts in the log.
+    offset: u64,
+}
+
+impl AgentOutput {
+    /// An error unless the agent finished successfully; false if it was stopped.
+    fn check(&self, log: &Path, timeout_minutes: u64) -> Result<bool> {
+        match self.outcome {
+            procs::Outcome::Exited(Some(0)) if self.reported_error.is_none() => Ok(true),
+            procs::Outcome::Exited(code) => match self.reported_error.clone().or_else(|| last_output_line(log)) {
+                Some(line) => bail!("agent exited with {}: {line}", fmt_code(code)),
+                None => bail!("agent exited with {} (see task log)", fmt_code(code)),
+            },
+            procs::Outcome::TimedOut => bail!("agent timed out after {timeout_minutes} minutes"),
+            procs::Outcome::Cancelled => Ok(false),
+        }
+    }
+}
+
+/// A split about to run; the task stays locked until it is dropped.
+pub struct SplitJob {
+    pub task: Task,
+    _lock: File,
+}
+
+/// What splitting a task produced.
+pub struct SplitOutcome {
+    pub created: Vec<Task>,
+    /// Points already done on the base, as (title, commit): no subtask was created for them.
+    pub done: Vec<(String, String)>,
+}
+
+impl SplitOutcome {
+    /// One line per subtask created and per point dropped, for the CLI and MCP.
+    pub fn summary(&self) -> String {
+        let mut out = format!("Created {} subtask(s)", self.created.len());
+        for t in &self.created {
+            out.push_str(&format!("\n  {} [{}] {}", t.id, t.status, t.title));
+            if !t.depends_on.is_empty() {
+                out.push_str(&format!("  (depends on {})", t.depends_on.join(", ")));
+            }
+        }
+        for (title, commit) in &self.done {
+            out.push_str(&format!("\n  already done in {commit}: {title}"));
+        }
+        out
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -468,6 +531,123 @@ impl Engine {
         extra
     }
 
+    /// Run the agent of `cfg` once on `task`: pick an account, record cost and usage, and park an
+    /// account that hit its usage limit.
+    #[allow(clippy::too_many_arguments)]
+    fn run_agent(
+        &self,
+        cfg: &AgentConfig,
+        task: &Task,
+        ws: &Path,
+        prompt: &str,
+        prompt_file: &Path,
+        log: &Path,
+        limits: agent::RunLimits,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<AgentRun> {
+        let mut limits = limits;
+        if limits.model.is_none() && cfg.provider == "opencode" {
+            // OpenCode without a configured model: use one of its free models (no account needed).
+            limits.model = accounts::opencode_free_model();
+        }
+        // Agent account: the one of this provider with the most usage left.
+        let mut account: Option<(accounts::Account, accounts::Usage)> = None;
+        if accounts::ACCOUNT_PROVIDERS.contains(&cfg.provider.as_str()) {
+            match accounts::Accounts::open_default()?.pick(&cfg.provider)? {
+                accounts::Pick::Default => {}
+                accounts::Pick::Chosen(c) => account = Some(*c),
+                accounts::Pick::Exhausted(why) => return Ok(AgentRun::Deferred(why)),
+            }
+        }
+        let _running = account.as_ref().map(|(a, _)| accounts::RunGuard::new(&a.id));
+        self.store.set_account(&task.id, account.as_ref().map(|(a, _)| a.name.as_str()))?;
+        let mut spec = agent::spec(cfg, &self.root, ws, task, prompt, prompt_file, log, &limits)?;
+        spec.env.extend(self.cfg.project.env.iter().map(|(k, v)| (k.clone(), v.clone())));
+        if let Some((a, u)) = &account {
+            spec.env.extend(accounts::env_for(a));
+            procs::log_line(
+                log,
+                &format!(
+                    "--- account: {} ({}{})",
+                    a.name,
+                    a.provider,
+                    u.remaining_pct.map(|r| format!(", {r:.0}% of its usage left")).unwrap_or_default()
+                ),
+            );
+        }
+        procs::log_line(
+            log,
+            &format!(
+                "--- agent: {} {:?}{}{}",
+                Path::new(&spec.program).display(),
+                spec.args,
+                limits.model.as_ref().map(|m| format!(" [model {m}]")).unwrap_or_default(),
+                limits.budget_usd.map(|b| format!(" [budget left {}]", usd(b))).unwrap_or_default()
+            ),
+        );
+        let offset = std::fs::metadata(log).map(|m| m.len()).unwrap_or(0);
+        let outcome = procs::run(spec, stop)?;
+        let output = read_from(log, offset);
+        let result = agent::parse_result(&output);
+        if let Some((a, _)) = &account {
+            let tokens = agent::parse_tokens(&output).unwrap_or(0);
+            let cost = result.as_ref().and_then(|r| r.cost_usd).unwrap_or(0.0);
+            let project = self.root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            if let Err(e) =
+                accounts::Accounts::open_default().and_then(|s| s.record(&a.id, &project, &task.id, tokens, cost))
+            {
+                procs::log_line(log, &format!("--- forgetrain: could not record account usage: {e:#}"));
+            }
+        }
+        if let Some(r) = &result {
+            if let Some(cost) = r.cost_usd {
+                self.store.add_cost(&task.id, task.attempts, limits.model.as_deref(), cost)?;
+            }
+            procs::log_line(
+                log,
+                &format!(
+                    "--- agent result{}: {}",
+                    r.cost_usd.map(|c| format!(" (cost ${c:.4})")).unwrap_or_default(),
+                    r.text.as_deref().unwrap_or("").trim()
+                ),
+            );
+        }
+        let reported_error = result.as_ref().filter(|r| r.is_error).map(|r| {
+            if r.subtype.as_deref() == Some("error_max_budget_usd") {
+                format!(
+                    "agent stopped: the remaining budget ({}) is exhausted",
+                    usd(limits.budget_usd.unwrap_or_default())
+                )
+            } else {
+                r.text.clone().or_else(|| r.subtype.clone()).unwrap_or_else(|| "agent reported an error".into())
+            }
+        });
+        // The account ran out of usage: park it and run the task again on another account.
+        if let Some((a, u)) = &account
+            && !matches!(outcome, procs::Outcome::Exited(Some(0)) if reported_error.is_none())
+            && !matches!(outcome, procs::Outcome::Cancelled)
+        {
+            let said = reported_error.clone().or_else(|| last_output_line(log)).unwrap_or_default();
+            if agent::is_usage_limit(&said) {
+                let until = [u.five_hour.as_ref(), u.weekly.as_ref()]
+                    .into_iter()
+                    .flatten()
+                    .filter(|w| w.used_pct >= 90.0)
+                    .filter_map(|w| w.resets_at.as_deref().and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok()))
+                    .map(|t| t.with_timezone(&chrono::Utc))
+                    .min()
+                    .unwrap_or_else(|| chrono::Utc::now() + chrono::Duration::hours(1));
+                accounts::Accounts::open_default()?.block(&a.id, until, &said)?;
+                return Ok(AgentRun::LimitHit(format!(
+                    "account '{}' hit its usage limit ({})",
+                    a.name,
+                    said.chars().take(160).collect::<String>()
+                )));
+            }
+        }
+        Ok(AgentRun::Ran(Box::new(AgentOutput { outcome, result, reported_error, offset })))
+    }
+
     fn execute(&self, id: &str) -> Result<End> {
         let task = self.store.task(id)?;
         let log = self.log_path(id);
@@ -513,6 +693,7 @@ impl Engine {
                 auto_commit: self.cfg.agent.auto_commit,
                 extra: &extra,
                 fresh,
+                retriage: self.cfg.agent.retriage && task.parent_id.is_some(),
             },
         );
         let prompt_file = state_dir(&self.root).join("logs").join(format!("{}.prompt.md", task.id));
@@ -530,115 +711,15 @@ impl Engine {
                 task.id
             );
         }
-        let mut limits = limits;
-        if limits.model.is_none() && self.cfg.agent.provider == "opencode" {
-            // OpenCode without a configured model: use one of its free models (no account needed).
-            limits.model = accounts::opencode_free_model();
+        let run = match self.run_agent(&self.cfg.agent, &task, &ws, &prompt, &prompt_file, &log, limits, &stop)? {
+            AgentRun::Deferred(why) => return Ok(End::Deferred(why)),
+            AgentRun::LimitHit(why) => return Ok(End::Deferred(format!("{why}; requeued for another account"))),
+            AgentRun::Ran(run) => run,
+        };
+        if !run.check(&log, self.cfg.agent.timeout_minutes)? {
+            return Ok(self.stop_reason());
         }
-        // Agent account: the one of this provider with the most usage left.
-        let mut account: Option<(accounts::Account, accounts::Usage)> = None;
-        if accounts::ACCOUNT_PROVIDERS.contains(&self.cfg.agent.provider.as_str()) {
-            match accounts::Accounts::open_default()?.pick(&self.cfg.agent.provider)? {
-                accounts::Pick::Default => {}
-                accounts::Pick::Chosen(c) => account = Some(*c),
-                accounts::Pick::Exhausted(why) => return Ok(End::Deferred(why)),
-            }
-        }
-        let _running = account.as_ref().map(|(a, _)| accounts::RunGuard::new(&a.id));
-        self.store.set_account(&task.id, account.as_ref().map(|(a, _)| a.name.as_str()))?;
-        let mut spec = agent::spec(&self.cfg.agent, &self.root, &ws, &task, &prompt, &prompt_file, &log, &limits)?;
-        spec.env.extend(self.cfg.project.env.iter().map(|(k, v)| (k.clone(), v.clone())));
-        if let Some((a, u)) = &account {
-            spec.env.extend(accounts::env_for(a));
-            procs::log_line(
-                &log,
-                &format!(
-                    "--- account: {} ({}{})",
-                    a.name,
-                    a.provider,
-                    u.remaining_pct.map(|r| format!(", {r:.0}% of its usage left")).unwrap_or_default()
-                ),
-            );
-        }
-        procs::log_line(
-            &log,
-            &format!(
-                "--- agent: {} {:?}{}{}",
-                Path::new(&spec.program).display(),
-                spec.args,
-                limits.model.as_ref().map(|m| format!(" [model {m}]")).unwrap_or_default(),
-                limits.budget_usd.map(|b| format!(" [budget left {}]", usd(b))).unwrap_or_default()
-            ),
-        );
-        let offset = std::fs::metadata(&log).map(|m| m.len()).unwrap_or(0);
-        let outcome = procs::run(spec, &stop)?;
-        let output = read_from(&log, offset);
-        let result = agent::parse_result(&output);
-        if let Some((a, _)) = &account {
-            let tokens = agent::parse_tokens(&output).unwrap_or(0);
-            let cost = result.as_ref().and_then(|r| r.cost_usd).unwrap_or(0.0);
-            let project = self.root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            if let Err(e) =
-                accounts::Accounts::open_default().and_then(|s| s.record(&a.id, &project, &task.id, tokens, cost))
-            {
-                procs::log_line(&log, &format!("--- forgetrain: could not record account usage: {e:#}"));
-            }
-        }
-        if let Some(r) = &result {
-            if let Some(cost) = r.cost_usd {
-                self.store.add_cost(&task.id, task.attempts, limits.model.as_deref(), cost)?;
-            }
-            procs::log_line(
-                &log,
-                &format!(
-                    "--- agent result{}: {}",
-                    r.cost_usd.map(|c| format!(" (cost ${c:.4})")).unwrap_or_default(),
-                    r.text.as_deref().unwrap_or("").trim()
-                ),
-            );
-        }
-        let reported_error = result.as_ref().filter(|r| r.is_error).map(|r| {
-            if r.subtype.as_deref() == Some("error_max_budget_usd") {
-                format!(
-                    "agent stopped: the remaining budget ({}) is exhausted",
-                    usd(limits.budget_usd.unwrap_or_default())
-                )
-            } else {
-                r.text.clone().or_else(|| r.subtype.clone()).unwrap_or_else(|| "agent reported an error".into())
-            }
-        });
-        // The account ran out of usage: park it and run the task again on another account.
-        if let Some((a, u)) = &account
-            && !matches!(outcome, procs::Outcome::Exited(Some(0)) if reported_error.is_none())
-            && !matches!(outcome, procs::Outcome::Cancelled)
-        {
-            let said = reported_error.clone().or_else(|| last_output_line(&log)).unwrap_or_default();
-            if agent::is_usage_limit(&said) {
-                let until = [u.five_hour.as_ref(), u.weekly.as_ref()]
-                    .into_iter()
-                    .flatten()
-                    .filter(|w| w.used_pct >= 90.0)
-                    .filter_map(|w| w.resets_at.as_deref().and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok()))
-                    .map(|t| t.with_timezone(&chrono::Utc))
-                    .min()
-                    .unwrap_or_else(|| chrono::Utc::now() + chrono::Duration::hours(1));
-                accounts::Accounts::open_default()?.block(&a.id, until, &said)?;
-                return Ok(End::Deferred(format!(
-                    "account '{}' hit its usage limit ({}); requeued for another account",
-                    a.name,
-                    said.chars().take(160).collect::<String>()
-                )));
-            }
-        }
-        match outcome {
-            procs::Outcome::Exited(Some(0)) if reported_error.is_none() => {}
-            procs::Outcome::Exited(code) => match reported_error.or_else(|| last_output_line(&log)) {
-                Some(line) => bail!("agent exited with {}: {line}", fmt_code(code)),
-                None => bail!("agent exited with {} (see task log)", fmt_code(code)),
-            },
-            procs::Outcome::TimedOut => bail!("agent timed out after {} minutes", self.cfg.agent.timeout_minutes),
-            procs::Outcome::Cancelled => return Ok(self.stop_reason()),
-        }
+        let AgentOutput { result, offset, .. } = *run;
 
         if gitops::is_dirty(&ws)? {
             if self.cfg.agent.auto_commit {
@@ -668,6 +749,160 @@ impl Engine {
             Check::Stopped => return Ok(self.stop_reason()),
         }
         Ok(End::Completed(gitops::rev(&ws, "HEAD")?))
+    }
+
+    // ---------------------------------------------------------------- split
+
+    /// Break a task into subtasks with a read-only triage agent (`ready` queues them).
+    pub fn split(&self, id: &str, ready: bool) -> Result<SplitOutcome> {
+        self.split_run(self.split_begin(id)?, ready)
+    }
+
+    /// Check that a task can be split now and lock it.
+    pub fn split_begin(&self, id: &str) -> Result<SplitJob> {
+        let id = self.store.task(id)?.id;
+        let lock = self.store.split_lock(&id)?;
+        let task = self.store.task(&id)?;
+        if !matches!(task.status.as_str(), "backlog" | "ready" | "failed") {
+            bail!("only backlog, ready or failed tasks can be split (task {id} is {})", task.status);
+        }
+        if task.progress.is_some() {
+            bail!("task {id} already has subtasks");
+        }
+        if let Some(why) = self.daily_budget_reached()? {
+            bail!("{why}");
+        }
+        if let (_, Some(total)) = self.limits_for(&task)
+            && task.cost_usd >= total
+        {
+            bail!(
+                "budget exhausted: {} of {} spent; raise it with 'forgetrain task edit {id} --budget <usd>'",
+                usd(task.cost_usd),
+                usd(total)
+            );
+        }
+        Ok(SplitJob { task, _lock: lock })
+    }
+
+    /// Run a split in a fresh worktree of the integration tip. Whatever the agent changes there is
+    /// discarded. A failure leaves the task as it was, with the reason in its history and log.
+    pub fn split_run(&self, job: SplitJob, ready: bool) -> Result<SplitOutcome> {
+        let task = &job.task;
+        let log = self.log_path(&task.id);
+        procs::log_line(&log, &format!("\n=== forgetrain: split started {} ===", crate::store::now()));
+        let ws = self.cfg.work_root(&self.root).join(format!("split-{}", task.id));
+        let result = (|| {
+            let sha = {
+                let _g = self.git_lock.lock().unwrap();
+                let (tip, _) = self.integration_tip()?;
+                gitops::add_detached_worktree(&self.root, &ws, &tip).context("creating split worktree")?;
+                tip
+            };
+            procs::log_line(&log, &format!("--- read-only worktree @ {}", short(&sha)));
+            self.split_in(task, &ws, &sha, &log, ready)
+        })();
+        {
+            let _g = self.git_lock.lock().unwrap();
+            if let Err(e) = gitops::remove_worktree(&self.root, &ws) {
+                procs::log_line(&log, &format!("--- forgetrain: could not remove the split worktree: {e:#}"));
+            }
+        }
+        match &result {
+            Ok(o) => {
+                let ids: Vec<&str> = o.created.iter().map(|t| t.id.as_str()).collect();
+                let note = format!(
+                    "{} subtask(s) created [{}], {} point(s) already done",
+                    ids.len(),
+                    ids.join(", "),
+                    o.done.len()
+                );
+                procs::log_line(&log, &format!("=== forgetrain: split finished: {note} ==="));
+                self.store.event(Some(&task.id), None, "split", &note)?;
+            }
+            Err(e) => {
+                let msg = format!("{e:#}");
+                procs::log_line(&log, &format!("=== forgetrain: split failed: {msg} ==="));
+                self.store.event(Some(&task.id), None, "split_failed", &msg)?;
+            }
+        }
+        result
+    }
+
+    fn split_in(&self, task: &Task, ws: &Path, sha: &str, log: &Path, ready: bool) -> Result<SplitOutcome> {
+        let prompt = split::prompt(task, sha, &self.prompt_extra());
+        let prompt_file = state_dir(&self.root).join("logs").join(format!("{}.split.prompt.md", task.id));
+        std::fs::write(&prompt_file, &prompt)?;
+        // The user closed the task while it was being split.
+        let closed = || {
+            self.store
+                .task(&task.id)
+                .is_ok_and(|t| t.status != task.status && !matches!(t.status.as_str(), "backlog" | "ready" | "failed"))
+        };
+        let stop = || self.stopping() || closed();
+        let cfg = agent::read_only(&self.cfg.agent);
+        let (limits, _) = self.limits_for(task);
+        let run = match self.run_agent(&cfg, task, ws, &prompt, &prompt_file, log, limits, &stop)? {
+            AgentRun::Deferred(why) | AgentRun::LimitHit(why) => bail!("{why}"),
+            AgentRun::Ran(run) => run,
+        };
+        if !run.check(log, cfg.timeout_minutes)? || closed() {
+            bail!("split stopped before creating any subtask");
+        }
+        if gitops::is_dirty(ws)? {
+            procs::log_line(log, "--- forgetrain: discarding the files the split agent changed");
+        }
+        let said = run.result.as_ref().and_then(|r| r.text.clone()).unwrap_or_else(|| {
+            let output = read_from(log, run.offset);
+            split::unwrap_message(&output).unwrap_or(output)
+        });
+        let points = split::parse(&said)?;
+
+        // Positions among the subtasks to create; dependencies on points already done are satisfied.
+        let mut position = Vec::with_capacity(points.len());
+        let mut next = 0;
+        for p in &points {
+            position.push(p.done_in().is_none().then_some(next));
+            next += usize::from(p.done_in().is_none());
+        }
+        let subtasks: Vec<NewSubtask> = points
+            .iter()
+            .filter(|p| p.done_in().is_none())
+            .map(|p| NewSubtask {
+                title: p.title.clone(),
+                description: p.description.clone().unwrap_or_default(),
+                priority: p.priority,
+                depends_on: p.depends_on.iter().flatten().filter_map(|&d| position[d]).collect(),
+            })
+            .collect();
+        // Subtasks do not inherit their epic's dependencies, so each one gets them.
+        let shared = self.store.task(&task.id)?.depends_on;
+        let created = if subtasks.is_empty() {
+            vec![]
+        } else {
+            self.store.create_subtasks(&task.id, &subtasks, &shared, ready)?
+        };
+        let done: Vec<(String, String)> =
+            points.iter().filter_map(|p| Some((p.title.clone(), p.done_in()?.to_string()))).collect();
+        for (title, commit) in &done {
+            let note = format!("'{title}' is already done in {commit}");
+            procs::log_line(log, &format!("--- {note}"));
+            self.store.event(Some(&task.id), None, "split_done", &note)?;
+        }
+        Ok(SplitOutcome { created, done })
+    }
+
+    /// Server: run a split in the background, using one of the parallel slots.
+    pub fn spawn_split(self: &Arc<Self>, job: SplitJob, ready: bool, finished: impl FnOnce() + Send + 'static) {
+        let me = Arc::clone(self);
+        let id = job.task.id.clone();
+        self.active.lock().unwrap().insert(id.clone());
+        std::thread::spawn(move || {
+            if let Err(e) = me.split_run(job, ready) {
+                eprintln!("[forgetrain] split of task {id}: {e:#}");
+            }
+            me.active.lock().unwrap().remove(&id);
+            finished();
+        });
     }
 
     fn stop_reason(&self) -> End {

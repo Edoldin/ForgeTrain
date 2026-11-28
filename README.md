@@ -81,7 +81,7 @@ codex mcp add forgetrain -- forgetrain mcp           # Codex
 
 For other MCP clients, run `forgetrain mcp` (stdio) with the repository as working directory, or pass
 `--repo <path>`. Tools: `forgetrain_status`, `forgetrain_add_task`, `forgetrain_list_tasks`,
-`forgetrain_show_task`, `forgetrain_task_action`, `forgetrain_list_trains`, `forgetrain_start_server`.
+`forgetrain_show_task`, `forgetrain_task_action`, `forgetrain_split_task`, `forgetrain_list_trains`, `forgetrain_start_server`.
 
 An optional agent skill describing the workflow is in [`skills/forgetrain/SKILL.md`](skills/forgetrain/SKILL.md)
 (also shipped in each release archive).
@@ -207,6 +207,23 @@ forgetrain task ready 1a2b                                     # optional: no ag
 Add the epic without `--ready`: until it has its first subtask it is an ordinary task, and a running
 server could start it before you add one.
 
+Instead of writing the subtasks yourself, let an agent do it:
+
+```sh
+forgetrain task split 1a2b            # subtasks land in the backlog; --ready queues them
+```
+
+The configured agent reads a fresh worktree of the integration tip **without modifying it** (Claude Code
+in plan mode, Codex in its read-only sandbox, others are told not to; any change is discarded) and answers
+with a JSON list of subtasks: one small point each, with a description (context, files, what to do,
+verification command, evidence that it is still open), an optional priority and dependencies among them.
+Points it finds already done create no subtask; they are recorded in the task's history with the commit
+that did them. Subtasks also get the dependencies of the split task. Only a `backlog`, `ready` or
+`failed` task without subtasks can be split; it does not run meanwhile. An invalid answer creates
+nothing: the reason is in the task's history and log. The cost counts toward the task and daily budgets.
+With `agent.retriage = true`, the agent of every subtask first verifies its point is still open on the
+current base and answers `FORGETRAIN: NO_CHANGE` with the commit otherwise.
+
 - A ready task waits, without failing, until every task it depends on is `integrable`, `merged` or
   `no_change`. Among the tasks that can start, the order is still priority, then creation.
 - A task with subtasks is a **container**: no agent ever runs for it, and its stored status stays where
@@ -242,6 +259,7 @@ server could start it before you add one.
 | `forgetrain projects` | Repositories served by the running server |
 | `forgetrain task add TITLE [-d TEXT] [--ready] [--model M] [--budget USD] [--label L] [--priority N] [--parent ID] [--depends-on ID]` | Add a task, optionally as a subtask and after other tasks |
 | `forgetrain task edit ID [--model M] [--budget USD] [--label L] [--priority N] [--parent ID] [--depends-on ID]` | Change model, budget, labels, priority, epic or dependencies (`""` clears) |
+| `forgetrain task split ID [--ready]` | Break a task into subtasks with a read-only agent |
 | `forgetrain task list [--status S] [--json]` | List tasks, subtasks indented under their epic |
 | `forgetrain task show ID` / `task log ID` | Details, dependencies, subtasks with progress, history / full log |
 | `forgetrain task ready\|backlog\|cancel ID` | Queue, unqueue, cancel (also stops a running agent, or closes a failed task) |
@@ -288,6 +306,7 @@ args = []                            # explicit args override `permissions`
 extra_args = ["--model", "sonnet"]
 timeout_minutes = 60
 auto_commit = true
+retriage = false                     # subtasks first verify their point is still open on the base
 instructions = "Do not run the GPU tests; ForgeTrain runs them during integration."
 prompt_file = ""                     # more prompt text from a file in the repo
 model = "opus"                       # default model (empty = the agent's default)
@@ -389,6 +408,7 @@ All endpoints are JSON. Send `Authorization: Bearer <token>` when a token is con
 | `GET /api/tasks[?status=S]`, `POST /api/tasks` `{title, description, ready, parent_id?, depends_on?}` | List (with `parent_id`, `depends_on`; epics add `derived_status`, `progress`) / add |
 | `GET /api/tasks/{id}`, `GET /api/tasks/{id}/log` | Details + events / log text |
 | `POST /api/tasks/{id}/{ready\|backlog\|retry\|retry-fresh\|cancel}` | Actions |
+| `POST /api/tasks/{id}/split` `{ready?}` | Split into subtasks in the background; the result is in the task's history and log |
 | `GET /api/trains`, `POST /api/trains` `{batch?}`, `GET /api/trains/{id}/log` | Trains |
 | `POST /api/trains/{id}/drop`, `POST /api/sync` | Drop a candidate / detect landed tasks |
 | `POST /api/import` | Import new tickets from the connectors |

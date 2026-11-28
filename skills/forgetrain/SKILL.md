@@ -41,7 +41,7 @@ claude mcp add forgetrain -- forgetrain mcp
 ```
 
 Tools: `forgetrain_status`, `forgetrain_add_task`, `forgetrain_list_tasks`, `forgetrain_show_task`,
-`forgetrain_task_action` (ready, backlog, retry, retry-fresh, cancel, resolve), `forgetrain_list_trains`, `forgetrain_start_server`.
+`forgetrain_task_action` (ready, backlog, retry, retry-fresh, cancel, resolve), `forgetrain_split_task`, `forgetrain_list_trains`, `forgetrain_start_server`.
 
 ## 4. CLI equivalents
 
@@ -75,6 +75,8 @@ with `forgetrain connector test -- python3 my_connector.py`.
 - One reviewable change per task. Tasks run in parallel: when one needs another's change, say so with
   `--depends-on ID` (MCP `depends_on`). Group the parts of a large piece of work under an epic with
   `--parent ID` (`parent_id`); the epic itself is never run, and its status follows its subtasks.
+- To break a large task into subtasks automatically: `forgetrain task split <id>` (MCP
+  `forgetrain_split_task`). A read-only agent creates them in the backlog (`--ready` queues them).
 - The agent only sees the title and description: include file paths, expected behaviour and how to verify it.
 - Tasks that touch the same lines will conflict in the train; the later one is rejected and can be retried on top of the new target.
 
