@@ -215,12 +215,21 @@ struct NewTask {
     #[serde(default)]
     labels: Vec<String>,
     priority: Option<i64>,
+    parent_id: Option<String>,
+    #[serde(default)]
+    depends_on: Vec<String>,
 }
 
 async fn add_task(Extension(st): Extension<Arc<Project>>, Json(body): Json<NewTask>) -> ApiResult {
     let e = Arc::clone(&st.engine);
     let t = blocking(move || {
-        let mut t = e.store.add_task(&body.title, &body.description, body.ready)?;
+        let mut t = e.store.create_task(
+            &body.title,
+            &body.description,
+            body.ready,
+            body.parent_id.as_deref(),
+            &body.depends_on,
+        )?;
         if let Some(p) = body.priority {
             t = e.store.set_priority(&t.id, Some(p))?;
         }

@@ -72,7 +72,9 @@ with `forgetrain connector test -- python3 my_connector.py`.
 
 ## Writing good tasks
 
-- One independent, reviewable change per task; tasks run in parallel and must not depend on each other.
+- One reviewable change per task. Tasks run in parallel: when one needs another's change, say so with
+  `--depends-on ID` (MCP `depends_on`). Group the parts of a large piece of work under an epic with
+  `--parent ID` (`parent_id`); the epic itself is never run, and its status follows its subtasks.
 - The agent only sees the title and description: include file paths, expected behaviour and how to verify it.
 - Tasks that touch the same lines will conflict in the train; the later one is rejected and can be retried on top of the new target.
 

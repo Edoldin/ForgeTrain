@@ -2,6 +2,7 @@
 
 use crate::config::{Config, ConnectorConfig};
 use crate::connectors::Connector;
+use crate::epics::Progress;
 use crate::store::{OutboxItem, Store, Task, Train, short_id};
 use crate::{accounts, agent, gitops, procs};
 use anyhow::{Context, Result, anyhow, bail};
@@ -117,6 +118,22 @@ pub struct Engine {
     stop: AtomicBool,
 }
 
+/// Shared state of the workers of [`Engine::run_batch`].
+struct BatchQueue {
+    pending: Vec<String>,
+    started: Vec<String>,
+    running: usize,
+}
+
+/// Frees a running slot of the batch, even if the task panics, so that no worker waits forever.
+struct BatchSlot<'a>(&'a Mutex<BatchQueue>);
+
+impl Drop for BatchSlot<'_> {
+    fn drop(&mut self) {
+        self.0.lock().unwrap().running -= 1;
+    }
+}
+
 /// Exclusive lock: only one process (server or CLI runner) executes tasks per repository.
 pub struct RunnerLock {
     _file: File,
@@ -194,6 +211,7 @@ impl Engine {
             n += 1;
         }
         self.store.recover_trains()?;
+        self.store.refresh_epics("")?;
         Ok(n)
     }
 
@@ -713,6 +731,9 @@ impl Engine {
         if !matches!(t.status.as_str(), "backlog" | "ready" | "failed" | "cancelled") {
             bail!("only backlog, ready, failed or cancelled tasks can be resolved (task {} is {})", t.id, t.status);
         }
+        if t.progress.is_some() {
+            bail!("task {} has subtasks; its status follows theirs (resolve the subtasks, or cancel it)", t.id);
+        }
         let reason = reason.map(str::trim).filter(|r| !r.is_empty()).unwrap_or("resolved by user: no change needed");
         let t = self.store.transition(&t.id, "no_change", Some(reason))?;
         self.retire_worktree(&t.id, "no_change");
@@ -868,9 +889,11 @@ impl Engine {
 
         let mut requeued = 0;
         for (t, why) in &rejected {
-            self.store.transition(&t.id, "failed", Some(&format!("rejected by train {tid}: {why}")))?;
+            let why = format!("rejected by train {tid}: {why}");
             // A conflict is not the agent's fault: redo the task on top of the code it conflicted with.
-            if conflicted.contains(&t.id) && t.attempts <= self.cfg.integration.conflict_retries as i64 {
+            let requeue = conflicted.contains(&t.id) && t.attempts <= self.cfg.integration.conflict_retries as i64;
+            if requeue {
+                self.store.transition_requeuing(&t.id, "failed", Some(&why))?;
                 self.retry(&t.id, true)?;
                 self.store.event(
                     Some(&t.id),
@@ -879,6 +902,8 @@ impl Engine {
                     "merge conflict; retrying from the current code",
                 )?;
                 requeued += 1;
+            } else {
+                self.store.transition(&t.id, "failed", Some(&why))?;
             }
         }
         for t in &redundant {
@@ -1297,7 +1322,7 @@ impl Engine {
                     if current.status == "integrable" {
                         self.store.transition(&t.id, "completed", Some(reason))?;
                     }
-                    self.store.transition(&t.id, "failed", Some(reason))?;
+                    self.store.transition_requeuing(&t.id, "failed", Some(reason))?;
                     self.retry(&t.id, true)?;
                 }
                 "failed" | "cancelled" | "ready" | "backlog" => {
@@ -1425,6 +1450,11 @@ impl Engine {
 
     fn report_message(&self, item: &OutboxItem, t: &Task) -> String {
         let train = item.train_id.as_deref().and_then(|id| self.store.train(id).ok());
+        if let Some(p) = &t.progress
+            && let Some(m) = self.epic_message(&item.event, p, train.as_ref())
+        {
+            return m;
+        }
         match item.event.as_str() {
             "started" => format!(
                 "ForgeTrain started working on this (task `{}`, attempt {}, branch `forgetrain/task-{}`).",
@@ -1459,6 +1489,33 @@ impl Engine {
             "cancelled" => "ForgeTrain: the task was cancelled.".into(),
             other => format!("ForgeTrain: {other}"),
         }
+    }
+
+    /// Report for an epic's derived status; None for events that read like any task's.
+    fn epic_message(&self, event: &str, p: &Progress, train: Option<&Train>) -> Option<String> {
+        Some(match event {
+            "started" => format!("ForgeTrain started working on the {} subtask(s) of this epic.", p.total),
+            "integrable" => {
+                let mut m = format!("ForgeTrain: all {} subtask(s) are integrated or need no change.", p.total);
+                if let Some(tr) = train {
+                    m.push_str(&format!(" Latest candidate branch: `{}` (train `{}`).", tr.branch, tr.id));
+                    if let Some(url) = &tr.pr_url {
+                        m.push_str(&format!(" Review: {url}"));
+                    }
+                }
+                m
+            }
+            "merged" => format!(
+                "ForgeTrain: all {} subtask(s) landed in `{}` or needed no change.",
+                p.total,
+                self.cfg.project.base_ref()
+            ),
+            "failed" => format!(
+                "ForgeTrain: this epic is blocked: {} of {} subtask(s) done, {} failed or cancelled.",
+                p.done, p.total, p.failed
+            ),
+            _ => return None,
+        })
     }
 
     /// Deliver pending progress reports to ticket connectors. Returns (sent, failed).
@@ -1544,7 +1601,7 @@ impl Engine {
             }
         }
         if free > 0
-            && self.store.count("ready")? > 0
+            && !self.store.runnable()?.is_empty()
             && let Some(why) = self.accounts_exhausted()
         {
             free = 0;
@@ -1557,7 +1614,7 @@ impl Engine {
         }
         if free > 0 {
             let active = self.active_tasks();
-            for t in self.store.tasks(Some("ready"))?.into_iter().filter(|t| !active.contains(&t.id)).take(free) {
+            for t in self.store.runnable()?.into_iter().filter(|t| !active.contains(&t.id)).take(free) {
                 self.spawn_task(t.id);
             }
         }
@@ -1608,7 +1665,8 @@ impl Engine {
         }
         if auto_train && !self.train_running() {
             let completed = self.store.count("completed")? as usize;
-            let idle = self.store.count("ready")? == 0 && self.active.lock().unwrap().is_empty();
+            // Ready tasks waiting for dependencies may need this very train, so they do not count.
+            let idle = self.store.runnable()?.is_empty() && self.active.lock().unwrap().is_empty();
             if completed > 0 && (completed >= self.cfg.integration.batch_size || idle) {
                 let me = Arc::clone(self);
                 std::thread::spawn(move || {
@@ -1621,11 +1679,12 @@ impl Engine {
         Ok(())
     }
 
-    /// CLI one-shot: run up to `limit` ready tasks with the configured parallelism.
+    /// CLI one-shot: run up to `limit` of the tasks that are ready now, with the configured
+    /// parallelism. A task waiting for dependencies runs if they get satisfied during the batch.
     pub fn run_batch(self: &Arc<Self>, limit: usize) -> Result<Vec<(String, String)>> {
-        let ids: Vec<String> = self.store.tasks(Some("ready"))?.into_iter().take(limit).map(|t| t.id).collect();
-        let queue = Arc::new(Mutex::new(ids.clone()));
-        let workers = self.cfg.project.max_parallel.min(ids.len());
+        let pending: Vec<String> = self.store.tasks(Some("ready"))?.into_iter().map(|t| t.id).collect();
+        let workers = self.cfg.project.max_parallel.min(limit).min(pending.len());
+        let queue = Arc::new(Mutex::new(BatchQueue { pending, started: vec![], running: 0 }));
         let handles: Vec<_> = (0..workers)
             .map(|_| {
                 let me = Arc::clone(self);
@@ -1639,12 +1698,35 @@ impl Engine {
                             println!("[forgetrain] not starting more tasks: {why}");
                             break;
                         }
-                        let Some(id) = ({
+                        let id = {
                             let mut q = q.lock().unwrap();
-                            if q.is_empty() { None } else { Some(q.remove(0)) }
-                        }) else {
-                            break;
+                            if q.started.len() >= limit {
+                                break;
+                            }
+                            let runnable = match me.store.runnable() {
+                                Ok(r) => r,
+                                Err(e) => {
+                                    eprintln!("[forgetrain] queue: {e:#}");
+                                    break;
+                                }
+                            };
+                            match runnable.into_iter().find(|t| q.pending.contains(&t.id)) {
+                                Some(t) => {
+                                    q.pending.retain(|id| id != &t.id);
+                                    q.started.push(t.id.clone());
+                                    q.running += 1;
+                                    Some(t.id)
+                                }
+                                None if q.running == 0 => break,
+                                None => None,
+                            }
                         };
+                        // A running task may still unblock others (by finding nothing to change).
+                        let Some(id) = id else {
+                            std::thread::sleep(Duration::from_millis(100));
+                            continue;
+                        };
+                        let _running = BatchSlot(&q);
                         me.active.lock().unwrap().insert(id.clone());
                         println!("[forgetrain] task {id} started");
                         match me.run_task(&id) {
@@ -1659,7 +1741,8 @@ impl Engine {
         for h in handles {
             let _ = h.join();
         }
-        ids.iter().map(|id| Ok((id.clone(), self.store.task(id)?.status))).collect()
+        let started = queue.lock().unwrap().started.clone();
+        started.iter().map(|id| Ok((id.clone(), self.store.task(id)?.status))).collect()
     }
 
     /// Why no agent account can take a task now, when accounts are configured and all are used up.
@@ -1686,7 +1769,8 @@ pub fn task_json(t: &Task) -> Value {
     json!({
         "id": t.id,
         "title": t.title,
-        "status": t.status,
+        "status": t.effective_status(),
+        "parent_id": t.parent_id,
         "branch": t.branch,
         "attempts": t.attempts,
         "last_error": t.last_error,

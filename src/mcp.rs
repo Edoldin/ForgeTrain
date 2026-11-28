@@ -34,7 +34,9 @@ fn tools() -> Value {
                     "model": { "type": "string", "description": "Model for this task, e.g. a cheaper one for mechanical work" },
                     "max_budget_usd": { "type": "number", "description": "Spending limit over all attempts" },
                     "labels": { "type": "array", "items": { "type": "string" }, "description": "Labels matched by [[agent.route]] rules" },
-                    "priority": { "type": "integer", "description": "Lower runs first (0 = most urgent); omit for normal order" }
+                    "priority": { "type": "integer", "description": "Lower runs first (0 = most urgent); omit for normal order" },
+                    "parent_id": { "type": "string", "description": "Epic this is a subtask of. A task with subtasks is never run itself; its derived_status and progress follow them" },
+                    "depends_on": { "type": "array", "items": { "type": "string" }, "description": "Task ids that must be integrable, merged or no_change before this one starts" }
                 },
                 "required": ["title"]
             }
@@ -93,7 +95,19 @@ fn call(engine: &Engine, name: &str, args: &Value) -> Result<String> {
         "forgetrain_add_task" => {
             let title = s("title").ok_or_else(|| anyhow!("title is required"))?;
             let ready = args.get("ready").and_then(Value::as_bool).unwrap_or(true);
-            let mut t = engine.store.add_task(&title, &s("description").unwrap_or_default(), ready)?;
+            let depends_on: Vec<String> = match args.get("depends_on") {
+                None | Some(Value::Null) => vec![],
+                Some(v) => {
+                    serde_json::from_value(v.clone()).map_err(|_| anyhow!("depends_on must be an array of task ids"))?
+                }
+            };
+            let mut t = engine.store.create_task(
+                &title,
+                &s("description").unwrap_or_default(),
+                ready,
+                s("parent_id").as_deref(),
+                &depends_on,
+            )?;
             let labels: Vec<String> = args
                 .get("labels")
                 .and_then(Value::as_array)

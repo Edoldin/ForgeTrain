@@ -192,6 +192,42 @@ ever merged into the target branch automatically.
 Restarting is safe. If the server dies, tasks left `running` are requeued on the next start. On
 `forgetrain stop`, Ctrl+C or a service stop, running agents are stopped and their tasks go back to `ready`.
 
+### Epics and dependencies
+
+Large pieces of work can be split into subtasks (`--parent ID`) that run in a given order
+(`--depends-on ID`, repeatable):
+
+```sh
+forgetrain task add "Billing"                                  # the epic; prints its id, say 1a2b
+forgetrain task add "Billing: schema" --parent 1a2b --ready    # say 3c4d
+forgetrain task add "Billing: API" --parent 1a2b --depends-on 3c4d --ready
+forgetrain task ready 1a2b                                     # optional: no agent runs for it
+```
+
+Add the epic without `--ready`: until it has its first subtask it is an ordinary task, and a running
+server could start it before you add one.
+
+- A ready task waits, without failing, until every task it depends on is `integrable`, `merged` or
+  `no_change`. Among the tasks that can start, the order is still priority, then creation.
+- A task with subtasks is a **container**: no agent ever runs for it, and its stored status stays where
+  you put it (normally `backlog` or `ready`). A task that is `running`, `completed`, `integrable` or
+  `merged` cannot get its first subtask.
+- Its **derived status** (`derived_status` in the API, shown by `task list` and `task show`) is `merged`
+  when every subtask is `merged` or `no_change`, and `integrable` when each is at least integrable or
+  needs no change. While any subtask can still make progress it is `running` (one is running) or else
+  `backlog`/`ready`. With nothing left that can progress and a subtask failed or cancelled (or waiting
+  for a task that is) it is `blocked`. Cancelling the epic itself shows `cancelled`; it does not cancel
+  the subtasks. An epic cannot be resolved as `no_change`.
+- `progress` counts the direct subtasks: `{total, done, failed, running, by_status}`. `done` is
+  integrable, merged or no_change; `failed` includes cancelled and blocked ones.
+- An epic imported from a ticket reports `started`, `integrable`, `merged` (once all subtasks landed)
+  and `failed` (blocked) as its derived status changes.
+- Dependencies apply only to the task they are set on: subtasks do not inherit their epic's, so set
+  them on the subtasks. Another task may depend on an epic. Cycles are refused, including a subtask
+  that depends on its own epic.
+- Dependents build on their dependencies' changes through chained candidates (`chain = true`). With
+  `chain = false` an `integrable` dependency is not yet part of the base a dependent starts from.
+
 ## CLI
 
 | Command | |
@@ -201,10 +237,10 @@ Restarting is safe. If the server dies, tasks left `running` are requeued on the
 | `forgetrain serve [--detach] [--bind ADDR] [--no-scheduler]` | Server: scheduler, dashboard, API |
 | `forgetrain stop [--all]` / `forgetrain open` | Stop serving this repository (or everything) / open its dashboard |
 | `forgetrain projects` | Repositories served by the running server |
-| `forgetrain task add TITLE [-d TEXT] [--ready] [--model M] [--budget USD] [--label L]` | Add a task |
-| `forgetrain task edit ID [--model M] [--budget USD] [--label L]` | Change model, budget or labels |
-| `forgetrain task list [--status S] [--json]` | List tasks |
-| `forgetrain task show ID` / `task log ID` | Details and history / full log |
+| `forgetrain task add TITLE [-d TEXT] [--ready] [--model M] [--budget USD] [--label L] [--priority N] [--parent ID] [--depends-on ID]` | Add a task, optionally as a subtask and after other tasks |
+| `forgetrain task edit ID [--model M] [--budget USD] [--label L] [--priority N] [--parent ID] [--depends-on ID]` | Change model, budget, labels, priority, epic or dependencies (`""` clears) |
+| `forgetrain task list [--status S] [--json]` | List tasks, subtasks indented under their epic |
+| `forgetrain task show ID` / `task log ID` | Details, dependencies, subtasks with progress, history / full log |
 | `forgetrain task ready\|backlog\|cancel ID` | Queue, unqueue, cancel (also stops a running agent, or closes a failed task) |
 | `forgetrain task resolve ID [--reason TEXT]` | Close a task that needs no change (already solved, obsolete) |
 | `forgetrain task retry ID [--fresh]` | Requeue a failed, cancelled or no_change task (`--fresh` discards its branch) |
@@ -345,7 +381,7 @@ All endpoints are JSON. Send `Authorization: Bearer <token>` when a token is con
 | | |
 |---|---|
 | `GET /api/status` | Counts, running tasks, config summary |
-| `GET /api/tasks[?status=S]`, `POST /api/tasks` `{title, description, ready}` | List / add |
+| `GET /api/tasks[?status=S]`, `POST /api/tasks` `{title, description, ready, parent_id?, depends_on?}` | List (with `parent_id`, `depends_on`; epics add `derived_status`, `progress`) / add |
 | `GET /api/tasks/{id}`, `GET /api/tasks/{id}/log` | Details + events / log text |
 | `POST /api/tasks/{id}/{ready\|backlog\|retry\|retry-fresh\|cancel}` | Actions |
 | `GET /api/trains`, `POST /api/trains` `{batch?}`, `GET /api/trains/{id}/log` | Trains |
