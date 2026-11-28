@@ -282,6 +282,24 @@ current base and answers `FORGETRAIN: NO_CHANGE` with the commit otherwise.
 - Dependents build on their dependencies' changes through chained candidates (`chain = true`). With
   `chain = false` an `integrable` dependency is not yet part of the base a dependent starts from.
 
+### Avoiding conflicts
+
+Tasks that change the same files in parallel tend to conflict in the train, so the server's scheduler
+(`scheduler.avoid_overlap`, on by default) prefers to run them one after the other:
+
+- When a run ends, the files its branch changed are recorded (`forgetrain task show`, `files` in the API).
+- A ready task is expected to touch the file paths named in its title or description, the files its earlier
+  attempts changed, and the files changed by the other subtasks of its epic.
+- If one of those is also touched by a running task, or by a finished one whose changes new work would not
+  start from, the next ready task without such an overlap starts first. The delayed task gets one `waiting`
+  event, e.g. "overlaps 1a2b3c4d on src/engine.rs". Nothing starves: slots that no other task can use go to
+  the overlapping ones. Files merged with `merge=union` (see `union_files`) do not count.
+- When a train lands, the branches of `completed` tasks are rebased onto the new base, without an agent. A
+  branch is left as it is if the rebase conflicts (the train handles that, see below), if it contains merge
+  commits, or if it builds on a candidate that has not landed.
+
+`forgetrain run` takes tasks in queue order, without looking at overlaps.
+
 ### Merge conflicts
 
 Redoing a task costs a full agent run, so a train first tries to solve conflicts without one:
@@ -424,6 +442,9 @@ delivery = ""                        # [[connectors]] name that opens PRs/MRs (i
 create_pr = false                    # shorthand for delivery through the built-in github connector
 delete_merged_branches = false       # delete task and train branches once they landed in the base
 
+[scheduler]
+avoid_overlap = true                 # run other tasks before one touching the same files as unlanded work
+
 [server]
 bind = "127.0.0.1:7878"               # used by the repository that starts the server; others join it
 token = ""                           # required for non-loopback binds; or env FORGETRAIN_TOKEN
@@ -487,7 +508,7 @@ All endpoints are JSON. Send `Authorization: Bearer <token>` when a token is con
 | | |
 |---|---|
 | `GET /api/status` | Counts, running tasks, config summary |
-| `GET /api/settings` | Editable settings of the project (`values`, keyed `table.key`: `project.max_parallel`, `project.keep_worktrees`, `agent.provider`, `agent.model`, `agent.permissions`, `agent.timeout_minutes`, `agent.max_budget_usd`, `agent.daily_budget_usd`, `integration.batch_size`, `integration.auto_train`, `integration.isolation`, `integration.chain`, `integration.union_files` (a list), `integration.conflict_repair`, `integration.repair_model`, `integration.repair_budget_usd`, `validation.flaky_retries`, `server.poll_seconds`) and the allowed `options` of enumerations |
+| `GET /api/settings` | Editable settings of the project (`values`, keyed `table.key`: `project.max_parallel`, `project.keep_worktrees`, `agent.provider`, `agent.model`, `agent.permissions`, `agent.timeout_minutes`, `agent.max_budget_usd`, `agent.daily_budget_usd`, `integration.batch_size`, `integration.auto_train`, `integration.isolation`, `integration.chain`, `integration.union_files` (a list), `integration.conflict_repair`, `integration.repair_model`, `integration.repair_budget_usd`, `validation.flaky_retries`, `scheduler.avoid_overlap`, `server.poll_seconds`) and the allowed `options` of enumerations |
 | `POST /api/settings` `{"project.max_parallel": 3, ...}` | Change any of those settings: validated (400 if invalid), written to `ForgeTrain.toml` keeping comments, and applied by reloading the project; its running tasks are requeued |
 | `GET /api/tasks[?status=S]`, `POST /api/tasks` `{title, description, ready, parent_id?, depends_on?}` | List (with `parent_id`, `depends_on`; epics add `derived_status`, `progress`) / add |
 | `GET /api/tasks/{id}`, `GET /api/tasks/{id}/log` | Details + events / log text |

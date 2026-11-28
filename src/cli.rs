@@ -722,6 +722,9 @@ fn task(root: &Path, command: TaskCommands) -> Result<()> {
             if let Some(err) = &t.last_error {
                 println!("{}{err}", if t.status == "no_change" { "Reason:    " } else { "Error:     " });
             }
+            if !t.files.is_empty() {
+                println!("Files:     {}", t.files.join("\n           "));
+            }
             println!("Created:   {}\nUpdated:   {}", t.created_at, t.updated_at);
             if !t.description.is_empty() {
                 println!("\n{}", t.description);

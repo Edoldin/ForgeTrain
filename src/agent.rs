@@ -571,6 +571,8 @@ mod tests {
         Task {
             repair: None,
             repairs: 0,
+            files: vec![],
+            touched_files: vec![],
             id: "abc12345".into(),
             title: "Do it".into(),
             description: "Details".into(),

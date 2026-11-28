@@ -8,6 +8,7 @@ mod epics;
 mod github;
 mod gitops;
 mod mcp;
+mod overlap;
 mod procs;
 mod server;
 mod split;

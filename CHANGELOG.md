@@ -8,6 +8,12 @@ configuration keys but existing `ForgeTrain.toml` files keep working.
 Makes the pipeline work for large projects (slow test suites, remote-first workflows) without workarounds.
 
 ### Added
+- **Conflict-aware scheduling** (`scheduler.avoid_overlap`, on by default): every task records the files its
+  branch changed (shown in `task show`, the API and the dashboard). The server starts other ready tasks
+  before one expected to touch the same files (paths named in its title or description, files of its earlier
+  attempts and of its sibling subtasks) as a running task or a finished one that has not landed, and logs a
+  `waiting` event; with nothing else to run, it starts anyway. When a train lands, the branches of completed
+  tasks are rebased onto the new base without an agent, if that applies cleanly.
 - **Conflict repair** (`integration.conflict_repair`, on by default): a task that conflicts with the base
   is no longer redone right away. Its next run (phase "repair") merges its work into the integration tip
   and a cheap agent (`integration.repair_model`, `integration.repair_budget_usd`) resolves only the

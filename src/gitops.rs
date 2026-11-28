@@ -1,4 +1,5 @@
 use anyhow::{Context, Result, bail};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::OnceLock;
@@ -62,6 +63,24 @@ pub fn is_dirty(cwd: &Path) -> Result<bool> {
 
 pub fn commits_ahead(cwd: &Path, base: &str, head: &str) -> Result<u64> {
     Ok(git(cwd, &["rev-list", "--count", &format!("{base}..{head}")])?.parse().unwrap_or(0))
+}
+
+/// Paths changed between commits `from` and `to`; a rename counts as both of its paths.
+pub fn changed_files(cwd: &Path, from: &str, to: &str) -> Result<Vec<String>> {
+    let range = format!("{from}..{to}");
+    let out = git(cwd, &["diff", "--name-only", "--no-renames", "-z", &range, "--"])?;
+    Ok(out.split('\0').filter(|p| !p.is_empty()).map(str::to_string).collect())
+}
+
+/// The paths among `paths` whose `merge` attribute is `union`, with extra git `options`.
+pub fn union_merged(cwd: &Path, options: &[String], paths: &[&str]) -> Result<HashSet<String>> {
+    let mut args: Vec<&str> = options.iter().map(String::as_str).collect();
+    args.extend(["check-attr", "-z", "merge", "--"]);
+    args.extend_from_slice(paths);
+    let out = git(cwd, &args)?;
+    // Output: path, attribute and value, each followed by NUL.
+    let fields: Vec<&str> = out.split('\0').collect();
+    Ok(fields.chunks_exact(3).filter(|c| c[2] == "union").map(|c| c[0].to_string()).collect())
 }
 
 /// Identity flags so ForgeTrain-made commits work even without a global git identity.
@@ -254,7 +273,7 @@ fn merge_rebased(cwd: &Path, options: &[String], branch: &str, message: &str) ->
     let tip = rev(cwd, branch)?;
     let attached = current_branch(cwd);
     git(cwd, &["checkout", "-q", "-f", "--detach", &tip])?;
-    let rebased = rebase(cwd, options, &onto, &tip);
+    let rebased = rebase(cwd, options, &onto, &onto, &tip);
     match &attached {
         Some(b) => git(cwd, &["checkout", "-q", "-f", b])?,
         None => git(cwd, &["checkout", "-q", "-f", "--detach", &onto])?,
@@ -265,9 +284,10 @@ fn merge_rebased(cwd: &Path, options: &[String], branch: &str, message: &str) ->
     Ok(())
 }
 
-/// Rebase the detached HEAD (at `tip`) onto `onto`; returns the resulting tree.
-fn rebase(cwd: &Path, options: &[String], onto: &str, tip: &str) -> Result<String> {
-    let mut stops = commits_ahead(cwd, onto, tip)?;
+/// Rebase the commits of the detached HEAD (at `tip`) that are not in `upstream` onto `onto`; returns
+/// the resulting tree. A failed rebase is aborted.
+pub fn rebase(cwd: &Path, options: &[String], onto: &str, upstream: &str, tip: &str) -> Result<String> {
+    let mut stops = commits_ahead(cwd, upstream, tip)?;
     let mut out = merge_step(
         cwd,
         options,
@@ -284,7 +304,9 @@ fn rebase(cwd: &Path, options: &[String], onto: &str, tip: &str) -> Result<Strin
             "--reapply-cherry-picks",
             "--empty=drop",
             "-q",
+            "--onto",
             onto,
+            upstream,
         ],
     )?;
     while !out.status.success() && stops > 0 && reused_resolution(cwd, &out) {

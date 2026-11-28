@@ -552,7 +552,9 @@ function taskRow(t, tree) {
   const desc = t.description ? `<div class="desc">${esc(t.description.slice(0, 180))}${t.description.length > 180 ? "…" : ""}</div>` : "";
   const why = !t.last_error ? "" : t.status === "no_change" ? `<div class="note">${esc(t.last_error)}</div>`
     : ["failed","cancelled","ready"].includes(t.status) ? `<div class="err">${esc(t.last_error)}</div>` : "";
-  const sub = [ticket, t.branch ? `<span class="mono small">${esc(t.branch)}</span>` : "",
+  const files = t.files || [];
+  const changed = files.length ? `<span class="small" title="${esc(files.join("\n"))}">${files.length} ${files.length === 1 ? "file" : "files"} changed</span>` : "";
+  const sub = [ticket, t.branch ? `<span class="mono small">${esc(t.branch)}</span>` : "", changed,
     t.attempts > 0 || t.cost_usd > 0 || t.progress ? `<button class="link" data-log="${t.id}" data-name="${esc(t.title)}">View log</button>` : ""].filter(Boolean).join("");
   const cost = t.cost_usd > 0 ? `<div>${money(t.cost_usd)}${t.max_budget_usd ? ` / ${money(t.max_budget_usd)}` : ""}</div>` : "";
   const waits = tree.waits.length ? `<div class="waits small">waits for ${tree.waits.map(id => {
@@ -1104,6 +1106,7 @@ const SETTING_GROUPS = [
     ["integration.repair_budget_usd", "Budget per repair (USD)", "Spending limit of one conflict repair. 0 = no limit.", 0],
   ]],
   ["Scheduler", [
+    ["scheduler.avoid_overlap", "Avoid overlapping tasks", "Start other tasks before one expected to touch the same files as a running task or a finished one that has not landed."],
     ["project.max_parallel", "Agents at the same time", "How many tasks run in parallel. More is faster, but needs more CPU, memory and usage allowance.", 1],
     ["integration.auto_train", "Start trains automatically", "Integrate completed tasks without pressing Run train."],
   ]],

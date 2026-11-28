@@ -453,6 +453,106 @@ fn dropping_a_candidate_resets_work_started_on_it() {
     assert!(!files.contains(&format!("task-{a}.txt")), "redone task no longer carries the dropped work: {files}");
 }
 
+fn events_of(root: &Path, id: &str, kind: &str) -> Vec<String> {
+    let shown = ft_ok(root, &["task", "show", id]);
+    let history = shown.split("History:").nth(1).unwrap();
+    history.lines().filter(|l| l.split_whitespace().nth(1) == Some(kind)).map(str::to_string).collect()
+}
+
+#[test]
+fn overlapping_tasks_wait_for_others_but_never_starve() {
+    let r = setup(1, "[integration]\nauto_train = false\n\n[server]\nbind = \"127.0.0.1:0\"\npoll_seconds = 1\n");
+    let done = add(&r.root, "CONFLICT one");
+    ft_ok(&r.root, &["run"]);
+    assert_eq!(status_of(&r.root, &done), "completed");
+    assert_eq!(field(&r.root, &done, "files"), serde_json::json!(["shared.txt"]));
+    let shown = ft_ok(&r.root, &["task", "show", &done]);
+    assert!(shown.contains("Files:     shared.txt"), "{shown}");
+
+    // First in the queue, but it names a file the unlanded task changed.
+    let overlapping = add(&r.root, "Document `shared.txt`");
+    let other = add(&r.root, "Unrelated change");
+    ft_ok(&r.root, &["serve", "--detach"]);
+    struct Guard(PathBuf);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let _ = ft(&self.0, &["stop"]);
+        }
+    }
+    let _guard = Guard(r.root.clone());
+    // With nothing else left to run, the overlapping task starts all the same.
+    wait_for("both tasks", Duration::from_secs(60), || {
+        status_of(&r.root, &overlapping) == "completed" && status_of(&r.root, &other) == "completed"
+    });
+    let started = |id: &str| field(&r.root, id, "started_at").as_str().unwrap().to_string();
+    assert!(started(&other) < started(&overlapping), "the task without overlap goes first");
+    let waiting = events_of(&r.root, &overlapping, "waiting");
+    assert_eq!(waiting.len(), 1, "{waiting:?}");
+    assert!(waiting[0].contains(&format!("overlaps {done} on shared.txt")), "{waiting:?}");
+    assert!(events_of(&r.root, &other, "waiting").is_empty());
+}
+
+#[test]
+fn overlap_avoidance_can_be_turned_off() {
+    let r = setup(
+        1,
+        "[integration]\nauto_train = false\n\n[scheduler]\navoid_overlap = false\n\n\
+         [server]\nbind = \"127.0.0.1:0\"\npoll_seconds = 1\n",
+    );
+    add(&r.root, "CONFLICT one");
+    ft_ok(&r.root, &["run"]);
+    let first = add(&r.root, "Document shared.txt");
+    let second = add(&r.root, "Unrelated change");
+    ft_ok(&r.root, &["serve", "--detach"]);
+    struct Guard(PathBuf);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let _ = ft(&self.0, &["stop"]);
+        }
+    }
+    let _guard = Guard(r.root.clone());
+    let url = server_url(&r.root);
+    let (code, body) = http(&url, "GET", "/api/settings", None, None);
+    assert_eq!(code, 200, "{body}");
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["values"]["scheduler.avoid_overlap"], false, "{body}");
+    wait_for("both tasks", Duration::from_secs(60), || {
+        status_of(&r.root, &first) == "completed" && status_of(&r.root, &second) == "completed"
+    });
+    let started = |id: &str| field(&r.root, id, "started_at").as_str().unwrap().to_string();
+    assert!(started(&first) < started(&second), "queue order");
+    assert!(events_of(&r.root, &first, "waiting").is_empty());
+}
+
+#[test]
+fn completed_tasks_are_rebased_when_a_train_lands() {
+    let r = setup(3, "[integration]\nbatch_size = 1\n");
+    let landing = add(&r.root, "CONFLICT one");
+    ft_ok(&r.root, &["run"]);
+    let clean = add(&r.root, "Clean change");
+    let clashing = add(&r.root, "CONFLICT two");
+    ft_ok(&r.root, &["run", "--limit", "5"]);
+    let old = git(&r.root, &["rev-parse", &format!("forgetrain/task-{clashing}")]);
+    let out = ft_ok(&r.root, &["train"]);
+    assert!(out.contains("passed"), "{out}");
+    assert_eq!(status_of(&r.root, &landing), "integrable");
+    let train = out.split_whitespace().nth(1).unwrap();
+    git(&r.root, &["merge", "-q", "--no-ff", "-m", "land", &format!("forgetrain/train-{train}")]);
+    ft_ok(&r.root, &["sync"]);
+    assert_eq!(status_of(&r.root, &landing), "merged");
+
+    let main = git(&r.root, &["rev-parse", "main"]);
+    let branch = format!("forgetrain/task-{clean}");
+    assert_eq!(git(&r.root, &["rev-parse", &format!("{branch}^")]), main, "moved onto the new base");
+    assert_eq!(field(&r.root, &clean, "head_commit"), git(&r.root, &["rev-parse", &branch]).as_str());
+    assert_eq!(field(&r.root, &clean, "start_commit"), main.as_str());
+    assert_eq!(events_of(&r.root, &clean, "rebased").len(), 1);
+    // A branch that conflicts stays as it was, for the train to repair.
+    assert_eq!(git(&r.root, &["rev-parse", &format!("forgetrain/task-{clashing}")]), old);
+    assert_eq!(status_of(&r.root, &clashing), "completed");
+    assert_eq!(events_of(&r.root, &clashing, "rebase_failed").len(), 1);
+    assert!(!r.root.join(format!(".forgetrain/worktrees/rebase-{clashing}")).exists());
+}
+
 fn http(url: &str, method: &str, path: &str, host: Option<&str>, body: Option<&str>) -> (u16, String) {
     let hostport = url.trim_start_matches("http://");
     let mut s = std::net::TcpStream::connect(hostport).unwrap();
