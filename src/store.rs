@@ -69,6 +69,11 @@ pub struct Task {
     pub repair: Option<String>,
     /// Runs of the task that were conflict repairs (they are counted in `attempts` too).
     pub repairs: i64,
+    /// Files its branch changed, as of the latest run that changed any.
+    pub files: Vec<String>,
+    /// Files changed by any of its runs, to predict what the next one touches.
+    #[serde(skip)]
+    pub touched_files: Vec<String>,
     /// Tasks with subtasks only: status computed from them (see [`crate::epics::derived_status`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub derived_status: Option<String>,
@@ -170,7 +175,7 @@ pub struct Store {
     path: PathBuf,
 }
 
-const TASK_COLS: &str = "id,title,description,status,branch,workspace,head_commit,train_id,attempts,last_error,cancel_requested,created_at,updated_at,started_at,finished_at,start_commit,source,ext_id,ext_url,model,max_budget_usd,labels,cost_usd,account,priority,parent_id,(SELECT json_group_array(depends_on) FROM task_deps WHERE task_id=tasks.id),repair,repairs";
+const TASK_COLS: &str = "id,title,description,status,branch,workspace,head_commit,train_id,attempts,last_error,cancel_requested,created_at,updated_at,started_at,finished_at,start_commit,source,ext_id,ext_url,model,max_budget_usd,labels,cost_usd,account,priority,parent_id,(SELECT json_group_array(depends_on) FROM task_deps WHERE task_id=tasks.id),repair,repairs,files,touched_files";
 
 fn map_task(r: &Row<'_>) -> rusqlite::Result<Task> {
     Ok(Task {
@@ -203,9 +208,15 @@ fn map_task(r: &Row<'_>) -> rusqlite::Result<Task> {
         depends_on: sorted_ids(r.get(26)?),
         repair: r.get(27)?,
         repairs: r.get(28)?,
+        files: json_list(r.get(29)?),
+        touched_files: json_list(r.get(30)?),
         derived_status: None,
         progress: None,
     })
+}
+
+fn json_list(json: Option<String>) -> Vec<String> {
+    json.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
 }
 
 fn sorted_ids(json: String) -> Vec<String> {
@@ -386,6 +397,8 @@ impl Store {
             ("tasks", "deferred_on", "TEXT"),
             ("tasks", "repair", "TEXT"),
             ("tasks", "repairs", "INTEGER NOT NULL DEFAULT 0"),
+            ("tasks", "files", "TEXT"),
+            ("tasks", "touched_files", "TEXT"),
             ("events", "train_id", "TEXT"),
             ("trains", "parent", "TEXT"),
         ];
@@ -1012,6 +1025,35 @@ impl Store {
     pub fn set_head(&self, id: &str, head: &str) -> Result<()> {
         self.conn()?.execute("UPDATE tasks SET head_commit=?2 WHERE id=?1", params![id, head])?;
         Ok(())
+    }
+
+    /// Record the files the task's branch changes; they are added to its `touched_files` too.
+    pub fn set_files(&self, id: &str, files: &[String]) -> Result<()> {
+        let t = self.task(id)?;
+        let mut touched = t.touched_files;
+        touched.extend_from_slice(files);
+        touched.sort();
+        touched.dedup();
+        self.conn()?.execute(
+            "UPDATE tasks SET files=?2, touched_files=?3 WHERE id=?1",
+            params![t.id, serde_json::to_string(files)?, serde_json::to_string(&touched)?],
+        )?;
+        Ok(())
+    }
+
+    /// Record that a completed task's branch now goes from `start` to `head`. False if the task is
+    /// no longer completed.
+    pub fn set_rebased(&self, id: &str, start: &str, head: &str) -> Result<bool> {
+        let n = self.conn()?.execute(
+            "UPDATE tasks SET start_commit=?2, head_commit=?3, updated_at=?4 WHERE id=?1 AND status='completed'",
+            params![id, start, head, now()],
+        )?;
+        Ok(n == 1)
+    }
+
+    /// Whether the history of task `id` has an event of this kind.
+    pub fn has_event(&self, id: &str, kind: &str) -> Result<bool> {
+        Ok(self.conn()?.prepare("SELECT 1 FROM events WHERE task_id=?1 AND event=?2")?.exists([id, kind])?)
     }
 
     pub fn set_train(&self, id: &str, train: &str) -> Result<()> {

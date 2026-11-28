@@ -4,6 +4,7 @@ use crate::config::{AgentConfig, Config, ConnectorConfig};
 use crate::connectors::Connector;
 use crate::epics::Progress;
 use crate::gitops::Conflict;
+use crate::overlap::{self, FileRef};
 use crate::store::{NewSubtask, OutboxItem, Store, Task, Train, short_id};
 use crate::{accounts, agent, gitops, procs, split};
 use anyhow::{Context, Result, anyhow, bail};
@@ -360,8 +361,76 @@ impl Engine {
         if self.cfg.integration.delete_merged_branches {
             self.delete_landed_train_branches(&landed, &base)?;
         }
+        if !landed.is_empty() {
+            self.rebase_completed(&base)?;
+        }
         *self.last_sync.lock().unwrap() = Some(Instant::now());
         Ok(n)
+    }
+
+    /// After a train landed: move the branches of completed tasks onto the new base, so that
+    /// conflicts surface early and small. A branch that cannot be rebased is left as it is.
+    fn rebase_completed(&self, base: &str) -> Result<()> {
+        // A train being assembled (maybe by another process) is merging these branches.
+        if self.store.trains(50)?.iter().any(|t| t.status == "running") {
+            return Ok(());
+        }
+        self.write_union_attributes()?;
+        for t in self.store.tasks(Some("completed"))? {
+            match self.rebase_task(&t, base) {
+                Ok(false) => {}
+                Ok(true) => {
+                    let note = format!("onto the new base {}", short(base));
+                    self.store.event(Some(&t.id), None, "rebased", &note)?;
+                }
+                Err(e) => {
+                    let note = format!("onto {}, the branch is left as it was: {e:#}", short(base));
+                    self.store.event(Some(&t.id), None, "rebase_failed", &note)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Rebase the task's own commits onto `base`. Ok(false) when it is left alone on purpose: it is
+    /// up to date, builds on a candidate that has not landed, contains merges, or is in use.
+    fn rebase_task(&self, t: &Task, base: &str) -> Result<bool> {
+        let (Some(branch), Some(start), Some(head)) = (&t.branch, &t.start_commit, &t.head_commit) else {
+            return Ok(false);
+        };
+        let _g = self.git_lock.lock().unwrap();
+        let full = format!("refs/heads/{branch}");
+        if !gitops::branch_exists(&self.root, branch)
+            || gitops::rev(&self.root, &full)? != *head
+            || gitops::is_ancestor(&self.root, base, head)
+            || !gitops::already_contains(&self.root, base, start)
+        {
+            return Ok(false);
+        }
+        // A plain rebase would drop merge commits, and conflict resolutions with them.
+        if !gitops::git(&self.root, &["rev-list", "--merges", &format!("{start}..{head}")])?.is_empty() {
+            return Ok(false);
+        }
+        // A kept worktree having the branch checked out moves along, if it has nothing to lose.
+        let own = t.workspace.as_deref().map(Path::new).filter(|ws| {
+            gitops::is_worktree(ws)
+                && gitops::current_branch(ws).as_ref() == Some(branch)
+                && gitops::is_dirty(ws).is_ok_and(|dirty| !dirty)
+        });
+        if own.is_none() && gitops::is_checked_out(&self.root, branch) {
+            return Ok(false);
+        }
+        let scratch = self.cfg.work_root(&self.root).join(format!("rebase-{}", t.id));
+        gitops::add_detached_worktree(&self.root, &scratch, head)?;
+        let rebased = gitops::rebase(&scratch, &self.merge_options(), base, start, head)
+            .and_then(|_| gitops::rev(&scratch, "HEAD"));
+        gitops::remove_worktree(&self.root, &scratch)?;
+        let new = rebased?;
+        match own {
+            Some(ws) => gitops::git(ws, &["reset", "--keep", "-q", &new])?,
+            None => gitops::git(&self.root, &["update-ref", &full, &new, head])?,
+        };
+        self.store.set_rebased(&t.id, base, &new)
     }
 
     /// Delete the branches of landed trains, except those a train that has not landed yet is stacked on.
@@ -425,6 +494,10 @@ impl Engine {
         }
         let result = self.execute(id);
         let log = self.log_path(id);
+        // Failed attempts count too: they tell what the next one is likely to touch.
+        if let Err(e) = self.record_files(id) {
+            procs::log_line(&log, &format!("--- forgetrain: could not record the changed files: {e:#}"));
+        }
         let final_status = match result {
             Ok(End::Completed(head)) => {
                 self.store.set_head(id, &head)?;
@@ -470,6 +543,20 @@ impl Engine {
             self.retire_worktree(id, final_status);
         }
         Ok(final_status.to_string())
+    }
+
+    /// Store the files the task's branch changes since it was created.
+    fn record_files(&self, id: &str) -> Result<()> {
+        let t = self.store.task(id)?;
+        if let (Some(branch), Some(start)) = (&t.branch, &t.start_commit)
+            && gitops::branch_exists(&self.root, branch)
+        {
+            let files = gitops::changed_files(&self.root, start, &format!("refs/heads/{branch}"))?;
+            if !files.is_empty() {
+                self.store.set_files(id, &files)?;
+            }
+        }
+        Ok(())
     }
 
     /// Model and budget for the next attempt of `task`: task settings, then the first
@@ -2276,9 +2363,8 @@ impl Engine {
             }
         }
         if free > 0 {
-            let active = self.active_tasks();
-            for t in self.store.runnable()?.into_iter().filter(|t| !active.contains(&t.id)).take(free) {
-                self.spawn_task(t.id);
+            for id in self.pick_tasks(free)? {
+                self.spawn_task(id);
             }
         }
         // Ticket connectors run in the background so a slow tracker never delays scheduling.
@@ -2341,6 +2427,96 @@ impl Engine {
             }
         }
         Ok(())
+    }
+
+    /// Up to `free` runnable tasks to start now, in queue order. With `scheduler.avoid_overlap`, a
+    /// task expected to touch the same files as a running or unlanded one lets the others go first;
+    /// it still starts when slots are left that nothing else can use.
+    fn pick_tasks(&self, free: usize) -> Result<Vec<String>> {
+        let active = self.active_tasks();
+        let ready: Vec<Task> = self.store.runnable()?.into_iter().filter(|t| !active.contains(&t.id)).collect();
+        if !self.cfg.scheduler.avoid_overlap || ready.is_empty() {
+            return Ok(ready.into_iter().take(free).map(|t| t.id).collect());
+        }
+        let tasks = self.store.tasks(None)?;
+        // A failing check must not stop the queue.
+        let mut blockers = self.blockers(&tasks, &active).unwrap_or_else(|e| {
+            eprintln!("[forgetrain] not checking for overlapping tasks: {e:#}");
+            vec![]
+        });
+        let mut picked = vec![];
+        // (task, task it overlaps with, file)
+        let mut skipped: Vec<(String, String, String)> = vec![];
+        for t in ready {
+            if picked.len() == free {
+                break;
+            }
+            let files = predicted_files(&t, &tasks);
+            let found = blockers.iter().find_map(|(id, other)| {
+                overlap::first_overlap(&files, other).map(|file| (id.clone(), file.to_string()))
+            });
+            match found {
+                Some((other, file)) => skipped.push((t.id, other, file)),
+                None => {
+                    blockers.push((t.id.clone(), files));
+                    picked.push(t.id);
+                }
+            }
+        }
+        // Never starve.
+        let spare = (free - picked.len()).min(skipped.len());
+        picked.extend(skipped.drain(..spare).map(|(id, ..)| id));
+        for (id, other, file) in skipped {
+            if !self.store.has_event(&id, "waiting")? {
+                self.store.event(Some(&id), None, "waiting", &format!("overlaps {other} on {file}"))?;
+            }
+        }
+        Ok(picked)
+    }
+
+    /// The tasks a new one should not overlap with, each with its files: those running (predicted)
+    /// and those finished whose changes a new task would not start from. Files merged with
+    /// `merge=union` never conflict, so they are left out.
+    fn blockers(&self, tasks: &[Task], active: &[String]) -> Result<Vec<(String, Vec<FileRef>)>> {
+        let mut tip = None;
+        let mut blockers = vec![];
+        for t in tasks {
+            let files = match t.status.as_str() {
+                "running" => predicted_files(t, tasks),
+                // Spawned, but not claimed yet.
+                "ready" if active.contains(&t.id) && !self.store.is_splitting(&t.id) => predicted_files(t, tasks),
+                "completed" => t.files.iter().map(|f| FileRef::changed(f)).collect(),
+                // In a candidate: no obstacle if new work starts on top of it.
+                "integrable" if !t.files.is_empty() => {
+                    if tip.is_none() {
+                        tip = Some(self.integration_tip()?.0);
+                    }
+                    let (Some(head), Some(tip)) = (&t.head_commit, &tip) else { continue };
+                    if gitops::is_ancestor(&self.root, head, tip) {
+                        continue;
+                    }
+                    t.files.iter().map(|f| FileRef::changed(f)).collect()
+                }
+                _ => continue,
+            };
+            blockers.push((t.id.clone(), files));
+        }
+        let mut paths: Vec<&str> = blockers.iter().flat_map(|(_, f)| f.iter().map(|f| f.path.as_str())).collect();
+        paths.sort_unstable();
+        paths.dedup();
+        if !paths.is_empty() {
+            self.write_union_attributes()?;
+            let options = self.merge_options();
+            // In chunks, to stay within the length limit of a command line.
+            let mut union = HashSet::new();
+            for chunk in paths.chunks(100) {
+                union.extend(gitops::union_merged(&self.root, &options, chunk)?);
+            }
+            for (_, files) in &mut blockers {
+                files.retain(|f| !union.contains(&f.path));
+            }
+        }
+        Ok(blockers)
     }
 
     /// CLI one-shot: run up to `limit` of the tasks that are ready now, with the configured
@@ -2426,6 +2602,16 @@ impl Engine {
             std::thread::sleep(Duration::from_millis(100));
         }
     }
+}
+
+/// Files `task` is expected to change: those its text names, those its earlier runs changed, and
+/// those changed by the other subtasks of its epic.
+fn predicted_files(task: &Task, tasks: &[Task]) -> Vec<FileRef> {
+    let siblings =
+        tasks.iter().filter(|s| s.id != task.id && task.parent_id.is_some() && s.parent_id == task.parent_id);
+    let changed = task.touched_files.iter().chain(siblings.flat_map(|s| &s.files));
+    let mentioned = overlap::mentioned_paths(&format!("{}\n{}", task.title, task.description));
+    changed.map(|f| FileRef::changed(f)).chain(mentioned.iter().map(|f| FileRef::mentioned(f))).collect()
 }
 
 /// Task as sent to connectors.

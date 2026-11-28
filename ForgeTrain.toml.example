@@ -88,6 +88,10 @@ create_pr = false
 delivery = ""
 #   name of a [[connectors]] entry that opens pull/merge requests (implies push)
 
+[scheduler]
+avoid_overlap = true
+#   start other tasks before one expected to touch the same files as a running or unlanded task
+
 [server]
 bind = "127.0.0.1:7878"
 token = ""

@@ -45,6 +45,7 @@ pub const SETTINGS: &[(&str, SettingKind)] = &[
     ("integration.repair_model", SettingKind::Text),
     ("integration.repair_budget_usd", SettingKind::Amount),
     ("validation.flaky_retries", SettingKind::Count),
+    ("scheduler.avoid_overlap", SettingKind::Flag),
     ("server.poll_seconds", SettingKind::Count),
 ];
 
@@ -55,6 +56,7 @@ pub struct Config {
     pub agent: AgentConfig,
     pub validation: ValidationConfig,
     pub integration: IntegrationConfig,
+    pub scheduler: SchedulerConfig,
     pub server: ServerConfig,
     /// Ticket sources and delivery targets (`[[connectors]]` tables).
     pub connectors: Vec<ConnectorConfig>,
@@ -220,6 +222,14 @@ pub struct IntegrationConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
+pub struct SchedulerConfig {
+    /// Server: start other ready tasks before one expected to touch the same files as a running task
+    /// or a finished one that has not landed.
+    pub avoid_overlap: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ServerConfig {
     /// Address for the dashboard and HTTP API.
     pub bind: String,
@@ -287,6 +297,11 @@ impl Default for IntegrationConfig {
             delivery: String::new(),
             delete_merged_branches: false,
         }
+    }
+}
+impl Default for SchedulerConfig {
+    fn default() -> Self {
+        Self { avoid_overlap: true }
     }
 }
 impl Default for ServerConfig {
@@ -591,6 +606,10 @@ delivery = ""
 #   name of a [[connectors]] entry that opens pull/merge requests (implies push)
 delete_merged_branches = false
 #   delete task and train branches once they landed in `base` (also on `remote` when pushing)
+
+[scheduler]
+avoid_overlap = true
+#   start other tasks before one expected to touch the same files as a running or unlanded task
 
 [server]
 bind = "127.0.0.1:7878"
