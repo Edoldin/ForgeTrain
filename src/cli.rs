@@ -49,7 +49,10 @@ pub enum Commands {
         all: bool,
     },
     /// Repositories served by the running server
-    Projects,
+    Projects {
+        #[arg(long)]
+        json: bool,
+    },
     /// Open the dashboard in the browser
     Open,
     /// Run ready tasks once without the server, then exit
@@ -219,8 +222,8 @@ pub fn main(cli: Cli) -> Result<()> {
     if let Commands::Init { force } = cli.command {
         return init(cli.repo.as_deref(), force);
     }
-    if let Commands::Projects = cli.command {
-        return projects();
+    if let Commands::Projects { json } = cli.command {
+        return projects(json);
     }
     if let Commands::Stop { all: true } = cli.command {
         return stop_all();
@@ -251,7 +254,7 @@ pub fn main(cli: Cli) -> Result<()> {
             server::serve(&root, server::ServeOptions { bind, scheduler: !no_scheduler })
         }
         Commands::Stop { .. } => stop(&root),
-        Commands::Projects => unreachable!(),
+        Commands::Projects { .. } => unreachable!(),
         Commands::Open => {
             let v = server::running_server(&root)
                 .context("no server running for this repository; start it with 'forgetrain serve --detach'")?;
@@ -653,9 +656,13 @@ fn stop(root: &Path) -> Result<()> {
     bail!("server still running after 120s")
 }
 
-fn projects() -> Result<()> {
+fn projects(json: bool) -> Result<()> {
     let Some(h) = server::running_hub() else {
-        println!("No ForgeTrain server is running. Start one with 'forgetrain serve --detach' in a repository.");
+        if json {
+            println!("[]");
+        } else {
+            println!("No ForgeTrain server is running. Start one with 'forgetrain serve --detach' in a repository.");
+        }
         return Ok(());
     };
     let url = h["url"].as_str().unwrap_or_default();
@@ -665,6 +672,10 @@ fn projects() -> Result<()> {
         bail!("server answered {code}: {body}");
     }
     let list: Vec<serde_json::Value> = serde_json::from_str(&body)?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&list)?);
+        return Ok(());
+    }
     println!("Server: {url}/");
     println!("{:<24} {:>7} {:>6} {:>9} {:>6}  REPOSITORY", "PROJECT", "RUNNING", "READY", "COMPLETED", "FAILED");
     for p in list {

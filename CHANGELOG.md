@@ -79,6 +79,7 @@ Makes the pipeline work for large projects (slow test suites, remote-first workf
   repositories. `forgetrain stop` detaches the current repository, `forgetrain stop --all` stops the
   server, and `forgetrain projects` lists what it serves. The server remembers its repositories across
   restarts. Its address, registry and log live in a per-user folder (`FORGETRAIN_HOME` overrides it).
+- `forgetrain projects --json` prints the served repositories as JSON (`[]` when no server is running).
 
 ### Changed
 - `create_pr = true` now delivers through the built-in github connector (same behaviour; PR bodies link
