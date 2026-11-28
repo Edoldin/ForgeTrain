@@ -111,6 +111,9 @@ Makes the pipeline work for large projects (slow test suites, remote-first workf
   default it shows backlog, ready, running and failed tasks, most urgent first; **Reset** restores that
   view. Filters are kept in the URL and remembered per project; a status counter shows only that status.
 
+- **Settings panel**: the dashboard's **Settings** button (and `GET`/`POST /api/settings`) changes
+  parameters such as `max_parallel`, agent, budgets and integration options. They are written to
+  `ForgeTrain.toml` keeping its comments, and the project is reloaded without restarting the server.
 - **Server resources**: `GET /api/system` and a *Server* panel in the dashboard show CPU, memory, swap,
   disk space and worktrees size per repository, and what each running task uses, to help size
   `max_parallel`.

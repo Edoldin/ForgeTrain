@@ -1,5 +1,6 @@
 //! Long-running server: scheduler + HTTP API + embedded dashboard.
 
+use crate::config::Config;
 use crate::engine::{self, Engine, RunnerLock, SHUTDOWN};
 use crate::procs;
 use crate::sysmon;
@@ -45,6 +46,8 @@ pub struct Hub {
     /// Provider CLIs being installed from the dashboard.
     installs: Mutex<std::collections::HashMap<String, std::process::Child>>,
     updating: std::sync::atomic::AtomicBool,
+    /// Held while a project is reloaded or detached, so those never overlap.
+    changes: Mutex<()>,
     monitor: Mutex<sysmon::Monitor>,
     started: Instant,
     url: String,
@@ -191,6 +194,25 @@ pub fn status_json(e: &Engine) -> Result<Value> {
         "train_running": e.train_running(),
         "shutting_down": e.stopping(),
     }))
+}
+
+fn settings_json(cfg: &Config) -> Value {
+    json!({ "values": cfg.settings(), "options": Config::setting_options() })
+}
+
+async fn get_settings(Extension(st): Extension<Arc<Project>>) -> Json<Value> {
+    Json(settings_json(&st.engine.cfg))
+}
+
+/// Write the changed settings to ForgeTrain.toml and reload the project to apply them.
+async fn save_settings(
+    State(hub): State<Arc<Hub>>,
+    Extension(st): Extension<Arc<Project>>,
+    Json(body): Json<Value>,
+) -> ApiResult {
+    tokio::task::spawn_blocking(move || hub.apply_settings(&st.name, &body).map(Json))
+        .await
+        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
 }
 
 #[derive(Deserialize)]
@@ -383,7 +405,10 @@ async fn shutdown(State(hub): State<Arc<Hub>>, Extension(st): Extension<Arc<Proj
         return Ok(Json(json!({ "stopping": true, "server": true })));
     }
     let name = st.name.clone();
-    tokio::task::spawn_blocking(move || hub.detach(&name, true));
+    tokio::task::spawn_blocking(move || {
+        let _changes = hub.lock_changes();
+        hub.detach(&name, true)
+    });
     Ok(Json(json!({ "stopping": true, "server": false })))
 }
 
@@ -620,6 +645,7 @@ fn router(hub: Arc<Hub>) -> Router {
         .route("/api/providers", get(list_providers))
         .route("/api/providers/{id}/install", get(install_status).post(install_provider))
         .route("/api/status", get(status))
+        .route("/api/settings", get(get_settings).post(save_settings))
         .route("/api/tasks", get(list_tasks).post(add_task))
         .route("/api/tasks/{id}", get(show_task))
         .route("/api/tasks/{id}/log", get(task_log))
@@ -747,7 +773,28 @@ impl Hub {
         if let Some(p) = self.projects.read().unwrap().iter().find(|p| p.engine.root == root) {
             return Ok(Arc::clone(p));
         }
-        let engine = Engine::open(&root)?;
+        let mut p = self.open_project(&root)?;
+        let mut list = self.projects.write().unwrap();
+        let base = project_name(&root);
+        let mut name = base.clone();
+        let mut n = 2;
+        while list.iter().any(|p| p.name == name) {
+            name = format!("{base}-{n}");
+            n += 1;
+        }
+        p.name = name;
+        self.write_server_file(&p)?;
+        let p = Arc::new(p);
+        list.push(Arc::clone(&p));
+        drop(list);
+        self.save_registry();
+        println!("Serving {} as project '{}'", p.engine.root.display(), p.name);
+        Ok(p)
+    }
+
+    /// Open a repository, take its runner lock, recover and schedule it. The caller names it.
+    fn open_project(&self, root: &Path) -> Result<Project> {
+        let engine = Engine::open(root)?;
         let lock = if self.scheduler { Some(engine.lock_runner()?) } else { None };
         if let Some(l) = &lock {
             let n = engine.recover(l)?;
@@ -770,34 +817,78 @@ impl Hub {
                 }
             })
         });
-        let mut list = self.projects.write().unwrap();
-        let base = project_name(&root);
-        let mut name = base.clone();
-        let mut n = 2;
-        while list.iter().any(|p| p.name == name) {
-            name = format!("{base}-{n}");
-            n += 1;
-        }
-        std::fs::write(
-            server_file(&root),
-            serde_json::to_string_pretty(&json!({
-                "url": self.url, "pid": std::process::id(), "token_required": self.token.is_some(),
-                "version": env!("CARGO_PKG_VERSION"), "scheduler": self.scheduler, "project": name,
-            }))?,
-        )?;
-        let p = Arc::new(Project {
-            name,
+        Ok(Project {
+            name: String::new(),
             engine,
             wake,
             sched: Mutex::new(sched),
             lock: Mutex::new(lock),
             worktrees_size: Default::default(),
-        });
-        list.push(Arc::clone(&p));
-        drop(list);
-        self.save_registry();
-        println!("Serving {} as project '{}'", p.engine.root.display(), p.name);
-        Ok(p)
+        })
+    }
+
+    fn write_server_file(&self, p: &Project) -> Result<()> {
+        std::fs::write(
+            server_file(&p.engine.root),
+            serde_json::to_string_pretty(&json!({
+                "url": self.url, "pid": std::process::id(), "token_required": self.token.is_some(),
+                "version": env!("CARGO_PKG_VERSION"), "scheduler": self.scheduler, "project": p.name,
+            }))?,
+        )?;
+        Ok(())
+    }
+
+    fn lock_changes(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.changes.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn apply_settings(&self, name: &str, body: &Value) -> std::result::Result<Value, ApiError> {
+        let invalid = |msg: &str| ApiError(StatusCode::BAD_REQUEST, msg.into());
+        let changes = body.as_object().ok_or_else(|| invalid("expected a JSON object of settings"))?;
+        let _changes = self.lock_changes();
+        let Some(p) = self.project(Some(name)) else {
+            return Err(ApiError(StatusCode::NOT_FOUND, format!("unknown project '{name}'")));
+        };
+        if engine::shutting_down() {
+            return Err(ApiError(StatusCode::CONFLICT, "the server is stopping".into()));
+        }
+        let path = Config::path(&p.engine.root);
+        let text = std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
+        let (new_text, cfg) = Config::edit_settings(&text, changes)?;
+        if new_text != text {
+            replace_file(&path, &new_text)?;
+        }
+        // Nothing to apply when the running project already uses these values: leave its agents alone.
+        let reload = changes.keys().any(|k| p.engine.cfg.settings().get(k) != cfg.settings().get(k));
+        if reload {
+            self.reload(&p).map_err(|e| {
+                ApiError(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("the settings were saved but not applied (save again or restart the server): {e:#}"),
+                )
+            })?;
+        }
+        let mut v = settings_json(&cfg);
+        v["reloaded"] = json!(reload);
+        Ok(v)
+    }
+
+    /// Detach a project and attach the same repository again, so it reads its configuration anew.
+    /// It keeps its name and place in the list: the default project stays the default, and a server
+    /// with a single project does not stop for lack of one.
+    fn reload(&self, old: &Project) -> Result<()> {
+        self.detach(&old.name, false);
+        if !old.engine.active_tasks().is_empty() || old.engine.train_running() {
+            bail!("running work did not stop in time");
+        }
+        let mut p = self.open_project(&old.engine.root)?;
+        p.name = old.name.clone();
+        self.write_server_file(&p)?;
+        if let Some(slot) = self.projects.write().unwrap().iter_mut().find(|q| q.name == p.name) {
+            *slot = Arc::new(p);
+        }
+        println!("Reloaded project '{}'", old.name);
+        Ok(())
     }
 
     /// Stop serving a project: its agents are stopped and their tasks requeued.
@@ -829,6 +920,16 @@ impl Hub {
     }
 }
 
+/// Overwrite a file atomically, keeping its permissions (and the link, if it is a symlink).
+fn replace_file(path: &Path, text: &str) -> Result<()> {
+    let path = std::fs::canonicalize(path)?;
+    let tmp = path.with_extension("toml.tmp");
+    std::fs::copy(&path, &tmp)
+        .and_then(|_| std::fs::write(&tmp, text))
+        .and_then(|_| std::fs::rename(&tmp, &path))
+        .with_context(|| format!("writing {}", path.display()))
+}
+
 /// Project name shown in the dashboard: the repository folder name.
 fn project_name(root: &Path) -> String {
     let n: String = root
@@ -849,7 +950,7 @@ pub struct ServeOptions {
 /// Serve `root`. If this user's shared server is already running, the repository is added to it;
 /// otherwise a new server starts with `root` plus every project it served last time.
 pub fn serve(root: &Path, opts: ServeOptions) -> Result<()> {
-    let cfg = crate::config::Config::load(root)?;
+    let cfg = Config::load(root)?;
     let token = cfg.token();
     if let Some((url, name)) = attach_to_hub(root, token.as_deref())? {
         println!("Added {} to the ForgeTrain server at {url} (project '{name}').", root.display());
@@ -880,6 +981,7 @@ pub fn serve(root: &Path, opts: ServeOptions) -> Result<()> {
         projects: RwLock::new(vec![]),
         installs: Mutex::new(Default::default()),
         updating: Default::default(),
+        changes: Default::default(),
         monitor: Default::default(),
         started: Instant::now(),
         url: url.clone(),
@@ -932,10 +1034,12 @@ pub fn serve(root: &Path, opts: ServeOptions) -> Result<()> {
     });
     SHUTDOWN.store(true, Ordering::SeqCst);
     let first_root = hub.projects.read().unwrap().first().map(|p| p.engine.root.clone());
+    let changes = hub.lock_changes(); // let a reload in progress finish first
     let names: Vec<String> = hub.projects.read().unwrap().iter().map(|p| p.name.clone()).collect();
     for n in names {
         hub.detach(&n, false);
     }
+    drop(changes);
     if running_hub_pid() == Some(std::process::id()) {
         let _ = std::fs::remove_file(hub_file());
     }
