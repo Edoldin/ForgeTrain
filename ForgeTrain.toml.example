@@ -1,4 +1,6 @@
 # ForgeTrain configuration. Reference: https://github.com/Edoldin/ForgeTrain#configuration
+# The dashboard's Options tab edits most settings. See also the commands `forgetrain account` (several
+# logins per provider), `provider` (agent CLIs), `github` (link your account) and `update`.
 
 [project]
 target_branch = "main"
@@ -16,9 +18,9 @@ keep_worktrees = "failed"
 
 [agent]
 provider = "claude"
-#   claude | codex | custom
+#   claude | codex | gemini | grok | opencode | custom   (opencode has free models, no account needed)
 executable = ""
-#   empty = "claude" / "codex" from PATH
+#   empty = the provider's CLI from PATH
 permissions = "edit"
 #   edit: change files only | auto: may run commands (tests, tools) | full: no approvals at all
 args = []
@@ -92,6 +94,8 @@ create_pr = false
 #   open a PR with the GitHub CLI (implies push); same as delivery = a github connector
 delivery = ""
 #   name of a [[connectors]] entry that opens pull/merge requests (implies push)
+delete_merged_branches = false
+#   delete task and train branches once they landed in `base` (also on `remote` when pushing)
 
 [scheduler]
 avoid_overlap = true
@@ -110,7 +114,13 @@ poll_seconds = 5
 # [[connectors]]
 # name = "issues"
 # builtin = "github"
+# import = true
 # import_as = "ready"
 #   backlog: review imported tasks first | ready: run them right away
+# poll_minutes = 5
+# timeout_seconds = 120
+# priority_labels = ["prio:P0", "prio:P1"]
+#   labels that set the priority of imported tasks, most urgent first
 # report = ["started", "integrable", "merged", "failed"]
-# options = { labels = ["forgetrain"], state = "open" }
+# options = { labels = ["forgetrain"], state = "open", create_subissues = false }
+#   github: create_subissues makes issues for subtasks added to an imported epic
