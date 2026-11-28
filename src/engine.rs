@@ -1928,7 +1928,10 @@ impl Engine {
 
     fn publish(&self, branch: &str, tid: &str, tasks: &[Task], parent: Option<&Train>) -> Result<Option<String>> {
         let remote = &self.cfg.integration.remote;
-        gitops::git(&self.root, &["push", "-u", remote, branch])?;
+        gitops::git(&self.root, &["push", "-u", remote, branch]).map_err(|e| {
+            let url = gitops::git(&self.root, &["remote", "get-url", "--push", remote]).unwrap_or_default();
+            crate::github::push_error(&url, e)
+        })?;
         let Some(cfg) = self.delivery_connector() else { return Ok(None) };
         let title = if tasks.len() == 1 {
             format!("ForgeTrain: {}", tasks[0].title)

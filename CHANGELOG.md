@@ -13,6 +13,11 @@ Makes the pipeline work for large projects (slow test suites, remote-first workf
   and a cheap agent (`integration.repair_model`, `integration.repair_budget_usd`) resolves only the
   conflict markers, with a short prompt. The history shows e.g. "repaired conflict ($0.12)". If the repair
   fails, the task is redone from scratch as `conflict_retries` allows.
+- **GitHub account linking** (hub-wide): `forgetrain github status|login|token|logout`,
+  `/api/github` and a *GitHub* section in the Options tab. Link with the `gh` browser login (the one-time
+  code is shown in the dashboard) or paste a token (validated, stored readable by you only and passed to
+  child processes as `GH_TOKEN`); install `gh` from there if it is missing. `doctor` reports the link, and
+  the `github` connector and pushes ask you to link GitHub instead of failing with raw `gh` errors.
 - **Options tab in the dashboard** (`#options`): agent accounts, agent CLIs, server status with version
   and updates, and all project and server settings (an inline form grouped by section, replacing the
   Settings dialog and now including `integration.union_files`). The Work tab only shows tasks, epics,

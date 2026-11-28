@@ -5,6 +5,7 @@ mod config;
 mod connectors;
 mod engine;
 mod epics;
+mod github;
 mod gitops;
 mod mcp;
 mod procs;

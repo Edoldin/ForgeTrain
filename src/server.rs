@@ -45,6 +45,8 @@ pub struct Hub {
     projects: RwLock<Vec<Arc<Project>>>,
     /// Provider CLIs being installed from the dashboard.
     installs: Mutex<std::collections::HashMap<String, std::process::Child>>,
+    /// The last browser login to GitHub started from the dashboard.
+    github_login: Mutex<Option<crate::github::DeviceLogin>>,
     updating: std::sync::atomic::AtomicBool,
     /// Held while a project is reloaded or detached, so those never overlap.
     changes: Mutex<()>,
@@ -118,6 +120,7 @@ async fn auth(State(hub): State<Arc<Hub>>, headers: HeaderMap, mut req: Request,
     let hub_wide = HUB_PATHS.contains(&path)
         || path.starts_with("/api/accounts")
         || path.starts_with("/api/providers")
+        || path.starts_with("/api/github")
         || path.starts_with("/api/update");
     if api && !hub_wide {
         // Pick the project: ?project=NAME or the X-ForgeTrain-Project header; default: the first one.
@@ -492,31 +495,129 @@ fn install_log(id: &str) -> PathBuf {
 }
 
 async fn install_provider(State(hub): State<Arc<Hub>>, UrlPath(id): UrlPath<String>) -> ApiResult {
+    start_install(&hub, &id, |log| crate::accounts::install(&id, log))
+}
+
+/// Run an installer in the background, one at a time per `id`.
+fn start_install(hub: &Hub, id: &str, spawn: impl FnOnce(&Path) -> Result<std::process::Child>) -> ApiResult {
     let mut m = hub.installs.lock().unwrap();
-    if let Some(c) = m.get_mut(&id)
+    if let Some(c) = m.get_mut(id)
         && matches!(c.try_wait(), Ok(None))
     {
         return Err(ApiError(StatusCode::CONFLICT, format!("{id} is already being installed")));
     }
-    let log = install_log(&id);
+    let log = install_log(id);
     let _ = std::fs::remove_file(&log);
-    let child = crate::accounts::install(&id, &log)?;
-    m.insert(id.clone(), child);
+    let child = spawn(&log)?;
+    m.insert(id.to_string(), child);
     Ok(Json(json!({ "installing": true, "log": log.to_string_lossy() })))
 }
 
-async fn install_status(State(hub): State<Arc<Hub>>, UrlPath(id): UrlPath<String>) -> ApiResult {
-    let state = {
+/// Whether the installer of `id` is running or how it ended, with the end of its log.
+fn install_state(hub: &Hub, id: &str) -> Value {
+    let mut v = {
         let mut m = hub.installs.lock().unwrap();
-        match m.get_mut(&id).map(|c| c.try_wait()) {
+        match m.get_mut(id).map(|c| c.try_wait()) {
             Some(Ok(None)) => json!({ "running": true }),
             Some(Ok(Some(st))) => json!({ "running": false, "success": st.success(), "code": st.code() }),
             _ => json!({ "running": false }),
         }
     };
-    let mut v = state;
-    v["log"] = json!(procs::tail(&install_log(&id), 16 * 1024));
+    v["log"] = json!(procs::tail(&install_log(id), 16 * 1024));
+    v
+}
+
+async fn install_status(State(hub): State<Arc<Hub>>, UrlPath(id): UrlPath<String>) -> ApiResult {
+    let mut v = install_state(&hub, &id);
     v["installed"] = json!(crate::accounts::providers().iter().find(|p| p.id == id).and_then(|p| p.installed.clone()));
+    Ok(Json(v))
+}
+
+// The GitHub POSTs take a JSON body, so that another web page cannot send them without a CORS preflight.
+
+fn github_login_poll(hub: &Hub) -> Option<crate::github::LoginState> {
+    hub.github_login.lock().unwrap().as_mut().map(|l| l.state())
+}
+
+async fn github_status(State(hub): State<Arc<Hub>>) -> ApiResult {
+    blocking(move || {
+        // First: a login that just finished changes the status.
+        let login = github_login_poll(&hub);
+        let mut v = json!(crate::github::status());
+        v["login"] = json!(login.filter(|l| l.running));
+        v["required_scopes"] = json!(crate::github::REQUIRED_SCOPES);
+        v["install_command"] = json!(crate::github::install_description());
+        v["install_hint"] = json!(crate::github::install_hint());
+        v["installing"] = install_state(&hub, "gh")["running"].clone();
+        Ok(Json(v))
+    })
+    .await
+}
+
+/// Start a browser login (or return the one in progress) once gh has printed its one-time code.
+async fn github_login(State(hub): State<Arc<Hub>>, Json(_): Json<Value>) -> ApiResult {
+    blocking(move || {
+        {
+            let mut login = hub.github_login.lock().unwrap();
+            if !login.as_mut().is_some_and(|l| l.state().running) {
+                *login = Some(crate::github::DeviceLogin::start()?);
+            }
+        }
+        let start = Instant::now();
+        loop {
+            let state = github_login_poll(&hub).context("the login was cancelled")?;
+            if let Some(e) = &state.error {
+                bail!("{e}");
+            }
+            let prompted = state.code.is_some() && state.url.is_some();
+            // A slow gh keeps running: the dashboard asks again.
+            if prompted || !state.running || start.elapsed() > Duration::from_secs(8) {
+                return Ok(Json(json!(state)));
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    })
+    .await
+}
+
+async fn github_login_state(State(hub): State<Arc<Hub>>) -> ApiResult {
+    blocking(move || Ok(Json(json!(github_login_poll(&hub).unwrap_or_default())))).await
+}
+
+async fn github_login_cancel(State(hub): State<Arc<Hub>>) -> ApiResult {
+    blocking(move || Ok(Json(json!({ "cancelled": hub.github_login.lock().unwrap().take().is_some() })))).await
+}
+
+#[derive(Deserialize)]
+struct GithubToken {
+    token: String,
+}
+
+async fn github_token(State(hub): State<Arc<Hub>>, Json(body): Json<GithubToken>) -> ApiResult {
+    blocking(move || {
+        // A pending browser login would replace the token when it completes.
+        hub.github_login.lock().unwrap().take();
+        crate::github::link_token(&body.token)?;
+        Ok(Json(json!(crate::github::status())))
+    })
+    .await
+}
+
+async fn github_logout(State(hub): State<Arc<Hub>>, Json(_): Json<Value>) -> ApiResult {
+    blocking(move || {
+        hub.github_login.lock().unwrap().take();
+        Ok(Json(json!({ "message": crate::github::logout()? })))
+    })
+    .await
+}
+
+async fn github_install(State(hub): State<Arc<Hub>>, Json(_): Json<Value>) -> ApiResult {
+    start_install(&hub, "gh", crate::github::install)
+}
+
+async fn github_install_status(State(hub): State<Arc<Hub>>) -> ApiResult {
+    let mut v = install_state(&hub, "gh");
+    v["installed"] = json!(crate::github::program());
     Ok(Json(v))
 }
 
@@ -657,6 +758,11 @@ fn router(hub: Arc<Hub>) -> Router {
         .route("/api/accounts/{id}", post(update_account).delete(remove_account))
         .route("/api/providers", get(list_providers))
         .route("/api/providers/{id}/install", get(install_status).post(install_provider))
+        .route("/api/github", get(github_status))
+        .route("/api/github/login", get(github_login_state).post(github_login).delete(github_login_cancel))
+        .route("/api/github/token", post(github_token))
+        .route("/api/github/logout", post(github_logout))
+        .route("/api/github/install", get(github_install_status).post(github_install))
         .route("/api/status", get(status))
         .route("/api/settings", get(get_settings).post(save_settings))
         .route("/api/tasks", get(list_tasks).post(add_task))
@@ -994,6 +1100,7 @@ pub fn serve(root: &Path, opts: ServeOptions) -> Result<()> {
     let hub = Arc::new(Hub {
         projects: RwLock::new(vec![]),
         installs: Mutex::new(Default::default()),
+        github_login: Default::default(),
         updating: Default::default(),
         changes: Default::default(),
         monitor: Default::default(),
@@ -1032,6 +1139,7 @@ pub fn serve(root: &Path, opts: ServeOptions) -> Result<()> {
 
     let app = router(Arc::clone(&hub));
     let idle_hub = Arc::clone(&hub);
+    let login_hub = Arc::clone(&hub);
     let result = rt.block_on(async move {
         axum::serve(listener, app)
             .with_graceful_shutdown(async move {
@@ -1047,6 +1155,7 @@ pub fn serve(root: &Path, opts: ServeOptions) -> Result<()> {
             .await
     });
     SHUTDOWN.store(true, Ordering::SeqCst);
+    login_hub.github_login.lock().unwrap().take(); // stops a pending 'gh auth login'
     let first_root = hub.projects.read().unwrap().first().map(|p| p.engine.root.clone());
     let changes = hub.lock_changes(); // let a reload in progress finish first
     let names: Vec<String> = hub.projects.read().unwrap().iter().map(|p| p.name.clone()).collect();
@@ -1132,7 +1241,17 @@ mod tests {
         for id in ["tasks", "filters", "trains", "events"] {
             assert!(work.contains(&format!("id=\"{id}\"")), "the work view lacks {id}");
         }
-        for id in ["accounts", "acctForm", "providers", "system", "version", "updateBtn", "settingsForm"] {
+        for id in [
+            "accounts",
+            "acctForm",
+            "github",
+            "githubForm",
+            "providers",
+            "system",
+            "version",
+            "updateBtn",
+            "settingsForm",
+        ] {
             let attr = format!("id=\"{id}\"");
             assert!(options.contains(&attr), "the options tab lacks {id}");
             assert_eq!(DASHBOARD.matches(&attr).count(), 1, "{id}");

@@ -122,6 +122,34 @@ usage, tasks wait in `ready`. Accounts belong to the user, so every repository s
 shares them. Without any account, each CLI uses its current login as before. The dashboard shows them under
 *Agent accounts* in its *Options* tab, where you can also add, pause and remove them.
 
+## GitHub account
+
+The `github` connector (issues, sub-issues, pull requests) works through the GitHub CLI, `gh`. Link your
+account once; it is shared by every repository served by the server. Use the *GitHub* section of the
+dashboard's *Options* tab, or the CLI:
+
+```sh
+forgetrain github status               # gh installed? linked as whom, how, with which scopes (--json)
+forgetrain github login                # browser login with a one-time code (gh auth login)
+forgetrain github token < token.txt    # or paste a token; --env VAR reads it from a variable
+forgetrain github logout               # remove the stored token or, without one, log gh out
+```
+
+- **Browser login**: in the dashboard, *Log in with GitHub* shows the one-time code and the link, and waits
+  until you approve it. It stores the login in `gh`.
+- **Token**: a fine-grained or classic personal access token. A classic token needs the `repo` and
+  `read:org` scopes, plus `project` if you use project boards; a fine-grained one needs the equivalent
+  permissions on your repositories (contents, issues and pull requests: read and write). It is checked
+  with GitHub before it is saved as `github-token` in the per-user ForgeTrain directory (mode 0600; on
+  Windows, protected by that directory's user-only permissions). While stored, it takes precedence over
+  `GH_TOKEN` and the `gh` login: it is passed as `GH_TOKEN` to the processes ForgeTrain starts (`gh`, git,
+  connectors, agents and checks), and git over HTTPS to github.com uses it through
+  `gh auth git-credential`, without changing your git configuration.
+- With a `gh` login, pushing over HTTPS uses your git credentials; `gh auth setup-git` makes git use `gh`.
+- If `gh` is missing, the *Install* button (and `status`, with a hint) covers it: `winget` on Windows,
+  `brew` on macOS, and on Linux a checksum-verified download of the latest release into the ForgeTrain
+  directory, without root.
+
 ## Tickets and connectors
 
 Tasks can come from your tracker instead of being typed in. Connectors import tickets, report progress back
@@ -330,6 +358,7 @@ What remains is handled according to what the task conflicts with:
 | `forgetrain account list\|add\|login\|enable\|disable\|limit\|remove` | Agent accounts and their usage |
 | `forgetrain update [--check]` | Install the latest release from GitHub (verified); the server restarts on it |
 | `forgetrain provider list\|install ID` | Agent CLIs: installed, free or paid; install one |
+| `forgetrain github status\|login\|token\|logout` | The GitHub account used for issues, pushes and pull requests |
 
 Task and train ids can be shortened to any unique prefix. All commands accept `--repo PATH`.
 
@@ -473,6 +502,10 @@ All endpoints are JSON. Send `Authorization: Bearer <token>` when a token is con
 | `GET /api/accounts[?refresh=1]`, `POST /api/accounts` `{name, provider, mode, api_key?, weekly_limit?}` | Agent accounts with usage / add |
 | `POST /api/accounts/{id}` `{enabled?, weekly_limit?}`, `DELETE /api/accounts/{id}` | Change / remove an account |
 | `GET /api/providers`, `POST /api/providers/{id}/install`, `GET /api/providers/{id}/install` | Agent CLIs / install one / progress |
+| `GET /api/github` | GitHub link: `gh_installed`, `version`, `logged_in`, `user`, `host`, `scopes`, `missing_scopes`, `token_source` (`gh`, `GH_TOKEN` or `stored`), `error`; also the pending `login` and how `gh` can be installed. Tokens are never returned |
+| `POST /api/github/login` `{}`, `GET /api/github/login`, `DELETE /api/github/login` | Start a browser login (`code`, `url`) / poll it (`running`, `success`, `error`) / cancel |
+| `POST /api/github/token` `{token}`, `POST /api/github/logout` `{}` | Validate and store a token / unlink |
+| `POST /api/github/install` `{}`, `GET /api/github/install` | Install `gh` / progress |
 
 Project-specific endpoints take `?project=NAME` (or `X-ForgeTrain-Project`); default: the first repository.
 

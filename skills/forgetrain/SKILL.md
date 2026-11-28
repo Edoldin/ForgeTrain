@@ -61,7 +61,14 @@ forgetrain stop                # stop serving this repository; --all stops the s
 forgetrain projects            # repositories served by the running server
 forgetrain account list        # agent accounts and how much weekly usage each has left
 forgetrain provider list       # agent CLIs (opencode has free models, no account needed)
+forgetrain github status       # GitHub link, needed for issues and pull requests
 ```
+
+## GitHub
+
+If a GitHub feature fails with "GitHub is not linked", ask the user to link it: *GitHub* in the dashboard's
+Options tab, `forgetrain github login` (they enter a one-time code in the browser) or
+`forgetrain github token` (they provide the token; never ask them to paste it into the chat).
 
 ## Tickets
 

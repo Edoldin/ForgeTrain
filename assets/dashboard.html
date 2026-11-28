@@ -86,8 +86,8 @@ details.new[open] > summary::before { transform: rotate(45deg); }
 details.new > summary .small { font-weight: 400; }
 form.new { display: grid; gap: 8px; padding: 0 12px 12px; }
 label.field { display: grid; gap: 3px; font-size: 12px; color: var(--muted); min-width: 0; }
-input[type=text], input[type=search], input[type=number], textarea { width: 100%; font: inherit; color: var(--ink); background: var(--field); border: 1px solid var(--line); border-radius: 7px; padding: 8px 10px; }
-input[type=text]:hover, input[type=search]:hover, input[type=number]:hover, textarea:hover { border-color: var(--muted); }
+input[type=text], input[type=password], input[type=search], input[type=number], textarea { width: 100%; font: inherit; color: var(--ink); background: var(--field); border: 1px solid var(--line); border-radius: 7px; padding: 8px 10px; }
+input[type=text]:hover, input[type=password]:hover, input[type=search]:hover, input[type=number]:hover, textarea:hover { border-color: var(--muted); }
 input::placeholder, textarea::placeholder { color: var(--muted); opacity: .85; }
 textarea { min-height: 64px; resize: vertical; }
 .row { display: flex; gap: 10px; align-items: end; flex-wrap: wrap; }
@@ -177,7 +177,7 @@ select { font: inherit; color: var(--ink); background: var(--field); border: 1px
 .prov { display: grid; grid-template-columns: 1fr auto; gap: 2px 8px; align-items: center; padding: 7px 0; border-bottom: 1px solid var(--line); font-size: 13px; }
 .prov:last-child { border-bottom: 0; }
 .prov .small { grid-column: 1 / -1; }
-.prov pre { grid-column: 1 / -1; margin: 4px 0 0; max-height: 140px; overflow: auto; font-family: var(--mono); font-size: 11px; background: var(--bg); border-radius: 6px; padding: 6px 8px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.prov pre, #githubInstallLog { grid-column: 1 / -1; margin: 4px 0 0; max-height: 140px; overflow: auto; font-family: var(--mono); font-size: 11px; background: var(--bg); border-radius: 6px; padding: 6px 8px; white-space: pre-wrap; overflow-wrap: anywhere; }
 
 /* Server resources */
 .sys { display: grid; gap: 6px; }
@@ -342,6 +342,20 @@ dialog pre { margin: 0; padding: 12px 14px; font-family: var(--mono); font-size:
           <label class="field" id="aKeyWrap" hidden>API key <input type="text" id="aKey" autocomplete="off" spellcheck="false"></label>
           <label class="field">Weekly token allowance <input type="text" id="aLimit" inputmode="numeric" placeholder="only for providers that do not report usage"></label>
           <div class="row" style="align-items:center"><span class="small" id="aHint"></span><div class="spacer"></div><button class="primary" type="submit">Add account</button></div>
+        </form>
+      </details>
+    </section>
+    <section aria-labelledby="ghHead">
+      <div class="section-head"><h2 id="ghHead">GitHub</h2><span class="small" id="ghNote"></span></div>
+      <div id="github"><div class="empty">Loading…</div></div>
+      <div id="githubInstall"></div>
+      <pre id="githubInstallLog" hidden></pre>
+      <div id="githubLogin"></div>
+      <details class="panel" id="githubTokenPanel">
+        <summary>Paste a token</summary>
+        <form class="acct-form" id="githubForm">
+          <label class="field">Personal access token <input type="password" id="ghToken" autocomplete="off" spellcheck="false" required></label>
+          <div class="row" style="align-items:center"><span class="small">Fine-grained or classic. Scopes: <code class="cmd">repo</code>, <code class="cmd">read:org</code>, and <code class="cmd">project</code> if you use project boards. Stored on the server's computer.</span><div class="spacer"></div><button class="primary" type="submit">Link</button></div>
         </form>
       </details>
     </section>
@@ -744,6 +758,7 @@ async function refresh() {
     }
     if (logTarget) loadLog();
     loadProviders(false);
+    loadGithub(false);
     loadSettings();
     loadUpdate(false);
     if (again) { again = false; await refresh(); }
@@ -862,6 +877,94 @@ async function watchInstall(id) {
   }
 }
 
+// ---------------------------------------------------------------- GitHub account
+const GH_SOURCES = { gh: "GitHub CLI login", GH_TOKEN: "GH_TOKEN environment variable", stored: "pasted token" };
+let githubAt = 0, watchingGhLogin = false, watchingGhInstall = false;
+async function loadGithub(force) {
+  if (tab !== "options" || (!force && Date.now() - githubAt < 15000)) return;
+  githubAt = Date.now();
+  try {
+    const g = await api("/api/github", {}, 70000);
+    render("ghNote", esc(g.version ? `gh ${g.version}` : g.gh_installed ? "" : "gh not installed"));
+    render("github", g.logged_in ? `<div class="prov">
+        <span><b>@${esc(g.user)}</b> on ${esc(g.host)}</span>
+        ${g.token_source === "GH_TOKEN" ? `<span class="small">unset it to unlink</span>` : `<button type="button" data-github="logout" data-source="${esc(g.token_source)}">Unlink</button>`}
+        <span class="small">${esc(GH_SOURCES[g.token_source] || g.token_source)}${g.scopes.length ? " · scopes: " + esc(g.scopes.join(", ")) : ""}
+          ${g.missing_scopes.length ? `<span class="status-bad">· missing: ${esc(g.missing_scopes.join(", "))}</span>` : ""}</span></div>`
+      : `<div class="prov"><span><b>Not linked</b></span>
+        ${g.token_source === "stored" ? `<button type="button" data-github="logout" data-source="stored">Remove token</button>`
+          : g.gh_installed ? `<button type="button" class="primary" data-github="login">Log in with GitHub</button>` : ""}
+        <span class="small">Needed to import issues, push and open pull requests.${g.error ? " " + esc(g.error) : ""}</span></div>`);
+    render("githubInstall", g.gh_installed ? "" : `<div class="prov"><span><b>GitHub CLI (gh)</b></span>
+        ${g.installing ? `<span class="small">installing…</span>`
+          : g.install_command ? `<button type="button" data-github="install" data-cmd="${esc(g.install_command)}">Install</button>` : ""}
+        <span class="small">${esc(g.install_hint)}</span></div>`);
+    if (g.login) { showGhLogin(g.login); watchGhLogin(); } else if (!watchingGhLogin) render("githubLogin", "");
+    if (g.installing) watchGhInstall();
+  } catch (e) { showError(e); }
+}
+function showGhLogin(s) {
+  render("githubLogin", `<div class="small">${s.code && s.url
+    ? `Enter the code <code class="cmd">${esc(s.code)}</code> <button type="button" class="link" data-copy="${esc(s.code)}">copy</button> at <a href="${esc(s.url)}" target="_blank" rel="noopener noreferrer">Open ${esc(s.url)}</a>. Waiting for the login to complete…`
+    : "Waiting for the one-time code from gh…"} <button type="button" class="link" data-github="cancel">cancel</button></div>`);
+}
+async function watchGhLogin() {
+  if (watchingGhLogin) return;
+  watchingGhLogin = true;
+  try {
+    for (;;) {
+      const s = await api("/api/github/login");
+      if (!s.running) {
+        render("githubLogin", "");
+        if (s.error) showError(new Error(s.error));
+        break;
+      }
+      showGhLogin(s);
+      await new Promise(res => setTimeout(res, 2000));
+    }
+  } catch (e) { showError(e); }
+  finally { watchingGhLogin = false; }
+  loadGithub(true);
+}
+async function watchGhInstall() {
+  if (watchingGhInstall) return;
+  watchingGhInstall = true;
+  const pre = $("githubInstallLog");
+  try {
+    for (;;) {
+      const r = await api("/api/github/install");
+      pre.hidden = !r.log; pre.textContent = r.log; pre.scrollTop = pre.scrollHeight;
+      if (!r.running) {
+        if (r.installed) pre.hidden = true;
+        else showError(new Error("Installing gh failed; see its log under GitHub in Options"));
+        break;
+      }
+      await new Promise(res => setTimeout(res, 1500));
+    }
+  } catch (e) { showError(e); }
+  finally { watchingGhInstall = false; }
+  loadGithub(true);
+}
+function githubAction(el) {
+  const action = el.dataset.github;
+  const post = (path, timeout) => api(path, { method: "POST", body: "{}" }, timeout);
+  if (action === "login") {
+    el.disabled = true; el.textContent = "Starting…";
+    post("/api/github/login", 20000).then(s => { if (s.running) showGhLogin(s); watchGhLogin(); })
+      .catch(e => { el.disabled = false; el.textContent = "Log in with GitHub"; showError(e); });
+  }
+  if (action === "cancel") api("/api/github/login", { method: "DELETE" }).then(() => loadGithub(true)).catch(showError);
+  if (action === "logout") {
+    const what = el.dataset.source === "gh"
+      ? "Log the GitHub CLI out of github.com on the server's computer? Other tools using gh are logged out too."
+      : "Remove the stored GitHub token?";
+    if (confirm(what)) post("/api/github/logout", 70000).then(() => loadGithub(true)).catch(showError);
+  }
+  if (action === "install" && confirm(`Install the GitHub CLI on the server's computer:\n\n${el.dataset.cmd}`)) {
+    post("/api/github/install").then(() => { el.disabled = true; el.textContent = "Installing…"; watchGhInstall(); }).catch(showError);
+  }
+}
+
 // ---------------------------------------------------------------- server resources
 const SYSTEM_MS = 5000;
 function fmtBytes(n) {
@@ -969,7 +1072,7 @@ function selectTab(name) {
 }
 function openTab(name) {
   showTab(name);
-  if (lastOk) { loadProviders(true); loadSettings(); }
+  if (lastOk) { loadProviders(true); loadGithub(true); loadSettings(); }
 }
 
 // ---------------------------------------------------------------- settings
@@ -1164,10 +1267,11 @@ function openLog(url, title) {
 document.addEventListener("click", (ev) => {
   // Close an open action menu when clicking elsewhere.
   document.querySelectorAll("details.menu[open]").forEach(m => { if (!m.contains(ev.target)) m.open = false; });
-  const el = ev.target.closest("[data-act],[data-log],[data-trainlog],[data-droptrain],[data-filter],[data-chip],[data-showall],[data-project],[data-acct],[data-install],[data-copy],[data-epic]");
+  const el = ev.target.closest("[data-act],[data-log],[data-trainlog],[data-droptrain],[data-filter],[data-chip],[data-showall],[data-project],[data-acct],[data-install],[data-github],[data-copy],[data-epic]");
   if (!el) return;
   if (el.dataset.epic) { toggleEpic(el.dataset.epic); return; }
   if (el.dataset.copy) { navigator.clipboard?.writeText(el.dataset.copy).then(() => { el.textContent = "copied"; setTimeout(() => el.textContent = "copy", 1500); }).catch(() => {}); return; }
+  if (el.dataset.github) { githubAction(el); return; }
   if (el.dataset.install) {
     if (confirm(`Install ${PROVIDER_NAMES[el.dataset.install] || el.dataset.install} on the server's computer by running:\n\n${el.dataset.cmd}`)) {
       api(`/api/providers/${el.dataset.install}/install`, { method: "POST", body: "{}" })
@@ -1262,6 +1366,18 @@ $("acctForm").addEventListener("submit", async (ev) => {
     $("aHint").textContent = r.login_command && mode === "login" ? `Added. Log it in on the server's computer: ${r.login_command}` : "Added.";
     refresh();
   } catch (e) { showError(e); }
+});
+$("githubForm").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  const btn = ev.target.querySelector("button");
+  btn.disabled = true; btn.textContent = "Checking…";
+  try {
+    await api("/api/github/token", { method: "POST", body: JSON.stringify({ token: $("ghToken").value }) }, 70000);
+    $("ghToken").value = "";
+    $("githubTokenPanel").open = false;
+    loadGithub(true);
+  } catch (e) { showError(e); }
+  finally { btn.disabled = false; btn.textContent = "Link"; }
 });
 $("settingsForm").addEventListener("submit", saveSettings);
 for (const type of ["input", "change"]) $("settingsFields").addEventListener(type, () => {
