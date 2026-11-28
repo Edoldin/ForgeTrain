@@ -315,6 +315,23 @@ fn server_schedules_trains_cancels_and_recovers() {
     let out = ft(&r.root, &["run"]);
     assert!(!out.status.success(), "a second runner must be refused while the server runs");
 
+    // The dashboard filters and sorts the full task list itself; `?status=` keeps working.
+    let urgent = r#"{"title":"Urgent later","priority":0,"labels":["ui"]}"#;
+    let (code, body) = http(&url, "POST", "/api/tasks", None, Some(urgent));
+    assert_eq!(code, 200, "{body}");
+    let (code, body) = http(&url, "POST", "/api/tasks", None, Some(r#"{"title":"Someday"}"#));
+    assert_eq!(code, 200, "{body}");
+    for path in ["/api/tasks", "/api/tasks?status=backlog"] {
+        let (code, body) = http(&url, "GET", path, None, None);
+        assert_eq!(code, 200, "{body}");
+        let list: Vec<Value> = serde_json::from_str(&body).unwrap();
+        let find = |title: &str| list.iter().find(|t| t["title"] == title).unwrap();
+        assert_eq!(find("Urgent later")["priority"], 0, "{path}: {body}");
+        assert_eq!(find("Urgent later")["labels"][0], "ui", "{path}: {body}");
+        assert!(find("Someday").as_object().unwrap().get("priority").unwrap().is_null(), "{path}: {body}");
+    }
+    assert_eq!(http(&url, "GET", "/api/tasks?status=failed", None, None).1, "[]");
+
     // Task added through the API runs, then the auto train integrates it.
     let (code, body) = http(&url, "POST", "/api/tasks", None, Some(r#"{"title":"Server task","ready":true}"#));
     assert_eq!(code, 200, "{body}");

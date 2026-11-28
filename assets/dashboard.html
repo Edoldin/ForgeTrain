@@ -77,8 +77,8 @@ details.new[open] > summary::before { transform: rotate(45deg); }
 details.new > summary .small { font-weight: 400; }
 form.new { display: grid; gap: 8px; padding: 0 12px 12px; }
 label.field { display: grid; gap: 3px; font-size: 12px; color: var(--muted); min-width: 0; }
-input[type=text], textarea { width: 100%; font: inherit; color: var(--ink); background: var(--field); border: 1px solid var(--line); border-radius: 7px; padding: 8px 10px; }
-input[type=text]:hover, textarea:hover { border-color: var(--muted); }
+input[type=text], input[type=search], textarea { width: 100%; font: inherit; color: var(--ink); background: var(--field); border: 1px solid var(--line); border-radius: 7px; padding: 8px 10px; }
+input[type=text]:hover, input[type=search]:hover, textarea:hover { border-color: var(--muted); }
 input::placeholder, textarea::placeholder { color: var(--muted); opacity: .85; }
 textarea { min-height: 64px; resize: vertical; }
 .row { display: flex; gap: 10px; align-items: end; flex-wrap: wrap; }
@@ -117,7 +117,17 @@ td.num { font-variant-numeric: tabular-nums; white-space: nowrap; }
 .menu .pop button { border: 0; text-align: left; padding: 7px 10px; font-size: 13px; border-radius: 5px; }
 .menu .pop button:hover { background: var(--bg); }
 .menu .pop .hint { display: block; font-size: 11px; color: var(--muted); }
-.empty { color: var(--muted); padding: 22px 4px; text-align: center; }
+.empty { color: var(--muted); padding: 22px 4px; text-align: center; overflow-wrap: anywhere; }
+.empty button { margin-left: 8px; }
+
+/* Task filter bar */
+.filters { display: grid; gap: 8px; margin-bottom: 10px; }
+.statuses { display: flex; flex-wrap: wrap; gap: 4px; }
+.statuses button { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; padding: 3px 10px; border-radius: 14px; color: var(--muted); }
+.statuses button[aria-pressed="false"] .dot { opacity: .35; }
+.statuses button[aria-pressed="true"] { color: var(--ink); font-weight: 600; border-color: var(--accent); background: color-mix(in srgb, var(--accent) 10%, transparent); }
+.filters .row > .sort { flex: 0 1 190px; }
+.filters .row > button { padding: 8px 12px; }
 
 /* Agent accounts */
 .acct { border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; display: grid; gap: 5px; }
@@ -164,6 +174,8 @@ select { font: inherit; color: var(--ink); background: var(--field); border: 1px
   td.act { grid-column: 2; }
   td.st .small { display: inline; margin-left: 6px; }
   td.num div { display: inline; margin-right: 8px; }
+  td.empty { grid-column: 1 / -1; }
+  .statuses button { padding: 7px 12px; }
   .actions button, .menu > summary { padding: 8px 12px; font-size: 13px; }
   .count { min-height: 52px; }
   details.new > summary .small { display: none; }
@@ -229,7 +241,17 @@ dialog pre { margin: 0; padding: 12px 14px; font-family: var(--mono); font-size:
         </div>
       </form>
     </details>
-    <div class="section-head"><h2 id="tasksHead">Tasks</h2><span class="small" id="tasksNote"></span></div>
+    <div class="section-head"><h2 id="tasksHead">Tasks</h2><span class="small" id="tasksNote" role="status"></span></div>
+    <div class="filters" id="filters" role="search" aria-label="Filter tasks" hidden>
+      <div class="statuses" id="statusChips" role="group" aria-label="Statuses shown"></div>
+      <div class="row">
+        <label class="field wide">Search <input type="search" id="search" placeholder="ID, title, label or ticket" autocomplete="off" spellcheck="false"></label>
+        <label class="field sort">Sort by
+          <select id="sort"><option value="priority">Priority</option><option value="newest">Newest first</option><option value="oldest">Oldest first</option><option value="updated">Recently updated</option></select>
+        </label>
+        <button type="button" id="resetFilters" title="Backlog, ready, running and failed tasks, by priority">Reset</button>
+      </div>
+    </div>
     <table>
       <thead><tr><th>ID</th><th>Task</th><th>Status</th><th>Cost</th><th><span hidden>Actions</span></th></tr></thead>
       <tbody id="tasks"><tr><td colspan="5" class="empty">Loading…</td></tr></tbody>
@@ -283,7 +305,7 @@ const LABELS = { no_change: "no change" };
 const POLL_MS = 2500, TIMEOUT_MS = 8000, STALE_MS = 10000;
 const $ = (id) => document.getElementById(id);
 let project = new URLSearchParams(location.search).get("project");
-let filter = null, logTarget = null, lastOk = 0, lastError = "", inFlight = null, again = false, timer = null, firstLoad = true;
+let logTarget = null, lastOk = 0, lastError = "", inFlight = null, again = false, timer = null, firstLoad = true;
 
 function token() { try { return localStorage.getItem("forgetrain-token") || ""; } catch { return ""; } }
 function setToken(t) { try { localStorage.setItem("forgetrain-token", t); } catch {} }
@@ -381,13 +403,113 @@ function taskRow(t) {
     <td class="act"><div class="actions">${actionsFor(t)}</div></td></tr>`;
 }
 
+// ---------------------------------------------------------------- task filters
+// The view (statuses shown, search, sort) lives in the URL query and is remembered per project.
+const DEFAULT_STATUSES = ["backlog","ready","running","failed"];
+const SORTS = {
+  // The API lists tasks oldest first and sorting is stable, so ties keep creation order.
+  priority: (a, b) => (a.priority == null) - (b.priority == null) || a.priority - b.priority,
+  oldest: () => 0,
+  newest: null,
+  updated: (a, b) => b.updated_at.localeCompare(a.updated_at),
+};
+const VIEW_KEYS = ["status", "q", "sort"];
+let view = null, viewProject = null, allTasks = null;
+
+// `get` returns the raw value of a view key, or null/undefined for its default.
+function parseView(get) {
+  const status = get("status"), sort = get("sort");
+  return {
+    statuses: new Set(status == null ? DEFAULT_STATUSES : status === "all" ? STATUSES : String(status).split(",").filter(s => STATUSES.includes(s))),
+    q: String(get("q") ?? ""),
+    sort: Object.hasOwn(SORTS, sort) ? sort : "priority",
+  };
+}
+function viewValues() {
+  const status = view.statuses.size === STATUSES.length ? "all" : STATUSES.filter(s => view.statuses.has(s)).join(",");
+  return { status, q: view.q, sort: view.sort };
+}
+// Filters in the address this page was opened with; they apply to the first project shown.
+let urlView = (() => {
+  const p = new URLSearchParams(location.search);
+  return VIEW_KEYS.some(k => p.has(k)) ? parseView(k => p.get(k)) : null;
+})();
+function storedView(name) {
+  try {
+    const v = JSON.parse(localStorage.getItem("forgetrain-filters:" + name));
+    return v ? parseView(k => v[k]) : null;
+  } catch { return null; }
+}
+function saveView() {
+  try { localStorage.setItem("forgetrain-filters:" + viewProject, JSON.stringify(viewValues())); } catch {}
+}
+function useProjectView(name) {
+  if (view && viewProject === name) return;
+  view = urlView || storedView(name) || parseView(() => null);
+  urlView = null; viewProject = name;
+  showView();
+}
+// Only user choices are saved: opening a shared link does not replace the remembered one.
+function setView(change) {
+  if (!view) return;
+  Object.assign(view, change);
+  saveView();
+  showView();
+}
+function showView() {
+  $("filters").hidden = false;
+  if ($("search").value !== view.q) $("search").value = view.q;
+  $("sort").value = view.sort;
+  const u = new URL(location.href);
+  for (const [k, v] of Object.entries(viewValues())) {
+    if (k === "q" && !v) u.searchParams.delete(k); else u.searchParams.set(k, v);
+  }
+  try { history.replaceState(null, "", u); } catch {} // some browsers limit how often this may be called
+  renderTasks();
+}
+function matchesSearch(t, q) {
+  const ticket = t.source ? [`${t.source} #${t.ext_id}`, `${t.source}#${t.ext_id}`, t.ext_url] : [];
+  return [t.id, t.title, ...(t.labels || []), ...ticket].some(v => String(v ?? "").toLowerCase().includes(q));
+}
+function emptyReason(byStatus, bySearch) {
+  const shown = STATUSES.filter(s => view.statuses.has(s)).map(label).join(", ");
+  const status = `the status filter (${shown ? "only " + esc(shown) : "no status selected"})`;
+  const search = `the search “${esc(view.q.trim())}”`;
+  const n = allTasks.length, all = n === 1 ? "the only task" : `all ${n} tasks`;
+  const statusHides = !allTasks.some(byStatus), searchHides = !allTasks.some(bySearch);
+  const why = statusHides && searchHides ? `${status} and ${search} each hide ${all}`
+    : statusHides ? `${status} hides ${all}`
+    : searchHides ? `${search} hides ${all}`
+    : `${status} and ${search} together hide ${all}`;
+  return why[0].toUpperCase() + why.slice(1) + ".";
+}
+function renderTasks() {
+  if (!view || !allTasks) return;
+  // Pressed states are set on the existing buttons, so the focused one stays focused.
+  for (const b of $("statusChips").children) b.setAttribute("aria-pressed", view.statuses.has(b.dataset.chip));
+  for (const b of $("counts").children) b.setAttribute("aria-pressed", view.statuses.size === 1 && view.statuses.has(b.dataset.filter));
+  const q = view.q.trim().toLowerCase();
+  const byStatus = (t) => view.statuses.has(t.status);
+  const bySearch = (t) => !q || matchesSearch(t, q);
+  const rows = allTasks.filter(t => byStatus(t) && bySearch(t));
+  if (view.sort === "newest") rows.reverse(); else rows.sort(SORTS[view.sort]);
+  const total = allTasks.length;
+  render("tasksNote", total ? `${rows.length} of ${total} ${total === 1 ? "task" : "tasks"}` +
+    (rows.length && rows.length < total ? ` · <button class="link" data-showall>show all</button>` : "") : "");
+  const openMenu = document.querySelector("#tasks details.menu[open]")?.dataset.menu;
+  render("tasks", rows.length ? rows.map(taskRow).join("")
+    : `<tr><td colspan="5" class="empty">${total ? `${emptyReason(byStatus, bySearch)} <button data-showall>Show all tasks</button>`
+      : "No tasks yet. Add one above, import tickets, or ask your coding agent through the MCP server."}</td></tr>`);
+  if (openMenu) { const m = document.querySelector(`details.menu[data-menu="${openMenu}"]`); if (m) m.open = true; }
+}
+
 async function refresh() {
-  // Never stack requests on a slow connection; a change made meanwhile (filter, action) re-runs it once.
+  // Never stack requests on a slow connection; a change made meanwhile (project, action) re-runs it once.
   if (inFlight) { again = true; return inFlight; }
   inFlight = (async () => {
     try {
       const [projects, accounts, st, tasks, trains, events] = await Promise.all([
-        api("/api/projects"), api("/api/accounts"), api("/api/status"), api("/api/tasks" + (filter ? "?status=" + filter : "")), api("/api/trains"), api("/api/events?limit=40"),
+        api("/api/projects"), api("/api/accounts"), api("/api/status"), api("/api/tasks"), api("/api/trains"), api("/api/events?limit=40"),
       ]);
       lastOk = Date.now(); lastError = "";
       if (!project) project = st.project;
@@ -421,18 +543,14 @@ async function refresh() {
       render("counts", STATUSES.map(s => {
         const n = st.counts[s] ?? 0;
         const cls = ["count", n ? "" : "zero", s === "failed" && n ? "alert" : ""].join(" ");
-        return `<button class="${cls}" data-filter="${s}" aria-pressed="${filter === s}" title="${filter === s ? "Show all tasks" : "Show only " + label(s)}">
+        return `<button class="${cls}" data-filter="${s}" title="Show only ${esc(label(s))}">
           <span class="n">${n}</span><span class="l"><span class="dot" style="background:var(--s-${s})"></span>${esc(label(s))}</span></button>`;
       }).join(""));
-      render("tasksHead", filter ? `Tasks · ${esc(label(filter))}` : "Tasks");
-      render("tasksNote", filter ? `${tasks.length} of ${total} · <button class="link" data-filter="${filter}">show all</button>` : total ? `${total} total` : "");
       if (firstLoad) { $("newWrap").open = total === 0; firstLoad = false; }
-      const rows = tasks.slice().reverse();
-      const openMenu = document.querySelector("details.menu[open]")?.dataset.menu;
+      allTasks = tasks;
+      useProjectView(st.project);
+      renderTasks();
       const openAcct = document.querySelector("#accounts details.menu[open]")?.dataset.menu;
-      render("tasks", rows.length ? rows.map(taskRow).join("")
-        : `<tr><td colspan="5" class="empty">${filter ? `No ${esc(label(filter))} tasks.` : "No tasks yet. Add one above, import tickets, or ask your coding agent through the MCP server."}</td></tr>`);
-      if (openMenu) { const m = document.querySelector(`details.menu[data-menu="${openMenu}"]`); if (m) m.open = true; }
       renderAccounts(accounts, st);
       if (openAcct) { const m = document.querySelector(`details.menu[data-menu="${openAcct}"]`); if (m) m.open = true; }
       render("trains", trains.length ? trains.slice(0, 8).map(t => `<div class="item">
@@ -479,8 +597,10 @@ function updateLive() {
 }
 
 function selectProject(name) {
-  project = name; filter = null; firstLoad = true;
+  project = name; firstLoad = true;
+  view = null; allTasks = null; $("filters").hidden = true;
   const u = new URL(location.href);
+  for (const k of VIEW_KEYS) u.searchParams.delete(k); // the next project has its own filters
   if (name) u.searchParams.set("project", name); else u.searchParams.delete("project");
   history.replaceState(null, "", u);
   for (const id of ["counts", "tasks", "trains", "events", "meta"]) $(id)._html = null;
@@ -646,7 +766,7 @@ function openLog(url, title) {
 document.addEventListener("click", (ev) => {
   // Close an open action menu when clicking elsewhere.
   document.querySelectorAll("details.menu[open]").forEach(m => { if (!m.contains(ev.target)) m.open = false; });
-  const el = ev.target.closest("[data-act],[data-log],[data-trainlog],[data-droptrain],[data-filter],[data-project],[data-acct],[data-install],[data-copy]");
+  const el = ev.target.closest("[data-act],[data-log],[data-trainlog],[data-droptrain],[data-filter],[data-chip],[data-showall],[data-project],[data-acct],[data-install],[data-copy]");
   if (!el) return;
   if (el.dataset.copy) { navigator.clipboard?.writeText(el.dataset.copy).then(() => { el.textContent = "copied"; setTimeout(() => el.textContent = "copy", 1500); }).catch(() => {}); return; }
   if (el.dataset.install) {
@@ -685,11 +805,22 @@ document.addEventListener("click", (ev) => {
       api(`/api/trains/${el.dataset.droptrain}/drop`, { method: "POST", body: "{}" }).then(refresh).catch(showError);
   }
   else if (el.dataset.trainlog) openLog(`/api/trains/${el.dataset.trainlog}/log`, `Train ${el.dataset.trainlog}`);
-  else if (el.dataset.filter) { filter = filter === el.dataset.filter ? null : el.dataset.filter; refresh(); }
+  else if (el.dataset.filter) setView({ statuses: new Set([el.dataset.filter]) });
+  else if (el.dataset.chip) {
+    const statuses = new Set(view?.statuses);
+    if (!statuses.delete(el.dataset.chip)) statuses.add(el.dataset.chip);
+    setView({ statuses });
+  }
+  else if (el.hasAttribute("data-showall")) setView({ statuses: new Set(STATUSES), q: "" });
 });
 document.addEventListener("keydown", (ev) => {
   if (ev.key === "Escape") document.querySelectorAll("details.menu[open]").forEach(m => { m.open = false; m.querySelector("summary").focus(); });
 });
+$("statusChips").innerHTML = STATUSES.map(s =>
+  `<button type="button" data-chip="${s}" aria-pressed="false"><span class="dot" style="background:var(--s-${s})"></span>${esc(label(s))}</button>`).join("");
+$("search").addEventListener("input", () => setView({ q: $("search").value }));
+$("sort").addEventListener("change", () => setView({ sort: $("sort").value }));
+$("resetFilters").onclick = () => setView(parseView(() => null));
 $("provPanel").addEventListener("toggle", () => loadProviders(true));
 $("updateBtn").onclick = runUpdate;
 document.addEventListener("click", (ev) => { if (ev.target.id === "checkUpdate") loadUpdate(true); });
