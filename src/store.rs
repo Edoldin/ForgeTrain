@@ -4,7 +4,8 @@ use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-pub const STATUSES: &[&str] = &["backlog", "ready", "running", "completed", "integrable", "failed", "cancelled"];
+pub const STATUSES: &[&str] =
+    &["backlog", "ready", "running", "completed", "integrable", "merged", "failed", "cancelled"];
 
 pub fn now() -> String {
     chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
@@ -31,6 +32,8 @@ pub struct Task {
     pub updated_at: String,
     pub started_at: Option<String>,
     pub finished_at: Option<String>,
+    /// Commit the task branch was created from (the base or an unlanded candidate).
+    pub start_commit: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -39,6 +42,8 @@ pub struct Train {
     pub branch: String,
     pub status: String,
     pub base_commit: String,
+    /// Train this one was stacked on (chained trains).
+    pub parent: Option<String>,
     pub head_commit: Option<String>,
     pub accepted: Vec<String>,
     pub rejected: Vec<String>,
@@ -72,6 +77,9 @@ pub fn transition_allowed(from: &str, to: &str) -> bool {
             | ("running", "cancelled")
             | ("running", "ready") // recovered after an interruption
             | ("completed", "integrable")
+            | ("completed", "merged") // its changes are already in the base
+            | ("integrable", "merged") // its candidate landed in the base
+            | ("integrable", "completed") // its candidate was dropped; integrate again
             | ("completed", "failed") // rejected by an integration train
             | ("failed", "ready")
             | ("cancelled", "ready")
@@ -83,7 +91,7 @@ pub struct Store {
     path: PathBuf,
 }
 
-const TASK_COLS: &str = "id,title,description,status,branch,workspace,head_commit,train_id,attempts,last_error,cancel_requested,created_at,updated_at,started_at,finished_at";
+const TASK_COLS: &str = "id,title,description,status,branch,workspace,head_commit,train_id,attempts,last_error,cancel_requested,created_at,updated_at,started_at,finished_at,start_commit";
 
 fn map_task(r: &Row<'_>) -> rusqlite::Result<Task> {
     Ok(Task {
@@ -102,6 +110,7 @@ fn map_task(r: &Row<'_>) -> rusqlite::Result<Task> {
         updated_at: r.get(12)?,
         started_at: r.get(13)?,
         finished_at: r.get(14)?,
+        start_commit: r.get(15)?,
     })
 }
 
@@ -119,6 +128,7 @@ fn map_train(r: &Row<'_>) -> rusqlite::Result<Train> {
         details: r.get(8)?,
         created_at: r.get(9)?,
         finished_at: r.get(10)?,
+        parent: r.get(11)?,
     })
 }
 
@@ -165,7 +175,9 @@ impl Store {
             ("tasks", "cancel_requested", "INTEGER NOT NULL DEFAULT 0"),
             ("tasks", "started_at", "TEXT"),
             ("tasks", "finished_at", "TEXT"),
+            ("tasks", "start_commit", "TEXT"),
             ("events", "train_id", "TEXT"),
+            ("trains", "parent", "TEXT"),
         ];
         for (table, col, ty) in add {
             let exists: bool =
@@ -244,7 +256,7 @@ impl Store {
             "UPDATE tasks SET status=?2, updated_at=?3,
                 last_error = CASE WHEN ?2 IN ('failed','cancelled') THEN ?4 WHEN ?2='ready' THEN last_error ELSE NULL END,
                 cancel_requested = 0,
-                finished_at = CASE WHEN ?2 IN ('completed','failed','cancelled','integrable') THEN ?3 ELSE finished_at END
+                finished_at = CASE WHEN ?2 IN ('completed','failed','cancelled','integrable','merged') THEN ?3 ELSE finished_at END
              WHERE id=?1 AND status=?5",
             params![t.id, to, stamp, error, t.status],
         )?;
@@ -288,9 +300,14 @@ impl Store {
 
     pub fn reset_branch(&self, id: &str) -> Result<()> {
         self.conn()?.execute(
-            "UPDATE tasks SET branch=NULL, workspace=NULL, head_commit=NULL, updated_at=?2 WHERE id=?1",
+            "UPDATE tasks SET branch=NULL, workspace=NULL, head_commit=NULL, start_commit=NULL, updated_at=?2 WHERE id=?1",
             params![id, now()],
         )?;
+        Ok(())
+    }
+
+    pub fn set_start(&self, id: &str, start: &str) -> Result<()> {
+        self.conn()?.execute("UPDATE tasks SET start_commit=?2 WHERE id=?1", params![id, start])?;
         Ok(())
     }
 
@@ -370,10 +387,10 @@ impl Store {
         Ok(rows)
     }
 
-    pub fn create_train(&self, id: &str, branch: &str, base: &str) -> Result<()> {
+    pub fn create_train(&self, id: &str, branch: &str, base: &str, parent: Option<&str>) -> Result<()> {
         self.conn()?.execute(
-            "INSERT INTO trains(id,branch,status,base_commit,created_at) VALUES(?1,?2,'running',?3,?4)",
-            params![id, branch, base, now()],
+            "INSERT INTO trains(id,branch,status,base_commit,parent,created_at) VALUES(?1,?2,'running',?3,?4,?5)",
+            params![id, branch, base, parent, now()],
         )?;
         self.event(None, Some(id), "train_started", branch)?;
         Ok(())
@@ -410,10 +427,30 @@ impl Store {
     pub fn trains(&self, limit: usize) -> Result<Vec<Train>> {
         let c = self.conn()?;
         let mut st = c.prepare(
-            "SELECT id,branch,status,base_commit,head_commit,accepted,rejected,pr_url,details,created_at,finished_at
-             FROM trains ORDER BY created_at DESC LIMIT ?1",
+            "SELECT id,branch,status,base_commit,head_commit,accepted,rejected,pr_url,details,created_at,finished_at,parent
+             FROM trains ORDER BY created_at DESC, rowid DESC LIMIT ?1",
         )?;
         Ok(st.query_map([limit as i64], map_train)?.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    pub fn train(&self, id: &str) -> Result<Train> {
+        let c = self.conn()?;
+        let mut st = c.prepare(
+            "SELECT id,branch,status,base_commit,head_commit,accepted,rejected,pr_url,details,created_at,finished_at,parent
+             FROM trains WHERE id LIKE ?1 || '%' LIMIT 2",
+        )?;
+        let mut found = st.query_map([id], map_train)?.collect::<rusqlite::Result<Vec<_>>>()?;
+        match found.len() {
+            0 => Err(anyhow!("unknown train '{id}'")),
+            1 => Ok(found.remove(0)),
+            _ => Err(anyhow!("train id prefix '{id}' is ambiguous")),
+        }
+    }
+
+    pub fn set_train_status(&self, id: &str, status: &str, note: &str) -> Result<()> {
+        self.conn()?.execute("UPDATE trains SET status=?2 WHERE id=?1", params![id, status])?;
+        self.event(None, Some(id), &format!("train_{status}"), note)?;
+        Ok(())
     }
 
     /// Mark trains left running by a crashed process as interrupted.

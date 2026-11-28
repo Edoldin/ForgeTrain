@@ -38,7 +38,7 @@ Requirements: `git`, and an agent CLI that is installed and logged in, for examp
 [Claude Code](https://docs.anthropic.com/en/docs/claude-code) (`npm install -g @anthropic-ai/claude-code`)
 or [Codex](https://github.com/openai/codex).
 
-From source: `cargo install --git https://github.com/Edoldin/ForgeTrain`.
+From source, pinned to a release: `cargo install --git https://github.com/Edoldin/ForgeTrain --tag v0.2.0`.
 
 ## Quick start
 
@@ -77,23 +77,37 @@ An optional agent skill describing the workflow is in [`skills/forgetrain/SKILL.
 ## How it works
 
 ```
-backlog ─► ready ─► running ─► completed ─► integrable
-                      │            │
-                      ▼            ▼
-              failed / cancelled   failed (rejected by a train)
+backlog ─► ready ─► running ─► completed ─► integrable ─► merged
+                      │            │              │
+                      ▼            ▼              ▼
+              failed / cancelled   failed      completed (train dropped)
+                                (rejected)
 ```
 
 1. **Run.** For a ready task ForgeTrain creates branch `forgetrain/task-<id>` and a worktree under
-   `.forgetrain/worktrees/<id>`, then starts the agent there with the task as a prompt on stdin.
-   The agent's process tree is killed when it exceeds `timeout_minutes` or the task is cancelled.
-2. **Check.** Leftover changes are committed (`auto_commit`). The task fails if nothing changed or any
-   validation command fails. Logs: `forgetrain task log <id>`.
-3. **Integrate.** A train takes up to `batch_size` completed tasks in queue order, merges them onto the
-   current target branch in a fresh candidate branch and validates the result. If that fails, it adds the
-   tasks one at a time and rejects only the ones that conflict or break validation, so one bad task
-   doesn't block the others.
-4. **Deliver.** Accepted tasks become `integrable`. With `push`/`create_pr` the candidate is pushed and a
-   pull request opened with the GitHub CLI. Nothing is ever merged into the target branch automatically.
+   `.forgetrain/worktrees/<id>`, starting from the **base** (`project.base`, e.g. `origin/main`, fetched
+   first). If an accepted candidate has not landed yet, the task starts on top of that candidate instead,
+   so it cannot conflict with it. The agent runs there with the task as a prompt on stdin. Its process tree is killed when it
+   exceeds `timeout_minutes` or the task is cancelled.
+2. **Task checks.** Leftover changes are committed (`auto_commit`). The task fails if nothing changed or a
+   **task check** fails (`validation.task`, keep it fast: build, lint, format).
+3. **Integrate.** A train takes up to `batch_size` completed tasks in queue order and merges them onto the
+   base in a fresh candidate branch. Conflicting tasks are rejected right away, with no tests needed, and
+   requeued from scratch on top of the new candidate (`conflict_retries`, 1 by default). Then the **train
+   checks** (`validation.train`, your full suite) run once on the whole batch.
+4. **Isolate.** If the batch fails, the culprits are found with `isolation = "bisect"` (fewest check runs),
+   `"linear"` or `"none"`, optionally with cheaper `isolation_checks`. Only the culprits are rejected.
+   `flaky_retries` re-runs a failing check before blaming anyone.
+5. **Chain.** While an accepted candidate has not landed in the base yet, the next train is built **on top
+   of it** (`chain = true`), so consecutive trains never conflict with each other. Merging the newest
+   candidate merges the whole stack. `forgetrain train --drop <id>` discards a candidate (and the ones
+   stacked on it): its tasks go back to `completed`, and tasks that were started on top of it are redone.
+6. **Land.** ForgeTrain fetches the base periodically and marks tasks `merged` once their changes are in it.
+   This works for merge, squash, rebase or cherry-pick. Completed tasks whose changes are already in the
+   base are marked `merged` instead of being integrated again.
+
+With `push`/`create_pr` the candidate is pushed and a pull request opened with the GitHub CLI. Nothing is
+ever merged into the target branch automatically.
 
 Restarting is safe. If the server dies, tasks left `running` are requeued on the next start. On
 `forgetrain stop`, Ctrl+C or a service stop, running agents are stopped and their tasks go back to `ready`.
@@ -103,7 +117,7 @@ Restarting is safe. If the server dies, tasks left `running` are requeued on the
 | Command | |
 |---|---|
 | `forgetrain init [--force]` | Create `ForgeTrain.toml` (and git-exclude `.forgetrain/`) |
-| `forgetrain doctor` | Verify the setup |
+| `forgetrain doctor` | Verify the setup: base freshness, agent permissions, checks per stage |
 | `forgetrain serve [--detach] [--bind ADDR] [--no-scheduler]` | Server: scheduler, dashboard, API |
 | `forgetrain stop` / `forgetrain open` | Stop the background server / open the dashboard |
 | `forgetrain task add TITLE [-d TEXT] [--ready]` | Add a task |
@@ -112,40 +126,56 @@ Restarting is safe. If the server dies, tasks left `running` are requeued on the
 | `forgetrain task ready\|backlog\|cancel ID` | Queue, unqueue, cancel (also stops a running agent) |
 | `forgetrain task retry ID [--fresh]` | Requeue a failed task (`--fresh` discards its branch) |
 | `forgetrain run [--limit N] [--train]` | Run ready tasks once without a server |
-| `forgetrain train [--batch N]` / `forgetrain trains` | Run / list integration trains |
+| `forgetrain train [--batch N] [--no-chain]` | Run an integration train |
+| `forgetrain train --drop TRAIN_ID` | Discard an accepted candidate and the trains stacked on it |
+| `forgetrain trains` | List integration trains |
+| `forgetrain sync` | Fetch the base and mark landed tasks as merged |
 | `forgetrain status [--json]` | Queue summary |
 | `forgetrain clean [--failed]` | Remove worktrees of finished tasks (branches are kept) |
 | `forgetrain service install\|uninstall\|status` | Autostart at login |
 | `forgetrain mcp` | MCP server on stdio |
 
-Task ids can be shortened to any unique prefix. All commands accept `--repo PATH`.
+Task and train ids can be shortened to any unique prefix. All commands accept `--repo PATH`.
 
 ## Configuration
 
-`ForgeTrain.toml` in the repository root (see [`ForgeTrain.toml.example`](ForgeTrain.toml.example)):
+`ForgeTrain.toml` in the repository root (see [`ForgeTrain.toml.example`](ForgeTrain.toml.example)).
+Every key is optional; v0.1 files keep working unchanged.
 
 ```toml
 [project]
-target_branch = "main"
+target_branch = "main"               # branch candidates / PRs are meant for
+base = "origin/main"                 # ref tasks and trains start from (default: target_branch)
+fetch = true                         # fetch the remote of `base` before worktrees and trains
 work_dir = ".forgetrain/worktrees"   # use a short absolute path on Windows for deep trees
 max_parallel = 2
 
 [agent]
 provider = "claude"                  # claude | codex | custom
 executable = ""                      # default: claude / codex from PATH
-args = []                            # default args, see below
-extra_args = []                      # e.g. ["--model", "sonnet"]
+permissions = "auto"                 # edit | auto | full (see below)
+args = []                            # explicit args override `permissions`
+extra_args = ["--model", "sonnet"]
 timeout_minutes = 60
 auto_commit = true
+instructions = "Do not run the GPU tests; ForgeTrain runs them during integration."
+prompt_file = ""                     # more prompt text from a file in the repo
 
 [validation]
-commands = ["npm ci", "npm test"]
+commands = []                        # default for both stages
+task = ["cargo check --workspace", "cargo fmt --check"]   # every task: fast
+train = ["cargo test --workspace", "./scripts/gpu-parity.sh"]  # every train: full suite
 shell = []                           # default: sh -c / cmd /C. e.g. ["pwsh", "-NoProfile", "-Command"]
-timeout_minutes = 30
+timeout_minutes = 120
+flaky_retries = 1                    # re-run a failing check once before blaming a task
 
 [integration]
 batch_size = 3
-auto_train = true
+auto_train = true                    # safe with chain = true
+chain = true                         # stack trains on the previous unlanded candidate
+isolation = "bisect"                 # bisect | linear | none
+isolation_checks = ["cargo test --workspace --lib"]  # cheaper checks to find culprits (default: train)
+conflict_retries = 1                 # requeue a conflicting task from scratch on top of the candidate
 push = false
 remote = "origin"
 create_pr = false                    # requires the GitHub CLI (gh), implies push
@@ -156,18 +186,28 @@ token = ""                           # required for non-loopback binds; or env F
 poll_seconds = 5
 ```
 
-**Agent defaults.** The prompt is always sent on stdin.
+**Checks per stage.** Task checks run in every task worktree; train checks run once per integration
+candidate; isolation checks (if set) run while looking for culprits, followed by one final run of the train
+checks on the accepted set. Every command gets `FORGETRAIN_STAGE=task|train|isolation`. The agent prompt
+lists the task checks and tells the agent *not* to run the full train suite itself. That instruction takes
+precedence over repository guidance such as a CLAUDE.md that says "run all tests before finishing".
 
-| provider | default command |
-|---|---|
-| `claude` | `claude -p --permission-mode acceptEdits --output-format text` |
-| `codex` | `codex exec --full-auto -` |
-| `custom` | `executable` + `args`; env `FORGETRAIN_TASK_ID`, `FORGETRAIN_TASK_TITLE`, `FORGETRAIN_PROMPT_FILE`, `FORGETRAIN_WORKSPACE` |
+**Isolation cost.** A failed batch of n tasks with one culprit costs about log2(n) extra runs with `bisect`
+and up to n-1 with `linear`. Results are memoised, so the batch's own failure is never re-run. With a slow
+suite, set `isolation_checks` to a fast subset that still catches most breakages, or `isolation = "none"`
+to reject the batch and retry the tasks individually later.
 
-`acceptEdits` lets Claude edit files but not run arbitrary shell commands without approval, so it cannot
-run your tests itself. ForgeTrain runs validation independently. To let the agent run commands, set
-`args` explicitly, for example `["-p", "--permission-mode", "bypassPermissions"]`. Only do that on
-a machine and repository where unattended command execution is acceptable.
+**Agent permissions.** The prompt is always sent on stdin.
+
+| `permissions` | Claude Code | Codex |
+|---|---|---|
+| `edit` (default) | `-p --permission-mode acceptEdits`: edits files, no commands | `exec --full-auto -` (sandboxed) |
+| `auto` | `-p --permission-mode auto`: may run commands it judges safe (tests, builds, tools) | `exec --full-auto -` (sandboxed) |
+| `full` | `-p --permission-mode bypassPermissions` | `exec --dangerously-bypass-approvals-and-sandbox -` |
+
+`custom` agents use `executable` + `args` and receive `FORGETRAIN_TASK_ID`, `FORGETRAIN_TASK_TITLE`,
+`FORGETRAIN_PROMPT_FILE` and `FORGETRAIN_WORKSPACE`. Use `full` only on a machine and repository where
+unattended command execution is acceptable.
 
 ## HTTP API
 
@@ -180,6 +220,7 @@ All endpoints are JSON. Send `Authorization: Bearer <token>` when a token is con
 | `GET /api/tasks/{id}`, `GET /api/tasks/{id}/log` | Details + events / log text |
 | `POST /api/tasks/{id}/{ready\|backlog\|retry\|retry-fresh\|cancel}` | Actions |
 | `GET /api/trains`, `POST /api/trains` `{batch?}`, `GET /api/trains/{id}/log` | Trains |
+| `POST /api/trains/{id}/drop`, `POST /api/sync` | Drop a candidate / detect landed tasks |
 | `GET /api/events?limit=N`, `GET /api/health`, `POST /api/shutdown` | Misc |
 
 ## Security
@@ -204,10 +245,11 @@ To release, bump `version` in `Cargo.toml`, then tag `vX.Y.Z` and push the tag.
 ## Roadmap
 
 - GitHub Issues / Projects import and status sync
-- Automatic retries with model escalation, per-task cost tracking and budgets
-- Detection of duplicate tasks and tasks already solved on the target branch
+- Model per task (and routing rules), per-task cost tracking and budgets
 - macOS and ARM builds
 - Optional container sandbox for agents
+
+See [CHANGELOG.md](CHANGELOG.md) for what changed in each release.
 
 ## License
 

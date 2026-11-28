@@ -19,7 +19,7 @@ fn tools() -> Value {
         },
         {
             "name": "forgetrain_list_tasks",
-            "description": "List ForgeTrain tasks, optionally filtered by status (backlog, ready, running, completed, integrable, failed, cancelled).",
+            "description": "List ForgeTrain tasks, optionally filtered by status (backlog, ready, running, completed, integrable, merged, failed, cancelled).",
             "inputSchema": { "type": "object", "properties": { "status": { "type": "string" } } }
         },
         {

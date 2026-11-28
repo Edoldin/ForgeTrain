@@ -1,0 +1,52 @@
+# Changelog
+
+ForgeTrain follows [semantic versioning](https://semver.org). Within 0.x, minor versions may add
+configuration keys but existing `ForgeTrain.toml` files keep working.
+
+## 0.2.0 (unreleased)
+
+Makes the pipeline work for large projects (slow test suites, remote-first workflows) without workarounds.
+
+### Added
+- **Checks per stage**: `validation.task` (every task, keep it fast) and `validation.train` (once per
+  integration candidate). `validation.commands` remains the default for both. Every check receives
+  `FORGETRAIN_STAGE=task|train|isolation`.
+- **Remote base**: `project.base` (e.g. `"origin/main"`) is the ref tasks and trains start from, and
+  `project.fetch` fetches it first. `init` picks `origin/<branch>` when it exists. `doctor` warns when the
+  local branch lags behind its upstream or has commits the base does not.
+- **Chained trains** (`integration.chain`, on by default): a new train is stacked on the previous accepted
+  candidate until that candidate lands, so automatic trains no longer conflict with unmerged ones.
+  `forgetrain train --no-chain` opts out; `forgetrain train --drop <id>` discards a candidate and its stack.
+- **`merged` task status and landing detection**: tasks are marked merged once their changes are in the
+  base (merge, squash, rebase or cherry-pick; `forgetrain sync`, also periodic in the server). Trains
+  whose tasks all landed become `landed`. Completed tasks already present in the base are not integrated again.
+- **Isolation strategies**: `integration.isolation = "bisect" | "linear" | "none"` (bisect by default),
+  `integration.isolation_checks` for a cheaper culprit search followed by one full train check, memoised
+  results, and conflicts attributed without running any check.
+- **Conflicts are retried, not just rejected**: new tasks start on top of the newest unlanded candidate,
+  and a task rejected for a merge conflict is requeued from scratch on top of it
+  (`integration.conflict_retries`, default 1). The agent is told why it is running again.
+- **Flaky checks**: `validation.flaky_retries` re-runs a failing check before blaming a task.
+- **Agent permission presets**: `agent.permissions = "edit" | "auto" | "full"`, mapped to Claude Code and
+  Codex flags. `doctor` explains the effective permissions.
+- **Project prompt text**: `agent.instructions` and `agent.prompt_file`. The prompt lists the task checks
+  and tells the agent not to run the full train suite, even if repository guidance says so.
+- API: `POST /api/trains/{id}/drop`, `POST /api/sync`. Dashboard: merged column, train states, drop button.
+
+### Changed
+- Train failure handling: conflicts are rejected first, then the train checks run once on the whole batch.
+- Task worktrees start from the resolved base commit instead of the local target branch.
+
+### Upgrading from 0.1
+No change is required. To replace common 0.1 workarounds:
+- a script that switched checks by working directory → `validation.task` / `validation.train`;
+- `target_branch = "origin/main"` → `target_branch = "main"` plus `base = "origin/main"`;
+- `auto_train = false` to avoid stale bases → keep `chain = true` and turn `auto_train` back on;
+- `args = ["-p", "--permission-mode", "auto", ...]` → `permissions = "auto"`;
+- "do not run the full test suite" in every task → handled by the prompt, or `agent.instructions`.
+
+## 0.1.0
+
+First release: CLI and server (scheduler, dashboard, HTTP API), git worktree per task, hard timeouts and
+cancellation, crash recovery, integration trains with failure isolation, MCP server, autostart, Linux and
+Windows binaries and installers.

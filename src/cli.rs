@@ -57,7 +57,15 @@ pub enum Commands {
     Train {
         #[arg(long)]
         batch: Option<usize>,
+        /// Build on the base even if a previous accepted candidate has not landed yet
+        #[arg(long)]
+        no_chain: bool,
+        /// Discard an accepted train (and trains stacked on it); its tasks are integrated again later
+        #[arg(long, value_name = "TRAIN_ID", conflicts_with_all = ["batch", "no_chain"])]
+        drop: Option<String>,
     },
+    /// Fetch the base and mark tasks whose changes already landed there as merged
+    Sync,
     /// List recent integration trains
     Trains,
     /// Queue summary
@@ -181,17 +189,28 @@ pub fn main(cli: Cli) -> Result<()> {
                 println!("No ready tasks. Add one with: forgetrain task add \"...\" --ready");
             }
             if train && !engine::shutting_down() {
-                print_train(e.train(None)?);
+                print_train(e.train(None, false)?);
             }
             if results.iter().any(|(_, s)| s == "failed") {
                 std::process::exit(2);
             }
             Ok(())
         }
-        Commands::Train { batch } => {
+        Commands::Train { batch, no_chain, drop } => {
             let e = Engine::open(&root)?;
             let _lock = e.lock_runner()?;
-            print_train(e.train(batch)?);
+            if let Some(id) = drop {
+                let dropped = e.drop_train(&id)?;
+                println!("Dropped train(s) {}; their tasks are completed again.", dropped.join(", "));
+                return Ok(());
+            }
+            print_train(e.train(batch, no_chain)?);
+            Ok(())
+        }
+        Commands::Sync => {
+            let e = Engine::open(&root)?;
+            let n = e.sync_landed(true)?;
+            println!("{n} task(s) marked merged (base: {}).", e.cfg.project.base_ref());
             Ok(())
         }
         Commands::Trains => {
@@ -228,7 +247,11 @@ pub fn main(cli: Cli) -> Result<()> {
                 Some(s) => println!("Server:     running at {}/ (pid {})", s["url"].as_str().unwrap_or("?"), s["pid"]),
                 None => println!("Server:     not running (start with: forgetrain serve --detach)"),
             }
-            println!("Agent:      {}   max_parallel={}", e.cfg.agent.provider, e.cfg.project.max_parallel);
+            println!(
+                "Agent:      {} ({})   max_parallel={}",
+                e.cfg.agent.provider, e.cfg.agent.permissions, e.cfg.project.max_parallel
+            );
+            println!("Base:       {}", e.cfg.project.base_ref());
             for (s, n) in e.store.counts()? {
                 println!("  {s:<11} {n}");
             }
@@ -256,6 +279,9 @@ fn print_train(t: Option<crate::store::Train>) {
             if !t.rejected.is_empty() {
                 println!("Rejected (marked failed): {}", t.rejected.join(", "));
             }
+            if let Some(p) = &t.parent {
+                println!("Stacked on train {p}: merging this candidate also merges that one.");
+            }
             if let Some(u) = t.pr_url {
                 println!("Pull request: {u}");
             }
@@ -272,9 +298,13 @@ fn init(repo: Option<&Path>, force: bool) -> Result<()> {
     } else {
         let branch = gitops::current_branch(&root).unwrap_or_else(|| "main".into());
         let validation = config::detect_validation(&root);
-        std::fs::write(&path, Config::render_template(&branch, &validation))?;
+        // Prefer the remote branch as base when there is one: the local branch is often behind.
+        let remote_base = format!("origin/{branch}");
+        let base = if gitops::rev(&root, &remote_base).is_ok() { remote_base } else { String::new() };
+        std::fs::write(&path, Config::render_template(&branch, &base, &validation))?;
         println!("Created {}", path.display());
         println!("  target branch: {branch}");
+        println!("  base:          {}", if base.is_empty() { &branch } else { &base });
         if validation.is_empty() {
             println!("  validation:    none detected; add your test command to [validation].commands");
         } else {
@@ -501,29 +531,86 @@ fn doctor(root: &Path) -> Result<()> {
         }
     };
     let target = &cfg.project.target_branch;
-    match gitops::rev(root, target) {
-        Ok(r) => line(Some(true), "target branch", format!("{target} @ {}", &r[..r.len().min(10)])),
-        Err(_) => line(Some(false), "target branch", format!("'{target}' does not exist or has no commits")),
+    let base = cfg.project.base_ref();
+    if cfg.project.fetch
+        && gitops::remote_of(root, base).is_some()
+        && let Err(e) = gitops::fetch_ref(root, base)
+    {
+        line(None, "fetch", format!("could not fetch {base}: {e:#}"));
+    }
+    match gitops::rev(root, base) {
+        Ok(r) => line(Some(true), "base", format!("{base} @ {}", &r[..r.len().min(10)])),
+        Err(_) => line(Some(false), "base", format!("'{base}' does not exist or has no commits")),
+    }
+    // A local branch used as base that lags behind its upstream silently builds on old code.
+    if gitops::remote_of(root, base).is_none() {
+        if let Some(up) = gitops::upstream_of(root, base)
+            && let Some((_, behind)) = gitops::ahead_behind(root, base, &up).filter(|(_, b)| *b > 0)
+        {
+            line(
+                None,
+                "base",
+                format!("local '{base}' is {behind} commit(s) behind {up}; consider project.base = \"{up}\""),
+            );
+        }
+    } else if gitops::rev(root, target).is_ok()
+        && let Some((ahead, _)) = gitops::ahead_behind(root, target, base).filter(|(a, _)| *a > 0)
+    {
+        line(
+            None,
+            "base",
+            format!("local '{target}' has {ahead} commit(s) that are not in {base}; tasks will not see them"),
+        );
     }
     match crate::agent::resolve(&cfg.agent, root) {
         Ok(p) => line(Some(true), "agent", format!("{} -> {}", cfg.agent.provider, p.display())),
         Err(e) => line(Some(false), "agent", format!("{e:#}")),
     }
-    if cfg.validation.commands.is_empty() {
-        line(None, "validation", "no commands configured; agent work is only checked for producing commits".into());
+    let args = crate::agent::effective_args(&cfg.agent).join(" ");
+    if cfg.agent.args.is_empty() {
+        let what = match cfg.agent.permissions.as_str() {
+            "edit" => "may edit files but not run commands (cannot run tests or tools itself)",
+            "auto" => "may run commands the agent considers safe (tests, builds, tools)",
+            _ => "runs without any permission checks",
+        };
+        line(Some(true), "permissions", format!("{} - {what}  [{args}]", cfg.agent.permissions));
     } else {
-        let shell = cfg
-            .validation
-            .shell
-            .first()
-            .cloned()
-            .unwrap_or_else(|| if cfg!(windows) { "cmd.exe".into() } else { "sh".into() });
+        let note =
+            if cfg.agent.permissions != "edit" { " (agent.permissions is ignored because args is set)" } else { "" };
+        line(None, "permissions", format!("explicit args: {args}{note}"));
+    }
+    let v = &cfg.validation;
+    if v.task_checks().is_empty() && v.train_checks().is_empty() {
+        line(None, "validation", "no checks configured; agent work is only checked for producing commits".into());
+    } else {
+        let shell =
+            v.shell.first().cloned().unwrap_or_else(|| if cfg!(windows) { "cmd.exe".into() } else { "sh".into() });
         match which::which(&shell) {
             Ok(_) => {
-                line(Some(true), "validation", format!("{} (shell: {shell})", cfg.validation.commands.join(" && ")))
+                let show = |c: &[String]| if c.is_empty() { "(none)".to_string() } else { c.join(" && ") };
+                line(Some(true), "task checks", show(v.task_checks()));
+                line(Some(true), "train checks", show(v.train_checks()));
+                if let Some(iso) = &cfg.integration.isolation_checks {
+                    line(Some(true), "isolation checks", show(iso));
+                }
+                line(
+                    Some(true),
+                    "integration",
+                    format!(
+                        "batch_size={} isolation={} chain={} flaky_retries={} auto_train={}",
+                        cfg.integration.batch_size,
+                        cfg.integration.isolation,
+                        cfg.integration.chain,
+                        v.flaky_retries,
+                        cfg.integration.auto_train
+                    ),
+                );
             }
             Err(_) => line(Some(false), "validation", format!("shell '{shell}' not found")),
         }
+    }
+    if !cfg.agent.prompt_file.trim().is_empty() && !root.join(cfg.agent.prompt_file.trim()).is_file() {
+        line(Some(false), "prompt_file", format!("{} not found", cfg.agent.prompt_file));
     }
     if cfg.integration.push || cfg.integration.create_pr {
         let remote = &cfg.integration.remote;

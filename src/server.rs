@@ -110,7 +110,12 @@ pub fn status_json(e: &Engine) -> Result<Value> {
         "provider": e.cfg.agent.provider,
         "max_parallel": e.cfg.project.max_parallel,
         "auto_train": e.cfg.integration.auto_train,
-        "validation": e.cfg.validation.commands,
+        "base": e.cfg.project.base_ref(),
+        "permissions": e.cfg.agent.permissions,
+        "task_checks": e.cfg.validation.task_checks(),
+        "train_checks": e.cfg.validation.train_checks(),
+        "isolation": e.cfg.integration.isolation,
+        "chain": e.cfg.integration.chain,
         "counts": counts,
         "active": e.active_tasks(),
         "train_running": e.train_running(),
@@ -206,7 +211,7 @@ async fn start_train(State(st): State<AppState>, body: Option<Json<TrainReq>>) -
     }
     let batch = body.and_then(|b| b.0.batch);
     std::thread::spawn(move || {
-        if let Err(err) = e.train(batch) {
+        if let Err(err) = e.train(batch, false) {
             eprintln!("[forgetrain] train: {err:#}");
         }
     });
@@ -216,6 +221,22 @@ async fn start_train(State(st): State<AppState>, body: Option<Json<TrainReq>>) -
 #[derive(Deserialize)]
 struct EventsQuery {
     limit: Option<usize>,
+}
+
+async fn drop_train(State(st): State<AppState>, UrlPath(id): UrlPath<String>) -> ApiResult {
+    let e = Arc::clone(&st.engine);
+    let dropped = blocking(move || e.drop_train(&id)).await?;
+    let _ = st.wake.send(());
+    Ok(Json(json!({ "dropped": dropped })))
+}
+
+async fn sync(State(st): State<AppState>) -> ApiResult {
+    let e = Arc::clone(&st.engine);
+    if e.train_running() {
+        return Err(ApiError(StatusCode::CONFLICT, "an integration train is running".into()));
+    }
+    let n = blocking(move || e.sync_landed(true)).await?;
+    Ok(Json(json!({ "merged": n })))
 }
 
 async fn events(State(st): State<AppState>, Query(q): Query<EventsQuery>) -> ApiResult {
@@ -243,6 +264,8 @@ fn router(state: AppState) -> Router {
             "/api/trains/{id}/log",
             get(|st, UrlPath(id): UrlPath<String>| task_log(st, UrlPath(format!("train-{id}")))),
         )
+        .route("/api/trains/{id}/drop", post(drop_train))
+        .route("/api/sync", post(sync))
         .route("/api/events", get(events))
         .route("/api/shutdown", post(shutdown))
         .layer(middleware::from_fn_with_state(state.clone(), auth))
