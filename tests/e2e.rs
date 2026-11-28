@@ -894,6 +894,11 @@ fn one_server_serves_several_repositories() {
     assert_eq!(server_url(&b), url, "one server for both");
     let out = ft_ok(&a.root, &["projects"]);
     assert!(out.contains("project") && out.contains("other"), "{out}");
+    let out = ft_ok(&a.root, &["projects", "--json"]);
+    let list: Value = serde_json::from_str(&out).unwrap();
+    let names: Vec<&str> = list.as_array().unwrap().iter().filter_map(|p| p["name"].as_str()).collect();
+    assert_eq!(names.len(), 2, "{out}");
+    assert!(names.contains(&"project") && names.contains(&"other"), "{out}");
 
     // Each project has its own queue, scheduler and API scope.
     let ta = add(&a.root, "Change in A");
@@ -925,4 +930,5 @@ fn one_server_serves_several_repositories() {
     let out = ft_ok(&a.root, &["stop", "--all"]);
     assert!(out.contains("Stopped"), "{out}");
     assert!(!a.root.join(".forgetrain/server.json").exists() && !b.join(".forgetrain/server.json").exists());
+    assert_eq!(ft_ok(&a.root, &["projects", "--json"]).trim(), "[]");
 }
