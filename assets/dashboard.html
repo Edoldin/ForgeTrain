@@ -9,7 +9,7 @@
   --bg: #f6f6f4; --panel: #ffffff; --ink: #1b1d1f; --muted: #6a6f75; --line: #e3e3df;
   --accent: #c2410c; --accent-ink: #ffffff;
   --s-backlog: #8a8f96; --s-ready: #2563eb; --s-running: #c2410c; --s-completed: #0f766e;
-  --s-integrable: #15803d; --s-failed: #b91c1c; --s-cancelled: #6b7280;
+  --s-integrable: #15803d; --s-merged: #7c3aed; --s-failed: #b91c1c; --s-cancelled: #6b7280;
   --mono: ui-monospace, "SF Mono", "Cascadia Code", Menlo, Consolas, monospace;
 }
 @media (prefers-color-scheme: dark) {
@@ -17,7 +17,7 @@
     --bg: #121315; --panel: #1b1d20; --ink: #e8e8e6; --muted: #9a9fa6; --line: #2c2f33;
     --accent: #f97316; --accent-ink: #111;
     --s-backlog: #9aa0a6; --s-ready: #60a5fa; --s-running: #fb923c; --s-completed: #2dd4bf;
-    --s-integrable: #4ade80; --s-failed: #f87171; --s-cancelled: #9ca3af;
+    --s-integrable: #4ade80; --s-merged: #a78bfa; --s-failed: #f87171; --s-cancelled: #9ca3af;
   }
 }
 * { box-sizing: border-box; }
@@ -32,7 +32,7 @@ main { max-width: 1200px; margin: 0 auto; padding: 18px 16px 60px; display: grid
 @media (max-width: 900px) { main { grid-template-columns: minmax(0, 1fr); } }
 section { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; min-width: 0; }
 section h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); margin: 0 0 10px; font-weight: 600; }
-.counts { grid-column: 1 / -1; display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 8px; padding: 0; background: none; border: 0; }
+.counts { grid-column: 1 / -1; display: grid; grid-template-columns: repeat(8, minmax(0, 1fr)); gap: 8px; padding: 0; background: none; border: 0; }
 @media (max-width: 700px) { .counts { grid-template-columns: repeat(4, minmax(0, 1fr)); } }
 .count { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; cursor: pointer; }
 .count.active { outline: 2px solid var(--accent); }
@@ -80,6 +80,7 @@ dialog pre { margin: 0; padding: 12px 14px; font-family: var(--mono); font-size:
   <h1>Forge<span>Train</span></h1>
   <div class="meta" id="meta">Connecting…</div>
   <div class="spacer"></div>
+  <button id="importBtn" style="display:none" title="Import new tickets from the configured connectors">Import tickets</button>
   <button id="trainBtn" class="primary" title="Integrate completed tasks into a validated candidate branch">Run train</button>
 </header>
 <main>
@@ -118,7 +119,7 @@ dialog pre { margin: 0; padding: 12px 14px; font-family: var(--mono); font-size:
   <pre id="logBody"></pre>
 </dialog>
 <script>
-const STATUSES = ["backlog","ready","running","completed","integrable","failed","cancelled"];
+const STATUSES = ["backlog","ready","running","completed","integrable","merged","failed","cancelled"];
 const $ = (id) => document.getElementById(id);
 let filter = null, logTarget = null;
 
@@ -151,6 +152,10 @@ function ago(ts) {
 function statusChip(s, running) {
   return `<span class="status"><span class="dot ${running ? "pulse" : ""}" style="background:var(--s-${s})"></span>${s}</span>`;
 }
+const TRAIN_COLORS = { passed: "integrable", partial: "completed", landed: "merged", running: "running", dropped: "cancelled", empty: "backlog", interrupted: "cancelled" };
+function trainChip(s) {
+  return `<span class="status"><span class="dot ${s === "running" ? "pulse" : ""}" style="background:var(--s-${TRAIN_COLORS[s] || "failed"})"></span>${esc(s)}</span>`;
+}
 function showError(e) { const b = $("banner"); b.textContent = e.message || String(e); b.style.display = "block"; setTimeout(() => b.style.display = "none", 6000); }
 
 async function act(id, action) {
@@ -174,19 +179,22 @@ async function refresh() {
       api("/api/status"), api("/api/tasks" + (filter ? "?status=" + filter : "")), api("/api/trains"), api("/api/events?limit=40"),
     ]);
     const repoName = st.repo.split(/[\\/]/).pop();
-    $("meta").innerHTML = `<span><b>${esc(repoName)}</b></span><span>target <b>${esc(st.target_branch)}</b></span>` +
-      `<span>agent <b>${esc(st.provider)}</b> × ${st.max_parallel}</span>` +
+    $("meta").innerHTML = `<span><b>${esc(repoName)}</b></span><span>base <b>${esc(st.base)}</b></span>` +
+      `<span>agent <b>${esc(st.provider)}</b> (${esc(st.permissions)}) × ${st.max_parallel}</span>` +
+      `<span>isolation <b>${esc(st.isolation)}</b>${st.chain ? " · chained" : ""}</span>` +
       `<span>${st.active.length} running${st.train_running ? " · <b>train running</b>" : ""}</span>` +
+      (st.reports.failed ? `<span title="forgetrain connector status"><b>${st.reports.failed} ticket report(s) failed</b></span>` : "") +
       (st.shutting_down ? `<span><b>stopping…</b></span>` : "");
     document.title = `ForgeTrain · ${repoName}` + (st.active.length ? ` (${st.active.length} running)` : "");
     $("trainBtn").disabled = st.train_running || !st.counts.completed;
+    $("importBtn").style.display = st.connectors.some(c => c.import) ? "" : "none";
     $("counts").innerHTML = STATUSES.map(s => `<div class="count ${filter === s ? "active" : ""}" data-filter="${s}">
       <div class="n">${st.counts[s] ?? 0}</div><div class="l"><span class="dot" style="background:var(--s-${s})"></span>${s}</div></div>`).join("");
     $("tasksHead").textContent = filter ? `Tasks · ${filter}` : "Tasks";
     const rows = tasks.slice().reverse();
     $("tasks").innerHTML = rows.length ? rows.map(t => `<tr>
       <td class="id">${t.id}</td>
-      <td><div class="title">${esc(t.title)}</div>${t.description ? `<div class="small">${esc(t.description.slice(0, 160))}${t.description.length > 160 ? "…" : ""}</div>` : ""}
+      <td><div class="title">${esc(t.title)}</div>${t.source ? `<div class="small">${t.ext_url && /^https?:/.test(t.ext_url) ? `<a href="${esc(t.ext_url)}" target="_blank" rel="noopener">${esc(t.source)} #${esc(t.ext_id)}</a>` : `${esc(t.source)} #${esc(t.ext_id)}`}</div>` : ""}${t.description ? `<div class="small">${esc(t.description.slice(0, 160))}${t.description.length > 160 ? "…" : ""}</div>` : ""}
         ${t.last_error && ["failed","cancelled","ready"].includes(t.status) ? `<div class="err">${esc(t.last_error)}</div>` : ""}
         ${t.branch ? `<div class="small mono">${esc(t.branch)}</div>` : ""}</td>
       <td>${statusChip(t.status, t.status === "running")}${t.cancel_requested ? `<div class="small">cancelling…</div>` : ""}<div class="small">${ago(t.updated_at)}</div></td>
@@ -194,11 +202,13 @@ async function refresh() {
       <td><div class="actions">${actionsFor(t)}</div></td></tr>`).join("")
       : `<tr><td colspan="5" class="empty">${filter ? "No tasks with this status." : "No tasks yet. Add one above, or from your agent via the MCP server."}</td></tr>`;
     $("trains").innerHTML = trains.length ? trains.slice(0, 8).map(t => `<div class="item">
-      <div class="top"><span class="mono">${t.id}</span>${statusChip(t.status === "passed" ? "integrable" : t.status === "running" ? "running" : t.status === "partial" ? "completed" : "failed", t.status === "running")}</div>
+      <div class="top"><span class="mono">${t.id}</span>${trainChip(t.status)}</div>
       <div class="mono small">${esc(t.branch)}</div>
       <div class="small">${esc(t.details || "")} · ${ago(t.created_at)}</div>
+      ${t.parent ? `<div class="small">stacked on <span class="mono">${esc(t.parent)}</span></div>` : ""}
       ${t.pr_url ? `<div><a href="${esc(t.pr_url)}" target="_blank" rel="noopener">Pull request</a></div>` : ""}
-      <div style="margin-top:4px"><button data-trainlog="${t.id}">Log</button></div></div>`).join("")
+      <div class="actions" style="justify-content:flex-start;margin-top:4px"><button data-trainlog="${t.id}">Log</button>
+      ${["passed","partial"].includes(t.status) ? `<button data-droptrain="${t.id}" title="Discard this candidate; its tasks are integrated again later">Drop</button>` : ""}</div></div>`).join("")
       : `<div class="empty">Completed tasks are integrated here.</div>`;
     $("events").innerHTML = events.map(e => `<div class="item"><span class="small">${ago(e.created_at)}</span>
       <span class="mono">${e.task_id || (e.train_id ? "train " + e.train_id : "")}</span> ${esc(e.kind)} <span class="small">${esc(e.details).slice(0, 140)}</span></div>`).join("");
@@ -223,10 +233,14 @@ function openLog(url, title) {
 }
 
 document.addEventListener("click", (ev) => {
-  const el = ev.target.closest("[data-act],[data-log],[data-trainlog],[data-filter]");
+  const el = ev.target.closest("[data-act],[data-log],[data-trainlog],[data-droptrain],[data-filter]");
   if (!el) return;
   if (el.dataset.act) act(el.dataset.id, el.dataset.act);
   else if (el.dataset.log) openLog(`/api/tasks/${el.dataset.log}/log`, `Task ${el.dataset.log} · ${el.dataset.name}`);
+  else if (el.dataset.droptrain) {
+    if (confirm(`Drop train ${el.dataset.droptrain}? Its tasks (and those of trains stacked on it) go back to completed.`))
+      api(`/api/trains/${el.dataset.droptrain}/drop`, { method: "POST", body: "{}" }).then(refresh).catch(showError);
+  }
   else if (el.dataset.trainlog) openLog(`/api/trains/${el.dataset.trainlog}/log`, `Train ${el.dataset.trainlog}`);
   else if (el.dataset.filter) { filter = filter === el.dataset.filter ? null : el.dataset.filter; refresh(); }
 });
@@ -239,6 +253,14 @@ $("newTask").addEventListener("submit", async (ev) => {
     $("title").value = ""; $("desc").value = ""; refresh();
   } catch (e) { showError(e); }
 });
+$("importBtn").onclick = async () => {
+  try {
+    const r = await api("/api/import", { method: "POST", body: "{}" });
+    const errors = Object.entries(r).filter(([, v]) => v.error).map(([k, v]) => `${k}: ${v.error}`);
+    if (errors.length) showError(new Error(errors.join("; ")));
+    refresh();
+  } catch (e) { showError(e); }
+};
 $("trainBtn").onclick = async () => { try { await api("/api/trains", { method: "POST", body: "{}" }); setTimeout(refresh, 300); } catch (e) { showError(e); } };
 refresh();
 setInterval(refresh, 2500);

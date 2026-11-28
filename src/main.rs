@@ -1,6 +1,7 @@
 mod agent;
 mod cli;
 mod config;
+mod connectors;
 mod engine;
 mod gitops;
 mod mcp;

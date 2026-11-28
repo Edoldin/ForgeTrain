@@ -137,6 +137,59 @@ pub fn run(spec: Spec, should_stop: &dyn Fn() -> bool) -> Result<Outcome> {
     }
 }
 
+pub struct Captured {
+    pub code: Option<i32>,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+/// Run a short-lived child with `input` on stdin, capturing stdout/stderr. The process tree is
+/// killed if it exceeds `timeout`.
+pub fn capture(
+    program: &Path,
+    args: &[OsString],
+    cwd: &Path,
+    env: &[(String, String)],
+    input: &str,
+    timeout: Duration,
+) -> Result<Captured> {
+    use std::io::Read;
+    let mut cmd = Command::new(program);
+    cmd.args(args).current_dir(cwd).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    platform::prepare(&mut cmd, None);
+    let mut child = cmd.spawn().with_context(|| format!("starting {}", program.display()))?;
+    let mut stdin = child.stdin.take().expect("stdin piped");
+    let input = input.to_string();
+    let writer = std::thread::spawn(move || {
+        let _ = stdin.write_all(input.as_bytes());
+    });
+    let reader = |mut r: Box<dyn Read + Send>| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = r.read_to_end(&mut buf);
+            String::from_utf8_lossy(&buf).into_owned()
+        })
+    };
+    let out = reader(Box::new(child.stdout.take().expect("stdout piped")));
+    let err = reader(Box::new(child.stderr.take().expect("stderr piped")));
+    let start = Instant::now();
+    let status = loop {
+        if let Some(s) = child.try_wait()? {
+            break s;
+        }
+        if start.elapsed() >= timeout {
+            platform::kill_tree(&mut child);
+            anyhow::bail!("{} timed out after {}s", program.display(), timeout.as_secs());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let _ = writer.join();
+    Ok(Captured { code: status.code(), stdout: out.join().unwrap_or_default(), stderr: err.join().unwrap_or_default() })
+}
+
 /// Read up to `max` bytes from the end of a file (lossy UTF-8).
 pub fn tail(path: &Path, max: u64) -> String {
     use std::io::{Read, Seek, SeekFrom};
@@ -150,7 +203,7 @@ pub fn tail(path: &Path, max: u64) -> String {
 }
 
 #[cfg(unix)]
-mod platform {
+pub(crate) mod platform {
     use std::os::unix::process::CommandExt;
     use std::process::{Child, Command};
 
@@ -168,7 +221,7 @@ mod platform {
 }
 
 #[cfg(windows)]
-mod platform {
+pub(crate) mod platform {
     use std::os::windows::process::CommandExt;
     use std::process::{Child, Command, Stdio};
 

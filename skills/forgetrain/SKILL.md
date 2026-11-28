@@ -27,7 +27,10 @@ forgetrain init      # writes ForgeTrain.toml, auto-detects the test command
 forgetrain doctor    # must report "Everything looks good"
 ```
 
-Check `[validation].commands` in `ForgeTrain.toml` with the user: it is what decides whether agent work is accepted.
+Review `ForgeTrain.toml` with the user. These settings decide whether agent work is accepted:
+- `[validation].task`: fast checks for every task. `[validation].train`: the full suite, run once per batch.
+- `[project].base`: usually `origin/main`, so tasks start from up-to-date code.
+- `[agent].permissions`: `edit` (files only), `auto` (may run tests and tools) or `full`.
 
 ## 3. Prefer the MCP tools
 
@@ -51,8 +54,17 @@ forgetrain task show <id>      # history and last error
 forgetrain task log <id>       # full agent + validation log
 forgetrain task retry <id> [--fresh]
 forgetrain trains              # integration results and candidate branches
+forgetrain train --drop <id>   # discard a candidate the user will not merge
+forgetrain sync                # mark tasks whose changes landed in the base as merged
 forgetrain stop
 ```
+
+## Tickets
+
+If `[[connectors]]` are configured, tasks can come from the tracker: `forgetrain import` (or the
+`forgetrain_import_tickets` MCP tool), and progress is reported back automatically. To connect a new
+tracker, copy `examples/connectors/template_connector.py` (protocol in `docs/connectors.md`) and check it
+with `forgetrain connector test -- python3 my_connector.py`.
 
 ## Writing good tasks
 
@@ -63,4 +75,6 @@ forgetrain stop
 ## Results
 
 - `integrable`: merged into a passing candidate branch. Review/merge that branch (or the PR, when `create_pr = true`).
+  Later trains stack on an unmerged candidate, so merging the newest candidate merges the whole stack.
+- `merged`: its changes are in the base.
 - `failed`: see `last_error` and the log; retry or rewrite the task.

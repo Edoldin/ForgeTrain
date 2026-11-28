@@ -62,15 +62,46 @@ fn setup(max_parallel: usize, extra: &str) -> Repo {
     git(&root, &["commit", "-q", "-m", "init"]);
     let out = ft_ok(&root, &["init"]);
     assert!(out.contains("Created"), "{out}");
+    write_config(&root, max_parallel, &format!("commands = [{:?}]", flag_check()), extra);
+    Repo { _dir: dir, root }
+}
+
+/// ForgeTrain.toml with the fake agent; `validation` is the body of the [validation] table.
+fn write_config(root: &Path, max_parallel: usize, validation: &str, extra: &str) {
     let cfg = format!(
         "[project]\ntarget_branch = \"main\"\nmax_parallel = {max_parallel}\n\n\
          [agent]\nprovider = \"custom\"\nexecutable = {}\ntimeout_minutes = 5\n\n\
-         [validation]\ncommands = [{:?}]\n\n{extra}",
+         [validation]\n{validation}\n\n{extra}",
         toml_str(&fixture_agent()),
-        flag_check()
     );
     std::fs::write(root.join("ForgeTrain.toml"), cfg).unwrap();
-    Repo { _dir: dir, root }
+}
+
+/// TOML array of shell commands.
+fn cmds(list: &[String]) -> String {
+    format!("[{}]", list.iter().map(|c| format!("{c:?}")).collect::<Vec<_>>().join(", "))
+}
+
+fn stage_is(stage: &str) -> String {
+    if cfg!(windows) {
+        format!("if not \"%FORGETRAIN_STAGE%\"==\"{stage}\" exit 1")
+    } else {
+        format!("test \"$FORGETRAIN_STAGE\" = {stage}")
+    }
+}
+
+fn no_file(name: &str) -> String {
+    if cfg!(windows) { format!("if exist {name} exit 1") } else { format!("test ! -f {name}") }
+}
+
+fn train_log(root: &Path, train_out: &str) -> String {
+    let id = train_out.split_whitespace().nth(1).unwrap();
+    std::fs::read_to_string(root.join(format!(".forgetrain/logs/train-{id}.log"))).unwrap()
+}
+
+fn check_runs(log: &str) -> usize {
+    let line = log.lines().find(|l| l.contains("isolation done after")).expect("isolation ran");
+    line.split("after ").nth(1).unwrap().split_whitespace().next().unwrap().parse().unwrap()
 }
 
 fn add(root: &Path, title: &str) -> String {
@@ -162,14 +193,56 @@ fn run_then_train_isolates_failing_task() {
 }
 
 #[test]
-fn train_rejects_conflicting_task() {
+fn conflicting_task_is_requeued_on_top_of_the_candidate() {
     let r = setup(2, "");
     let a = add(&r.root, "CONFLICT one");
     let b = add(&r.root, "CONFLICT two");
     ft_ok(&r.root, &["run", "--limit", "5"]);
+    let out = ft_ok(&r.root, &["train"]);
+    assert!(out.contains("1 requeued after a merge conflict"), "{out}");
+    let (winner, loser) = if status_of(&r.root, &a) == "integrable" { (a, b) } else { (b, a) };
+    assert_eq!(status_of(&r.root, &loser), "ready", "conflicting task goes back to the queue");
+    let train1 = out.split_whitespace().nth(1).unwrap().to_string();
+
+    // The retry starts from the unlanded candidate, so the next (stacked) train merges cleanly.
+    ft_ok(&r.root, &["run"]);
+    let log = ft_ok(&r.root, &["task", "log", &loser]);
+    assert!(log.contains(&format!("worktree from candidate of train {train1}")), "{log}");
+    let prompt = std::fs::read_to_string(r.root.join(format!(".forgetrain/logs/{loser}.prompt.md"))).unwrap();
+    assert!(prompt.contains("previous attempt was discarded"), "{prompt}");
+    let out = ft_ok(&r.root, &["train"]);
+    assert!(out.contains("passed") && out.contains(&format!("Stacked on train {train1}")), "{out}");
+    assert_eq!(status_of(&r.root, &winner), "integrable");
+    assert_eq!(status_of(&r.root, &loser), "integrable");
+
+    // With retries exhausted a further conflict is final.
+    let mut cfg = std::fs::read_to_string(r.root.join("ForgeTrain.toml")).unwrap();
+    cfg.push_str("\n[integration]\nconflict_retries = 0\nchain = false\n");
+    std::fs::write(r.root.join("ForgeTrain.toml"), cfg).unwrap();
+    let c = add(&r.root, "CONFLICT three");
+    let d = add(&r.root, "CONFLICT four");
+    ft_ok(&r.root, &["run", "--limit", "5"]);
     ft_ok(&r.root, &["train"]);
-    let statuses = [status_of(&r.root, &a), status_of(&r.root, &b)];
-    assert!(statuses.contains(&"integrable".to_string()) && statuses.contains(&"failed".to_string()), "{statuses:?}");
+    let statuses = [status_of(&r.root, &c), status_of(&r.root, &d)];
+    assert!(statuses.contains(&"failed".to_string()), "{statuses:?}");
+}
+
+#[test]
+fn dropping_a_candidate_resets_work_started_on_it() {
+    let r = setup(1, "");
+    let a = add(&r.root, "First change");
+    ft_ok(&r.root, &["run"]);
+    let out = ft_ok(&r.root, &["train"]);
+    let train1 = out.split_whitespace().nth(1).unwrap().to_string();
+    let b = add(&r.root, "Second change");
+    ft_ok(&r.root, &["run"]);
+    assert_eq!(status_of(&r.root, &b), "completed");
+    ft_ok(&r.root, &["train", "--drop", &train1]);
+    assert_eq!(status_of(&r.root, &a), "completed", "dropped candidate's task is integrated again");
+    assert_eq!(status_of(&r.root, &b), "ready", "task built on the dropped candidate is redone");
+    ft_ok(&r.root, &["run"]);
+    let files = git(&r.root, &["ls-tree", "--name-only", &format!("forgetrain/task-{b}")]);
+    assert!(!files.contains(&format!("task-{a}.txt")), "redone task no longer carries the dropped work: {files}");
 }
 
 fn http(url: &str, method: &str, path: &str, host: Option<&str>, body: Option<&str>) -> (u16, String) {
@@ -274,4 +347,317 @@ fn mcp_server_speaks_json_rpc() {
     drop(stdin);
     let _ = child.wait();
     assert_eq!(tasks(&r.root).len(), 1);
+}
+
+#[test]
+fn task_and_train_checks_are_separate() {
+    let r = setup(3, "[integration]\nbatch_size = 10\n");
+    // Task stage: only the stage check. Train stage: stage check + the a/b interaction check.
+    let validation = format!(
+        "commands = [\"exit 1\"]\ntask = {}\ntrain = {}",
+        cmds(&[stage_is("task")]),
+        cmds(&[stage_is("train"), flag_check().to_string()])
+    );
+    write_config(&r.root, 3, &validation, "[integration]\nbatch_size = 10\n");
+    let a = add(&r.root, "FLAG-A change");
+    let b = add(&r.root, "FLAG-B change");
+    ft_ok(&r.root, &["run", "--limit", "5"]);
+    assert_eq!(status_of(&r.root, &a), "completed", "task checks ran with FORGETRAIN_STAGE=task");
+    assert_eq!(status_of(&r.root, &b), "completed");
+    let prompt = std::fs::read_to_string(r.root.join(format!(".forgetrain/logs/{a}.prompt.md"))).unwrap();
+    assert!(prompt.contains("Do not run it yourself"), "{prompt}");
+    let out = ft_ok(&r.root, &["train"]);
+    assert!(out.contains("partial"), "{out}");
+    assert_eq!(status_of(&r.root, &a), "integrable");
+    assert_eq!(status_of(&r.root, &b), "failed");
+}
+
+fn culprit_batch(isolation: &str, extra_integration: &str) -> (Repo, Vec<String>, String) {
+    let r = setup(4, "");
+    let validation = format!("commands = []\ntask = []\ntrain = {}", cmds(&[no_file("b.flag")]));
+    let integration = format!("[integration]\nbatch_size = 10\nisolation = \"{isolation}\"\n{extra_integration}");
+    write_config(&r.root, 4, &validation, &integration);
+    let ids = vec![add(&r.root, "One"), add(&r.root, "Two"), add(&r.root, "Three"), add(&r.root, "FLAG-B culprit")];
+    ft_ok(&r.root, &["run", "--limit", "10"]);
+    let out = ft_ok(&r.root, &["train"]);
+    (r, ids, out)
+}
+
+#[test]
+fn bisect_finds_culprit_with_fewer_runs_than_linear() {
+    let (r, ids, out) = culprit_batch("bisect", "");
+    assert!(out.contains("3 accepted, 1 rejected"), "{out}");
+    assert_eq!(status_of(&r.root, &ids[3]), "failed");
+    assert_eq!(check_runs(&train_log(&r.root, &out)), 2, "bisect over 4 tasks with one culprit");
+
+    let (r, ids, out) = culprit_batch("linear", "");
+    assert!(out.contains("3 accepted, 1 rejected"), "{out}");
+    assert_eq!(status_of(&r.root, &ids[0]), "integrable");
+    // One run per task, except the last combination: that is the whole batch, already known to fail.
+    assert_eq!(check_runs(&train_log(&r.root, &out)), 3, "linear runs once per task");
+}
+
+#[test]
+fn isolation_none_rejects_the_whole_batch() {
+    let (r, ids, out) = culprit_batch("none", "");
+    assert!(out.contains("0 accepted, 4 rejected"), "{out}");
+    let err = tasks(&r.root).iter().find(|t| t["id"] == ids[0].as_str()).unwrap()["last_error"].clone();
+    assert!(err.as_str().unwrap().contains("isolation = none"), "{err}");
+}
+
+#[test]
+fn cheaper_isolation_checks_then_full_train_check() {
+    let iso = cmds(&[stage_is("isolation"), no_file("b.flag")]);
+    let (r, ids, out) = culprit_batch("bisect", &format!("isolation_checks = {iso}\n"));
+    assert!(out.contains("3 accepted, 1 rejected"), "{out}");
+    assert_eq!(status_of(&r.root, &ids[1]), "integrable");
+    let log = train_log(&r.root, &out);
+    assert!(log.contains("--- isolation check:"), "{log}");
+    // The accepted set is re-validated once with the full train checks at the end.
+    assert_eq!(log.matches("--- train check:").count(), 2, "{log}");
+}
+
+#[test]
+fn flaky_check_is_retried() {
+    let r = setup(1, "");
+    let marker = r.root.parent().unwrap().join("flaky-marker");
+    let m = marker.to_string_lossy().replace('\\', "/");
+    let flaky = if cfg!(windows) {
+        format!("if not exist \"{m}\" (type nul > \"{m}\" & exit 1)")
+    } else {
+        format!("test -f '{m}' || {{ touch '{m}'; exit 1; }}")
+    };
+    write_config(&r.root, 1, &format!("task = []\ntrain = {}\nflaky_retries = 1", cmds(&[flaky])), "");
+    let id = add(&r.root, "Normal change");
+    ft_ok(&r.root, &["run"]);
+    let out = ft_ok(&r.root, &["train"]);
+    assert!(out.contains("passed"), "{out}");
+    assert_eq!(status_of(&r.root, &id), "integrable");
+    assert!(train_log(&r.root, &out).contains("passed on retry 1"));
+}
+
+#[test]
+fn remote_base_chained_trains_drop_and_landing() {
+    let dir = tempfile::tempdir().unwrap();
+    let remote = dir.path().join("remote.git");
+    let root = dir.path().join("project");
+    let other = dir.path().join("other");
+    let rs = remote.to_string_lossy().replace('\\', "/");
+    git(dir.path(), &["init", "-q", "--bare", "-b", "main", &rs]);
+    for d in [&root, &other] {
+        git(dir.path(), &["clone", "-q", &rs, &d.to_string_lossy().replace('\\', "/")]);
+        git(d, &["config", "user.name", "Test"]);
+        git(d, &["config", "user.email", "test@example.com"]);
+        git(d, &["config", "core.autocrlf", "false"]);
+    }
+    std::fs::write(root.join("README.md"), "x\n").unwrap();
+    git(&root, &["add", "."]);
+    git(&root, &["commit", "-q", "-m", "init"]);
+    git(&root, &["push", "-q", "origin", "HEAD:main"]);
+    git(&root, &["branch", "-q", "-u", "origin/main"]);
+    // Someone else advances the remote; the local main stays behind.
+    git(&other, &["pull", "-q", "origin", "main"]);
+    std::fs::write(other.join("remote.txt"), "from remote\n").unwrap();
+    git(&other, &["add", "."]);
+    git(&other, &["commit", "-q", "-m", "remote change"]);
+    git(&other, &["push", "-q", "origin", "HEAD:main"]);
+
+    let out = ft_ok(&root, &["init"]);
+    assert!(out.contains("base:          origin/main"), "{out}");
+    write_config(&root, 2, "commands = []", "");
+    std::fs::write(
+        root.join("ForgeTrain.toml"),
+        std::fs::read_to_string(root.join("ForgeTrain.toml"))
+            .unwrap()
+            .replace("target_branch = \"main\"", "target_branch = \"main\"\nbase = \"origin/main\"\nfetch = true"),
+    )
+    .unwrap();
+    let doctor = ft_ok(&root, &["doctor"]);
+    assert!(doctor.contains("base: origin/main"), "{doctor}");
+
+    // Tasks start from the fetched remote state, not from the stale local main.
+    let t1 = add(&root, "First change");
+    ft_ok(&root, &["run"]);
+    assert_eq!(git(&root, &["show", &format!("forgetrain/task-{t1}:remote.txt")]), "from remote");
+    let out1 = ft_ok(&root, &["train"]);
+    assert!(out1.contains("passed"), "{out1}");
+    let train1 = out1.split_whitespace().nth(1).unwrap().to_string();
+
+    // The next train stacks on the candidate that has not landed yet.
+    let t2 = add(&root, "Second change");
+    ft_ok(&root, &["run"]);
+    let out2 = ft_ok(&root, &["train"]);
+    assert!(out2.contains(&format!("Stacked on train {train1}")), "{out2}");
+    let train2 = out2.split_whitespace().nth(1).unwrap().to_string();
+    let files = git(&root, &["ls-tree", "--name-only", &format!("forgetrain/train-{train2}")]);
+    assert!(files.contains(&format!("task-{t1}.txt")) && files.contains(&format!("task-{t2}.txt")), "{files}");
+
+    // Dropping the first train drops the stacked one too; both tasks are integrated again.
+    let out = ft_ok(&root, &["train", "--drop", &train1]);
+    assert!(out.contains(&train1) && out.contains(&train2), "{out}");
+    assert_eq!(status_of(&root, &t1), "completed");
+    assert_eq!(status_of(&root, &t2), "ready", "t2 was started on the dropped candidate and is redone");
+    ft_ok(&root, &["run"]);
+    let out3 = ft_ok(&root, &["train"]);
+    assert!(out3.contains("2 accepted") && !out3.contains("Stacked"), "{out3}");
+    let train3 = out3.split_whitespace().nth(1).unwrap().to_string();
+
+    // The candidate lands on the remote: sync marks its tasks merged and the train landed.
+    git(&root, &["push", "-q", "origin", &format!("forgetrain/train-{train3}:main")]);
+    let out = ft_ok(&root, &["sync"]);
+    assert!(out.starts_with("2 task(s) marked merged"), "{out}");
+    assert_eq!(status_of(&root, &t1), "merged");
+    assert!(ft_ok(&root, &["trains"]).lines().any(|l| l.starts_with(&train3) && l.contains("landed")));
+
+    // A squash-merged task (no ancestry) is still recognised as merged.
+    let t3 = add(&root, "Third change");
+    ft_ok(&root, &["run"]);
+    git(&other, &["pull", "-q", "origin", "main"]);
+    git(&other, &["fetch", "-q", &root.to_string_lossy().replace('\\', "/"), &format!("forgetrain/task-{t3}")]);
+    git(&other, &["merge", "-q", "--squash", "FETCH_HEAD"]);
+    git(&other, &["commit", "-q", "-m", "squashed third change"]);
+    git(&other, &["push", "-q", "origin", "HEAD:main"]);
+    let out = ft_ok(&root, &["train"]);
+    assert!(out.contains("No completed tasks"), "already-merged work is not re-integrated: {out}");
+    assert_eq!(status_of(&root, &t3), "merged");
+}
+
+fn append_config(root: &Path, text: &str) {
+    let mut cfg = std::fs::read_to_string(root.join("ForgeTrain.toml")).unwrap();
+    cfg.push('\n');
+    cfg.push_str(text);
+    std::fs::write(root.join("ForgeTrain.toml"), cfg).unwrap();
+}
+
+fn ticket_status(root: &Path) -> Value {
+    serde_json::from_str(&std::fs::read_to_string(root.join("tickets/.forgetrain-status.json")).unwrap()).unwrap()
+}
+
+#[test]
+fn files_connector_imports_reports_and_lands() {
+    let r = setup(2, "");
+    std::fs::create_dir(r.root.join("tickets")).unwrap();
+    std::fs::write(r.root.join("tickets/first.md"), "# First ticket\n\nDo the first thing.\n").unwrap();
+    std::fs::write(r.root.join("tickets/second.md"), "# Second ticket\nDo the second thing.\n").unwrap();
+    append_config(&r.root, "[[connectors]]\nname = \"todo\"\nbuiltin = \"files\"\nimport_as = \"ready\"\n");
+
+    let out = ft_ok(&r.root, &["connector", "test", "todo"]);
+    assert!(out.contains("follows the protocol"), "{out}");
+    assert!(ft_ok(&r.root, &["doctor"]).contains("connector todo: builtin files: list, update"));
+    let out = ft_ok(&r.root, &["import"]);
+    assert!(out.contains("todo: 2 new task(s)"), "{out}");
+    assert!(ft_ok(&r.root, &["import"]).contains("todo: 0 new task(s)"), "tickets are imported once");
+    let all = tasks(&r.root);
+    let first = all.iter().find(|t| t["ext_id"] == "first").unwrap();
+    assert_eq!(first["source"], "todo");
+    assert_eq!(first["status"], "ready");
+    assert!(first["description"].as_str().unwrap().contains("Do the first thing.\n\nTicket: tickets/first.md"));
+    let id = first["id"].as_str().unwrap().to_string();
+
+    ft_ok(&r.root, &["run", "--limit", "5"]);
+    assert_eq!(ticket_status(&r.root)["first"]["event"], "completed");
+    ft_ok(&r.root, &["train"]);
+    let st = ticket_status(&r.root);
+    assert_eq!(st["first"]["event"], "integrable");
+    assert!(st["first"]["message"].as_str().unwrap().contains("forgetrain/train-"), "{st}");
+
+    // Landing in the base moves the ticket file to done/.
+    let cand = git(&r.root, &["for-each-ref", "--format=%(refname:short)", "refs/heads/forgetrain/train-*"]);
+    git(&r.root, &["merge", "-q", "--ff-only", cand.lines().next().unwrap()]);
+    ft_ok(&r.root, &["sync"]);
+    assert_eq!(status_of(&r.root, &id), "merged");
+    assert!(r.root.join("tickets/done/first.md").exists() && r.root.join("tickets/done/second.md").exists());
+
+    // A report that cannot be delivered is kept for retry and does not affect the task.
+    std::fs::write(r.root.join("tickets/third.md"), "# Third ticket\n").unwrap();
+    ft_ok(&r.root, &["import"]);
+    std::fs::remove_file(r.root.join("tickets/third.md")).unwrap();
+    let third = tasks(&r.root).iter().find(|t| t["ext_id"] == "third").unwrap()["id"].as_str().unwrap().to_string();
+    let out = ft(&r.root, &["task", "backlog", &third]);
+    assert!(out.status.success());
+    ft_ok(&r.root, &["task", "cancel", &third]);
+    let status = ft_ok(&r.root, &["connector", "status"]);
+    assert!(status.contains("Reports pending: 0") || status.contains("Reports pending: 1"), "{status}");
+    assert!(status.contains(&format!("task {third} cancelled")) && status.contains("not found"), "{status}");
+    assert_eq!(status_of(&r.root, &third), "cancelled");
+}
+
+/// A real Python 3 interpreter (the Windows Store alias does not count).
+fn python() -> Option<String> {
+    ["python3", "python", "py"].into_iter().map(String::from).find(|p| {
+        Command::new(p)
+            .args(["-c", "import sys; print(sys.version_info[0])"])
+            .output()
+            .map(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "3")
+            .unwrap_or(false)
+    })
+}
+
+#[test]
+fn external_python_connector_with_delivery() {
+    let Some(py) = python() else {
+        eprintln!("skipping: no Python 3 interpreter found");
+        return;
+    };
+    let r = setup(1, "");
+    let remote = r.root.parent().unwrap().join("remote.git");
+    let rs = remote.to_string_lossy().replace('\\', "/");
+    git(r.root.parent().unwrap(), &["init", "-q", "--bare", &rs]);
+    git(&r.root, &["remote", "add", "origin", &rs]);
+    git(&r.root, &["push", "-q", "origin", "main"]);
+    let store = r.root.parent().unwrap().join("tracker.json");
+    std::fs::write(
+        &store,
+        r#"[{"id": "T-1", "title": "Normal ticket", "body": "from the tracker", "status": "open"},
+            {"id": "T-2", "title": "Closed ticket", "status": "done"}]"#,
+    )
+    .unwrap();
+    let template = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("examples/connectors/template_connector.py");
+    append_config(
+        &r.root,
+        &format!(
+            "[integration]\ndelivery = \"tracker\"\n\n[[connectors]]\nname = \"tracker\"\ncommand = [{:?}, {}]\n\
+             import_as = \"ready\"\nreport = [\"started\", \"integrable\"]\noptions = {{ file = {} }}\n",
+            py,
+            toml_str(&template),
+            toml_str(&store)
+        ),
+    );
+    let out = ft_ok(&r.root, &["connector", "test", "tracker"]);
+    assert!(out.contains("deliver (dry run)") && out.contains("follows the protocol"), "{out}");
+    assert!(ft_ok(&r.root, &["import"]).contains("tracker: 1 new task(s)"));
+    ft_ok(&r.root, &["run"]);
+    let out = ft_ok(&r.root, &["train"]);
+    assert!(out.contains("passed") && out.contains("Pull request: file://"), "{out}");
+
+    let data: Value = serde_json::from_str(&std::fs::read_to_string(&store).unwrap()).unwrap();
+    let events: Vec<&str> =
+        data["tickets"][0]["history"].as_array().unwrap().iter().map(|h| h["event"].as_str().unwrap()).collect();
+    assert_eq!(events, ["started", "integrable"], "only the configured events are reported");
+    assert_eq!(data["deliveries"][0]["tickets"][0], "T-1", "{data}");
+    let branch = data["deliveries"][0]["branch"].as_str().unwrap().to_string();
+    assert!(git(&r.root, &["ls-remote", "origin", &branch]).contains(&branch), "candidate was pushed before delivery");
+}
+
+#[test]
+fn server_imports_and_reports_in_the_background() {
+    let r = setup(1, "[integration]\nbatch_size = 1\n\n[server]\nbind = \"127.0.0.1:0\"\npoll_seconds = 1\n");
+    std::fs::create_dir(r.root.join("tickets")).unwrap();
+    std::fs::write(r.root.join("tickets/bg.md"), "# Background ticket\n").unwrap();
+    append_config(&r.root, "[[connectors]]\nname = \"todo\"\nbuiltin = \"files\"\nimport_as = \"ready\"\n");
+    ft_ok(&r.root, &["serve", "--detach"]);
+    struct Guard(PathBuf);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let _ = ft(&self.0, &["stop"]);
+        }
+    }
+    let _guard = Guard(r.root.clone());
+    wait_for("import + run + train", Duration::from_secs(60), || {
+        tasks(&r.root).first().is_some_and(|t| t["status"] == "integrable")
+    });
+    wait_for("integrable report", Duration::from_secs(30), || {
+        std::fs::read_to_string(r.root.join("tickets/.forgetrain-status.json"))
+            .is_ok_and(|s| s.contains("\"integrable\""))
+    });
 }

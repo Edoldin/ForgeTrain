@@ -1,15 +1,17 @@
 //! Orchestration core: task execution, validation, integration trains, recovery and scheduling.
 
-use crate::config::Config;
-use crate::store::{Store, Task, Train, short_id};
+use crate::config::{Config, ConnectorConfig};
+use crate::connectors::Connector;
+use crate::store::{OutboxItem, Store, Task, Train, short_id};
 use crate::{agent, gitops, procs};
 use anyhow::{Context, Result, anyhow, bail};
-use std::collections::HashSet;
+use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Set on Ctrl+C / SIGTERM / API shutdown. Running agents are stopped and re-queued.
 pub static SHUTDOWN: AtomicBool = AtomicBool::new(false);
@@ -21,6 +23,13 @@ pub fn shutting_down() -> bool {
 pub fn state_dir(root: &Path) -> PathBuf {
     root.join(".forgetrain")
 }
+
+/// Minimum time between two fetches of the base ref.
+const FETCH_INTERVAL: Duration = Duration::from_secs(30);
+/// How often the server checks whether integrated tasks landed in the base.
+const SYNC_INTERVAL: Duration = Duration::from_secs(60);
+/// A report that failed this many times is given up (visible in `forgetrain connector status`).
+pub const REPORT_ATTEMPTS: i64 = 8;
 
 enum Check {
     Pass,
@@ -34,6 +43,58 @@ enum End {
     Interrupted,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Stage {
+    Task,
+    Train,
+    Isolation,
+}
+
+impl Stage {
+    fn env(self) -> &'static str {
+        match self {
+            Stage::Task => "task",
+            Stage::Train => "train",
+            Stage::Isolation => "isolation",
+        }
+    }
+}
+
+/// Outcome of assembling a train.
+struct Assembly {
+    accepted: Vec<Task>,
+    rejected: Vec<(Task, String)>,
+    /// Tasks whose changes turned out to be in the base already.
+    redundant: Vec<Task>,
+    /// Rejected tasks whose only problem was a merge conflict.
+    conflicted: HashSet<String>,
+}
+
+/// State for culprit search during a failed train.
+struct Isolation<'a> {
+    ws: &'a Path,
+    floor: String,
+    log: &'a Path,
+    order: HashMap<String, usize>,
+    memo: HashMap<String, bool>,
+    accepted: Vec<Task>,
+    rejected: Vec<(Task, String)>,
+    last_failure: String,
+    runs: usize,
+    /// FORGETRAIN_STAGE for isolation runs: "train" unless dedicated isolation checks are configured.
+    stage: Stage,
+}
+
+impl Isolation<'_> {
+    fn sorted(&self, mut v: Vec<Task>) -> Vec<Task> {
+        v.sort_by_key(|t| self.order[&t.id]);
+        v
+    }
+    fn key(set: &[Task]) -> String {
+        set.iter().map(|t| t.id.as_str()).collect::<Vec<_>>().join(",")
+    }
+}
+
 pub struct Engine {
     pub root: PathBuf,
     pub cfg: Config,
@@ -41,6 +102,11 @@ pub struct Engine {
     git_lock: Mutex<()>,
     active: Mutex<HashSet<String>>,
     train_busy: AtomicBool,
+    last_fetch: Mutex<Option<Instant>>,
+    last_sync: Mutex<Option<Instant>>,
+    last_import: Mutex<HashMap<String, Instant>>,
+    importing: AtomicBool,
+    reporting: AtomicBool,
 }
 
 /// Exclusive lock: only one process (server or CLI runner) executes tasks per repository.
@@ -63,6 +129,11 @@ impl Engine {
             git_lock: Mutex::new(()),
             active: Mutex::new(HashSet::new()),
             train_busy: AtomicBool::new(false),
+            last_fetch: Mutex::new(None),
+            last_sync: Mutex::new(None),
+            last_import: Mutex::new(HashMap::new()),
+            importing: AtomicBool::new(false),
+            reporting: AtomicBool::new(false),
         })
     }
 
@@ -114,6 +185,60 @@ impl Engine {
         self.train_busy.load(Ordering::SeqCst)
     }
 
+    // ---------------------------------------------------------------- base
+
+    /// Resolve the base ref to a commit, fetching its remote first when configured.
+    /// A failed fetch is logged and the last known remote state is used.
+    pub fn base_commit(&self, force_fetch: bool) -> Result<String> {
+        let base = self.cfg.project.base_ref();
+        if self.cfg.project.fetch {
+            let mut last = self.last_fetch.lock().unwrap();
+            if force_fetch || last.is_none_or(|t| t.elapsed() >= FETCH_INTERVAL) {
+                if let Err(e) = gitops::fetch_ref(&self.root, base) {
+                    eprintln!("[forgetrain] warning: fetching {base} failed, using the last known state: {e:#}");
+                    let _ = self.store.event(None, None, "fetch_failed", &format!("{base}: {e:#}"));
+                }
+                *last = Some(Instant::now());
+            }
+        }
+        gitops::rev(&self.root, base).with_context(|| {
+            format!("base '{base}' not found (check project.base / project.target_branch in ForgeTrain.toml)")
+        })
+    }
+
+    /// Mark integrated (or completed) tasks whose changes are already in the base as `merged`,
+    /// and trains whose tasks all landed as `landed`. Returns the number of tasks marked.
+    pub fn sync_landed(&self, force_fetch: bool) -> Result<usize> {
+        let base = self.base_commit(force_fetch)?;
+        let mut n = 0;
+        for status in ["integrable", "completed"] {
+            for t in self.store.tasks(Some(status))? {
+                let Some(head) = t.head_commit.as_deref() else { continue };
+                if gitops::rev(&self.root, head).is_err() || !gitops::already_contains(&self.root, &base, head) {
+                    continue;
+                }
+                let note =
+                    if status == "integrable" { "landed in the base" } else { "changes already present in the base" };
+                self.store.transition(&t.id, "merged", None)?;
+                self.store.event(Some(&t.id), None, "merged", note)?;
+                n += 1;
+            }
+        }
+        for train in self.store.trains(200)? {
+            if !matches!(train.status.as_str(), "passed" | "partial") || train.accepted.is_empty() {
+                continue;
+            }
+            let all_merged =
+                train.accepted.iter().all(|id| self.store.task(id).map(|t| t.status == "merged").unwrap_or(false));
+            let head_in_base = train.head_commit.as_deref().is_some_and(|h| gitops::is_ancestor(&self.root, h, &base));
+            if all_merged || head_in_base {
+                self.store.set_train_status(&train.id, "landed", "all accepted tasks are in the base")?;
+            }
+        }
+        *self.last_sync.lock().unwrap() = Some(Instant::now());
+        Ok(n)
+    }
+
     // ---------------------------------------------------------------- tasks
 
     /// Execute one ready task to completion. Returns the final status.
@@ -150,30 +275,71 @@ impl Engine {
         Ok(final_status.to_string())
     }
 
+    fn prompt_extra(&self) -> String {
+        let mut extra = self.cfg.agent.instructions.trim().to_string();
+        let file = self.cfg.agent.prompt_file.trim();
+        if !file.is_empty() {
+            let p = self.root.join(file);
+            match std::fs::read_to_string(&p) {
+                Ok(text) => {
+                    if !extra.is_empty() {
+                        extra.push_str("\n\n");
+                    }
+                    extra.push_str(text.trim());
+                }
+                Err(e) => eprintln!("[forgetrain] warning: cannot read agent.prompt_file {}: {e}", p.display()),
+            }
+        }
+        extra
+    }
+
     fn execute(&self, id: &str) -> Result<End> {
         let task = self.store.task(id)?;
         let log = self.log_path(id);
-        let target = &self.cfg.project.target_branch;
+        let base_ref = self.cfg.project.base_ref().to_string();
         procs::log_line(
             &log,
             &format!("\n=== forgetrain: attempt {} started {} ===", task.attempts, crate::store::now()),
         );
         let branch = format!("forgetrain/task-{}", task.id);
         let ws = self.cfg.work_root(&self.root).join(&task.id);
-        {
+        let fresh = !gitops::branch_exists(&self.root, &branch);
+        let start = {
             let _g = self.git_lock.lock().unwrap();
             if !gitops::is_worktree(&ws) {
                 if ws.exists() {
                     gitops::remove_worktree(&self.root, &ws)?;
                 }
-                gitops::rev(&self.root, target).with_context(|| format!("target branch '{target}' not found"))?;
-                gitops::add_worktree(&self.root, &ws, &branch, target).context("creating task worktree")?;
+                if fresh {
+                    // New work starts on top of accepted-but-unlanded candidates so it cannot conflict with them.
+                    let (start, from) = self.integration_tip()?;
+                    let what = match &from {
+                        Some(t) => format!("candidate of train {t} (not landed yet)"),
+                        None => base_ref.clone(),
+                    };
+                    procs::log_line(&log, &format!("--- worktree from {what} @ {}", short(&start)));
+                    self.store.set_start(id, &start)?;
+                }
+                let start = self.store.task(id)?.start_commit.unwrap_or_else(|| base_ref.clone());
+                gitops::add_worktree(&self.root, &ws, &branch, &start).context("creating task worktree")?;
             }
-        }
+            self.store.task(id)?.start_commit.unwrap_or_else(|| base_ref.clone())
+        };
         self.store.set_workspace(id, &branch, &ws.to_string_lossy())?;
 
         let stop = || shutting_down() || self.store.cancel_requested(id);
-        let prompt = agent::prompt(&task, target, &self.cfg.validation.commands, self.cfg.agent.auto_commit);
+        let extra = self.prompt_extra();
+        let prompt = agent::prompt(
+            &task,
+            &agent::PromptContext {
+                target: &self.cfg.project.target_branch,
+                task_checks: self.cfg.validation.task_checks(),
+                train_checks: self.cfg.validation.train_checks(),
+                auto_commit: self.cfg.agent.auto_commit,
+                extra: &extra,
+                fresh,
+            },
+        );
         let prompt_file = state_dir(&self.root).join("logs").join(format!("{}.prompt.md", task.id));
         std::fs::write(&prompt_file, &prompt)?;
         let spec = agent::spec(&self.cfg.agent, &self.root, &ws, &task, &prompt, &prompt_file, &log)?;
@@ -196,10 +362,10 @@ impl Engine {
                 bail!("agent left uncommitted changes (auto_commit = false)");
             }
         }
-        if gitops::commits_ahead(&ws, target, "HEAD")? == 0 {
+        if gitops::commits_ahead(&ws, &start, "HEAD")? == 0 {
             bail!("agent finished without producing any change");
         }
-        match self.validate(&ws, &log, &stop)? {
+        match self.validate(&ws, &log, &stop, self.cfg.validation.task_checks(), Stage::Task)? {
             Check::Pass => {}
             Check::Fail(why) => bail!("{why}"),
             Check::Stopped => return Ok(self.stop_reason()),
@@ -211,25 +377,43 @@ impl Engine {
         if shutting_down() { End::Interrupted } else { End::Cancelled }
     }
 
-    fn validate(&self, dir: &Path, log: &Path, stop: &dyn Fn() -> bool) -> Result<Check> {
-        for command in &self.cfg.validation.commands {
-            procs::log_line(log, &format!("--- validation: {command}"));
-            let mut spec = procs::shell_spec(&self.cfg.validation.shell, command, dir, log);
-            if self.cfg.validation.timeout_minutes > 0 {
-                spec.timeout = Some(Duration::from_secs(self.cfg.validation.timeout_minutes * 60));
-            }
-            match procs::run(spec, stop)? {
-                procs::Outcome::Exited(Some(0)) => {}
-                procs::Outcome::Exited(code) => {
-                    return Ok(Check::Fail(format!("validation '{command}' failed with {}", fmt_code(code))));
+    fn validate(
+        &self,
+        dir: &Path,
+        log: &Path,
+        stop: &dyn Fn() -> bool,
+        commands: &[String],
+        stage: Stage,
+    ) -> Result<Check> {
+        let v = &self.cfg.validation;
+        for command in commands {
+            let mut attempt = 0;
+            loop {
+                procs::log_line(log, &format!("--- {} check: {command}", stage.env()));
+                let mut spec = procs::shell_spec(&v.shell, command, dir, log);
+                spec.env.push(("FORGETRAIN_STAGE".into(), stage.env().into()));
+                if v.timeout_minutes > 0 {
+                    spec.timeout = Some(Duration::from_secs(v.timeout_minutes * 60));
                 }
-                procs::Outcome::TimedOut => {
-                    return Ok(Check::Fail(format!(
-                        "validation '{command}' timed out after {} minutes",
-                        self.cfg.validation.timeout_minutes
-                    )));
+                let failure = match procs::run(spec, stop)? {
+                    procs::Outcome::Exited(Some(0)) => {
+                        if attempt > 0 {
+                            procs::log_line(log, &format!("--- '{command}' passed on retry {attempt} (flaky?)"));
+                            let _ = self.store.event(None, None, "flaky_check", command);
+                        }
+                        break;
+                    }
+                    procs::Outcome::Exited(code) => format!("check '{command}' failed with {}", fmt_code(code)),
+                    procs::Outcome::TimedOut => {
+                        format!("check '{command}' timed out after {} minutes", v.timeout_minutes)
+                    }
+                    procs::Outcome::Cancelled => return Ok(Check::Stopped),
+                };
+                if attempt >= v.flaky_retries {
+                    return Ok(Check::Fail(failure));
                 }
-                procs::Outcome::Cancelled => return Ok(Check::Stopped),
+                attempt += 1;
+                procs::log_line(log, &format!("--- {failure}; retrying ({attempt}/{})", v.flaky_retries));
             }
         }
         Ok(Check::Pass)
@@ -262,8 +446,8 @@ impl Engine {
     pub fn clean(&self, include_failed: bool) -> Result<usize> {
         let mut n = 0;
         for t in self.store.tasks(None)? {
-            let eligible =
-                matches!(t.status.as_str(), "integrable" | "cancelled") || (include_failed && t.status == "failed");
+            let eligible = matches!(t.status.as_str(), "integrable" | "merged" | "cancelled")
+                || (include_failed && t.status == "failed");
             if let (true, Some(ws)) = (eligible, &t.workspace) {
                 let _g = self.git_lock.lock().unwrap();
                 gitops::remove_worktree(&self.root, Path::new(ws))?;
@@ -276,9 +460,41 @@ impl Engine {
 
     // ---------------------------------------------------------------- trains
 
-    /// Integrate a batch of completed tasks onto the target branch in a candidate branch.
-    /// Failing tasks are isolated and rejected individually; the rest still integrate.
-    pub fn train(&self, batch: Option<usize>) -> Result<Option<Train>> {
+    /// Where new work starts: the newest accepted candidate that has not landed yet (when chaining),
+    /// otherwise the base. Returns (commit, train id it came from).
+    pub fn integration_tip(&self) -> Result<(String, Option<String>)> {
+        let base = self.base_commit(false)?;
+        if self.cfg.integration.chain
+            && let Some(p) = self.chain_parent(&base)?
+            && let Some(head) = p.head_commit
+        {
+            return Ok((head, Some(p.id)));
+        }
+        Ok((base, None))
+    }
+
+    /// Accepted candidate that has not landed in the base yet; the next train stacks on it.
+    fn chain_parent(&self, base: &str) -> Result<Option<Train>> {
+        for t in self.store.trains(50)? {
+            if !matches!(t.status.as_str(), "passed" | "partial") {
+                continue;
+            }
+            let Some(head) = t.head_commit.as_deref() else { continue };
+            if gitops::rev(&self.root, head).is_err() || gitops::is_ancestor(&self.root, head, base) {
+                continue;
+            }
+            let pending =
+                t.accepted.iter().any(|id| self.store.task(id).map(|x| x.status == "integrable").unwrap_or(false));
+            if pending {
+                return Ok(Some(t));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Integrate a batch of completed tasks in a candidate branch on top of the base (or of the
+    /// previous accepted candidate, when chaining). Failing tasks are isolated and rejected.
+    pub fn train(&self, batch: Option<usize>, no_chain: bool) -> Result<Option<Train>> {
         if self.train_busy.swap(true, Ordering::SeqCst) {
             bail!("an integration train is already running");
         }
@@ -290,39 +506,69 @@ impl Engine {
         }
         let _reset = Reset(&self.train_busy);
 
+        // Refresh the base and retire work that already landed, so it is neither re-integrated nor chained on.
+        self.sync_landed(true)?;
+        let base = self.base_commit(false)?;
         let n = batch.unwrap_or(self.cfg.integration.batch_size).max(1);
-        let mut tasks = self.store.tasks(Some("completed"))?;
-        // Queue order (tasks() is ordered by creation), so integration is deterministic.
-
+        let mut tasks = self.store.tasks(Some("completed"))?; // queue (creation) order
         tasks.truncate(n);
         if tasks.is_empty() {
             return Ok(None);
         }
-        let target = self.cfg.project.target_branch.clone();
+
+        let mut parent = if self.cfg.integration.chain && !no_chain { self.chain_parent(&base)? } else { None };
+        let mut chain_note = String::new();
+        if let Some(p) = &parent {
+            let head = p.head_commit.clone().unwrap_or_default();
+            if !gitops::is_ancestor(&self.root, &base, &head) && gitops::merge_tree(&self.root, &head, &base).is_none()
+            {
+                chain_note = format!("; not chained on train {} (it conflicts with the updated base)", p.id);
+                parent = None;
+            }
+        }
+
         let tid = short_id();
         let branch = format!("forgetrain/train-{tid}");
-        let base = gitops::rev(&self.root, &target).with_context(|| format!("target branch '{target}' not found"))?;
         let ws = self.cfg.work_root(&self.root).join(format!("train-{tid}"));
         let log = self.log_path(&format!("train-{tid}"));
-        self.store.create_train(&tid, &branch, &base)?;
-        procs::log_line(&log, &format!("=== train {tid}: base {base}, {} task(s) ===", tasks.len()));
+        let start = parent.as_ref().and_then(|p| p.head_commit.clone()).unwrap_or_else(|| base.clone());
+        self.store.create_train(&tid, &branch, &base, parent.as_ref().map(|p| p.id.as_str()))?;
+        procs::log_line(
+            &log,
+            &format!(
+                "=== train {tid}: base {} @ {}{}, {} task(s), isolation = {} ===",
+                self.cfg.project.base_ref(),
+                short(&base),
+                parent.as_ref().map(|p| format!(", stacked on train {}", p.id)).unwrap_or_default(),
+                tasks.len(),
+                self.cfg.integration.isolation
+            ),
+        );
 
-        let setup = {
-            let _g = self.git_lock.lock().unwrap();
-            gitops::add_worktree(&self.root, &ws, &branch, &base)
-        };
-        let outcome = setup.and_then(|_| self.assemble(&ws, &base, &tasks, &log));
+        let setup = (|| {
+            {
+                let _g = self.git_lock.lock().unwrap();
+                gitops::add_worktree(&self.root, &ws, &branch, &start)?;
+            }
+            if parent.is_some() && !gitops::is_ancestor(&ws, &base, "HEAD") {
+                let msg = format!("Update ForgeTrain train {tid} with {}", self.cfg.project.base_ref());
+                gitops::git_with_identity(&ws, &["merge", "--no-ff", "--no-edit", "-q", "-m", &msg, &base])
+                    .context("merging the updated base into the chained candidate")?;
+            }
+            Ok(())
+        })();
+        let outcome = setup.and_then(|_| self.assemble(&ws, &tasks, &log));
         let head = gitops::rev(&ws, "HEAD").ok();
         {
             let _g = self.git_lock.lock().unwrap();
             let _ = gitops::remove_worktree(&self.root, &ws);
         }
 
-        let (accepted, rejected) = match outcome {
+        let Assembly { accepted, rejected, redundant, conflicted } = match outcome {
             Ok(Some(r)) => r,
             Ok(None) => {
                 self.store.finish_train(&tid, "interrupted", head.as_deref(), &[], &[], None, "stopped by shutdown")?;
-                return Ok(self.store.trains(50)?.into_iter().find(|t| t.id == tid));
+                return Ok(Some(self.store.train(&tid)?));
             }
             Err(e) => {
                 let msg = format!("{e:#}");
@@ -332,26 +578,51 @@ impl Engine {
             }
         };
 
+        let mut requeued = 0;
         for (t, why) in &rejected {
             self.store.transition(&t.id, "failed", Some(&format!("rejected by train {tid}: {why}")))?;
+            // A conflict is not the agent's fault: redo the task on top of the code it conflicted with.
+            if conflicted.contains(&t.id) && t.attempts <= self.cfg.integration.conflict_retries as i64 {
+                self.retry(&t.id, true)?;
+                self.store.event(
+                    Some(&t.id),
+                    Some(&tid),
+                    "requeued",
+                    "merge conflict; retrying from the current code",
+                )?;
+                requeued += 1;
+            }
+        }
+        for t in &redundant {
+            self.store.transition(&t.id, "merged", None)?;
+            self.store.event(Some(&t.id), Some(&tid), "merged", "changes already present in the base")?;
         }
         for t in &accepted {
             self.store.set_train(&t.id, &tid)?;
             self.store.transition(&t.id, "integrable", None)?;
         }
-        let status = if rejected.is_empty() {
-            "passed"
-        } else if accepted.is_empty() {
-            "failed"
-        } else {
-            "partial"
+        let status = match (accepted.is_empty(), rejected.is_empty()) {
+            (false, true) => "passed",
+            (false, false) => "partial",
+            (true, false) => "failed",
+            (true, true) => "empty",
         };
         let mut details = format!("{} accepted, {} rejected", accepted.len(), rejected.len());
+        if !redundant.is_empty() {
+            details.push_str(&format!(", {} already in base", redundant.len()));
+        }
+        if requeued > 0 {
+            details.push_str(&format!(", {requeued} requeued after a merge conflict"));
+        }
+        if let Some(p) = &parent {
+            details.push_str(&format!("; stacked on train {}", p.id));
+        }
+        details.push_str(&chain_note);
         let mut pr_url = None;
         if accepted.is_empty() {
             let _ = gitops::delete_branch(&self.root, &branch);
-        } else if self.cfg.integration.push || self.cfg.integration.create_pr {
-            match self.publish(&branch, &tid, &accepted) {
+        } else if self.cfg.integration.push || self.delivery_connector().is_some() {
+            match self.publish(&branch, &tid, &accepted, parent.as_ref()) {
                 Ok(url) => pr_url = url,
                 Err(e) => details.push_str(&format!("; publish failed: {e:#}")),
             }
@@ -360,67 +631,205 @@ impl Engine {
         let acc: Vec<String> = accepted.iter().map(|t| t.id.clone()).collect();
         let rej: Vec<String> = rejected.iter().map(|(t, _)| t.id.clone()).collect();
         self.store.finish_train(&tid, status, head.as_deref(), &acc, &rej, pr_url.as_deref(), &details)?;
-        Ok(self.store.trains(50)?.into_iter().find(|t| t.id == tid))
+        Ok(Some(self.store.train(&tid)?))
     }
 
     /// Returns None when interrupted by shutdown.
-    #[allow(clippy::type_complexity)]
-    fn assemble(
-        &self,
-        ws: &Path,
-        base: &str,
-        tasks: &[Task],
-        log: &Path,
-    ) -> Result<Option<(Vec<Task>, Vec<(Task, String)>)>> {
+    fn assemble(&self, ws: &Path, tasks: &[Task], log: &Path) -> Result<Option<Assembly>> {
         let stop = || shutting_down();
-        // Fast path: whole batch at once.
-        let mut all_merged = true;
-        for t in tasks {
-            if let Err(e) = self.merge(ws, t) {
-                procs::log_line(log, &format!("--- batch merge of {} failed: {e:#}", t.id));
-                all_merged = false;
-                break;
-            }
-        }
-        if all_merged {
-            match self.validate(ws, log, &stop)? {
-                Check::Pass => return Ok(Some((tasks.to_vec(), vec![]))),
-                Check::Stopped => return Ok(None),
-                Check::Fail(why) => procs::log_line(log, &format!("--- batch validation failed: {why}")),
-            }
-        }
-        if tasks.len() == 1 {
-            let why = if all_merged {
-                "fails validation on top of the target branch"
-            } else {
-                "conflicts with the target branch"
-            };
-            return Ok(Some((vec![], vec![(tasks[0].clone(), why.to_string())])));
-        }
-        // Isolation: add tasks one by one, keeping only those that merge and validate.
-        procs::log_line(log, "--- isolating failing tasks one by one");
-        gitops::git(ws, &["reset", "--hard", "-q", base])?;
-        let (mut accepted, mut rejected) = (vec![], vec![]);
+        let floor = gitops::rev(ws, "HEAD")?;
+        let mut out = Assembly { accepted: vec![], rejected: vec![], redundant: vec![], conflicted: HashSet::new() };
+
+        // 1. Merge everything. Conflicts are deterministic and need no tests to attribute.
+        let mut merged = vec![];
         for t in tasks {
             let prev = gitops::rev(ws, "HEAD")?;
-            if let Err(e) = self.merge(ws, t) {
-                procs::log_line(log, &format!("--- reject {}: merge conflict ({e:#})", t.id));
-                gitops::git(ws, &["reset", "--hard", "-q", &prev])?;
-                rejected
-                    .push((t.clone(), "merge conflict with the target branch or earlier tasks in the batch".into()));
-                continue;
+            match self.merge(ws, t) {
+                Err(e) => {
+                    procs::log_line(log, &format!("--- reject {}: merge conflict ({e:#})", t.id));
+                    gitops::git(ws, &["reset", "--hard", "-q", &prev])?;
+                    out.conflicted.insert(t.id.clone());
+                    out.rejected.push((t.clone(), "merge conflict with the base or earlier tasks in the batch".into()));
+                }
+                Ok(()) if gitops::tree(ws, "HEAD")? == gitops::tree(ws, &prev)? => {
+                    procs::log_line(log, &format!("--- {}: changes already in the base", t.id));
+                    gitops::git(ws, &["reset", "--hard", "-q", &prev])?;
+                    out.redundant.push(t.clone());
+                }
+                Ok(()) => merged.push(t.clone()),
             }
-            match self.validate(ws, log, &stop)? {
-                Check::Pass => accepted.push(t.clone()),
+        }
+        if merged.is_empty() {
+            return Ok(Some(out));
+        }
+
+        // 2. One full run of the train checks for the whole batch.
+        let train_checks = self.cfg.validation.train_checks();
+        let why = match self.validate(ws, log, &stop, train_checks, Stage::Train)? {
+            Check::Pass => {
+                out.accepted = merged;
+                return Ok(Some(out));
+            }
+            Check::Stopped => return Ok(None),
+            Check::Fail(why) => why,
+        };
+        procs::log_line(log, &format!("--- batch failed: {why}"));
+
+        // 3. Find the culprits.
+        let mode = self.cfg.integration.isolation.as_str();
+        if mode == "none" || merged.len() == 1 {
+            let reason =
+                if merged.len() == 1 { why.clone() } else { format!("batch failed ({why}); isolation = none") };
+            out.rejected.extend(merged.into_iter().map(|t| (t, reason.clone())));
+            gitops::git(ws, &["reset", "--hard", "-q", &floor])?;
+            return Ok(Some(out));
+        }
+        let iso_checks: Vec<String> =
+            self.cfg.integration.isolation_checks.clone().unwrap_or_else(|| train_checks.to_vec());
+        let same_checks = iso_checks.as_slice() == train_checks;
+        let mut st = Isolation {
+            ws,
+            floor: floor.clone(),
+            log,
+            order: merged.iter().enumerate().map(|(i, t)| (t.id.clone(), i)).collect(),
+            memo: HashMap::new(),
+            accepted: vec![],
+            rejected: vec![],
+            last_failure: why.clone(),
+            runs: 0,
+            stage: if same_checks { Stage::Train } else { Stage::Isolation },
+        };
+        if same_checks {
+            st.memo.insert(Isolation::key(&merged), false);
+        }
+        procs::log_line(log, &format!("--- isolating culprits ({mode}) among {} task(s)", merged.len()));
+        let stopped = if mode == "linear" {
+            let mut stopped = false;
+            for t in &merged {
+                let mut candidate = st.accepted.clone();
+                candidate.push(t.clone());
+                match self.iso_test(&mut st, &candidate, &iso_checks)? {
+                    None => {
+                        stopped = true;
+                        break;
+                    }
+                    Some(true) => st.accepted.push(t.clone()),
+                    Some(false) => {
+                        let reason = st.last_failure.clone();
+                        procs::log_line(log, &format!("--- reject {}: {reason}", t.id));
+                        st.rejected.push((t.clone(), reason));
+                    }
+                }
+            }
+            stopped
+        } else {
+            self.bisect(&mut st, merged.clone(), &iso_checks)?
+        };
+        if stopped {
+            return Ok(None);
+        }
+        procs::log_line(
+            log,
+            &format!(
+                "--- isolation done after {} check run(s): {} accepted, {} rejected",
+                st.runs,
+                st.accepted.len(),
+                st.rejected.len()
+            ),
+        );
+
+        // Leave the worktree at the accepted set; re-check with the full suite if isolation used cheaper checks.
+        let accepted = std::mem::take(&mut st.accepted);
+        let mut rejected = std::mem::take(&mut st.rejected);
+        if self.build(ws, &floor, &accepted)?.is_some() {
+            bail!("could not rebuild the accepted set after isolation");
+        }
+        if !accepted.is_empty() && !same_checks {
+            match self.validate(ws, log, &stop, train_checks, Stage::Train)? {
+                Check::Pass => out.accepted = accepted,
                 Check::Stopped => return Ok(None),
                 Check::Fail(why) => {
-                    procs::log_line(log, &format!("--- reject {}: {why}", t.id));
-                    gitops::git(ws, &["reset", "--hard", "-q", &prev])?;
-                    rejected.push((t.clone(), why));
+                    let reason = format!(
+                        "full train checks failed after isolation ({why}); the failure may come from an \
+                         interaction between tasks or a flaky test"
+                    );
+                    rejected.extend(accepted.into_iter().map(|t| (t, reason.clone())));
+                    gitops::git(ws, &["reset", "--hard", "-q", &floor])?;
+                }
+            }
+        } else {
+            out.accepted = accepted;
+        }
+        out.rejected.extend(rejected);
+        Ok(Some(out))
+    }
+
+    /// Reset to `floor` and merge `set` in order. Returns the id of a conflicting task, if any.
+    fn build(&self, ws: &Path, floor: &str, set: &[Task]) -> Result<Option<String>> {
+        gitops::git(ws, &["reset", "--hard", "-q", floor])?;
+        for t in set {
+            if self.merge(ws, t).is_err() {
+                gitops::git(ws, &["reset", "--hard", "-q", floor])?;
+                return Ok(Some(t.id.clone()));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Does floor + `set` pass the isolation checks? None = stopped by shutdown.
+    fn iso_test(&self, st: &mut Isolation, set: &[Task], checks: &[String]) -> Result<Option<bool>> {
+        let key = Isolation::key(set);
+        if let Some(&known) = st.memo.get(&key) {
+            return Ok(Some(known));
+        }
+        let ids = set.iter().map(|t| t.id.as_str()).collect::<Vec<_>>().join(" + ");
+        let floor = st.floor.clone();
+        if let Some(conflict) = self.build(st.ws, &floor, set)? {
+            procs::log_line(st.log, &format!("--- test [{ids}]: merge conflict at {conflict}"));
+            st.last_failure = format!("merge conflict at task {conflict}");
+            st.memo.insert(key, false);
+            return Ok(Some(false));
+        }
+        st.runs += 1;
+        procs::log_line(st.log, &format!("--- test [{ids}]"));
+        let result = match self.validate(st.ws, st.log, &|| shutting_down(), checks, st.stage)? {
+            Check::Pass => true,
+            Check::Stopped => return Ok(None),
+            Check::Fail(why) => {
+                st.last_failure = why;
+                false
+            }
+        };
+        procs::log_line(st.log, &format!("--- test [{ids}]: {}", if result { "pass" } else { "fail" }));
+        st.memo.insert(key, result);
+        Ok(Some(result))
+    }
+
+    /// Precondition: accepted + `set` fails. Accepts the good tasks of `set` and rejects culprits,
+    /// using O(k log n) check runs for k culprits. Returns true if stopped by shutdown.
+    fn bisect(&self, st: &mut Isolation, set: Vec<Task>, checks: &[String]) -> Result<bool> {
+        if set.len() == 1 {
+            let reason = st.last_failure.clone();
+            let t = set.into_iter().next().unwrap();
+            procs::log_line(st.log, &format!("--- reject {}: {reason}", t.id));
+            st.rejected.push((t, reason));
+            return Ok(false);
+        }
+        let mid = set.len() / 2;
+        let (left, right) = (set[..mid].to_vec(), set[mid..].to_vec());
+        for half in [left, right] {
+            let candidate = st.sorted(st.accepted.iter().cloned().chain(half.iter().cloned()).collect());
+            match self.iso_test(st, &candidate, checks)? {
+                None => return Ok(true),
+                Some(true) => st.accepted = candidate,
+                Some(false) => {
+                    if self.bisect(st, half, checks)? {
+                        return Ok(true);
+                    }
                 }
             }
         }
-        Ok(Some((accepted, rejected)))
+        Ok(false)
     }
 
     fn merge(&self, ws: &Path, t: &Task) -> Result<()> {
@@ -433,13 +842,94 @@ impl Engine {
         r.map(|_| ())
     }
 
-    fn publish(&self, branch: &str, tid: &str, tasks: &[Task]) -> Result<Option<String>> {
+    /// Discard an accepted candidate (and every train stacked on it): its tasks go back to
+    /// `completed` so a later train integrates them again.
+    pub fn drop_train(&self, id: &str) -> Result<Vec<String>> {
+        if self.train_running() {
+            bail!("an integration train is running; try again when it finishes");
+        }
+        let target = self.store.train(id)?;
+        if !matches!(target.status.as_str(), "passed" | "partial") {
+            bail!("train {} is '{}'; only passed or partial trains can be dropped", target.id, target.status);
+        }
+        let mut dropped = vec![target.id.clone()];
+        loop {
+            let more: Vec<Train> = self
+                .store
+                .trains(500)?
+                .into_iter()
+                .filter(|t| matches!(t.status.as_str(), "passed" | "partial"))
+                .filter(|t| !dropped.contains(&t.id) && t.parent.as_ref().is_some_and(|p| dropped.contains(p)))
+                .collect();
+            if more.is_empty() {
+                break;
+            }
+            dropped.extend(more.into_iter().map(|t| t.id));
+        }
+        // Tasks that were started on top of a dropped candidate carry its commits: redo them from scratch.
+        let heads: Vec<String> =
+            dropped.iter().filter_map(|id| self.store.train(id).ok().and_then(|t| t.head_commit)).collect();
+        let base = self.base_commit(false)?;
+        let tainted = |t: &Task| {
+            t.start_commit.as_deref().is_some_and(|s| {
+                !gitops::is_ancestor(&self.root, s, &base)
+                    && heads.iter().any(|h| gitops::is_ancestor(&self.root, s, h))
+            })
+        };
+        let all = self.store.tasks(None)?;
+        if let Some(t) = all.iter().find(|t| t.status == "running" && tainted(t)) {
+            bail!("task {} is running on top of this candidate; wait for it to finish or cancel it first", t.id);
+        }
+        for tid in &dropped {
+            let t = self.store.train(tid)?;
+            for task in &t.accepted {
+                if self.store.task(task)?.status == "integrable" {
+                    self.store.transition(task, "completed", Some(&format!("train {tid} dropped")))?;
+                }
+            }
+            self.store.set_train_status(tid, "dropped", &format!("dropped (requested on train {})", target.id))?;
+        }
+        for t in all.iter().filter(|t| tainted(t)) {
+            let reason = "started on top of a dropped candidate; redone from scratch";
+            let current = self.store.task(&t.id)?;
+            match current.status.as_str() {
+                "completed" | "integrable" => {
+                    if current.status == "integrable" {
+                        self.store.transition(&t.id, "completed", Some(reason))?;
+                    }
+                    self.store.transition(&t.id, "failed", Some(reason))?;
+                    self.retry(&t.id, true)?;
+                }
+                "failed" | "cancelled" | "ready" | "backlog" => {
+                    self.discard_workspace(&current)?;
+                    self.store.reset_branch(&t.id)?;
+                }
+                _ => continue,
+            }
+            self.store.event(Some(&t.id), None, "reset", reason)?;
+        }
+        Ok(dropped)
+    }
+
+    /// Connector that opens pull/merge requests: `integration.delivery`, or the built-in github
+    /// connector when the `create_pr = true` shorthand is used.
+    fn delivery_connector(&self) -> Option<ConnectorConfig> {
+        let name = self.cfg.integration.delivery.trim();
+        if !name.is_empty() {
+            return self.cfg.connectors.iter().find(|c| c.name == name).cloned();
+        }
+        self.cfg.integration.create_pr.then(|| ConnectorConfig {
+            name: "github".into(),
+            builtin: "github".into(),
+            import: false,
+            ..Default::default()
+        })
+    }
+
+    fn publish(&self, branch: &str, tid: &str, tasks: &[Task], parent: Option<&Train>) -> Result<Option<String>> {
         let remote = &self.cfg.integration.remote;
         gitops::git(&self.root, &["push", "-u", remote, branch])?;
-        if !self.cfg.integration.create_pr {
-            return Ok(None);
-        }
-        let gh = which::which("gh").map_err(|_| anyhow!("GitHub CLI 'gh' not found on PATH"))?;
+        let Some(cfg) = self.delivery_connector() else { return Ok(None) };
         let title = if tasks.len() == 1 {
             format!("ForgeTrain: {}", tasks[0].title)
         } else {
@@ -447,27 +937,152 @@ impl Engine {
         };
         let mut body = String::from("Integration candidate assembled and validated by ForgeTrain.\n\n");
         for t in tasks {
-            body.push_str(&format!("- `{}` {}\n", t.id, t.title));
+            let link = t.ext_url.as_deref().map(|u| format!(" ({u})")).unwrap_or_default();
+            body.push_str(&format!("- `{}` {}{link}\n", t.id, t.title));
         }
-        let out = std::process::Command::new(gh)
-            .current_dir(&self.root)
-            .args([
-                "pr",
-                "create",
-                "--base",
-                &self.cfg.project.target_branch,
-                "--head",
-                branch,
-                "--title",
-                &title,
-                "--body",
-                &body,
-            ])
-            .output()?;
-        if !out.status.success() {
-            bail!("gh pr create failed: {}", String::from_utf8_lossy(&out.stderr).trim());
+        if let Some(p) = parent {
+            body.push_str(&format!(
+                "\nStacked on train `{}` (`{}`), which is not in the base yet. Merging this also merges that one.\n",
+                p.id, p.branch
+            ));
         }
-        Ok(Some(String::from_utf8_lossy(&out.stdout).trim().to_string()))
+        let request = json!({
+            "branch": branch,
+            "base": self.cfg.project.target_branch,
+            "remote": remote,
+            "title": title,
+            "body": body,
+            "train": { "id": tid, "parent": parent.map(|p| p.id.clone()) },
+            "tasks": tasks.iter().map(task_json).collect::<Vec<_>>(),
+            "dry_run": false,
+        });
+        Connector::new(&cfg, &self.root).deliver(request)
+    }
+
+    // ---------------------------------------------------------------- tickets
+
+    pub fn connector(&self, name: &str) -> Option<&ConnectorConfig> {
+        self.cfg.connectors.iter().find(|c| c.name == name)
+    }
+
+    /// Import new tickets from every importing connector (or only `only`).
+    /// Returns (connector, imported count or error) per connector.
+    pub fn import_tickets(&self, only: Option<&str>) -> Result<Vec<(String, Result<usize>)>> {
+        if let Some(n) = only
+            && self.connector(n).is_none()
+        {
+            bail!("no connector named '{n}' in ForgeTrain.toml");
+        }
+        let mut results = vec![];
+        for cfg in self.cfg.connectors.iter().filter(|c| c.import && only.is_none_or(|n| n == c.name)) {
+            let r = (|| {
+                let tickets = Connector::new(cfg, &self.root).list()?;
+                let mut n = 0;
+                for t in tickets {
+                    let mut description = t.body.trim().to_string();
+                    if let Some(u) = &t.url {
+                        description.push_str(&format!("\n\nTicket: {u}"));
+                    }
+                    let ready = cfg.import_as == "ready";
+                    if self
+                        .store
+                        .import_ticket(&cfg.name, &t.id, t.url.as_deref(), &t.title, &description, ready)?
+                        .is_some()
+                    {
+                        n += 1;
+                    }
+                }
+                Ok(n)
+            })();
+            if let Err(e) = &r {
+                let _ = self.store.event(None, None, "import_failed", &format!("{}: {e:#}", cfg.name));
+            }
+            self.last_import.lock().unwrap().insert(cfg.name.clone(), Instant::now());
+            results.push((cfg.name.clone(), r));
+        }
+        Ok(results)
+    }
+
+    fn report_message(&self, item: &OutboxItem, t: &Task) -> String {
+        let train = item.train_id.as_deref().and_then(|id| self.store.train(id).ok());
+        match item.event.as_str() {
+            "started" => format!(
+                "ForgeTrain started working on this (task `{}`, attempt {}, branch `forgetrain/task-{}`).",
+                t.id, t.attempts, t.id
+            ),
+            "completed" => {
+                "ForgeTrain: implemented and passed the task checks; waiting for an integration train.".into()
+            }
+            "integrable" => {
+                let mut m = match &train {
+                    Some(tr) => format!(
+                        "ForgeTrain: integrated into candidate branch `{}` (train `{}`), which passed the train checks.",
+                        tr.branch, tr.id
+                    ),
+                    None => "ForgeTrain: integrated into a candidate branch that passed the train checks.".into(),
+                };
+                if let Some(url) = train.as_ref().and_then(|tr| tr.pr_url.clone()) {
+                    m.push_str(&format!(" Review: {url}"));
+                }
+                m
+            }
+            "merged" => format!("ForgeTrain: the change landed in `{}`.", self.cfg.project.base_ref()),
+            "failed" => format!(
+                "ForgeTrain: attempt {} failed: {}",
+                t.attempts,
+                t.last_error.as_deref().unwrap_or("see the task log")
+            ),
+            "cancelled" => "ForgeTrain: the task was cancelled.".into(),
+            other => format!("ForgeTrain: {other}"),
+        }
+    }
+
+    /// Deliver pending progress reports to ticket connectors. Returns (sent, failed).
+    pub fn flush_reports(&self) -> Result<(usize, usize)> {
+        if self.reporting.swap(true, Ordering::SeqCst) {
+            return Ok((0, 0));
+        }
+        struct Reset<'a>(&'a AtomicBool);
+        impl Drop for Reset<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::SeqCst);
+            }
+        }
+        let _reset = Reset(&self.reporting);
+        let (mut sent, mut failed) = (0, 0);
+        for item in self.store.outbox_due(REPORT_ATTEMPTS)? {
+            let Ok(t) = self.store.task(&item.task_id) else {
+                self.store.outbox_done(item.id, Some("task no longer exists"))?;
+                continue;
+            };
+            let (Some(source), Some(ext_id)) = (t.source.clone(), t.ext_id.clone()) else {
+                self.store.outbox_done(item.id, Some("task has no ticket"))?;
+                continue;
+            };
+            let Some(cfg) = self.connector(&source) else {
+                self.store.outbox_done(item.id, Some("connector no longer configured"))?;
+                continue;
+            };
+            if !cfg.report.iter().any(|e| e == &item.event) {
+                self.store.outbox_done(item.id, Some("event not reported by this connector"))?;
+                continue;
+            }
+            let message = self.report_message(&item, &t);
+            let ticket = json!({ "id": ext_id, "url": t.ext_url });
+            match Connector::new(cfg, &self.root).update(&ticket, &item.event, &message, task_json(&t), false) {
+                Ok(()) => {
+                    self.store.outbox_done(item.id, None)?;
+                    sent += 1;
+                }
+                Err(e) => {
+                    let msg = format!("{e:#}");
+                    self.store.outbox_failed(item.id, &msg)?;
+                    self.store.event(Some(&t.id), None, "report_failed", &format!("{}: {msg}", item.event))?;
+                    failed += 1;
+                }
+            }
+        }
+        Ok((sent, failed))
     }
 
     // ---------------------------------------------------------------- scheduling
@@ -485,7 +1100,8 @@ impl Engine {
         }))
     }
 
-    /// One scheduler step: start ready tasks up to the parallel limit, then maybe a train.
+    /// One scheduler step: start ready tasks up to the parallel limit, retire landed work,
+    /// then maybe start a train.
     pub fn tick(self: &Arc<Self>, auto_train: bool) -> Result<()> {
         if shutting_down() {
             return Ok(());
@@ -498,13 +1114,58 @@ impl Engine {
                 self.spawn_task(t.id);
             }
         }
+        // Ticket connectors run in the background so a slow tracker never delays scheduling.
+        let poll_due: Vec<String> = {
+            let last = self.last_import.lock().unwrap();
+            self.cfg
+                .connectors
+                .iter()
+                .filter(|c| c.import)
+                .filter(|c| {
+                    last.get(&c.name).is_none_or(|t| t.elapsed() >= Duration::from_secs(c.poll_minutes.max(1) * 60))
+                })
+                .map(|c| c.name.clone())
+                .collect()
+        };
+        if !poll_due.is_empty() && !self.importing.swap(true, Ordering::SeqCst) {
+            let me = Arc::clone(self);
+            std::thread::spawn(move || {
+                for name in poll_due {
+                    match me.import_tickets(Some(&name)) {
+                        Ok(r) => {
+                            for (n, res) in r {
+                                if let Err(e) = res {
+                                    eprintln!("[forgetrain] import from {n}: {e:#}");
+                                }
+                            }
+                        }
+                        Err(e) => eprintln!("[forgetrain] import: {e:#}"),
+                    }
+                }
+                me.importing.store(false, Ordering::SeqCst);
+            });
+        }
+        if !self.cfg.connectors.is_empty() && !self.reporting.load(Ordering::SeqCst) {
+            let me = Arc::clone(self);
+            std::thread::spawn(move || {
+                if let Err(e) = me.flush_reports() {
+                    eprintln!("[forgetrain] reports: {e:#}");
+                }
+            });
+        }
+        if !self.train_running() {
+            let due = self.last_sync.lock().unwrap().is_none_or(|t| t.elapsed() >= SYNC_INTERVAL);
+            if due && let Err(e) = self.sync_landed(false) {
+                eprintln!("[forgetrain] sync: {e:#}");
+            }
+        }
         if auto_train && !self.train_running() {
             let completed = self.store.count("completed")? as usize;
             let idle = self.store.count("ready")? == 0 && self.active.lock().unwrap().is_empty();
             if completed > 0 && (completed >= self.cfg.integration.batch_size || idle) {
                 let me = Arc::clone(self);
                 std::thread::spawn(move || {
-                    if let Err(e) = me.train(None) {
+                    if let Err(e) = me.train(None, false) {
                         eprintln!("[forgetrain] train: {e:#}");
                     }
                 });
@@ -556,6 +1217,24 @@ impl Engine {
             std::thread::sleep(Duration::from_millis(100));
         }
     }
+}
+
+/// Task as sent to connectors.
+pub fn task_json(t: &Task) -> Value {
+    json!({
+        "id": t.id,
+        "title": t.title,
+        "status": t.status,
+        "branch": t.branch,
+        "attempts": t.attempts,
+        "last_error": t.last_error,
+        "train": t.train_id,
+        "ticket": t.source.as_ref().map(|s| json!({ "connector": s, "id": t.ext_id, "url": t.ext_url })),
+    })
+}
+
+fn short(sha: &str) -> &str {
+    &sha[..sha.len().min(10)]
 }
 
 /// Last meaningful line the agent printed, to surface the reason for a failure.

@@ -1,32 +1,61 @@
 # ForgeTrain configuration. Reference: https://github.com/Edoldin/ForgeTrain#configuration
 
 [project]
-target_branch = "main"     # tasks start here; trains integrate onto it
-work_dir = ".forgetrain/worktrees"    # one git worktree per task (relative or absolute path)
-max_parallel = 2                      # agents running at the same time
+target_branch = "main"
+base = ""
+#   ref tasks and trains start from; empty = target_branch, e.g. "origin/main"
+fetch = true
+#   fetch the remote of `base` before creating worktrees and trains
+work_dir = ".forgetrain/worktrees"
+max_parallel = 2
 
 [agent]
-provider = "claude"                   # claude | codex | custom
-executable = ""                       # empty = "claude" / "codex" from PATH
-args = []                             # empty = provider defaults; the prompt is sent on stdin
-extra_args = []                       # appended to args, e.g. ["--model", "sonnet"]
-timeout_minutes = 60                  # hard limit; the agent process tree is killed
-auto_commit = true                    # commit changes the agent left uncommitted
+provider = "claude"
+#   claude | codex | custom
+executable = ""
+#   empty = "claude" / "codex" from PATH
+permissions = "edit"
+#   edit: change files only | auto: may run commands (tests, tools) | full: no approvals at all
+args = []
+#   empty = provider defaults for `permissions`; the prompt is always sent on stdin
+extra_args = []
+#   appended to args, e.g. ["--model", "sonnet"]
+timeout_minutes = 60
+auto_commit = true
+instructions = ""
+#   text appended to every task prompt, e.g. "Do not run the GPU tests."
+prompt_file = ""
+#   file with more prompt text, relative to the repository root
 
 [validation]
-# Every command must pass in the task worktree and in each integration candidate.
-commands = ["cargo test"]                # e.g. ["npm ci", "npm test"]; auto-detected by forgetrain init
-shell = []                            # empty = "sh -c" (Linux/macOS) or "cmd /C" (Windows)
+commands = ["cargo test"]
+#   checks for both stages unless `task` / `train` are set
+# task = ["cargo check", "cargo fmt --check"]
+#   fast checks for every task worktree
+# train = ["cargo test --workspace"]
+#   full suite, run once per integration candidate
+shell = []
+#   empty = "sh -c" (Linux/macOS) or "cmd /C" (Windows); commands get FORGETRAIN_STAGE=task|train
 timeout_minutes = 30
+flaky_retries = 0
+#   re-run a failing command this many times before blaming a task
 
 [integration]
-batch_size = 3                        # completed tasks per integration train
-auto_train = true                     # server starts trains automatically
-push = false                          # push passing candidate branches to `remote`
+batch_size = 3
+auto_train = true
+chain = true
+#   stack a new train on the previous accepted candidate until it lands in `base`
+isolation = "bisect"
+#   when a train fails: bisect (fewest runs) | linear (one task at a time) | none (reject the batch)
+# isolation_checks = ["cargo test --lib"]
+#   cheaper checks used while looking for the culprit (default: train checks)
+push = false
 remote = "origin"
-create_pr = false                     # open a PR with the GitHub CLI (implies push)
+create_pr = false
+#   open a PR with the GitHub CLI (implies push)
 
 [server]
-bind = "127.0.0.1:7878"               # dashboard + API
-token = ""                            # required for non-loopback binds (or set FORGETRAIN_TOKEN)
+bind = "127.0.0.1:7878"
+token = ""
+#   required for non-loopback binds (or set FORGETRAIN_TOKEN)
 poll_seconds = 5
