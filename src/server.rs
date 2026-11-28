@@ -102,6 +102,7 @@ async fn status(State(st): State<AppState>) -> ApiResult {
 }
 
 pub fn status_json(e: &Engine) -> Result<Value> {
+    let reports = e.store.outbox_counts(crate::engine::REPORT_ATTEMPTS)?;
     let counts: serde_json::Map<String, Value> = e.store.counts()?.into_iter().map(|(k, v)| (k, json!(v))).collect();
     Ok(json!({
         "version": env!("CARGO_PKG_VERSION"),
@@ -116,6 +117,8 @@ pub fn status_json(e: &Engine) -> Result<Value> {
         "train_checks": e.cfg.validation.train_checks(),
         "isolation": e.cfg.integration.isolation,
         "chain": e.cfg.integration.chain,
+        "connectors": e.cfg.connectors.iter().map(|c| json!({ "name": c.name, "import": c.import })).collect::<Vec<_>>(),
+        "reports": { "pending": reports.0, "failed": reports.1 },
         "counts": counts,
         "active": e.active_tasks(),
         "train_running": e.train_running(),
@@ -230,6 +233,30 @@ async fn drop_train(State(st): State<AppState>, UrlPath(id): UrlPath<String>) ->
     Ok(Json(json!({ "dropped": dropped })))
 }
 
+async fn import(State(st): State<AppState>) -> ApiResult {
+    let e = Arc::clone(&st.engine);
+    let results = blocking(move || {
+        let r = e.import_tickets(None)?;
+        let _ = e.flush_reports();
+        Ok(r)
+    })
+    .await?;
+    let _ = st.wake.send(());
+    let out: serde_json::Map<String, Value> = results
+        .into_iter()
+        .map(|(name, r)| {
+            (
+                name,
+                match r {
+                    Ok(n) => json!({ "imported": n }),
+                    Err(e) => json!({ "error": format!("{e:#}") }),
+                },
+            )
+        })
+        .collect();
+    Ok(Json(Value::Object(out)))
+}
+
 async fn sync(State(st): State<AppState>) -> ApiResult {
     let e = Arc::clone(&st.engine);
     if e.train_running() {
@@ -266,6 +293,7 @@ fn router(state: AppState) -> Router {
         )
         .route("/api/trains/{id}/drop", post(drop_train))
         .route("/api/sync", post(sync))
+        .route("/api/import", post(import))
         .route("/api/events", get(events))
         .route("/api/shutdown", post(shutdown))
         .layer(middleware::from_fn_with_state(state.clone(), auth))

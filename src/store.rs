@@ -34,6 +34,35 @@ pub struct Task {
     pub finished_at: Option<String>,
     /// Commit the task branch was created from (the base or an unlanded candidate).
     pub start_commit: Option<String>,
+    /// Connector the task was imported from, with the ticket id and URL there.
+    pub source: Option<String>,
+    pub ext_id: Option<String>,
+    pub ext_url: Option<String>,
+}
+
+/// A pending progress report for a ticket connector.
+#[derive(Debug, Clone, Serialize)]
+pub struct OutboxItem {
+    pub id: i64,
+    pub task_id: String,
+    pub event: String,
+    pub train_id: Option<String>,
+    pub attempts: i64,
+    pub last_error: Option<String>,
+    pub created_at: String,
+}
+
+/// Event reported to ticket connectors when a task enters `status`.
+pub fn report_event(status: &str) -> Option<&'static str> {
+    match status {
+        "running" => Some("started"),
+        "completed" => Some("completed"),
+        "integrable" => Some("integrable"),
+        "merged" => Some("merged"),
+        "failed" => Some("failed"),
+        "cancelled" => Some("cancelled"),
+        _ => None,
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -91,7 +120,7 @@ pub struct Store {
     path: PathBuf,
 }
 
-const TASK_COLS: &str = "id,title,description,status,branch,workspace,head_commit,train_id,attempts,last_error,cancel_requested,created_at,updated_at,started_at,finished_at,start_commit";
+const TASK_COLS: &str = "id,title,description,status,branch,workspace,head_commit,train_id,attempts,last_error,cancel_requested,created_at,updated_at,started_at,finished_at,start_commit,source,ext_id,ext_url";
 
 fn map_task(r: &Row<'_>) -> rusqlite::Result<Task> {
     Ok(Task {
@@ -111,6 +140,9 @@ fn map_task(r: &Row<'_>) -> rusqlite::Result<Task> {
         started_at: r.get(13)?,
         finished_at: r.get(14)?,
         start_commit: r.get(15)?,
+        source: r.get(16)?,
+        ext_id: r.get(17)?,
+        ext_url: r.get(18)?,
     })
 }
 
@@ -176,6 +208,9 @@ impl Store {
             ("tasks", "started_at", "TEXT"),
             ("tasks", "finished_at", "TEXT"),
             ("tasks", "start_commit", "TEXT"),
+            ("tasks", "source", "TEXT"),
+            ("tasks", "ext_id", "TEXT"),
+            ("tasks", "ext_url", "TEXT"),
             ("events", "train_id", "TEXT"),
             ("trains", "parent", "TEXT"),
         ];
@@ -188,7 +223,13 @@ impl Store {
         }
         c.execute_batch(
             "CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status);
-             CREATE INDEX IF NOT EXISTS idx_events_task ON events(task_id);",
+             CREATE INDEX IF NOT EXISTS idx_events_task ON events(task_id);
+             CREATE UNIQUE INDEX IF NOT EXISTS idx_tasks_ticket ON tasks(source, ext_id) WHERE source IS NOT NULL;
+             CREATE TABLE IF NOT EXISTS outbox (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT NOT NULL, event TEXT NOT NULL,
+                train_id TEXT, created_at TEXT NOT NULL, sent_at TEXT, attempts INTEGER NOT NULL DEFAULT 0,
+                last_attempt_at TEXT, last_error TEXT);
+             CREATE INDEX IF NOT EXISTS idx_outbox_pending ON outbox(sent_at);",
         )?;
         Ok(())
     }
@@ -268,6 +309,7 @@ impl Store {
             None => format!("{} -> {}", t.status, to),
         };
         self.event(Some(&t.id), None, "state", &detail)?;
+        self.enqueue_report(&t.id, to)?;
         self.task(&t.id)
     }
 
@@ -281,6 +323,7 @@ impl Store {
         )?;
         if n == 1 {
             self.event(Some(id), None, "state", "ready -> running")?;
+            self.enqueue_report(id, "running")?;
         }
         Ok(n == 1)
     }
@@ -304,6 +347,131 @@ impl Store {
             params![id, now()],
         )?;
         Ok(())
+    }
+
+    /// Create a task for an external ticket unless that ticket was already imported.
+    pub fn import_ticket(
+        &self,
+        source: &str,
+        ext_id: &str,
+        ext_url: Option<&str>,
+        title: &str,
+        description: &str,
+        ready: bool,
+    ) -> Result<Option<Task>> {
+        let c = self.conn()?;
+        let exists: bool =
+            c.prepare("SELECT 1 FROM tasks WHERE source=?1 AND ext_id=?2")?.exists(params![source, ext_id])?;
+        if exists {
+            return Ok(None);
+        }
+        let t = self.add_task(title, description, ready)?;
+        c.execute(
+            "UPDATE tasks SET source=?2, ext_id=?3, ext_url=?4 WHERE id=?1",
+            params![t.id, source, ext_id, ext_url],
+        )?;
+        self.event(Some(&t.id), None, "imported", &format!("{source} #{ext_id}"))?;
+        Ok(Some(self.task(&t.id)?))
+    }
+
+    fn enqueue_report(&self, task_id: &str, status: &str) -> Result<()> {
+        let Some(event) = report_event(status) else { return Ok(()) };
+        let c = self.conn()?;
+        let row: Option<(Option<String>, Option<String>)> = c
+            .query_row("SELECT source, train_id FROM tasks WHERE id=?1", [task_id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?;
+        if let Some((Some(_), train)) = row {
+            c.execute(
+                "INSERT INTO outbox(task_id,event,train_id,created_at) VALUES(?1,?2,?3,?4)",
+                params![task_id, event, train, now()],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Reports not delivered yet whose retry delay (1, 2, 4... minutes) has passed.
+    pub fn outbox_due(&self, max_attempts: i64) -> Result<Vec<OutboxItem>> {
+        let c = self.conn()?;
+        let mut st = c.prepare(
+            "SELECT id,task_id,event,train_id,attempts,last_error,created_at,last_attempt_at FROM outbox
+             WHERE sent_at IS NULL AND attempts < ?1 ORDER BY id",
+        )?;
+        let now = chrono::Utc::now();
+        let rows = st
+            .query_map([max_attempts], |r| {
+                Ok((
+                    OutboxItem {
+                        id: r.get(0)?,
+                        task_id: r.get(1)?,
+                        event: r.get(2)?,
+                        train_id: r.get(3)?,
+                        attempts: r.get(4)?,
+                        last_error: r.get(5)?,
+                        created_at: r.get(6)?,
+                    },
+                    r.get::<_, Option<String>>(7)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows
+            .into_iter()
+            .filter(|(item, last)| {
+                let Some(last) = last.as_deref().and_then(|l| chrono::DateTime::parse_from_rfc3339(l).ok()) else {
+                    return true;
+                };
+                let wait = chrono::Duration::minutes(1 << item.attempts.clamp(0, 10));
+                now.signed_duration_since(last) >= wait
+            })
+            .map(|(item, _)| item)
+            .collect())
+    }
+
+    pub fn outbox_done(&self, id: i64, note: Option<&str>) -> Result<()> {
+        self.conn()?.execute("UPDATE outbox SET sent_at=?2, last_error=?3 WHERE id=?1", params![id, now(), note])?;
+        Ok(())
+    }
+
+    pub fn outbox_failed(&self, id: i64, error: &str) -> Result<()> {
+        self.conn()?.execute(
+            "UPDATE outbox SET attempts=attempts+1, last_attempt_at=?2, last_error=?3 WHERE id=?1",
+            params![id, now(), error],
+        )?;
+        Ok(())
+    }
+
+    /// (pending, failed permanently) report counts.
+    pub fn outbox_counts(&self, max_attempts: i64) -> Result<(i64, i64)> {
+        let c = self.conn()?;
+        let pending =
+            c.query_row("SELECT COUNT(*) FROM outbox WHERE sent_at IS NULL AND attempts < ?1", [max_attempts], |r| {
+                r.get(0)
+            })?;
+        let dead =
+            c.query_row("SELECT COUNT(*) FROM outbox WHERE sent_at IS NULL AND attempts >= ?1", [max_attempts], |r| {
+                r.get(0)
+            })?;
+        Ok((pending, dead))
+    }
+
+    pub fn outbox_failures(&self, limit: usize) -> Result<Vec<OutboxItem>> {
+        let c = self.conn()?;
+        let mut st = c.prepare(
+            "SELECT id,task_id,event,train_id,attempts,last_error,created_at FROM outbox
+             WHERE sent_at IS NULL AND attempts > 0 ORDER BY id DESC LIMIT ?1",
+        )?;
+        Ok(st
+            .query_map([limit as i64], |r| {
+                Ok(OutboxItem {
+                    id: r.get(0)?,
+                    task_id: r.get(1)?,
+                    event: r.get(2)?,
+                    train_id: r.get(3)?,
+                    attempts: r.get(4)?,
+                    last_error: r.get(5)?,
+                    created_at: r.get(6)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
     pub fn set_start(&self, id: &str, start: &str) -> Result<()> {

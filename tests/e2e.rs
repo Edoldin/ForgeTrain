@@ -521,3 +521,143 @@ fn remote_base_chained_trains_drop_and_landing() {
     assert!(out.contains("No completed tasks"), "already-merged work is not re-integrated: {out}");
     assert_eq!(status_of(&root, &t3), "merged");
 }
+
+fn append_config(root: &Path, text: &str) {
+    let mut cfg = std::fs::read_to_string(root.join("ForgeTrain.toml")).unwrap();
+    cfg.push('\n');
+    cfg.push_str(text);
+    std::fs::write(root.join("ForgeTrain.toml"), cfg).unwrap();
+}
+
+fn ticket_status(root: &Path) -> Value {
+    serde_json::from_str(&std::fs::read_to_string(root.join("tickets/.forgetrain-status.json")).unwrap()).unwrap()
+}
+
+#[test]
+fn files_connector_imports_reports_and_lands() {
+    let r = setup(2, "");
+    std::fs::create_dir(r.root.join("tickets")).unwrap();
+    std::fs::write(r.root.join("tickets/first.md"), "# First ticket\n\nDo the first thing.\n").unwrap();
+    std::fs::write(r.root.join("tickets/second.md"), "# Second ticket\nDo the second thing.\n").unwrap();
+    append_config(&r.root, "[[connectors]]\nname = \"todo\"\nbuiltin = \"files\"\nimport_as = \"ready\"\n");
+
+    let out = ft_ok(&r.root, &["connector", "test", "todo"]);
+    assert!(out.contains("follows the protocol"), "{out}");
+    assert!(ft_ok(&r.root, &["doctor"]).contains("connector todo: builtin files: list, update"));
+    let out = ft_ok(&r.root, &["import"]);
+    assert!(out.contains("todo: 2 new task(s)"), "{out}");
+    assert!(ft_ok(&r.root, &["import"]).contains("todo: 0 new task(s)"), "tickets are imported once");
+    let all = tasks(&r.root);
+    let first = all.iter().find(|t| t["ext_id"] == "first").unwrap();
+    assert_eq!(first["source"], "todo");
+    assert_eq!(first["status"], "ready");
+    assert!(first["description"].as_str().unwrap().contains("Do the first thing.\n\nTicket: tickets/first.md"));
+    let id = first["id"].as_str().unwrap().to_string();
+
+    ft_ok(&r.root, &["run", "--limit", "5"]);
+    assert_eq!(ticket_status(&r.root)["first"]["event"], "completed");
+    ft_ok(&r.root, &["train"]);
+    let st = ticket_status(&r.root);
+    assert_eq!(st["first"]["event"], "integrable");
+    assert!(st["first"]["message"].as_str().unwrap().contains("forgetrain/train-"), "{st}");
+
+    // Landing in the base moves the ticket file to done/.
+    let cand = git(&r.root, &["for-each-ref", "--format=%(refname:short)", "refs/heads/forgetrain/train-*"]);
+    git(&r.root, &["merge", "-q", "--ff-only", cand.lines().next().unwrap()]);
+    ft_ok(&r.root, &["sync"]);
+    assert_eq!(status_of(&r.root, &id), "merged");
+    assert!(r.root.join("tickets/done/first.md").exists() && r.root.join("tickets/done/second.md").exists());
+
+    // A report that cannot be delivered is kept for retry and does not affect the task.
+    std::fs::write(r.root.join("tickets/third.md"), "# Third ticket\n").unwrap();
+    ft_ok(&r.root, &["import"]);
+    std::fs::remove_file(r.root.join("tickets/third.md")).unwrap();
+    let third = tasks(&r.root).iter().find(|t| t["ext_id"] == "third").unwrap()["id"].as_str().unwrap().to_string();
+    let out = ft(&r.root, &["task", "backlog", &third]);
+    assert!(out.status.success());
+    ft_ok(&r.root, &["task", "cancel", &third]);
+    let status = ft_ok(&r.root, &["connector", "status"]);
+    assert!(status.contains("Reports pending: 0") || status.contains("Reports pending: 1"), "{status}");
+    assert!(status.contains(&format!("task {third} cancelled")) && status.contains("not found"), "{status}");
+    assert_eq!(status_of(&r.root, &third), "cancelled");
+}
+
+/// A real Python 3 interpreter (the Windows Store alias does not count).
+fn python() -> Option<String> {
+    ["python3", "python", "py"].into_iter().map(String::from).find(|p| {
+        Command::new(p)
+            .args(["-c", "import sys; print(sys.version_info[0])"])
+            .output()
+            .map(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "3")
+            .unwrap_or(false)
+    })
+}
+
+#[test]
+fn external_python_connector_with_delivery() {
+    let Some(py) = python() else {
+        eprintln!("skipping: no Python 3 interpreter found");
+        return;
+    };
+    let r = setup(1, "");
+    let remote = r.root.parent().unwrap().join("remote.git");
+    let rs = remote.to_string_lossy().replace('\\', "/");
+    git(r.root.parent().unwrap(), &["init", "-q", "--bare", &rs]);
+    git(&r.root, &["remote", "add", "origin", &rs]);
+    git(&r.root, &["push", "-q", "origin", "main"]);
+    let store = r.root.parent().unwrap().join("tracker.json");
+    std::fs::write(
+        &store,
+        r#"[{"id": "T-1", "title": "Normal ticket", "body": "from the tracker", "status": "open"},
+            {"id": "T-2", "title": "Closed ticket", "status": "done"}]"#,
+    )
+    .unwrap();
+    let template = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("examples/connectors/template_connector.py");
+    append_config(
+        &r.root,
+        &format!(
+            "[integration]\ndelivery = \"tracker\"\n\n[[connectors]]\nname = \"tracker\"\ncommand = [{:?}, {}]\n\
+             import_as = \"ready\"\nreport = [\"started\", \"integrable\"]\noptions = {{ file = {} }}\n",
+            py,
+            toml_str(&template),
+            toml_str(&store)
+        ),
+    );
+    let out = ft_ok(&r.root, &["connector", "test", "tracker"]);
+    assert!(out.contains("deliver (dry run)") && out.contains("follows the protocol"), "{out}");
+    assert!(ft_ok(&r.root, &["import"]).contains("tracker: 1 new task(s)"));
+    ft_ok(&r.root, &["run"]);
+    let out = ft_ok(&r.root, &["train"]);
+    assert!(out.contains("passed") && out.contains("Pull request: file://"), "{out}");
+
+    let data: Value = serde_json::from_str(&std::fs::read_to_string(&store).unwrap()).unwrap();
+    let events: Vec<&str> =
+        data["tickets"][0]["history"].as_array().unwrap().iter().map(|h| h["event"].as_str().unwrap()).collect();
+    assert_eq!(events, ["started", "integrable"], "only the configured events are reported");
+    assert_eq!(data["deliveries"][0]["tickets"][0], "T-1", "{data}");
+    let branch = data["deliveries"][0]["branch"].as_str().unwrap().to_string();
+    assert!(git(&r.root, &["ls-remote", "origin", &branch]).contains(&branch), "candidate was pushed before delivery");
+}
+
+#[test]
+fn server_imports_and_reports_in_the_background() {
+    let r = setup(1, "[integration]\nbatch_size = 1\n\n[server]\nbind = \"127.0.0.1:0\"\npoll_seconds = 1\n");
+    std::fs::create_dir(r.root.join("tickets")).unwrap();
+    std::fs::write(r.root.join("tickets/bg.md"), "# Background ticket\n").unwrap();
+    append_config(&r.root, "[[connectors]]\nname = \"todo\"\nbuiltin = \"files\"\nimport_as = \"ready\"\n");
+    ft_ok(&r.root, &["serve", "--detach"]);
+    struct Guard(PathBuf);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let _ = ft(&self.0, &["stop"]);
+        }
+    }
+    let _guard = Guard(r.root.clone());
+    wait_for("import + run + train", Duration::from_secs(60), || {
+        tasks(&r.root).first().is_some_and(|t| t["status"] == "integrable")
+    });
+    wait_for("integrable report", Duration::from_secs(30), || {
+        std::fs::read_to_string(r.root.join("tickets/.forgetrain-status.json"))
+            .is_ok_and(|s| s.contains("\"integrable\""))
+    });
+}

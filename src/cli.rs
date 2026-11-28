@@ -81,6 +81,17 @@ pub enum Commands {
     },
     /// Check that everything needed is installed and configured
     Doctor,
+    /// Import new tickets from the configured connectors as tasks
+    Import {
+        /// Only this connector
+        #[arg(long)]
+        connector: Option<String>,
+    },
+    /// Inspect and test ticket/delivery connectors
+    Connector {
+        #[command(subcommand)]
+        command: ConnectorCommands,
+    },
     /// Run as an MCP server on stdio (for Claude Code, Codex, Cursor...)
     Mcp,
     /// Start the server automatically when you log in
@@ -128,6 +139,28 @@ pub enum TaskCommands {
 }
 
 #[derive(Subcommand)]
+pub enum ConnectorCommands {
+    /// List configured connectors and what they support
+    List,
+    /// Check a connector against the protocol without changing anything (dry runs)
+    Test {
+        /// Name of a configured connector
+        name: Option<String>,
+        /// Options (JSON object) when testing a command that is not configured yet
+        #[arg(long, value_name = "JSON")]
+        options: Option<String>,
+        /// Test an unconfigured connector program: forgetrain connector test -- python my_connector.py
+        #[arg(last = true, value_name = "COMMAND")]
+        command: Vec<String>,
+    },
+    /// Pending and failed progress reports
+    Status,
+    /// Serve a built-in connector over the protocol (used internally)
+    #[command(hide = true)]
+    Builtin { name: String },
+}
+
+#[derive(Subcommand)]
 pub enum ServiceCommands {
     Install,
     Uninstall,
@@ -146,6 +179,9 @@ pub fn repo_root(repo: Option<&Path>) -> Result<PathBuf> {
 }
 
 pub fn main(cli: Cli) -> Result<()> {
+    if let Commands::Connector { command: ConnectorCommands::Builtin { name } } = &cli.command {
+        return crate::connectors::serve_builtin(name);
+    }
     if let Commands::Init { force } = cli.command {
         return init(cli.repo.as_deref(), force);
     }
@@ -153,7 +189,13 @@ pub fn main(cli: Cli) -> Result<()> {
     match cli.command {
         Commands::Init { .. } => unreachable!(),
         Commands::Mcp => mcp::serve_stdio(&root),
-        Commands::Task { command } => task(&root, command),
+        Commands::Task { command } => {
+            task(&root, command)?;
+            if let Ok(e) = Engine::open(&root) {
+                flush_reports(&e, &root);
+            }
+            Ok(())
+        }
         Commands::Serve { bind, no_scheduler, detach } => {
             if detach {
                 if let Some(v) = server::running_server(&root) {
@@ -191,6 +233,7 @@ pub fn main(cli: Cli) -> Result<()> {
             if train && !engine::shutting_down() {
                 print_train(e.train(None, false)?);
             }
+            flush_reports(&e, &root);
             if results.iter().any(|(_, s)| s == "failed") {
                 std::process::exit(2);
             }
@@ -205,11 +248,13 @@ pub fn main(cli: Cli) -> Result<()> {
                 return Ok(());
             }
             print_train(e.train(batch, no_chain)?);
+            flush_reports(&e, &root);
             Ok(())
         }
         Commands::Sync => {
             let e = Engine::open(&root)?;
             let n = e.sync_landed(true)?;
+            flush_reports(&e, &root);
             println!("{n} task(s) marked merged (base: {}).", e.cfg.project.base_ref());
             Ok(())
         }
@@ -263,6 +308,28 @@ pub fn main(cli: Cli) -> Result<()> {
             println!("Removed {n} worktree(s).");
             Ok(())
         }
+        Commands::Import { connector } => {
+            let e = Engine::open(&root)?;
+            if e.cfg.connectors.iter().all(|c| !c.import) {
+                bail!("no importing connectors configured; add a [[connectors]] table to ForgeTrain.toml");
+            }
+            let mut failed = false;
+            for (name, r) in e.import_tickets(connector.as_deref())? {
+                match r {
+                    Ok(n) => println!("{name}: {n} new task(s)"),
+                    Err(err) => {
+                        failed = true;
+                        eprintln!("{name}: {err:#}");
+                    }
+                }
+            }
+            flush_reports(&e, &root);
+            if failed {
+                std::process::exit(1);
+            }
+            Ok(())
+        }
+        Commands::Connector { command } => connector_cmd(&root, command),
         Commands::Doctor => doctor(&root),
         Commands::Service { command } => service(&root, command),
     }
@@ -627,6 +694,28 @@ fn doctor(root: &Path) -> Result<()> {
             }
         }
     }
+    for c in &cfg.connectors {
+        let kind = if c.builtin.is_empty() { c.command.join(" ") } else { format!("builtin {}", c.builtin) };
+        match crate::connectors::Connector::new(c, root).capabilities() {
+            Ok(ops) => {
+                let mut ok = true;
+                let mut detail = format!("{kind}: {}", ops.join(", "));
+                if c.import && !ops.iter().any(|o| o == "list") {
+                    ok = false;
+                    detail.push_str(" (import = true needs 'list')");
+                }
+                if cfg.integration.delivery == c.name && !ops.iter().any(|o| o == "deliver") {
+                    ok = false;
+                    detail.push_str(" (used as integration.delivery but has no 'deliver')");
+                }
+                line(Some(ok), &format!("connector {}", c.name), detail);
+            }
+            Err(e) => line(Some(false), &format!("connector {}", c.name), format!("{kind}: {e:#}")),
+        }
+    }
+    if cfg.integration.create_pr && cfg.integration.delivery.is_empty() && which::which("gh").is_err() {
+        line(Some(false), "delivery", "create_pr = true uses the built-in github connector, which needs 'gh'".into());
+    }
     match server::running_server(root) {
         Some(v) => line(Some(true), "server", format!("running at {}", v["url"].as_str().unwrap_or("?"))),
         None => line(None, "server", "not running (forgetrain serve --detach)".into()),
@@ -779,6 +868,102 @@ mod win {
                     SetHandleInformation(h, HANDLE_FLAG_INHERIT, 0);
                 }
             }
+        }
+    }
+}
+
+/// Send pending ticket reports, unless a server is running (it does that itself).
+fn flush_reports(e: &Engine, root: &Path) {
+    if e.cfg.connectors.is_empty() || server::running_server(root).is_some() {
+        return;
+    }
+    match e.flush_reports() {
+        Ok((_, 0)) => {}
+        Ok((sent, failed)) => eprintln!(
+            "warning: {failed} ticket report(s) failed ({sent} sent); they are retried later. See: forgetrain connector status"
+        ),
+        Err(err) => eprintln!("warning: ticket reports: {err:#}"),
+    }
+}
+
+fn connector_cmd(root: &Path, command: ConnectorCommands) -> Result<()> {
+    use crate::connectors::{Connector, conformance};
+    match command {
+        ConnectorCommands::Builtin { .. } => unreachable!(),
+        ConnectorCommands::List => {
+            let cfg = Config::load(root)?;
+            if cfg.connectors.is_empty() {
+                println!("No connectors configured. See ForgeTrain.toml.example and docs/connectors.md.");
+            }
+            for c in &cfg.connectors {
+                let kind = if c.builtin.is_empty() { c.command.join(" ") } else { format!("builtin {}", c.builtin) };
+                let ops = Connector::new(c, root)
+                    .capabilities()
+                    .map(|o| o.join(", "))
+                    .unwrap_or_else(|e| format!("ERROR: {e:#}"));
+                let mut roles = vec![];
+                if c.import {
+                    roles.push(format!("import as {} every {} min", c.import_as, c.poll_minutes));
+                }
+                if cfg.integration.delivery == c.name {
+                    roles.push("delivery".to_string());
+                }
+                println!("{:<12} {kind}\n             ops: {ops}\n             role: {}", c.name, roles.join("; "));
+            }
+            Ok(())
+        }
+        ConnectorCommands::Test { name, options, command } => {
+            let adhoc;
+            let cfg_holder;
+            let c: &crate::config::ConnectorConfig = if !command.is_empty() {
+                let opts: toml::Table = match options {
+                    Some(o) => {
+                        let v: serde_json::Value =
+                            serde_json::from_str(&o).context("--options must be a JSON object")?;
+                        toml::Table::try_from(v).context("--options must be a JSON object")?
+                    }
+                    None => toml::Table::new(),
+                };
+                adhoc = crate::config::ConnectorConfig {
+                    name: name.unwrap_or_else(|| "adhoc".into()),
+                    command,
+                    options: opts,
+                    ..Default::default()
+                };
+                &adhoc
+            } else {
+                cfg_holder = Config::load(root)?;
+                let n = name.context("give a connector name, or a command after --")?;
+                cfg_holder
+                    .connectors
+                    .iter()
+                    .find(|c| c.name == n)
+                    .with_context(|| format!("no connector named '{n}'"))?
+            };
+            let failures = conformance(&Connector::new(c, root));
+            println!();
+            if failures.is_empty() {
+                println!("Connector '{}' follows the protocol.", c.name);
+                Ok(())
+            } else {
+                println!("{} problem(s) found.", failures.len());
+                std::process::exit(1);
+            }
+        }
+        ConnectorCommands::Status => {
+            let e = Engine::open(root)?;
+            let (pending, dead) = e.store.outbox_counts(crate::engine::REPORT_ATTEMPTS)?;
+            println!("Reports pending: {pending}   given up: {dead}");
+            for f in e.store.outbox_failures(20)? {
+                println!(
+                    "  task {} {:<10} attempts={} {}",
+                    f.task_id,
+                    f.event,
+                    f.attempts,
+                    f.last_error.unwrap_or_default()
+                );
+            }
+            Ok(())
         }
     }
 }

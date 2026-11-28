@@ -53,6 +53,11 @@ fn tools() -> Value {
             }
         },
         {
+            "name": "forgetrain_import_tickets",
+            "description": "Import new tickets from the configured ticket connectors (GitHub Issues, Jira, files...) as tasks.",
+            "inputSchema": { "type": "object", "properties": { "connector": { "type": "string", "description": "Only this connector" } } }
+        },
+        {
             "name": "forgetrain_list_trains",
             "description": "Recent integration trains (validated candidate branches combining completed tasks).",
             "inputSchema": { "type": "object", "properties": {} }
@@ -104,6 +109,19 @@ fn call(engine: &Engine, name: &str, args: &Value) -> Result<String> {
             Ok(format!("Task {} is now {}", t.id, t.status))
         }
         "forgetrain_list_trains" => Ok(pretty(json!(engine.store.trains(20)?))),
+        "forgetrain_import_tickets" => {
+            let mut lines = vec![];
+            for (name, r) in engine.import_tickets(s("connector").as_deref())? {
+                lines.push(match r {
+                    Ok(n) => format!("{name}: {n} new task(s)"),
+                    Err(e) => format!("{name}: error: {e:#}"),
+                });
+            }
+            if lines.is_empty() {
+                lines.push("No importing connectors configured ([[connectors]] in ForgeTrain.toml).".into());
+            }
+            Ok(lines.join("\n"))
+        }
         "forgetrain_start_server" => {
             if let Some(v) = server::running_server(&engine.root) {
                 return Ok(format!("Server already running at {}", v["url"].as_str().unwrap_or("?")));

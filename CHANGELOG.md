@@ -33,7 +33,20 @@ Makes the pipeline work for large projects (slow test suites, remote-first workf
   and tells the agent not to run the full train suite, even if repository guidance says so.
 - API: `POST /api/trains/{id}/drop`, `POST /api/sync`. Dashboard: merged column, train states, drop button.
 
+- **Ticket connectors** (`[[connectors]]`): import tickets as tasks, report progress back, and deliver
+  candidates as pull/merge requests (`integration.delivery`). There is one small language-agnostic protocol
+  (JSON over stdin/stdout, [docs/connectors.md](docs/connectors.md)) and several connectors can be active
+  at once. Built-in: `github` (Issues + PRs via `gh`) and `files` (Markdown tickets in a folder). Examples:
+  a complete Python template and a Jira Cloud connector. Imports are de-duplicated per ticket; reports go
+  through a persistent outbox with retries and backoff.
+- `forgetrain import`, `forgetrain connector list|test|status` (`test -- CMD` checks a connector before it
+  is configured), connector checks in `doctor`, `POST /api/import`, MCP tool `forgetrain_import_tickets`,
+  ticket links and an import button in the dashboard. Release archives include the protocol spec and the
+  example connectors.
+
 ### Changed
+- `create_pr = true` now delivers through the built-in github connector (same behaviour; PR bodies link
+  imported GitHub issues with `Closes #n`).
 - Train failure handling: conflicts are rejected first, then the train checks run once on the whole batch.
 - Task worktrees start from the resolved base commit instead of the local target branch.
 

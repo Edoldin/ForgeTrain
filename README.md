@@ -12,6 +12,8 @@ Agents write the code. ForgeTrain runs the engineering process.
 - Single self-contained binary for **Linux** and **Windows** (no runtime, no database server)
 - Dashboard + HTTP API (`forgetrain serve`)
 - MCP server (`forgetrain mcp`) so your agent can queue and inspect tasks from a conversation
+- Ticket connectors: import from GitHub Issues, Jira, a folder of Markdown files or your own tracker,
+  report progress back, open PRs/MRs. Write a connector once, in any language
 - Parallel agents with hard timeouts, cancellation and crash recovery
 - Autostart at login (systemd user service on Linux, Startup entry on Windows)
 
@@ -74,6 +76,40 @@ For other MCP clients, run `forgetrain mcp` (stdio) with the repository as worki
 An optional agent skill describing the workflow is in [`skills/forgetrain/SKILL.md`](skills/forgetrain/SKILL.md)
 (also shipped in each release archive).
 
+## Tickets and connectors
+
+Tasks can come from your tracker instead of being typed in. Connectors import tickets, report progress back
+(started, integrable, merged, failed...) and can open the pull/merge request for each validated candidate.
+
+```toml
+[[connectors]]
+name = "issues"
+builtin = "github"                   # GitHub Issues + PRs through the gh CLI
+import_as = "ready"                  # or "backlog" to review imported tasks first
+options = { labels = ["forgetrain"] }
+
+[[connectors]]
+name = "jira"
+command = ["python3", "tools/jira_connector.py"]   # any program speaking the protocol
+options = { jql = "project = IMP AND labels = agent" }
+
+[integration]
+delivery = "issues"                  # open a PR for every passing candidate
+```
+
+```sh
+forgetrain connector test issues     # protocol check, dry runs only
+forgetrain import                    # the server also polls every poll_minutes
+```
+
+Built-in connectors: `github` and `files` (Markdown tickets in a folder). For anything else, copy
+[`examples/connectors/template_connector.py`](examples/connectors/template_connector.py), a complete
+connector in about 100 lines of standard-library Python, or start from the
+[Jira example](examples/connectors/jira_connector.py). Check it with
+`forgetrain connector test -- python3 my_connector.py`. The protocol is one JSON request on stdin and one
+JSON response on stdout, specified in [docs/connectors.md](docs/connectors.md). Reports are retried with
+backoff, so a tracker that is down never blocks tasks or trains.
+
 ## How it works
 
 ```
@@ -130,6 +166,9 @@ Restarting is safe. If the server dies, tasks left `running` are requeued on the
 | `forgetrain train --drop TRAIN_ID` | Discard an accepted candidate and the trains stacked on it |
 | `forgetrain trains` | List integration trains |
 | `forgetrain sync` | Fetch the base and mark landed tasks as merged |
+| `forgetrain import [--connector NAME]` | Import new tickets as tasks |
+| `forgetrain connector list\|status` | Connectors and their capabilities / pending and failed reports |
+| `forgetrain connector test NAME` or `-- CMD...` | Check a connector against the protocol (dry runs) |
 | `forgetrain status [--json]` | Queue summary |
 | `forgetrain clean [--failed]` | Remove worktrees of finished tasks (branches are kept) |
 | `forgetrain service install\|uninstall\|status` | Autostart at login |
@@ -178,7 +217,8 @@ isolation_checks = ["cargo test --workspace --lib"]  # cheaper checks to find cu
 conflict_retries = 1                 # requeue a conflicting task from scratch on top of the candidate
 push = false
 remote = "origin"
-create_pr = false                    # requires the GitHub CLI (gh), implies push
+delivery = ""                        # [[connectors]] name that opens PRs/MRs (implies push)
+create_pr = false                    # shorthand for delivery through the built-in github connector
 
 [server]
 bind = "127.0.0.1:7878"
@@ -221,6 +261,7 @@ All endpoints are JSON. Send `Authorization: Bearer <token>` when a token is con
 | `POST /api/tasks/{id}/{ready\|backlog\|retry\|retry-fresh\|cancel}` | Actions |
 | `GET /api/trains`, `POST /api/trains` `{batch?}`, `GET /api/trains/{id}/log` | Trains |
 | `POST /api/trains/{id}/drop`, `POST /api/sync` | Drop a candidate / detect landed tasks |
+| `POST /api/import` | Import new tickets from the connectors |
 | `GET /api/events?limit=N`, `GET /api/health`, `POST /api/shutdown` | Misc |
 
 ## Security
@@ -244,7 +285,7 @@ To release, bump `version` in `Cargo.toml`, then tag `vX.Y.Z` and push the tag.
 
 ## Roadmap
 
-- GitHub Issues / Projects import and status sync
+- GitHub Projects board sync, more built-in connectors (GitLab, Linear)
 - Model per task (and routing rules), per-task cost tracking and budgets
 - macOS and ARM builds
 - Optional container sandbox for agents

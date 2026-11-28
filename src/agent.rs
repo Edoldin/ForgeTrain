@@ -177,6 +177,9 @@ mod tests {
             started_at: None,
             finished_at: None,
             start_commit: None,
+            source: None,
+            ext_id: None,
+            ext_url: None,
         }
     }
 

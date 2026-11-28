@@ -1,0 +1,564 @@
+//! Ticket and delivery connectors.
+//!
+//! A connector is a program that reads one JSON request on stdin and writes one JSON response on
+//! stdout (protocol described in docs/connectors.md). Built-in connectors are served by this same
+//! binary (`forgetrain connector builtin <name>`), so they go through exactly the same protocol.
+
+use crate::config::ConnectorConfig;
+use crate::procs;
+use anyhow::{Context, Result, anyhow, bail};
+use serde_json::{Value, json};
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+pub const PROTOCOL: u64 = 1;
+pub const OPS: &[&str] = &["capabilities", "list", "update", "deliver"];
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Ticket {
+    pub id: String,
+    pub title: String,
+    pub body: String,
+    pub url: Option<String>,
+    pub labels: Vec<String>,
+}
+
+pub struct Connector<'a> {
+    pub cfg: &'a ConnectorConfig,
+    root: PathBuf,
+}
+
+impl<'a> Connector<'a> {
+    pub fn new(cfg: &'a ConnectorConfig, root: &Path) -> Self {
+        Self { cfg, root: root.to_path_buf() }
+    }
+
+    fn program(&self) -> Result<(PathBuf, Vec<OsString>)> {
+        if !self.cfg.builtin.trim().is_empty() {
+            let exe = std::env::current_exe()?;
+            return Ok((exe, vec!["connector".into(), "builtin".into(), self.cfg.builtin.trim().into()]));
+        }
+        let (first, rest) = self.cfg.command.split_first().ok_or_else(|| anyhow!("connector has no command"))?;
+        let p = Path::new(first);
+        let program = if p.components().count() > 1 {
+            let full = if p.is_absolute() { p.to_path_buf() } else { self.root.join(p) };
+            which::which(&full).unwrap_or(full)
+        } else {
+            which::which(first).map_err(|_| anyhow!("connector '{}': '{first}' not found on PATH", self.cfg.name))?
+        };
+        Ok((program, rest.iter().map(OsString::from).collect()))
+    }
+
+    /// Send one request and return the response object (errors reported by the connector become Err).
+    pub fn call(&self, op: &str, mut payload: Value) -> Result<Value> {
+        let (program, args) = self.program()?;
+        let obj = payload.as_object_mut().ok_or_else(|| anyhow!("payload must be an object"))?;
+        obj.insert("protocol".into(), json!(PROTOCOL));
+        obj.insert("op".into(), json!(op));
+        obj.insert("name".into(), json!(self.cfg.name));
+        obj.insert("repo".into(), json!(self.root.to_string_lossy()));
+        obj.insert("options".into(), serde_json::to_value(&self.cfg.options)?);
+        let env = vec![("FORGETRAIN_REPO".to_string(), self.root.to_string_lossy().into_owned())];
+        let out = procs::capture(
+            &program,
+            &args,
+            &self.root,
+            &env,
+            &payload.to_string(),
+            Duration::from_secs(self.cfg.timeout_seconds.max(1)),
+        )
+        .with_context(|| format!("connector '{}' ({op})", self.cfg.name))?;
+        let stderr = out.stderr.trim();
+        let response: Value = match serde_json::from_str(out.stdout.trim()) {
+            Ok(v) => v,
+            Err(_) => {
+                let shown = if out.stdout.trim().is_empty() { stderr } else { out.stdout.trim() };
+                bail!(
+                    "connector '{}' ({op}) {} without a JSON response on stdout: {}",
+                    self.cfg.name,
+                    exit_text(out.code),
+                    truncate(shown, 400)
+                );
+            }
+        };
+        if let Some(err) = response.get("error").filter(|e| !e.is_null()) {
+            let msg = err.as_str().map(str::to_string).unwrap_or_else(|| err.to_string());
+            bail!("connector '{}' ({op}): {msg}", self.cfg.name);
+        }
+        if out.code != Some(0) {
+            bail!("connector '{}' ({op}) {}: {}", self.cfg.name, exit_text(out.code), truncate(stderr, 400));
+        }
+        if !response.is_object() {
+            bail!("connector '{}' ({op}) must answer with a JSON object", self.cfg.name);
+        }
+        Ok(response)
+    }
+
+    pub fn capabilities(&self) -> Result<Vec<String>> {
+        let r = self.call("capabilities", json!({}))?;
+        parse_capabilities(&r)
+    }
+
+    pub fn list(&self) -> Result<Vec<Ticket>> {
+        parse_tickets(&self.call("list", json!({}))?)
+    }
+
+    pub fn update(&self, ticket: &Value, event: &str, message: &str, task: Value, dry_run: bool) -> Result<()> {
+        self.call(
+            "update",
+            json!({ "ticket": ticket, "event": event, "message": message, "task": task, "dry_run": dry_run }),
+        )?;
+        Ok(())
+    }
+
+    pub fn deliver(&self, request: Value) -> Result<Option<String>> {
+        let r = self.call("deliver", request)?;
+        Ok(r.get("url").and_then(Value::as_str).map(str::to_string))
+    }
+}
+
+fn exit_text(code: Option<i32>) -> String {
+    match code {
+        Some(0) => "exited successfully".into(),
+        Some(c) => format!("exited with code {c}"),
+        None => "was killed by a signal".into(),
+    }
+}
+
+fn truncate(s: &str, max: usize) -> String {
+    if s.len() <= max {
+        return s.to_string();
+    }
+    let mut cut = max;
+    while !s.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    format!("{}…", &s[..cut])
+}
+
+pub fn parse_capabilities(r: &Value) -> Result<Vec<String>> {
+    let protocol = r.get("protocol").and_then(Value::as_u64).ok_or_else(|| anyhow!("missing numeric 'protocol'"))?;
+    if protocol != PROTOCOL {
+        bail!("connector speaks protocol {protocol}, ForgeTrain speaks {PROTOCOL}");
+    }
+    let ops: Vec<String> = r
+        .get("ops")
+        .and_then(Value::as_array)
+        .ok_or_else(|| anyhow!("missing 'ops' array"))?
+        .iter()
+        .map(|o| o.as_str().map(str::to_string).ok_or_else(|| anyhow!("'ops' must contain strings")))
+        .collect::<Result<_>>()?;
+    if let Some(bad) = ops.iter().find(|o| !OPS.contains(&o.as_str())) {
+        bail!("unknown op '{bad}' in capabilities (known: {})", OPS.join(", "));
+    }
+    Ok(ops)
+}
+
+pub fn parse_tickets(r: &Value) -> Result<Vec<Ticket>> {
+    let arr = r.get("tickets").and_then(Value::as_array).ok_or_else(|| anyhow!("missing 'tickets' array"))?;
+    arr.iter()
+        .enumerate()
+        .map(|(i, t)| {
+            let id = match t.get("id") {
+                Some(Value::String(s)) if !s.trim().is_empty() => s.trim().to_string(),
+                Some(Value::Number(n)) => n.to_string(),
+                _ => bail!("ticket #{i}: 'id' must be a non-empty string or a number"),
+            };
+            let title = t
+                .get("title")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| anyhow!("ticket {id}: 'title' must be a non-empty string"))?
+                .to_string();
+            let labels = match t.get("labels") {
+                None | Some(Value::Null) => vec![],
+                Some(Value::Array(a)) => a.iter().filter_map(|l| l.as_str().map(str::to_string)).collect(),
+                _ => bail!("ticket {id}: 'labels' must be an array of strings"),
+            };
+            Ok(Ticket {
+                id,
+                title,
+                body: t.get("body").and_then(Value::as_str).unwrap_or("").to_string(),
+                url: t.get("url").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string),
+                labels,
+            })
+        })
+        .collect()
+}
+
+// ------------------------------------------------------------------ built-in connectors
+
+/// Entry point for `forgetrain connector builtin <name>`: one request on stdin, one response on stdout.
+pub fn serve_builtin(name: &str) -> Result<()> {
+    use std::io::Read;
+    let mut input = String::new();
+    std::io::stdin().read_to_string(&mut input)?;
+    let response = match serde_json::from_str::<Value>(&input) {
+        Ok(req) => match handle_builtin(name, &req) {
+            Ok(v) => v,
+            Err(e) => json!({ "error": format!("{e:#}") }),
+        },
+        Err(e) => json!({ "error": format!("invalid request JSON: {e}") }),
+    };
+    println!("{response}");
+    Ok(())
+}
+
+fn handle_builtin(name: &str, req: &Value) -> Result<Value> {
+    let op = req.get("op").and_then(Value::as_str).unwrap_or("");
+    let opts = req.get("options").cloned().unwrap_or(json!({}));
+    let repo = PathBuf::from(req.get("repo").and_then(Value::as_str).unwrap_or("."));
+    match name {
+        "github" => github::handle(op, req, &opts, &repo),
+        "files" => files::handle(op, req, &opts, &repo),
+        other => bail!("unknown built-in connector '{other}'"),
+    }
+}
+
+fn opt_str<'v>(opts: &'v Value, key: &str) -> Option<&'v str> {
+    opts.get(key).and_then(Value::as_str).filter(|s| !s.is_empty())
+}
+
+fn dry_run(req: &Value) -> bool {
+    req.get("dry_run").and_then(Value::as_bool).unwrap_or(false)
+}
+
+fn ticket_id(req: &Value) -> Result<String> {
+    match req.get("ticket").and_then(|t| t.get("id")) {
+        Some(Value::String(s)) if !s.is_empty() => Ok(s.clone()),
+        Some(Value::Number(n)) => Ok(n.to_string()),
+        _ => bail!("request has no ticket.id"),
+    }
+}
+
+/// GitHub Issues (source) and pull requests (delivery) through the GitHub CLI, so authentication,
+/// enterprise hosts and proxies are whatever `gh` is configured with.
+mod github {
+    use super::*;
+    use std::process::{Command, Stdio};
+
+    fn gh(repo: &Path, opts: &Value, args: &[&str]) -> Result<String> {
+        let gh =
+            which::which("gh").map_err(|_| anyhow!("GitHub CLI 'gh' not found on PATH (https://cli.github.com)"))?;
+        let mut cmd = Command::new(gh);
+        cmd.current_dir(repo).args(args).stdin(Stdio::null());
+        if let Some(r) = opt_str(opts, "repo") {
+            cmd.args(["-R", r]);
+        }
+        let out = cmd.output().context("running gh")?;
+        if !out.status.success() {
+            bail!("gh {} failed: {}", args.first().unwrap_or(&""), String::from_utf8_lossy(&out.stderr).trim());
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    }
+
+    pub fn handle(op: &str, req: &Value, opts: &Value, repo: &Path) -> Result<Value> {
+        match op {
+            "capabilities" => Ok(json!({ "protocol": PROTOCOL, "ops": ["list", "update", "deliver"] })),
+            "list" => {
+                let state = opt_str(opts, "state").unwrap_or("open").to_string();
+                let limit = opts.get("limit").and_then(Value::as_u64).unwrap_or(50).to_string();
+                let mut args: Vec<String> = vec![
+                    "issue".into(),
+                    "list".into(),
+                    "--state".into(),
+                    state,
+                    "--limit".into(),
+                    limit,
+                    "--json".into(),
+                    "number,title,body,url,labels".into(),
+                ];
+                for l in opts.get("labels").and_then(Value::as_array).into_iter().flatten() {
+                    if let Some(l) = l.as_str() {
+                        args.extend(["--label".into(), l.to_string()]);
+                    }
+                }
+                if let Some(s) = opt_str(opts, "search") {
+                    args.extend(["--search".into(), s.to_string()]);
+                }
+                let argv: Vec<&str> = args.iter().map(String::as_str).collect();
+                let issues: Value = serde_json::from_str(&gh(repo, opts, &argv)?).context("parsing gh output")?;
+                let tickets: Vec<Value> = issues
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|i| {
+                        json!({
+                            "id": i["number"].to_string(),
+                            "title": i["title"],
+                            "body": i["body"],
+                            "url": i["url"],
+                            "labels": i["labels"].as_array().into_iter().flatten().map(|l| l["name"].clone()).collect::<Vec<_>>(),
+                        })
+                    })
+                    .collect();
+                Ok(json!({ "tickets": tickets }))
+            }
+            "update" => {
+                let id = ticket_id(req)?;
+                if !id.chars().all(|c| c.is_ascii_digit()) {
+                    bail!("GitHub issue ids are numbers (got '{id}')");
+                }
+                if dry_run(req) {
+                    return Ok(json!({ "ok": true, "dry_run": true }));
+                }
+                let message = req.get("message").and_then(Value::as_str).unwrap_or("");
+                let event = req.get("event").and_then(Value::as_str).unwrap_or("");
+                if event == "merged" && opts.get("close_on_merged").and_then(Value::as_bool).unwrap_or(false) {
+                    gh(repo, opts, &["issue", "close", &id, "--comment", message])?;
+                } else {
+                    gh(repo, opts, &["issue", "comment", &id, "--body", message])?;
+                }
+                Ok(json!({ "ok": true }))
+            }
+            "deliver" => {
+                let s = |k: &str| req.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+                let (branch, base, title) = (s("branch"), s("base"), s("title"));
+                if branch.is_empty() || base.is_empty() || title.is_empty() {
+                    bail!("deliver needs branch, base and title");
+                }
+                let mut body = s("body");
+                // Link the PR to the issues it implements, so merging it closes them.
+                let me = s("name");
+                for t in req.get("tasks").and_then(Value::as_array).into_iter().flatten() {
+                    let tk = &t["ticket"];
+                    if tk["connector"].as_str() == Some(me.as_str())
+                        && let Some(id) = tk["id"].as_str()
+                    {
+                        body.push_str(&format!("\nCloses #{id}"));
+                    }
+                }
+                if dry_run(req) {
+                    return Ok(json!({ "url": null, "dry_run": true }));
+                }
+                let mut args =
+                    vec!["pr", "create", "--base", &base, "--head", &branch, "--title", &title, "--body", &body];
+                if opts.get("draft").and_then(Value::as_bool).unwrap_or(false) {
+                    args.push("--draft");
+                }
+                let url = gh(repo, opts, &args)?;
+                Ok(json!({ "url": url.lines().last().unwrap_or("") }))
+            }
+            other => bail!("unsupported op '{other}'"),
+        }
+    }
+}
+
+/// Tickets as Markdown files in a folder: `<dir>/<id>.md`, first `# ` line is the title.
+/// Progress is recorded in `<dir>/.forgetrain-status.json`; merged tickets move to `<dir>/done/`.
+mod files {
+    use super::*;
+
+    fn dir(opts: &Value, repo: &Path) -> PathBuf {
+        let d = PathBuf::from(opt_str(opts, "dir").unwrap_or("tickets"));
+        if d.is_absolute() { d } else { repo.join(d) }
+    }
+
+    pub fn parse(id: &str, text: &str) -> Value {
+        let text = text.trim_start_matches('\u{feff}');
+        let mut title = None;
+        let mut body = Vec::new();
+        for line in text.lines() {
+            if title.is_none() {
+                if let Some(t) = line.trim().strip_prefix("# ") {
+                    title = Some(t.trim().to_string());
+                    continue;
+                }
+                if line.trim().is_empty() {
+                    continue;
+                }
+            }
+            body.push(line);
+        }
+        let title = title.unwrap_or_else(|| id.replace(['-', '_'], " "));
+        json!({ "id": id, "title": title, "body": body.join("\n").trim() })
+    }
+
+    pub fn handle(op: &str, req: &Value, opts: &Value, repo: &Path) -> Result<Value> {
+        let d = dir(opts, repo);
+        match op {
+            "capabilities" => Ok(json!({ "protocol": PROTOCOL, "ops": ["list", "update"] })),
+            "list" => {
+                if !d.is_dir() {
+                    bail!("tickets folder {} does not exist", d.display());
+                }
+                let mut entries: Vec<PathBuf> = std::fs::read_dir(&d)?
+                    .filter_map(|e| e.ok().map(|e| e.path()))
+                    .filter(|p| p.is_file() && p.extension().is_some_and(|x| x.eq_ignore_ascii_case("md")))
+                    .collect();
+                entries.sort();
+                let mut tickets = vec![];
+                for p in entries {
+                    let id = p.file_stem().unwrap_or_default().to_string_lossy().to_string();
+                    let mut t = parse(&id, &std::fs::read_to_string(&p)?);
+                    let rel = p.strip_prefix(repo).unwrap_or(&p).to_string_lossy().replace('\\', "/");
+                    t["url"] = json!(rel);
+                    tickets.push(t);
+                }
+                Ok(json!({ "tickets": tickets }))
+            }
+            "update" => {
+                let id = ticket_id(req)?;
+                let file = d.join(format!("{id}.md"));
+                if !file.is_file() {
+                    bail!("ticket file {} not found", file.display());
+                }
+                if dry_run(req) {
+                    return Ok(json!({ "ok": true, "dry_run": true }));
+                }
+                let event = req.get("event").and_then(Value::as_str).unwrap_or("").to_string();
+                let status_file = d.join(".forgetrain-status.json");
+                let mut status: Value = std::fs::read_to_string(&status_file)
+                    .ok()
+                    .and_then(|s| serde_json::from_str(&s).ok())
+                    .unwrap_or(json!({}));
+                status[&id] = json!({
+                    "event": event,
+                    "message": req.get("message").cloned().unwrap_or(Value::Null),
+                    "task": req.get("task").and_then(|t| t.get("id")).cloned().unwrap_or(Value::Null),
+                    "at": crate::store::now(),
+                });
+                std::fs::write(&status_file, serde_json::to_string_pretty(&status)?)?;
+                if event == "merged" {
+                    let done = d.join("done");
+                    std::fs::create_dir_all(&done)?;
+                    std::fs::rename(&file, done.join(format!("{id}.md")))?;
+                }
+                Ok(json!({ "ok": true }))
+            }
+            other => bail!("unsupported op '{other}'"),
+        }
+    }
+}
+
+// ------------------------------------------------------------------ conformance test
+
+/// `forgetrain connector test`: exercise a connector without side effects. Returns failures.
+pub fn conformance(c: &Connector) -> Vec<String> {
+    let mut failures = vec![];
+    let mut report = |ok: bool, what: &str, detail: String| {
+        println!("[{}] {what}: {detail}", if ok { " ok " } else { "FAIL" });
+        if !ok {
+            failures.push(format!("{what}: {detail}"));
+        }
+    };
+    let ops = match c.capabilities() {
+        Ok(ops) => {
+            report(true, "capabilities", ops.join(", "));
+            ops
+        }
+        Err(e) => {
+            report(false, "capabilities", format!("{e:#}"));
+            return failures;
+        }
+    };
+    let mut sample = json!({ "id": "1", "url": null });
+    if ops.iter().any(|o| o == "list") {
+        match c.list() {
+            Ok(tickets) => {
+                let preview: Vec<String> =
+                    tickets.iter().take(3).map(|t| format!("{} \"{}\"", t.id, t.title)).collect();
+                report(
+                    true,
+                    "list",
+                    format!(
+                        "{} ticket(s){}",
+                        tickets.len(),
+                        if preview.is_empty() { String::new() } else { format!(": {}", preview.join(", ")) }
+                    ),
+                );
+                if let Some(t) = tickets.first() {
+                    sample = json!({ "id": t.id, "url": t.url });
+                }
+            }
+            Err(e) => report(false, "list", format!("{e:#}")),
+        }
+    }
+    if ops.iter().any(|o| o == "update") {
+        let task = json!({ "id": "conformance", "title": "connector test", "status": "running" });
+        match c.update(&sample, "started", "ForgeTrain connector test (dry run)", task, true) {
+            Ok(()) => report(true, "update (dry run)", format!("ticket {}", sample["id"])),
+            Err(e) => report(false, "update (dry run)", format!("{e:#}")),
+        }
+    }
+    if ops.iter().any(|o| o == "deliver") {
+        let req = json!({
+            "branch": "forgetrain/train-conformance", "base": "main", "title": "ForgeTrain connector test",
+            "body": "dry run", "tasks": [], "dry_run": true
+        });
+        match c.deliver(req) {
+            Ok(_) => report(true, "deliver (dry run)", "accepted".into()),
+            Err(e) => report(false, "deliver (dry run)", format!("{e:#}")),
+        }
+    }
+    failures
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tickets_are_validated() {
+        let ok = json!({ "tickets": [
+            { "id": 12, "title": "Fix it", "body": "x", "labels": ["a"] },
+            { "id": "ABC-1", "title": " Spaces ", "url": "https://x/1" }
+        ]});
+        let t = parse_tickets(&ok).unwrap();
+        assert_eq!(t[0].id, "12");
+        assert_eq!(t[1].title, "Spaces");
+        assert_eq!(t[1].url.as_deref(), Some("https://x/1"));
+        for bad in [
+            json!({}),
+            json!({ "tickets": [{ "title": "no id" }] }),
+            json!({ "tickets": [{ "id": "1", "title": "" }] }),
+            json!({ "tickets": [{ "id": "1", "title": "t", "labels": "x" }] }),
+        ] {
+            assert!(parse_tickets(&bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn capabilities_are_validated() {
+        assert_eq!(parse_capabilities(&json!({ "protocol": 1, "ops": ["list"] })).unwrap(), ["list"]);
+        assert!(parse_capabilities(&json!({ "protocol": 2, "ops": [] })).is_err());
+        assert!(parse_capabilities(&json!({ "protocol": 1, "ops": ["explode"] })).is_err());
+        assert!(parse_capabilities(&json!({ "ops": [] })).is_err());
+    }
+
+    #[test]
+    fn markdown_tickets_parse() {
+        let t = files::parse("add-login", "\u{feff}\n# Add login page\n\nUse OAuth.\n\n- [ ] tests\n");
+        assert_eq!(t["title"], "Add login page");
+        assert_eq!(t["body"], "Use OAuth.\n\n- [ ] tests");
+        let untitled = files::parse("fix_typo", "Just fix it.");
+        assert_eq!(untitled["title"], "fix typo");
+        assert_eq!(untitled["body"], "Just fix it.");
+    }
+
+    #[test]
+    fn files_connector_roundtrip() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir(d.path().join("tickets")).unwrap();
+        std::fs::write(d.path().join("tickets/one.md"), "# One\nbody").unwrap();
+        let opts = json!({});
+        let list = files::handle("list", &json!({}), &opts, d.path()).unwrap();
+        assert_eq!(list["tickets"][0]["url"], "tickets/one.md");
+        let upd = |event: &str, dry: bool| {
+            files::handle(
+                "update",
+                &json!({ "ticket": { "id": "one" }, "event": event, "message": "m", "dry_run": dry }),
+                &opts,
+                d.path(),
+            )
+        };
+        upd("started", true).unwrap();
+        assert!(!d.path().join("tickets/.forgetrain-status.json").exists(), "dry run writes nothing");
+        upd("integrable", false).unwrap();
+        upd("merged", false).unwrap();
+        assert!(d.path().join("tickets/done/one.md").exists());
+        assert!(upd("started", true).is_err(), "moved ticket is gone");
+    }
+}

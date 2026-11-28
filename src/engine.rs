@@ -1,9 +1,11 @@
 //! Orchestration core: task execution, validation, integration trains, recovery and scheduling.
 
-use crate::config::Config;
-use crate::store::{Store, Task, Train, short_id};
+use crate::config::{Config, ConnectorConfig};
+use crate::connectors::Connector;
+use crate::store::{OutboxItem, Store, Task, Train, short_id};
 use crate::{agent, gitops, procs};
 use anyhow::{Context, Result, anyhow, bail};
+use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::path::{Path, PathBuf};
@@ -26,6 +28,8 @@ pub fn state_dir(root: &Path) -> PathBuf {
 const FETCH_INTERVAL: Duration = Duration::from_secs(30);
 /// How often the server checks whether integrated tasks landed in the base.
 const SYNC_INTERVAL: Duration = Duration::from_secs(60);
+/// A report that failed this many times is given up (visible in `forgetrain connector status`).
+pub const REPORT_ATTEMPTS: i64 = 8;
 
 enum Check {
     Pass,
@@ -100,6 +104,9 @@ pub struct Engine {
     train_busy: AtomicBool,
     last_fetch: Mutex<Option<Instant>>,
     last_sync: Mutex<Option<Instant>>,
+    last_import: Mutex<HashMap<String, Instant>>,
+    importing: AtomicBool,
+    reporting: AtomicBool,
 }
 
 /// Exclusive lock: only one process (server or CLI runner) executes tasks per repository.
@@ -124,6 +131,9 @@ impl Engine {
             train_busy: AtomicBool::new(false),
             last_fetch: Mutex::new(None),
             last_sync: Mutex::new(None),
+            last_import: Mutex::new(HashMap::new()),
+            importing: AtomicBool::new(false),
+            reporting: AtomicBool::new(false),
         })
     }
 
@@ -611,7 +621,7 @@ impl Engine {
         let mut pr_url = None;
         if accepted.is_empty() {
             let _ = gitops::delete_branch(&self.root, &branch);
-        } else if self.cfg.integration.push || self.cfg.integration.create_pr {
+        } else if self.cfg.integration.push || self.delivery_connector().is_some() {
             match self.publish(&branch, &tid, &accepted, parent.as_ref()) {
                 Ok(url) => pr_url = url,
                 Err(e) => details.push_str(&format!("; publish failed: {e:#}")),
@@ -901,13 +911,25 @@ impl Engine {
         Ok(dropped)
     }
 
+    /// Connector that opens pull/merge requests: `integration.delivery`, or the built-in github
+    /// connector when the `create_pr = true` shorthand is used.
+    fn delivery_connector(&self) -> Option<ConnectorConfig> {
+        let name = self.cfg.integration.delivery.trim();
+        if !name.is_empty() {
+            return self.cfg.connectors.iter().find(|c| c.name == name).cloned();
+        }
+        self.cfg.integration.create_pr.then(|| ConnectorConfig {
+            name: "github".into(),
+            builtin: "github".into(),
+            import: false,
+            ..Default::default()
+        })
+    }
+
     fn publish(&self, branch: &str, tid: &str, tasks: &[Task], parent: Option<&Train>) -> Result<Option<String>> {
         let remote = &self.cfg.integration.remote;
         gitops::git(&self.root, &["push", "-u", remote, branch])?;
-        if !self.cfg.integration.create_pr {
-            return Ok(None);
-        }
-        let gh = which::which("gh").map_err(|_| anyhow!("GitHub CLI 'gh' not found on PATH"))?;
+        let Some(cfg) = self.delivery_connector() else { return Ok(None) };
         let title = if tasks.len() == 1 {
             format!("ForgeTrain: {}", tasks[0].title)
         } else {
@@ -915,33 +937,152 @@ impl Engine {
         };
         let mut body = String::from("Integration candidate assembled and validated by ForgeTrain.\n\n");
         for t in tasks {
-            body.push_str(&format!("- `{}` {}\n", t.id, t.title));
+            let link = t.ext_url.as_deref().map(|u| format!(" ({u})")).unwrap_or_default();
+            body.push_str(&format!("- `{}` {}{link}\n", t.id, t.title));
         }
         if let Some(p) = parent {
             body.push_str(&format!(
-                "\nStacked on train `{}` (`{}`), which is not in the base yet. Merging this PR also merges that one.\n",
+                "\nStacked on train `{}` (`{}`), which is not in the base yet. Merging this also merges that one.\n",
                 p.id, p.branch
             ));
         }
-        let out = std::process::Command::new(gh)
-            .current_dir(&self.root)
-            .args([
-                "pr",
-                "create",
-                "--base",
-                &self.cfg.project.target_branch,
-                "--head",
-                branch,
-                "--title",
-                &title,
-                "--body",
-                &body,
-            ])
-            .output()?;
-        if !out.status.success() {
-            bail!("gh pr create failed: {}", String::from_utf8_lossy(&out.stderr).trim());
+        let request = json!({
+            "branch": branch,
+            "base": self.cfg.project.target_branch,
+            "remote": remote,
+            "title": title,
+            "body": body,
+            "train": { "id": tid, "parent": parent.map(|p| p.id.clone()) },
+            "tasks": tasks.iter().map(task_json).collect::<Vec<_>>(),
+            "dry_run": false,
+        });
+        Connector::new(&cfg, &self.root).deliver(request)
+    }
+
+    // ---------------------------------------------------------------- tickets
+
+    pub fn connector(&self, name: &str) -> Option<&ConnectorConfig> {
+        self.cfg.connectors.iter().find(|c| c.name == name)
+    }
+
+    /// Import new tickets from every importing connector (or only `only`).
+    /// Returns (connector, imported count or error) per connector.
+    pub fn import_tickets(&self, only: Option<&str>) -> Result<Vec<(String, Result<usize>)>> {
+        if let Some(n) = only
+            && self.connector(n).is_none()
+        {
+            bail!("no connector named '{n}' in ForgeTrain.toml");
         }
-        Ok(Some(String::from_utf8_lossy(&out.stdout).trim().to_string()))
+        let mut results = vec![];
+        for cfg in self.cfg.connectors.iter().filter(|c| c.import && only.is_none_or(|n| n == c.name)) {
+            let r = (|| {
+                let tickets = Connector::new(cfg, &self.root).list()?;
+                let mut n = 0;
+                for t in tickets {
+                    let mut description = t.body.trim().to_string();
+                    if let Some(u) = &t.url {
+                        description.push_str(&format!("\n\nTicket: {u}"));
+                    }
+                    let ready = cfg.import_as == "ready";
+                    if self
+                        .store
+                        .import_ticket(&cfg.name, &t.id, t.url.as_deref(), &t.title, &description, ready)?
+                        .is_some()
+                    {
+                        n += 1;
+                    }
+                }
+                Ok(n)
+            })();
+            if let Err(e) = &r {
+                let _ = self.store.event(None, None, "import_failed", &format!("{}: {e:#}", cfg.name));
+            }
+            self.last_import.lock().unwrap().insert(cfg.name.clone(), Instant::now());
+            results.push((cfg.name.clone(), r));
+        }
+        Ok(results)
+    }
+
+    fn report_message(&self, item: &OutboxItem, t: &Task) -> String {
+        let train = item.train_id.as_deref().and_then(|id| self.store.train(id).ok());
+        match item.event.as_str() {
+            "started" => format!(
+                "ForgeTrain started working on this (task `{}`, attempt {}, branch `forgetrain/task-{}`).",
+                t.id, t.attempts, t.id
+            ),
+            "completed" => {
+                "ForgeTrain: implemented and passed the task checks; waiting for an integration train.".into()
+            }
+            "integrable" => {
+                let mut m = match &train {
+                    Some(tr) => format!(
+                        "ForgeTrain: integrated into candidate branch `{}` (train `{}`), which passed the train checks.",
+                        tr.branch, tr.id
+                    ),
+                    None => "ForgeTrain: integrated into a candidate branch that passed the train checks.".into(),
+                };
+                if let Some(url) = train.as_ref().and_then(|tr| tr.pr_url.clone()) {
+                    m.push_str(&format!(" Review: {url}"));
+                }
+                m
+            }
+            "merged" => format!("ForgeTrain: the change landed in `{}`.", self.cfg.project.base_ref()),
+            "failed" => format!(
+                "ForgeTrain: attempt {} failed: {}",
+                t.attempts,
+                t.last_error.as_deref().unwrap_or("see the task log")
+            ),
+            "cancelled" => "ForgeTrain: the task was cancelled.".into(),
+            other => format!("ForgeTrain: {other}"),
+        }
+    }
+
+    /// Deliver pending progress reports to ticket connectors. Returns (sent, failed).
+    pub fn flush_reports(&self) -> Result<(usize, usize)> {
+        if self.reporting.swap(true, Ordering::SeqCst) {
+            return Ok((0, 0));
+        }
+        struct Reset<'a>(&'a AtomicBool);
+        impl Drop for Reset<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::SeqCst);
+            }
+        }
+        let _reset = Reset(&self.reporting);
+        let (mut sent, mut failed) = (0, 0);
+        for item in self.store.outbox_due(REPORT_ATTEMPTS)? {
+            let Ok(t) = self.store.task(&item.task_id) else {
+                self.store.outbox_done(item.id, Some("task no longer exists"))?;
+                continue;
+            };
+            let (Some(source), Some(ext_id)) = (t.source.clone(), t.ext_id.clone()) else {
+                self.store.outbox_done(item.id, Some("task has no ticket"))?;
+                continue;
+            };
+            let Some(cfg) = self.connector(&source) else {
+                self.store.outbox_done(item.id, Some("connector no longer configured"))?;
+                continue;
+            };
+            if !cfg.report.iter().any(|e| e == &item.event) {
+                self.store.outbox_done(item.id, Some("event not reported by this connector"))?;
+                continue;
+            }
+            let message = self.report_message(&item, &t);
+            let ticket = json!({ "id": ext_id, "url": t.ext_url });
+            match Connector::new(cfg, &self.root).update(&ticket, &item.event, &message, task_json(&t), false) {
+                Ok(()) => {
+                    self.store.outbox_done(item.id, None)?;
+                    sent += 1;
+                }
+                Err(e) => {
+                    let msg = format!("{e:#}");
+                    self.store.outbox_failed(item.id, &msg)?;
+                    self.store.event(Some(&t.id), None, "report_failed", &format!("{}: {msg}", item.event))?;
+                    failed += 1;
+                }
+            }
+        }
+        Ok((sent, failed))
     }
 
     // ---------------------------------------------------------------- scheduling
@@ -972,6 +1113,45 @@ impl Engine {
             for t in self.store.tasks(Some("ready"))?.into_iter().filter(|t| !active.contains(&t.id)).take(free) {
                 self.spawn_task(t.id);
             }
+        }
+        // Ticket connectors run in the background so a slow tracker never delays scheduling.
+        let poll_due: Vec<String> = {
+            let last = self.last_import.lock().unwrap();
+            self.cfg
+                .connectors
+                .iter()
+                .filter(|c| c.import)
+                .filter(|c| {
+                    last.get(&c.name).is_none_or(|t| t.elapsed() >= Duration::from_secs(c.poll_minutes.max(1) * 60))
+                })
+                .map(|c| c.name.clone())
+                .collect()
+        };
+        if !poll_due.is_empty() && !self.importing.swap(true, Ordering::SeqCst) {
+            let me = Arc::clone(self);
+            std::thread::spawn(move || {
+                for name in poll_due {
+                    match me.import_tickets(Some(&name)) {
+                        Ok(r) => {
+                            for (n, res) in r {
+                                if let Err(e) = res {
+                                    eprintln!("[forgetrain] import from {n}: {e:#}");
+                                }
+                            }
+                        }
+                        Err(e) => eprintln!("[forgetrain] import: {e:#}"),
+                    }
+                }
+                me.importing.store(false, Ordering::SeqCst);
+            });
+        }
+        if !self.cfg.connectors.is_empty() && !self.reporting.load(Ordering::SeqCst) {
+            let me = Arc::clone(self);
+            std::thread::spawn(move || {
+                if let Err(e) = me.flush_reports() {
+                    eprintln!("[forgetrain] reports: {e:#}");
+                }
+            });
         }
         if !self.train_running() {
             let due = self.last_sync.lock().unwrap().is_none_or(|t| t.elapsed() >= SYNC_INTERVAL);
@@ -1037,6 +1217,20 @@ impl Engine {
             std::thread::sleep(Duration::from_millis(100));
         }
     }
+}
+
+/// Task as sent to connectors.
+pub fn task_json(t: &Task) -> Value {
+    json!({
+        "id": t.id,
+        "title": t.title,
+        "status": t.status,
+        "branch": t.branch,
+        "attempts": t.attempts,
+        "last_error": t.last_error,
+        "train": t.train_id,
+        "ticket": t.source.as_ref().map(|s| json!({ "connector": s, "id": t.ext_id, "url": t.ext_url })),
+    })
 }
 
 fn short(sha: &str) -> &str {

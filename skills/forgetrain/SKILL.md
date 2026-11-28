@@ -59,6 +59,13 @@ forgetrain sync                # mark tasks whose changes landed in the base as 
 forgetrain stop
 ```
 
+## Tickets
+
+If `[[connectors]]` are configured, tasks can come from the tracker: `forgetrain import` (or the
+`forgetrain_import_tickets` MCP tool), and progress is reported back automatically. To connect a new
+tracker, copy `examples/connectors/template_connector.py` (protocol in `docs/connectors.md`) and check it
+with `forgetrain connector test -- python3 my_connector.py`.
+
 ## Writing good tasks
 
 - One independent, reviewable change per task; tasks run in parallel and must not depend on each other.

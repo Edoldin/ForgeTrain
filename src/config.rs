@@ -6,6 +6,9 @@ pub const CONFIG_FILE: &str = "ForgeTrain.toml";
 
 pub const PERMISSIONS: &[&str] = &["edit", "auto", "full"];
 pub const ISOLATION: &[&str] = &["bisect", "linear", "none"];
+pub const BUILTIN_CONNECTORS: &[&str] = &["github", "files"];
+/// Task events reported to ticket connectors.
+pub const EVENTS: &[&str] = &["started", "completed", "integrable", "merged", "failed", "cancelled"];
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -15,6 +18,46 @@ pub struct Config {
     pub validation: ValidationConfig,
     pub integration: IntegrationConfig,
     pub server: ServerConfig,
+    /// Ticket sources and delivery targets (`[[connectors]]` tables).
+    pub connectors: Vec<ConnectorConfig>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ConnectorConfig {
+    /// Name used in task records and `integration.delivery`.
+    pub name: String,
+    /// Built-in connector: github | files. Mutually exclusive with `command`.
+    pub builtin: String,
+    /// External connector: program and arguments speaking the ForgeTrain connector protocol.
+    pub command: Vec<String>,
+    /// Import tickets from this connector as tasks.
+    pub import: bool,
+    /// Status of imported tasks: backlog (review first) or ready (run right away).
+    pub import_as: String,
+    /// Server: how often to look for new tickets.
+    pub poll_minutes: u64,
+    /// Task events reported back to the ticket.
+    pub report: Vec<String>,
+    pub timeout_seconds: u64,
+    /// Connector-specific settings, passed through verbatim.
+    pub options: toml::Table,
+}
+
+impl Default for ConnectorConfig {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            builtin: String::new(),
+            command: vec![],
+            import: true,
+            import_as: "backlog".into(),
+            poll_minutes: 5,
+            report: EVENTS.iter().map(|s| s.to_string()).collect(),
+            timeout_seconds: 120,
+            options: toml::Table::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -90,7 +133,10 @@ pub struct IntegrationConfig {
     pub push: bool,
     pub remote: String,
     /// Open a pull request with the GitHub CLI (`gh`) for successful candidates. Implies push.
+    /// Shorthand for `delivery` with the built-in github connector.
     pub create_pr: bool,
+    /// Connector (by name) that opens a pull/merge request for passing candidates. Implies push.
+    pub delivery: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -147,6 +193,7 @@ impl Default for IntegrationConfig {
             push: false,
             remote: "origin".into(),
             create_pr: false,
+            delivery: String::new(),
         }
     }
 }
@@ -209,6 +256,34 @@ impl Config {
         }
         if self.integration.batch_size == 0 {
             bail!("integration.batch_size must be at least 1");
+        }
+        let mut names = std::collections::HashSet::new();
+        for c in &self.connectors {
+            let n = c.name.trim();
+            if n.is_empty() || !n.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_') {
+                bail!("every [[connectors]] entry needs a name made of letters, digits, '-' or '_' (got '{n}')");
+            }
+            if !names.insert(n) {
+                bail!("duplicate connector name '{n}'");
+            }
+            match (c.builtin.trim().is_empty(), c.command.is_empty()) {
+                (true, true) => bail!("connector '{n}' needs either builtin = \"github\"|\"files\" or command = [...]"),
+                (false, false) => bail!("connector '{n}' sets both builtin and command; use one"),
+                (false, true) if !BUILTIN_CONNECTORS.contains(&c.builtin.trim()) => {
+                    bail!("connector '{n}': unknown builtin '{}' (expected github or files)", c.builtin)
+                }
+                _ => {}
+            }
+            if !matches!(c.import_as.as_str(), "backlog" | "ready") {
+                bail!("connector '{n}': import_as must be \"backlog\" or \"ready\"");
+            }
+            if let Some(e) = c.report.iter().find(|e| !EVENTS.contains(&e.as_str())) {
+                bail!("connector '{n}': unknown report event '{e}' (expected {})", EVENTS.join(", "));
+            }
+        }
+        let d = self.integration.delivery.trim();
+        if !d.is_empty() && !names.contains(d) {
+            bail!("integration.delivery = \"{d}\" does not match any [[connectors]] name");
         }
         Ok(())
     }
@@ -285,13 +360,27 @@ conflict_retries = 1
 push = false
 remote = "origin"
 create_pr = false
-#   open a PR with the GitHub CLI (implies push)
+#   open a PR with the GitHub CLI (implies push); same as delivery = a github connector
+delivery = ""
+#   name of a [[connectors]] entry that opens pull/merge requests (implies push)
 
 [server]
 bind = "127.0.0.1:7878"
 token = ""
 #   required for non-loopback binds (or set FORGETRAIN_TOKEN)
 poll_seconds = 5
+
+# Ticket connectors: import tickets as tasks and report progress back.
+# Built-in: "github" (Issues + PRs through the gh CLI) and "files" (Markdown files in a folder).
+# Your own: any program speaking the protocol in docs/connectors.md, e.g. command = ["python", "tools/jira.py"].
+#
+# [[connectors]]
+# name = "issues"
+# builtin = "github"
+# import_as = "ready"
+#   backlog: review imported tasks first | ready: run them right away
+# report = ["started", "integrable", "merged", "failed"]
+# options = {{ labels = ["forgetrain"], state = "open" }}
 "#
         )
     }
@@ -368,6 +457,29 @@ mod tests {
         assert_eq!(cfg.agent.provider, "codex");
         assert_eq!(cfg.project.max_parallel, 2);
         assert_eq!(cfg.server.bind, "127.0.0.1:7878");
+    }
+
+    #[test]
+    fn connectors_parse_and_validate() {
+        let text = "[integration]\ndelivery = \"gh\"\n\n[[connectors]]\nname = \"gh\"\nbuiltin = \"github\"\n\
+                    options = { labels = [\"forgetrain\"], limit = 20 }\n\n\
+                    [[connectors]]\nname = \"jira\"\ncommand = [\"python\", \"tools/jira.py\"]\nimport_as = \"ready\"\n";
+        let cfg: Config = toml::from_str(text).unwrap();
+        cfg.check().unwrap();
+        assert_eq!(cfg.connectors.len(), 2);
+        assert_eq!(cfg.connectors[0].options["labels"].as_array().unwrap().len(), 1);
+        assert_eq!(cfg.connectors[1].report.len(), EVENTS.len());
+        for bad in [
+            "[[connectors]]\nname = \"x\"\n",
+            "[[connectors]]\nname = \"x\"\nbuiltin = \"jira\"\n",
+            "[[connectors]]\nname = \"x\"\nbuiltin = \"files\"\ncommand = [\"y\"]\n",
+            "[[connectors]]\nname = \"x\"\nbuiltin = \"files\"\n[[connectors]]\nname = \"x\"\nbuiltin = \"files\"\n",
+            "[[connectors]]\nname = \"x\"\nbuiltin = \"files\"\nreport = [\"exploded\"]\n",
+            "[integration]\ndelivery = \"nope\"\n",
+        ] {
+            let cfg: Config = toml::from_str(bad).unwrap();
+            assert!(cfg.check().is_err(), "{bad}");
+        }
     }
 
     #[test]
