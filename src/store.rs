@@ -376,6 +376,8 @@ impl Store {
             ("tasks", "parent_id", "TEXT"),
             // Last ticket report derived for an epic (see refresh_epics).
             ("tasks", "epic_report", "TEXT"),
+            // Tasks of the same train batch this completed task conflicted with.
+            ("tasks", "deferred_on", "TEXT"),
             ("events", "train_id", "TEXT"),
             ("trains", "parent", "TEXT"),
         ];
@@ -676,7 +678,7 @@ impl Store {
         let changed = c.execute(
             "UPDATE tasks SET status=?2, updated_at=?3,
                 last_error = CASE WHEN ?2 IN ('failed','cancelled','no_change') THEN ?4 WHEN ?2='ready' THEN COALESCE(?4, last_error) ELSE NULL END,
-                cancel_requested = 0,
+                cancel_requested = 0, deferred_on = NULL,
                 finished_at = CASE WHEN ?2 IN ('completed','failed','cancelled','integrable','merged','no_change') THEN ?3 ELSE finished_at END
              WHERE id=?1 AND status=?5",
             params![t.id, to, stamp, error, t.status],
@@ -691,6 +693,20 @@ impl Store {
         self.event(Some(&t.id), None, "state", &detail)?;
         self.enqueue_report(&t.id, to)?;
         self.task(&t.id)
+    }
+
+    /// Remember that a train deferred this task because it conflicts with `others`. Cleared by the
+    /// task's next status change.
+    pub fn set_deferred_on(&self, id: &str, others: &[String]) -> Result<()> {
+        self.conn()?.execute("UPDATE tasks SET deferred_on=?2 WHERE id=?1", params![id, others.join(",")])?;
+        Ok(())
+    }
+
+    /// See [`Store::set_deferred_on`].
+    pub fn deferred_on(&self, id: &str) -> Result<Vec<String>> {
+        let list: Option<String> =
+            self.conn()?.query_row("SELECT deferred_on FROM tasks WHERE id=?1", [id], |r| r.get(0))?;
+        Ok(list.unwrap_or_default().split(',').filter(|s| !s.is_empty()).map(str::to_string).collect())
     }
 
     /// Atomically claim a ready task for execution.

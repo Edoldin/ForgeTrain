@@ -34,6 +34,11 @@ Makes the pipeline work for large projects (slow test suites, remote-first workf
 - **Conflicts are retried, not just rejected**: new tasks start on top of the newest unlanded candidate,
   and a task rejected for a merge conflict is requeued from scratch on top of it
   (`integration.conflict_retries`, default 1). The agent is told why it is running again.
+- **Fewer redone tasks**: train merges reuse `rerere` resolutions (shared by all trains), fall back to
+  rebasing a copy of the task branch, and merge the new `integration.union_files` patterns with
+  `merge=union` (also in `/api/settings`). A task that only conflicts with earlier tasks of its batch is
+  deferred to a later train instead of rejected. A task redone after a conflict keeps its previous work in
+  `forgetrain/prev-<id>`, and the agent is told which files conflicted.
 - **Flaky checks**: `validation.flaky_retries` re-runs a failing check before blaming a task.
 - **Agent permission presets**: `agent.permissions = "edit" | "auto" | "full"`, mapped to Claude Code and
   Codex flags. `doctor` explains the effective permissions.

@@ -13,6 +13,7 @@ if not "%T:LIMIT=%"=="%T%" goto limit
 if not "%T:FLAG-A=%"=="%T%" (echo a> a.flag& goto done)
 if not "%T:FLAG-B=%"=="%T%" (echo b> b.flag& goto done)
 if not "%T:CONFLICT=%"=="%T%" (echo %FORGETRAIN_TASK_ID%> shared.txt& goto done)
+if not "%T:APPEND=%"=="%T%" goto append
 move /Y prompt-received.txt task-%FORGETRAIN_TASK_ID%.txt >NUL
 echo model=%FORGETRAIN_MODEL% budget=%FORGETRAIN_BUDGET_USD% account=%FORGETRAIN_ACCOUNT% home=%CODEX_HOME% >> task-%FORGETRAIN_TASK_ID%.txt
 :done
@@ -20,6 +21,11 @@ if exist prompt-received.txt del prompt-received.txt
 echo fake agent done: %T%
 echo {"type":"result","total_cost_usd":0.25,"is_error":false,"result":"fake done","usage":{"input_tokens":100,"output_tokens":20}}
 exit /b 0
+:append
+if not exist docs mkdir docs
+>>CHANGELOG.md echo %FORGETRAIN_TASK_ID%
+>>docs\11-backlog-sim.md echo %FORGETRAIN_TASK_ID%
+goto done
 :already
 del prompt-received.txt
 echo {"type":"result","total_cost_usd":0.25,"is_error":false,"result":"Checked origin/main.\nFORGETRAIN: NO_CHANGE solved by abc1234"}

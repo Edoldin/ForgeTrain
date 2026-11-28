@@ -16,6 +16,7 @@ case "$FORGETRAIN_TASK_TITLE" in
   *FLAG-A*) echo a > a.flag ;;
   *FLAG-B*) echo b > b.flag ;;
   *CONFLICT*) echo "$FORGETRAIN_TASK_ID" > shared.txt ;;
+  *APPEND*) mkdir -p docs; echo "$FORGETRAIN_TASK_ID" >> CHANGELOG.md; echo "$FORGETRAIN_TASK_ID" >> docs/11-backlog-sim.md ;;
   *) mv prompt-received.txt "task-$FORGETRAIN_TASK_ID.txt"
      printf 'model=%s budget=%s account=%s home=%s\n' "$FORGETRAIN_MODEL" "$FORGETRAIN_BUDGET_USD" "$FORGETRAIN_ACCOUNT" "$CODEX_HOME" >> "task-$FORGETRAIN_TASK_ID.txt" ;;
 esac

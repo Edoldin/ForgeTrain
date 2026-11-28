@@ -172,9 +172,11 @@ backlog ─► ready ─► running ─► completed ─► integrable ─► me
    task already done ends its answer with a line `FORGETRAIN: NO_CHANGE <reason>` (the prompt asks for
    it): the task becomes `no_change` with that reason, which is not a failure and is not retried.
 3. **Integrate.** A train takes up to `batch_size` completed tasks in queue order and merges them onto the
-   base in a fresh candidate branch. Conflicting tasks are rejected right away, with no tests needed, and
-   requeued from scratch on top of the new candidate (`conflict_retries`, 1 by default). Then the **train
-   checks** (`validation.train`, your full suite) run once on the whole batch.
+   base in a fresh candidate branch. Conflicts are [resolved mechanically](#merge-conflicts) when possible.
+   A task that still conflicts with the base is rejected right away, with no tests needed, and requeued
+   from scratch on top of the new candidate (`conflict_retries`, 1 by default); one that only conflicts
+   with earlier tasks of the same batch is deferred to a later train. Then the **train checks**
+   (`validation.train`, your full suite) run once on the whole batch.
 4. **Isolate.** If the batch fails, the culprits are found with `isolation = "bisect"` (fewest check runs),
    `"linear"` or `"none"`, optionally with cheaper `isolation_checks`. Only the culprits are rejected.
    `flaky_retries` re-runs a failing check before blaming anyone.
@@ -247,6 +249,39 @@ current base and answers `FORGETRAIN: NO_CHANGE` with the commit otherwise.
   add ([details](docs/connectors.md#built-in-connectors)).
 - Dependents build on their dependencies' changes through chained candidates (`chain = true`). With
   `chain = false` an `integrable` dependency is not yet part of the base a dependent starts from.
+
+### Merge conflicts
+
+Redoing a task costs a full agent run, so a train first tries to solve conflicts without one:
+
+- **Recorded resolutions.** Train merges run with `rerere` and `rerere.autoupdate` (and
+  `merge.conflictStyle = zdiff3`, or `diff3` before git 2.35). Resolutions are cached in the repository's
+  shared git directory: resolve a conflict once with `rerere.enabled`, in any worktree, and later trains
+  reuse it. These options are passed on the command line; your git configuration is not changed.
+- **Rebase.** If `git merge` of a task branch conflicts, a temporary copy of the branch is rebased onto
+  the candidate and merged instead. The task branch itself is not moved.
+- **Union files.** `integration.union_files` lists glob patterns (gitattributes syntax) of append-only
+  files, such as changelogs, backlogs or documentation indexes. Trains merge them with `merge=union`,
+  keeping the lines of both sides (in no guaranteed order):
+
+  ```toml
+  [integration]
+  union_files = ["CHANGELOG.md", "docs/*backlog*.md"]
+  ```
+
+  Only use it for files where that is always right. The rules apply to train merges only (through
+  `core.attributesFile`); a `merge` attribute set for the same file in `.gitattributes` or
+  `.git/info/attributes` takes precedence.
+
+What remains is handled according to what the task conflicts with:
+
+- **Only earlier tasks of the same batch:** the task is not rejected. It stays `completed` with its branch,
+  gets a `deferred` event naming those tasks, and a later train picks it up: the next one when it chains on
+  the candidate containing them, otherwise once they landed in the base. If it then conflicts with what
+  that train starts from, it counts as a conflict with the base.
+- **The base** (including the candidate the train is stacked on): the task is rejected. While
+  `conflict_retries` allows, it is redone from scratch; the previous work stays in the branch
+  `forgetrain/prev-<id>` and the agent is told which files conflicted.
 
 ## CLI
 
@@ -334,6 +369,8 @@ isolation = "bisect"                 # bisect | linear | parallel | none
 isolation_checks = ["cargo test --workspace --lib"]  # default: only the train check that failed
 isolation_workers = 2                # worktrees used at the same time by isolation = "parallel"
 conflict_retries = 1                 # requeue a conflicting task from scratch on top of the candidate
+union_files = []                     # append-only files merged keeping both sides, e.g.
+                                     # ["CHANGELOG.md", "docs/*backlog*.md"]
 push = false
 remote = "origin"
 delivery = ""                        # [[connectors]] name that opens PRs/MRs (implies push)
@@ -403,7 +440,7 @@ All endpoints are JSON. Send `Authorization: Bearer <token>` when a token is con
 | | |
 |---|---|
 | `GET /api/status` | Counts, running tasks, config summary |
-| `GET /api/settings` | Editable settings of the project (`values`, keyed `table.key`: `project.max_parallel`, `project.keep_worktrees`, `agent.provider`, `agent.model`, `agent.permissions`, `agent.timeout_minutes`, `agent.max_budget_usd`, `agent.daily_budget_usd`, `integration.batch_size`, `integration.auto_train`, `integration.isolation`, `integration.chain`, `validation.flaky_retries`, `server.poll_seconds`) and the allowed `options` of enumerations |
+| `GET /api/settings` | Editable settings of the project (`values`, keyed `table.key`: `project.max_parallel`, `project.keep_worktrees`, `agent.provider`, `agent.model`, `agent.permissions`, `agent.timeout_minutes`, `agent.max_budget_usd`, `agent.daily_budget_usd`, `integration.batch_size`, `integration.auto_train`, `integration.isolation`, `integration.chain`, `integration.union_files` (a list), `validation.flaky_retries`, `server.poll_seconds`) and the allowed `options` of enumerations |
 | `POST /api/settings` `{"project.max_parallel": 3, ...}` | Change any of those settings: validated (400 if invalid), written to `ForgeTrain.toml` keeping comments, and applied by reloading the project; its running tasks are requeued |
 | `GET /api/tasks[?status=S]`, `POST /api/tasks` `{title, description, ready, parent_id?, depends_on?}` | List (with `parent_id`, `depends_on`; epics add `derived_status`, `progress`) / add |
 | `GET /api/tasks/{id}`, `GET /api/tasks/{id}/log` | Details + events / log text |
