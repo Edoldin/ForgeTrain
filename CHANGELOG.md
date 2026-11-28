@@ -41,6 +41,9 @@ Makes the pipeline work for large projects (slow test suites, remote-first workf
   `no_change`. A task with subtasks is never run; it has a `derived_status` (including `blocked`) and
   `progress` counts, and reports its ticket as those change (`merged` once every subtask landed). Cycles
   are refused. `task show` and `task list` show the hierarchy. Connectors receive `task.parent_id`.
+- **Epics in the dashboard**: subtasks are nested below their epic in a collapsible row (remembered per
+  epic) with a progress bar, counters and the derived status; a blocked epic shows and filters like a
+  failed one. Waiting tasks show `waits for <id>`, and the new task form has `Parent` and `Depends on`.
 
 - **Ticket connectors** (`[[connectors]]`): import tickets as tasks, report progress back, and deliver
   candidates as pull/merge requests (`integration.delivery`). There is one small language-agnostic protocol
