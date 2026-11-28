@@ -198,10 +198,14 @@ Large pieces of work can be split into subtasks (`--parent ID`) that run in a gi
 (`--depends-on ID`, repeatable):
 
 ```sh
-forgetrain task add "Billing" --ready                          # the epic; prints its id, say 1a2b
+forgetrain task add "Billing"                                  # the epic; prints its id, say 1a2b
 forgetrain task add "Billing: schema" --parent 1a2b --ready    # say 3c4d
 forgetrain task add "Billing: API" --parent 1a2b --depends-on 3c4d --ready
+forgetrain task ready 1a2b                                     # optional: no agent runs for it
 ```
+
+Add the epic without `--ready`: until it has its first subtask it is an ordinary task, and a running
+server could start it before you add one.
 
 - A ready task waits, without failing, until every task it depends on is `integrable`, `merged` or
   `no_change`. Among the tasks that can start, the order is still priority, then creation.

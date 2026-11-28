@@ -1297,7 +1297,8 @@ fn server_runs_dependent_children_with_automatic_trains() {
         assert_eq!(code, 200, "{body}");
         serde_json::from_str::<Value>(&body).unwrap()["id"].as_str().unwrap().to_string()
     };
-    let epic = post(serde_json::json!({ "title": "Epic", "ready": true }));
+    // Until it has a subtask the epic is an ordinary task, which the scheduler would run if it were ready.
+    let epic = post(serde_json::json!({ "title": "Epic" }));
     // Held back until both children exist.
     let gate = post(serde_json::json!({ "title": "Gate" }));
     let first = post(serde_json::json!({ "title": "First", "ready": true, "parent_id": epic, "depends_on": [gate] }));
@@ -1305,6 +1306,8 @@ fn server_runs_dependent_children_with_automatic_trains() {
         post(serde_json::json!({ "title": "Second", "ready": true, "parent_id": epic, "depends_on": [first] }));
     let (code, body) = http(&url, "POST", "/api/tasks", None, Some(r#"{"title":"x","parent_id":"zzzz"}"#));
     assert_eq!(code, 400, "{body}");
+    // A ready epic must be left alone by the scheduler.
+    ft_ok(&r.root, &["task", "ready", &epic]);
     ft_ok(&r.root, &["task", "resolve", &gate]);
 
     wait_for("both children integrable", Duration::from_secs(90), || status_of(&r.root, &second) == "integrable");
