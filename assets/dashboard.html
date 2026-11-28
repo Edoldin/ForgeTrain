@@ -1,0 +1,247 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ForgeTrain</title>
+<style>
+:root {
+  --bg: #f6f6f4; --panel: #ffffff; --ink: #1b1d1f; --muted: #6a6f75; --line: #e3e3df;
+  --accent: #c2410c; --accent-ink: #ffffff;
+  --s-backlog: #8a8f96; --s-ready: #2563eb; --s-running: #c2410c; --s-completed: #0f766e;
+  --s-integrable: #15803d; --s-failed: #b91c1c; --s-cancelled: #6b7280;
+  --mono: ui-monospace, "SF Mono", "Cascadia Code", Menlo, Consolas, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #121315; --panel: #1b1d20; --ink: #e8e8e6; --muted: #9a9fa6; --line: #2c2f33;
+    --accent: #f97316; --accent-ink: #111;
+    --s-backlog: #9aa0a6; --s-ready: #60a5fa; --s-running: #fb923c; --s-completed: #2dd4bf;
+    --s-integrable: #4ade80; --s-failed: #f87171; --s-cancelled: #9ca3af;
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--ink); font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
+header { display: flex; flex-wrap: wrap; gap: 12px 24px; align-items: center; padding: 14px 20px; border-bottom: 1px solid var(--line); background: var(--panel); }
+header h1 { font-size: 17px; margin: 0; letter-spacing: .02em; }
+header h1 span { color: var(--accent); }
+.meta { color: var(--muted); font-size: 13px; display: flex; flex-wrap: wrap; gap: 4px 16px; }
+.meta b { color: var(--ink); font-weight: 600; }
+.spacer { flex: 1; }
+main { max-width: 1200px; margin: 0 auto; padding: 18px 16px 60px; display: grid; gap: 18px; grid-template-columns: minmax(0, 1fr) 340px; }
+@media (max-width: 900px) { main { grid-template-columns: minmax(0, 1fr); } }
+section { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; min-width: 0; }
+section h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); margin: 0 0 10px; font-weight: 600; }
+.counts { grid-column: 1 / -1; display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 8px; padding: 0; background: none; border: 0; }
+@media (max-width: 700px) { .counts { grid-template-columns: repeat(4, minmax(0, 1fr)); } }
+.count { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; cursor: pointer; }
+.count.active { outline: 2px solid var(--accent); }
+.count .n { font-size: 22px; font-weight: 650; font-variant-numeric: tabular-nums; }
+.count .l { font-size: 12px; color: var(--muted); display: flex; align-items: center; gap: 6px; }
+.dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; flex: none; }
+form.new { display: grid; gap: 8px; margin-bottom: 14px; }
+input[type=text], textarea { width: 100%; font: inherit; color: var(--ink); background: var(--bg); border: 1px solid var(--line); border-radius: 7px; padding: 8px 10px; }
+textarea { min-height: 64px; resize: vertical; }
+.row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+button { font: inherit; font-size: 13px; border: 1px solid var(--line); background: var(--panel); color: var(--ink); padding: 5px 11px; border-radius: 7px; cursor: pointer; }
+button:hover { border-color: var(--muted); }
+button.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); font-weight: 600; }
+button:disabled { opacity: .5; cursor: default; }
+table { width: 100%; border-collapse: collapse; }
+th { text-align: left; font-size: 12px; color: var(--muted); font-weight: 600; padding: 6px 8px; border-bottom: 1px solid var(--line); }
+td { padding: 8px; border-bottom: 1px solid var(--line); vertical-align: top; }
+tr:last-child td { border-bottom: 0; }
+td.id { font-family: var(--mono); font-size: 12px; color: var(--muted); white-space: nowrap; }
+.title { font-weight: 550; overflow-wrap: anywhere; }
+.err { color: var(--s-failed); font-size: 12px; margin-top: 3px; overflow-wrap: anywhere; }
+.status { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; white-space: nowrap; }
+.actions { display: flex; gap: 4px; flex-wrap: wrap; justify-content: flex-end; }
+.actions button { padding: 3px 8px; font-size: 12px; }
+.table-wrap { overflow-x: auto; }
+.empty { color: var(--muted); padding: 18px 4px; text-align: center; }
+.list { display: grid; gap: 8px; }
+.item { border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; font-size: 13px; }
+.item .top { display: flex; justify-content: space-between; gap: 8px; }
+.mono { font-family: var(--mono); font-size: 12px; }
+.small { font-size: 12px; color: var(--muted); }
+.events .item { border: 0; padding: 3px 0; border-bottom: 1px solid var(--line); border-radius: 0; }
+dialog { width: min(1000px, 94vw); height: min(80vh, 900px); border: 1px solid var(--line); border-radius: 10px; background: var(--panel); color: var(--ink); padding: 0; }
+dialog::backdrop { background: rgba(0,0,0,.45); }
+dialog .head { display: flex; align-items: center; gap: 10px; padding: 10px 14px; border-bottom: 1px solid var(--line); }
+dialog pre { margin: 0; padding: 12px 14px; font-family: var(--mono); font-size: 12px; white-space: pre-wrap; overflow: auto; height: calc(100% - 50px); }
+.banner { grid-column: 1 / -1; border: 1px solid var(--s-failed); color: var(--s-failed); background: var(--panel); border-radius: 10px; padding: 10px 14px; display: none; }
+.pulse { animation: pulse 1.4s ease-in-out infinite; }
+@keyframes pulse { 50% { opacity: .35; } }
+@media (prefers-reduced-motion: reduce) { .pulse { animation: none; } }
+</style>
+</head>
+<body>
+<header>
+  <h1>Forge<span>Train</span></h1>
+  <div class="meta" id="meta">Connecting…</div>
+  <div class="spacer"></div>
+  <button id="trainBtn" class="primary" title="Integrate completed tasks into a validated candidate branch">Run train</button>
+</header>
+<main>
+  <div class="banner" id="banner"></div>
+  <div class="counts" id="counts"></div>
+  <section>
+    <h2>New task</h2>
+    <form class="new" id="newTask">
+      <input type="text" id="title" placeholder="What should be done? e.g. Add input validation to the signup form" required maxlength="300">
+      <textarea id="desc" placeholder="Details, constraints and acceptance criteria (optional, but agents do better with them)"></textarea>
+      <div class="row">
+        <label class="small"><input type="checkbox" id="ready" checked> Queue immediately</label>
+        <div class="spacer"></div>
+        <button class="primary" type="submit">Add task</button>
+      </div>
+    </form>
+    <h2 id="tasksHead">Tasks</h2>
+    <div class="table-wrap"><table>
+      <thead><tr><th>ID</th><th>Task</th><th>Status</th><th>Try</th><th></th></tr></thead>
+      <tbody id="tasks"></tbody>
+    </table></div>
+  </section>
+  <div style="display:grid; gap:18px; align-content:start; min-width:0">
+    <section>
+      <h2>Integration trains</h2>
+      <div class="list" id="trains"></div>
+    </section>
+    <section class="events">
+      <h2>Activity</h2>
+      <div class="list" id="events"></div>
+    </section>
+  </div>
+</main>
+<dialog id="logDlg">
+  <div class="head"><b id="logTitle">Log</b><div class="spacer"></div><label class="small"><input type="checkbox" id="follow" checked> follow</label><button id="logClose">Close</button></div>
+  <pre id="logBody"></pre>
+</dialog>
+<script>
+const STATUSES = ["backlog","ready","running","completed","integrable","failed","cancelled"];
+const $ = (id) => document.getElementById(id);
+let filter = null, logTarget = null;
+
+function token() { try { return localStorage.getItem("forgetrain-token") || ""; } catch { return ""; } }
+function setToken(t) { try { localStorage.setItem("forgetrain-token", t); } catch {} }
+
+async function api(path, opts = {}) {
+  const headers = { "Content-Type": "application/json" };
+  if (token()) headers["Authorization"] = "Bearer " + token();
+  const r = await fetch(path, { ...opts, headers });
+  if (r.status === 401) {
+    const t = prompt("This ForgeTrain server requires an API token:");
+    if (t) { setToken(t); return api(path, opts); }
+  }
+  const text = await r.text();
+  let data; try { data = JSON.parse(text); } catch { data = text; }
+  if (!r.ok) throw new Error((data && data.error) || text || r.statusText);
+  return data;
+}
+
+function esc(s) { return String(s ?? "").replace(/[&<>"']/g, c => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[c])); }
+function ago(ts) {
+  if (!ts) return "";
+  const s = Math.max(0, (Date.now() - new Date(ts).getTime()) / 1000);
+  if (s < 60) return Math.floor(s) + "s ago";
+  if (s < 3600) return Math.floor(s / 60) + "m ago";
+  if (s < 86400) return Math.floor(s / 3600) + "h ago";
+  return new Date(ts).toLocaleDateString();
+}
+function statusChip(s, running) {
+  return `<span class="status"><span class="dot ${running ? "pulse" : ""}" style="background:var(--s-${s})"></span>${s}</span>`;
+}
+function showError(e) { const b = $("banner"); b.textContent = e.message || String(e); b.style.display = "block"; setTimeout(() => b.style.display = "none", 6000); }
+
+async function act(id, action) {
+  try { await api(`/api/tasks/${id}/${action}`, { method: "POST", body: "{}" }); refresh(); } catch (e) { showError(e); }
+}
+
+function actionsFor(t) {
+  const b = (a, label) => `<button data-id="${t.id}" data-act="${a}">${label}</button>`;
+  const out = [];
+  if (t.status === "backlog") out.push(b("ready", "Queue"));
+  if (t.status === "ready") out.push(b("backlog", "Unqueue"));
+  if (["failed","cancelled"].includes(t.status)) { out.push(b("retry", "Retry")); out.push(b("retry-fresh", "Retry fresh")); }
+  if (["backlog","ready","running"].includes(t.status)) out.push(b("cancel", "Cancel"));
+  if (t.attempts > 0) out.push(`<button data-log="${t.id}" data-name="${esc(t.title)}">Log</button>`);
+  return out.join("");
+}
+
+async function refresh() {
+  try {
+    const [st, tasks, trains, events] = await Promise.all([
+      api("/api/status"), api("/api/tasks" + (filter ? "?status=" + filter : "")), api("/api/trains"), api("/api/events?limit=40"),
+    ]);
+    const repoName = st.repo.split(/[\\/]/).pop();
+    $("meta").innerHTML = `<span><b>${esc(repoName)}</b></span><span>target <b>${esc(st.target_branch)}</b></span>` +
+      `<span>agent <b>${esc(st.provider)}</b> × ${st.max_parallel}</span>` +
+      `<span>${st.active.length} running${st.train_running ? " · <b>train running</b>" : ""}</span>` +
+      (st.shutting_down ? `<span><b>stopping…</b></span>` : "");
+    document.title = `ForgeTrain · ${repoName}` + (st.active.length ? ` (${st.active.length} running)` : "");
+    $("trainBtn").disabled = st.train_running || !st.counts.completed;
+    $("counts").innerHTML = STATUSES.map(s => `<div class="count ${filter === s ? "active" : ""}" data-filter="${s}">
+      <div class="n">${st.counts[s] ?? 0}</div><div class="l"><span class="dot" style="background:var(--s-${s})"></span>${s}</div></div>`).join("");
+    $("tasksHead").textContent = filter ? `Tasks · ${filter}` : "Tasks";
+    const rows = tasks.slice().reverse();
+    $("tasks").innerHTML = rows.length ? rows.map(t => `<tr>
+      <td class="id">${t.id}</td>
+      <td><div class="title">${esc(t.title)}</div>${t.description ? `<div class="small">${esc(t.description.slice(0, 160))}${t.description.length > 160 ? "…" : ""}</div>` : ""}
+        ${t.last_error && ["failed","cancelled","ready"].includes(t.status) ? `<div class="err">${esc(t.last_error)}</div>` : ""}
+        ${t.branch ? `<div class="small mono">${esc(t.branch)}</div>` : ""}</td>
+      <td>${statusChip(t.status, t.status === "running")}${t.cancel_requested ? `<div class="small">cancelling…</div>` : ""}<div class="small">${ago(t.updated_at)}</div></td>
+      <td class="small">${t.attempts}</td>
+      <td><div class="actions">${actionsFor(t)}</div></td></tr>`).join("")
+      : `<tr><td colspan="5" class="empty">${filter ? "No tasks with this status." : "No tasks yet. Add one above, or from your agent via the MCP server."}</td></tr>`;
+    $("trains").innerHTML = trains.length ? trains.slice(0, 8).map(t => `<div class="item">
+      <div class="top"><span class="mono">${t.id}</span>${statusChip(t.status === "passed" ? "integrable" : t.status === "running" ? "running" : t.status === "partial" ? "completed" : "failed", t.status === "running")}</div>
+      <div class="mono small">${esc(t.branch)}</div>
+      <div class="small">${esc(t.details || "")} · ${ago(t.created_at)}</div>
+      ${t.pr_url ? `<div><a href="${esc(t.pr_url)}" target="_blank" rel="noopener">Pull request</a></div>` : ""}
+      <div style="margin-top:4px"><button data-trainlog="${t.id}">Log</button></div></div>`).join("")
+      : `<div class="empty">Completed tasks are integrated here.</div>`;
+    $("events").innerHTML = events.map(e => `<div class="item"><span class="small">${ago(e.created_at)}</span>
+      <span class="mono">${e.task_id || (e.train_id ? "train " + e.train_id : "")}</span> ${esc(e.kind)} <span class="small">${esc(e.details).slice(0, 140)}</span></div>`).join("");
+  } catch (e) {
+    $("meta").textContent = "Disconnected: " + e.message;
+  }
+  if (logTarget) loadLog();
+}
+
+async function loadLog() {
+  try {
+    const r = await fetch(logTarget.url, { headers: token() ? { Authorization: "Bearer " + token() } : {} });
+    const pre = $("logBody");
+    const atBottom = pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 30;
+    pre.textContent = (await r.text()) || "(no output yet)";
+    if ($("follow").checked && atBottom) pre.scrollTop = pre.scrollHeight;
+  } catch {}
+}
+function openLog(url, title) {
+  logTarget = { url }; $("logTitle").textContent = title; $("logBody").textContent = "Loading…";
+  $("logDlg").showModal(); loadLog().then(() => { const p = $("logBody"); p.scrollTop = p.scrollHeight; });
+}
+
+document.addEventListener("click", (ev) => {
+  const el = ev.target.closest("[data-act],[data-log],[data-trainlog],[data-filter]");
+  if (!el) return;
+  if (el.dataset.act) act(el.dataset.id, el.dataset.act);
+  else if (el.dataset.log) openLog(`/api/tasks/${el.dataset.log}/log`, `Task ${el.dataset.log} · ${el.dataset.name}`);
+  else if (el.dataset.trainlog) openLog(`/api/trains/${el.dataset.trainlog}/log`, `Train ${el.dataset.trainlog}`);
+  else if (el.dataset.filter) { filter = filter === el.dataset.filter ? null : el.dataset.filter; refresh(); }
+});
+$("logClose").onclick = () => $("logDlg").close();
+$("logDlg").addEventListener("close", () => logTarget = null);
+$("newTask").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  try {
+    await api("/api/tasks", { method: "POST", body: JSON.stringify({ title: $("title").value, description: $("desc").value, ready: $("ready").checked }) });
+    $("title").value = ""; $("desc").value = ""; refresh();
+  } catch (e) { showError(e); }
+});
+$("trainBtn").onclick = async () => { try { await api("/api/trains", { method: "POST", body: "{}" }); setTimeout(refresh, 300); } catch (e) { showError(e); } };
+refresh();
+setInterval(refresh, 2500);
+</script>
+</body>
+</html>

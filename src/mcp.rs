@@ -1,0 +1,173 @@
+//! Model Context Protocol server over stdio (newline-delimited JSON-RPC 2.0).
+//! Lets coding agents (Claude Code, Codex, Cursor, ...) manage the ForgeTrain queue.
+
+use crate::engine::Engine;
+use crate::{procs, server};
+use anyhow::{Result, anyhow};
+use serde_json::{Value, json};
+use std::io::{BufRead, Write};
+use std::path::Path;
+
+const PROTOCOL: &str = "2025-06-18";
+
+fn tools() -> Value {
+    json!([
+        {
+            "name": "forgetrain_status",
+            "description": "Queue counts, configuration summary and whether the ForgeTrain server (which executes tasks) is running.",
+            "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
+            "name": "forgetrain_list_tasks",
+            "description": "List ForgeTrain tasks, optionally filtered by status (backlog, ready, running, completed, integrable, failed, cancelled).",
+            "inputSchema": { "type": "object", "properties": { "status": { "type": "string" } } }
+        },
+        {
+            "name": "forgetrain_add_task",
+            "description": "Add a development task. A coding agent will implement it in an isolated git worktree once it is ready. Write a self-contained description with acceptance criteria.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "title": { "type": "string" },
+                    "description": { "type": "string" },
+                    "ready": { "type": "boolean", "description": "Queue for execution immediately (default true)" }
+                },
+                "required": ["title"]
+            }
+        },
+        {
+            "name": "forgetrain_show_task",
+            "description": "Task details, history and the tail of its execution log.",
+            "inputSchema": { "type": "object", "properties": { "id": { "type": "string" } }, "required": ["id"] }
+        },
+        {
+            "name": "forgetrain_task_action",
+            "description": "Change a task: ready (queue it), backlog, retry (keep previous work), retry-fresh (discard branch), cancel.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string" },
+                    "action": { "type": "string", "enum": ["ready", "backlog", "retry", "retry-fresh", "cancel"] }
+                },
+                "required": ["id", "action"]
+            }
+        },
+        {
+            "name": "forgetrain_list_trains",
+            "description": "Recent integration trains (validated candidate branches combining completed tasks).",
+            "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
+            "name": "forgetrain_start_server",
+            "description": "Start the ForgeTrain server in the background for this repository so ready tasks get executed. No-op if already running.",
+            "inputSchema": { "type": "object", "properties": {} }
+        }
+    ])
+}
+
+fn call(engine: &Engine, name: &str, args: &Value) -> Result<String> {
+    let s = |k: &str| args.get(k).and_then(Value::as_str).map(str::to_string);
+    let pretty = |v: Value| serde_json::to_string_pretty(&v).unwrap_or_default();
+    match name {
+        "forgetrain_status" => {
+            let mut v = server::status_json(engine)?;
+            v["server"] = server::running_server(&engine.root).unwrap_or(Value::Null);
+            if v["server"].is_null() {
+                v["hint"] = json!(
+                    "No server running: tasks will not execute until forgetrain_start_server is called or 'forgetrain serve' is started."
+                );
+            }
+            Ok(pretty(v))
+        }
+        "forgetrain_list_tasks" => Ok(pretty(json!(engine.store.tasks(s("status").as_deref())?))),
+        "forgetrain_add_task" => {
+            let title = s("title").ok_or_else(|| anyhow!("title is required"))?;
+            let ready = args.get("ready").and_then(Value::as_bool).unwrap_or(true);
+            let t = engine.store.add_task(&title, &s("description").unwrap_or_default(), ready)?;
+            let mut out = format!("Created task {} [{}]: {}", t.id, t.status, t.title);
+            if ready && server::running_server(&engine.root).is_none() {
+                out.push_str("\nNote: no ForgeTrain server is running; call forgetrain_start_server to execute it.");
+            }
+            Ok(out)
+        }
+        "forgetrain_show_task" => {
+            let id = s("id").ok_or_else(|| anyhow!("id is required"))?;
+            let t = engine.store.task(&id)?;
+            let events = engine.store.events(Some(&t.id), 30)?;
+            let log = procs::tail(&engine.log_path(&t.id), 8 * 1024);
+            Ok(format!("{}\n\nLog tail:\n{}", pretty(json!({ "task": t, "events": events })), log))
+        }
+        "forgetrain_task_action" => {
+            let id = s("id").ok_or_else(|| anyhow!("id is required"))?;
+            let action = s("action").ok_or_else(|| anyhow!("action is required"))?;
+            let t = server::task_action(engine, &id, &action)?;
+            Ok(format!("Task {} is now {}", t.id, t.status))
+        }
+        "forgetrain_list_trains" => Ok(pretty(json!(engine.store.trains(20)?))),
+        "forgetrain_start_server" => {
+            if let Some(v) = server::running_server(&engine.root) {
+                return Ok(format!("Server already running at {}", v["url"].as_str().unwrap_or("?")));
+            }
+            let url = crate::cli::spawn_detached(&engine.root)?;
+            Ok(format!("Server started at {url}"))
+        }
+        other => Err(anyhow!("unknown tool '{other}'")),
+    }
+}
+
+fn handle(engine: &Engine, msg: &Value) -> Option<Value> {
+    let id = msg.get("id").cloned();
+    let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
+    let params = msg.get("params").cloned().unwrap_or(Value::Null);
+    let id = id?; // notifications get no response
+    let result = match method {
+        "initialize" => Ok(json!({
+            "protocolVersion": params.get("protocolVersion").and_then(Value::as_str).unwrap_or(PROTOCOL),
+            "capabilities": { "tools": {} },
+            "serverInfo": { "name": "forgetrain", "version": env!("CARGO_PKG_VERSION") },
+            "instructions": "ForgeTrain runs coding agents on queued tasks in isolated git worktrees, validates them and integrates passing work into candidate branches. Use forgetrain_add_task for well-scoped, independent tasks."
+        })),
+        "ping" => Ok(json!({})),
+        "tools/list" => Ok(json!({ "tools": tools() })),
+        "tools/call" => {
+            let name = params.get("name").and_then(Value::as_str).unwrap_or("");
+            let args = params.get("arguments").cloned().unwrap_or(json!({}));
+            Ok(match call(engine, name, &args) {
+                Ok(text) => json!({ "content": [{ "type": "text", "text": text }], "isError": false }),
+                Err(e) => json!({ "content": [{ "type": "text", "text": format!("Error: {e:#}") }], "isError": true }),
+            })
+        }
+        _ => Err(json!({ "code": -32601, "message": format!("method not found: {method}") })),
+    };
+    Some(match result {
+        Ok(r) => json!({ "jsonrpc": "2.0", "id": id, "result": r }),
+        Err(e) => json!({ "jsonrpc": "2.0", "id": id, "error": e }),
+    })
+}
+
+pub fn serve_stdio(root: &Path) -> Result<()> {
+    let engine = Engine::open(root)?;
+    let stdin = std::io::stdin();
+    let mut stdout = std::io::stdout();
+    for line in stdin.lock().lines() {
+        let line = line?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let reply = match serde_json::from_str::<Value>(&line) {
+            Ok(Value::Array(batch)) => {
+                let out: Vec<Value> = batch.iter().filter_map(|m| handle(&engine, m)).collect();
+                if out.is_empty() { None } else { Some(Value::Array(out)) }
+            }
+            Ok(msg) => handle(&engine, &msg),
+            Err(e) => {
+                Some(json!({ "jsonrpc": "2.0", "id": null, "error": { "code": -32700, "message": e.to_string() } }))
+            }
+        };
+        if let Some(r) = reply {
+            writeln!(stdout, "{r}")?;
+            stdout.flush()?;
+        }
+    }
+    Ok(())
+}

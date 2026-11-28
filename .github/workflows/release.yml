@@ -1,0 +1,130 @@
+# Runs only when a version tag is pushed (e.g. v0.1.0): test on Linux and Windows,
+# build release binaries and publish them as a GitHub Release.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - name: linux-x86_64
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+          - name: windows-x86_64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Tag must match Cargo.toml version
+        shell: bash
+        run: |
+          version=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          [ "${GITHUB_REF_NAME}" = "v${version}" ] || { echo "tag ${GITHUB_REF_NAME} != v${version}"; exit 1; }
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Install musl toolchain
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+
+      - name: Git identity for tests
+        run: |
+          git config --global user.name "ForgeTrain CI"
+          git config --global user.email "ci@forgetrain.invalid"
+
+      - name: Test
+        run: cargo test --locked --target ${{ matrix.target }}
+
+      - name: Build
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Smoke test (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          bin="$PWD/target/${{ matrix.target }}/release/forgetrain"
+          file "$bin" | grep -Eq "static(ally)?[ -](pie )?linked"
+          "$bin" --version
+          tmp=$(mktemp -d) && cd "$tmp" && git init -q && git commit -q --allow-empty -m init
+          "$bin" init && "$bin" status
+
+      - name: Smoke test (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $bin = "$PWD\target\${{ matrix.target }}\release\forgetrain.exe"
+          & $bin --version; if ($LASTEXITCODE) { exit 1 }
+          $tmp = Join-Path $env:RUNNER_TEMP smoke; New-Item -ItemType Directory $tmp | Out-Null; Set-Location $tmp
+          git init -q; git commit -q --allow-empty -m init
+          & $bin init; if ($LASTEXITCODE) { exit 1 }
+          & $bin status; if ($LASTEXITCODE) { exit 1 }
+
+      - name: Package (Linux)
+        if: runner.os == 'Linux'
+        run: scripts/package.sh ${{ matrix.target }} ${{ matrix.name }}
+
+      - name: Package (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: scripts\package.ps1 -Target ${{ matrix.target }} -Name ${{ matrix.name }}
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Assemble release files
+        run: |
+          cp scripts/install.sh scripts/install.ps1 dist/
+          cp skills/forgetrain/SKILL.md dist/forgetrain-SKILL.md
+          cd dist && sha256sum * > SHA256SUMS && cat SHA256SUMS
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          {
+            echo '## Install'
+            echo
+            echo '**Linux (x86_64)**'
+            echo '```sh'
+            echo "curl -fsSL https://github.com/${REPO}/releases/latest/download/install.sh | sh"
+            echo '```'
+            echo
+            echo '**Windows (x86_64, PowerShell)**'
+            echo '```powershell'
+            echo "irm https://github.com/${REPO}/releases/latest/download/install.ps1 | iex"
+            echo '```'
+            echo
+            echo 'Or download an archive below, extract it and run `install.sh` / `install.ps1` (or use the binary directly).'
+            echo
+            echo 'Then, inside a git repository: `forgetrain init`, `forgetrain doctor`, `forgetrain serve --detach`, `forgetrain open`.'
+          } > notes.md
+          gh release create "${GITHUB_REF_NAME}" dist/* \
+            --title "ForgeTrain ${GITHUB_REF_NAME}" \
+            --notes-file notes.md --generate-notes --verify-tag
