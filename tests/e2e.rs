@@ -217,7 +217,8 @@ fn run_then_train_isolates_failing_task() {
 
 #[test]
 fn conflicting_task_is_requeued_on_top_of_the_candidate() {
-    let r = setup(2, "");
+    // The redo path: what happens without (or after a failed) conflict repair.
+    let r = setup(2, "[integration]\nconflict_repair = false\n");
     let a = add(&r.root, "CONFLICT one");
     let b = add(&r.root, "CONFLICT two");
     ft_ok(&r.root, &["run", "--limit", "5"]);
@@ -249,7 +250,7 @@ fn conflicting_task_is_requeued_on_top_of_the_candidate() {
 
     // With retries exhausted a further conflict with the base is final.
     let mut cfg = std::fs::read_to_string(r.root.join("ForgeTrain.toml")).unwrap();
-    cfg.push_str("\n[integration]\nconflict_retries = 0\nchain = false\n");
+    cfg.push_str("conflict_retries = 0\nchain = false\n");
     std::fs::write(r.root.join("ForgeTrain.toml"), cfg).unwrap();
     let c = add(&r.root, "CONFLICT three");
     let d = add(&r.root, "CONFLICT four");
@@ -267,6 +268,76 @@ fn conflicting_task_is_requeued_on_top_of_the_candidate() {
     ft_ok(&r.root, &["train"]);
     assert_eq!(status_of(&r.root, &winner), "merged");
     assert_eq!(status_of(&r.root, &loser), "failed");
+}
+
+/// Run two conflicting tasks until a train rejects the deferred one. Returns (winner, loser).
+fn conflict_with_the_candidate(root: &Path, suffix: &str) -> (String, String) {
+    let add = |n: &str| {
+        let title = format!("CONFLICT {n}{suffix}");
+        let out = ft_ok(root, &["task", "add", &title, "--description", "FULL-DESCRIPTION", "--ready"]);
+        out.split_whitespace().nth(2).unwrap().to_string()
+    };
+    let (a, b) = (add("one"), add("two"));
+    ft_ok(root, &["run", "--limit", "5"]);
+    ft_ok(root, &["train"]);
+    let (winner, loser) = if status_of(root, &a) == "integrable" { (a, b) } else { (b, a) };
+    let out = ft_ok(root, &["train"]);
+    assert!(out.contains("1 requeued after a merge conflict"), "{out}");
+    assert_eq!(status_of(root, &loser), "ready");
+    (winner, loser)
+}
+
+#[test]
+fn conflicting_task_is_repaired_and_lands() {
+    let r = setup(2, "");
+    let (winner, loser) = conflict_with_the_candidate(&r.root, "");
+    let old = git(&r.root, &["rev-parse", &format!("forgetrain/prev-{loser}")]);
+    ft_ok(&r.root, &["run"]);
+    assert_eq!(status_of(&r.root, &loser), "completed");
+
+    // The agent got the short repair prompt, not the task prompt, with the repair model and budget.
+    let log = ft_ok(&r.root, &["task", "log", &loser]);
+    let repair = log.split("attempt 2 started").nth(1).unwrap();
+    assert!(repair.contains("You are resolving a merge conflict") && repair.contains("  shared.txt"), "{repair}");
+    assert!(!repair.contains("FULL-DESCRIPTION") && !repair.contains("autonomous coding agent"), "{repair}");
+    assert!(repair.contains("model= budget=0.5000"), "a custom agent has no cheap model: {repair}");
+    let shown = ft_ok(&r.root, &["task", "show", &loser]);
+    assert!(shown.contains("repaired conflict ($0.25)"), "{shown}");
+
+    // A merge commit of the old work on top of the candidate.
+    let branch = format!("forgetrain/task-{loser}");
+    let parents = git(&r.root, &["log", "-1", "--format=%P", &branch]);
+    assert!(parents.split_whitespace().count() == 2 && parents.ends_with(&old), "{parents}");
+    let out = ft_ok(&r.root, &["train"]);
+    assert!(out.contains("passed"), "{out}");
+    assert_eq!(status_of(&r.root, &loser), "integrable");
+    let train = out.split_whitespace().nth(1).unwrap();
+    let shared = git(&r.root, &["show", &format!("forgetrain/train-{train}:shared.txt")]);
+    assert!(shared.contains(&winner) && shared.contains(&loser) && !shared.contains("<<<<<<<"), "{shared}");
+}
+
+#[test]
+fn failed_repair_falls_back_to_a_redo() {
+    let r = setup(2, "");
+    let (_, loser) = conflict_with_the_candidate(&r.root, " KEEPMARKERS");
+    ft_ok(&r.root, &["run"]);
+    assert_eq!(status_of(&r.root, &loser), "ready", "requeued for a redo");
+    let shown = ft_ok(&r.root, &["task", "show", &loser]);
+    assert!(shown.contains("conflict repair failed ($0.25): conflict markers left in: shared.txt"), "{shown}");
+    ft_ok(&r.root, &["run"]);
+    assert_eq!(status_of(&r.root, &loser), "completed");
+    let prompt = std::fs::read_to_string(r.root.join(format!(".forgetrain/logs/{loser}.prompt.md"))).unwrap();
+    assert!(prompt.contains("FULL-DESCRIPTION") && prompt.contains("previous attempt was discarded"), "{prompt}");
+}
+
+#[test]
+fn failed_repair_without_retries_keeps_the_work() {
+    let r = setup(2, "[integration]\nconflict_retries = 0\n");
+    let (_, loser) = conflict_with_the_candidate(&r.root, " KEEPMARKERS");
+    let old = git(&r.root, &["rev-parse", &format!("forgetrain/prev-{loser}")]);
+    ft(&r.root, &["run"]);
+    assert_eq!(status_of(&r.root, &loser), "failed");
+    assert_eq!(git(&r.root, &["rev-parse", &format!("forgetrain/task-{loser}")]), old);
 }
 
 #[test]

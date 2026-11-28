@@ -65,6 +65,10 @@ pub struct Task {
     pub parent_id: Option<String>,
     /// Tasks that must be integrable, merged or no_change before this one starts.
     pub depends_on: Vec<String>,
+    /// Set while the task's next run only repairs a merge conflict: the commit holding its work.
+    pub repair: Option<String>,
+    /// Runs of the task that were conflict repairs (they are counted in `attempts` too).
+    pub repairs: i64,
     /// Tasks with subtasks only: status computed from them (see [`crate::epics::derived_status`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub derived_status: Option<String>,
@@ -166,7 +170,7 @@ pub struct Store {
     path: PathBuf,
 }
 
-const TASK_COLS: &str = "id,title,description,status,branch,workspace,head_commit,train_id,attempts,last_error,cancel_requested,created_at,updated_at,started_at,finished_at,start_commit,source,ext_id,ext_url,model,max_budget_usd,labels,cost_usd,account,priority,parent_id,(SELECT json_group_array(depends_on) FROM task_deps WHERE task_id=tasks.id)";
+const TASK_COLS: &str = "id,title,description,status,branch,workspace,head_commit,train_id,attempts,last_error,cancel_requested,created_at,updated_at,started_at,finished_at,start_commit,source,ext_id,ext_url,model,max_budget_usd,labels,cost_usd,account,priority,parent_id,(SELECT json_group_array(depends_on) FROM task_deps WHERE task_id=tasks.id),repair,repairs";
 
 fn map_task(r: &Row<'_>) -> rusqlite::Result<Task> {
     Ok(Task {
@@ -197,6 +201,8 @@ fn map_task(r: &Row<'_>) -> rusqlite::Result<Task> {
         priority: r.get(24)?,
         parent_id: r.get(25)?,
         depends_on: sorted_ids(r.get(26)?),
+        repair: r.get(27)?,
+        repairs: r.get(28)?,
         derived_status: None,
         progress: None,
     })
@@ -378,6 +384,8 @@ impl Store {
             ("tasks", "epic_report", "TEXT"),
             // Tasks of the same train batch this completed task conflicted with.
             ("tasks", "deferred_on", "TEXT"),
+            ("tasks", "repair", "TEXT"),
+            ("tasks", "repairs", "INTEGER NOT NULL DEFAULT 0"),
             ("events", "train_id", "TEXT"),
             ("trains", "parent", "TEXT"),
         ];
@@ -743,8 +751,30 @@ impl Store {
 
     pub fn reset_branch(&self, id: &str) -> Result<()> {
         self.conn()?.execute(
-            "UPDATE tasks SET branch=NULL, workspace=NULL, head_commit=NULL, start_commit=NULL, updated_at=?2 WHERE id=?1",
+            "UPDATE tasks SET branch=NULL, workspace=NULL, head_commit=NULL, start_commit=NULL, repair=NULL, updated_at=?2
+             WHERE id=?1",
             params![id, now()],
+        )?;
+        Ok(())
+    }
+
+    /// Make the task's next run repair the conflict of the work in `head` (None: a normal run).
+    pub fn set_repair(&self, id: &str, head: Option<&str>) -> Result<()> {
+        self.conn()?.execute("UPDATE tasks SET repair=?2, updated_at=?3 WHERE id=?1", params![id, head, now()])?;
+        Ok(())
+    }
+
+    /// Count a run of the task as a conflict repair.
+    pub fn count_repair(&self, id: &str) -> Result<()> {
+        self.conn()?.execute("UPDATE tasks SET repairs=repairs+1 WHERE id=?1", [id])?;
+        Ok(())
+    }
+
+    /// Give a task back the branch holding its work, after a repair that is not followed by a redo.
+    pub fn restore_branch(&self, id: &str, branch: &str, head: &str) -> Result<()> {
+        self.conn()?.execute(
+            "UPDATE tasks SET branch=?2, head_commit=?3, updated_at=?4 WHERE id=?1",
+            params![id, branch, head, now()],
         )?;
         Ok(())
     }

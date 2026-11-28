@@ -72,6 +72,12 @@ isolation_workers = 2
 #   worktrees used at the same time by isolation = "parallel"
 conflict_retries = 1
 #   requeue a task rejected for a merge conflict, from scratch on top of the current code
+conflict_repair = true
+#   first let an agent resolve only the conflict markers; redo the task if that fails
+repair_model = ""
+#   empty = the cheapest model of the agent provider, e.g. "haiku" for claude
+repair_budget_usd = 0.5
+#   spending limit of one conflict repair, 0 = none
 union_files = []
 #   append-only files whose conflicts trains solve by keeping both sides (merge=union),
 #   e.g. ["CHANGELOG.md", "docs/*backlog*.md"]

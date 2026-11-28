@@ -41,6 +41,9 @@ pub const SETTINGS: &[(&str, SettingKind)] = &[
     ("integration.isolation", SettingKind::Text),
     ("integration.chain", SettingKind::Flag),
     ("integration.union_files", SettingKind::List),
+    ("integration.conflict_repair", SettingKind::Flag),
+    ("integration.repair_model", SettingKind::Text),
+    ("integration.repair_budget_usd", SettingKind::Amount),
     ("validation.flaky_retries", SettingKind::Count),
     ("server.poll_seconds", SettingKind::Count),
 ];
@@ -194,6 +197,12 @@ pub struct IntegrationConfig {
     pub isolation_workers: usize,
     /// Requeue a task rejected for a merge conflict this many times, from scratch on top of the current code.
     pub conflict_retries: u32,
+    /// Before redoing a task that conflicts, let an agent resolve just the conflict markers.
+    pub conflict_repair: bool,
+    /// Model of conflict repairs. Empty = the cheapest model of the agent provider.
+    pub repair_model: String,
+    /// Spending limit of one conflict repair (USD, 0 = none).
+    pub repair_budget_usd: f64,
     /// Glob patterns (gitattributes syntax) of append-only files: trains merge them with `merge=union`,
     /// keeping the lines of both sides.
     pub union_files: Vec<String>,
@@ -268,6 +277,9 @@ impl Default for IntegrationConfig {
             isolation_checks: None,
             isolation_workers: 2,
             conflict_retries: 1,
+            conflict_repair: true,
+            repair_model: String::new(),
+            repair_budget_usd: 0.5,
             union_files: vec![],
             push: false,
             remote: "origin".into(),
@@ -348,7 +360,7 @@ impl Config {
         if !KEEP_WORKTREES.contains(&self.project.keep_worktrees.as_str()) {
             bail!("project.keep_worktrees must be \"failed\", \"all\" or \"none\"");
         }
-        let budgets = [self.agent.max_budget_usd, self.agent.daily_budget_usd]
+        let budgets = [self.agent.max_budget_usd, self.agent.daily_budget_usd, self.integration.repair_budget_usd]
             .into_iter()
             .chain(self.agent.route.iter().map(|r| r.max_budget_usd));
         if budgets.into_iter().any(|b| !b.is_finite() || b < 0.0) {
@@ -562,6 +574,12 @@ isolation_workers = 2
 #   worktrees used at the same time by isolation = "parallel"
 conflict_retries = 1
 #   requeue a task rejected for a merge conflict, from scratch on top of the current code
+conflict_repair = true
+#   first let an agent resolve only the conflict markers; redo the task if that fails
+repair_model = ""
+#   empty = the cheapest model of the agent provider, e.g. "haiku" for claude
+repair_budget_usd = 0.5
+#   spending limit of one conflict repair, 0 = none
 union_files = []
 #   append-only files whose conflicts trains solve by keeping both sides (merge=union),
 #   e.g. ["CHANGELOG.md", "docs/*backlog*.md"]

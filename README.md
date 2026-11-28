@@ -178,7 +178,7 @@ backlog ─► ready ─► running ─► completed ─► integrable ─► me
 3. **Integrate.** A train takes up to `batch_size` completed tasks in queue order and merges them onto the
    base in a fresh candidate branch. Conflicts are [resolved mechanically](#merge-conflicts) when possible.
    A task that still conflicts with the base is rejected right away, with no tests needed, and requeued
-   from scratch on top of the new candidate (`conflict_retries`, 1 by default); one that only conflicts
+   to [repair the conflict](#merge-conflicts) (or be redone on top of the new candidate); one that only conflicts
    with earlier tasks of the same batch is deferred to a later train. Then the **train checks**
    (`validation.train`, your full suite) run once on the whole batch.
 4. **Isolate.** If the batch fails, the culprits are found with `isolation = "bisect"` (fewest check runs),
@@ -283,9 +283,20 @@ What remains is handled according to what the task conflicts with:
   gets a `deferred` event naming those tasks, and a later train picks it up: the next one when it chains on
   the candidate containing them, otherwise once they landed in the base. If it then conflicts with what
   that train starts from, it counts as a conflict with the base.
-- **The base** (including the candidate the train is stacked on): the task is rejected. While
-  `conflict_retries` allows, it is redone from scratch; the previous work stays in the branch
-  `forgetrain/prev-<id>` and the agent is told which files conflicted.
+- **The base** (including the candidate the train is stacked on): the task is rejected and requeued.
+  The previous work stays in the branch `forgetrain/prev-<id>`.
+  - **Repair** (`conflict_repair`, on by default). The next run creates the worktree at the current
+    integration tip, runs `git merge --no-ff` of the previous work leaving zdiff3 conflict markers, and
+    gives the agent a short prompt: the task title, the conflicted files, resolve only the markers keeping
+    the intent of both sides, run the task checks and commit. It uses `repair_model` (empty = `haiku` for
+    claude, `gpt-5.1-codex-mini` for codex, `gemini-2.5-flash` for gemini, a free model for opencode,
+    otherwise the task's model) and at most `repair_budget_usd` (0.5; 0 = no limit), within the task's own
+    budget. The task history records the cost, e.g. "repaired conflict ($0.12)". A task gets at most
+    `conflict_retries` + 1 repairs.
+  - **Redo.** If the repair fails (agent error, markers left, checks fail, budget hit, or a conflict
+    without markers, such as a binary or deleted file), or with `conflict_repair = false`, the task is
+    redone from scratch while `conflict_retries` allows (repairs do not count), and the agent is told
+    which files conflicted. Otherwise it fails and its branch keeps the previous work.
 
 ## CLI
 
@@ -373,6 +384,9 @@ isolation = "bisect"                 # bisect | linear | parallel | none
 isolation_checks = ["cargo test --workspace --lib"]  # default: only the train check that failed
 isolation_workers = 2                # worktrees used at the same time by isolation = "parallel"
 conflict_retries = 1                 # requeue a conflicting task from scratch on top of the candidate
+conflict_repair = true               # first let an agent resolve only the conflict markers
+repair_model = ""                    # empty = the cheapest model of the agent provider
+repair_budget_usd = 0.5              # spending limit of one repair, 0 = none
 union_files = []                     # append-only files merged keeping both sides, e.g.
                                      # ["CHANGELOG.md", "docs/*backlog*.md"]
 push = false
@@ -444,7 +458,7 @@ All endpoints are JSON. Send `Authorization: Bearer <token>` when a token is con
 | | |
 |---|---|
 | `GET /api/status` | Counts, running tasks, config summary |
-| `GET /api/settings` | Editable settings of the project (`values`, keyed `table.key`: `project.max_parallel`, `project.keep_worktrees`, `agent.provider`, `agent.model`, `agent.permissions`, `agent.timeout_minutes`, `agent.max_budget_usd`, `agent.daily_budget_usd`, `integration.batch_size`, `integration.auto_train`, `integration.isolation`, `integration.chain`, `integration.union_files` (a list), `validation.flaky_retries`, `server.poll_seconds`) and the allowed `options` of enumerations |
+| `GET /api/settings` | Editable settings of the project (`values`, keyed `table.key`: `project.max_parallel`, `project.keep_worktrees`, `agent.provider`, `agent.model`, `agent.permissions`, `agent.timeout_minutes`, `agent.max_budget_usd`, `agent.daily_budget_usd`, `integration.batch_size`, `integration.auto_train`, `integration.isolation`, `integration.chain`, `integration.union_files` (a list), `integration.conflict_repair`, `integration.repair_model`, `integration.repair_budget_usd`, `validation.flaky_retries`, `server.poll_seconds`) and the allowed `options` of enumerations |
 | `POST /api/settings` `{"project.max_parallel": 3, ...}` | Change any of those settings: validated (400 if invalid), written to `ForgeTrain.toml` keeping comments, and applied by reloading the project; its running tasks are requeued |
 | `GET /api/tasks[?status=S]`, `POST /api/tasks` `{title, description, ready, parent_id?, depends_on?}` | List (with `parent_id`, `depends_on`; epics add `derived_status`, `progress`) / add |
 | `GET /api/tasks/{id}`, `GET /api/tasks/{id}/log` | Details + events / log text |

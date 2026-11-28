@@ -140,6 +140,16 @@ pub fn enforces_budget(provider: &str) -> bool {
     provider == "claude"
 }
 
+/// A cheap model of the provider for small jobs such as conflict repairs, if one is known.
+pub fn cheap_model(provider: &str) -> Option<&'static str> {
+    match provider {
+        "claude" => Some("haiku"),
+        "codex" => Some("gpt-5.1-codex-mini"),
+        "gemini" => Some("gemini-2.5-flash"),
+        _ => None,
+    }
+}
+
 /// Result summary an agent printed as a JSON line (Claude Code `--output-format json`, or any agent
 /// printing `{"total_cost_usd": ..., "result": "...", "is_error": false}`).
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -439,6 +449,40 @@ pub fn prompt(task: &Task, ctx: &PromptContext) -> String {
     p
 }
 
+/// The short prompt of a conflict repair: the worktree holds an unfinished merge of the task's work.
+pub fn repair_prompt(task: &Task, files: &[String], ctx: &PromptContext) -> String {
+    let mut p = format!(
+        "You are resolving a merge conflict in an isolated git worktree managed by ForgeTrain.\n\n\
+         Task {id}: {title}\n\n\
+         The work of this task is finished. It is being merged (`git merge --no-ff`) into the current code, and \
+         these files have conflict markers (zdiff3: current code, common ancestor, task):\n{files}\n\n\
+         Rules:\n\
+         - Resolve only the conflict markers, preserving the intent of both sides. Do not redo the task or \
+         explore the repository beyond what that needs.\n\
+         - Never weaken, skip or delete tests or validation to make them pass.\n\
+         - Do not push, rebase, switch branches, abort the merge or change git configuration.\n\
+         - If you cannot resolve them, leave the markers and explain why.\n",
+        id = task.id,
+        title = task.title,
+        files = bullet_list(files),
+    );
+    if !ctx.task_checks.is_empty() {
+        p.push_str(&format!("- Run these checks and make sure they pass:\n{}\n", bullet_list(ctx.task_checks)));
+    }
+    if ctx.train_checks != ctx.task_checks && !ctx.train_checks.is_empty() {
+        p.push_str("- Do not run the full test suite; it runs later.\n");
+    }
+    if ctx.auto_commit {
+        p.push_str("- Commit the merge when done; ForgeTrain commits it if you cannot.\n");
+    } else {
+        p.push_str("- Commit the merge when done (`git commit --no-edit`).\n");
+    }
+    if !ctx.extra.trim().is_empty() {
+        p.push_str(&format!("\nProject instructions:\n{}\n", ctx.extra.trim()));
+    }
+    p
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -525,6 +569,8 @@ mod tests {
 
     fn task() -> Task {
         Task {
+            repair: None,
+            repairs: 0,
             id: "abc12345".into(),
             title: "Do it".into(),
             description: "Details".into(),

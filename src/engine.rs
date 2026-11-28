@@ -46,6 +46,8 @@ enum End {
     NoChange(String),
     /// Not run now (no agent account has usage left); back to ready.
     Deferred(String),
+    /// A conflict repair failed (why): redo the task from scratch.
+    Redo(String),
     Cancelled,
     Interrupted,
 }
@@ -441,6 +443,12 @@ impl Engine {
                 procs::log_line(&log, &format!("=== forgetrain: not run now: {why} ==="));
                 "ready"
             }
+            Ok(End::Redo(why)) => {
+                self.store.transition(id, "ready", Some(&why))?;
+                self.store.event(Some(id), None, "requeued", "merge conflict; retrying from the current code")?;
+                procs::log_line(&log, "=== forgetrain: task requeued to be redone from scratch ===");
+                "ready"
+            }
             Ok(End::Cancelled) => {
                 self.store.transition(id, "cancelled", Some("cancelled by user"))?;
                 procs::log_line(&log, "=== forgetrain: task cancelled ===");
@@ -661,6 +669,9 @@ impl Engine {
         );
         let branch = format!("forgetrain/task-{}", task.id);
         let ws = self.cfg.work_root(&self.root).join(&task.id);
+        if let Some(work) = &task.repair {
+            return self.repair(id, work, &branch, &ws, &log);
+        }
         let fresh = !gitops::branch_exists(&self.root, &branch);
         let start = {
             let _g = self.git_lock.lock().unwrap();
@@ -752,6 +763,163 @@ impl Engine {
             Check::Stopped => return Ok(self.stop_reason()),
         }
         Ok(End::Completed(gitops::rev(&ws, "HEAD")?))
+    }
+
+    // ---------------------------------------------------------------- repair
+
+    /// The "repair" phase of a task whose branch conflicted: merge its work into the integration tip
+    /// and have a cheap agent resolve the conflict markers. If that fails the task is redone from
+    /// scratch while `conflict_retries` allows, and otherwise fails keeping its work.
+    fn repair(&self, id: &str, work: &str, branch: &str, ws: &Path, log: &Path) -> Result<End> {
+        self.store.count_repair(id)?;
+        let task = self.store.task(id)?;
+        let result = self.repair_in(&task, work, branch, ws, log);
+        let spent = self.store.task(id)?.cost_usd - task.cost_usd;
+        let cost = if spent > 0.0 { format!(" ({})", usd(spent)) } else { String::new() };
+        let record = |kind: &str, note: String| {
+            procs::log_line(log, &format!("--- {note}"));
+            self.store.event(Some(id), None, kind, &note)
+        };
+        let error = match result {
+            Ok(end) => {
+                if matches!(end, End::Completed(_)) {
+                    self.store.set_repair(id, None)?;
+                    record("repaired", format!("repaired conflict{cost}"))?;
+                } else if spent > 0.0 {
+                    record("repair_stopped", format!("conflict repair stopped{cost}"))?;
+                }
+                return Ok(end);
+            }
+            Err(e) => format!("{e:#}"),
+        };
+        record("repair_failed", format!("conflict repair failed{cost}: {error}"))?;
+        let why = match &task.last_error {
+            Some(before) => format!("{before}; conflict repair failed: {error}"),
+            None => format!("conflict repair failed: {error}"),
+        };
+        {
+            let _g = self.git_lock.lock().unwrap();
+            gitops::remove_worktree(&self.root, ws)?;
+            gitops::delete_branch(&self.root, branch)?;
+        }
+        self.store.reset_branch(id)?;
+        self.store.clear_workspace(id)?;
+        if task.attempts - task.repairs <= self.cfg.integration.conflict_retries as i64 {
+            return Ok(End::Redo(why));
+        }
+        {
+            let _g = self.git_lock.lock().unwrap();
+            gitops::git(&self.root, &["update-ref", &format!("refs/heads/{branch}"), work])?;
+        }
+        self.store.restore_branch(id, branch, work)?;
+        bail!("{why}")
+    }
+
+    /// Any error means the repair failed.
+    fn repair_in(&self, task: &Task, work: &str, branch: &str, ws: &Path, log: &Path) -> Result<End> {
+        let id = &task.id;
+        self.write_union_attributes()?;
+        // An interrupted repair starts over: the tip may have moved.
+        let (tip, files) = {
+            let _g = self.git_lock.lock().unwrap();
+            gitops::remove_worktree(&self.root, ws)?;
+            gitops::delete_branch(&self.root, branch)?;
+            let (tip, from) = self.integration_tip()?;
+            let what = match &from {
+                Some(t) => format!("candidate of train {t} (not landed yet)"),
+                None => self.cfg.project.base_ref().to_string(),
+            };
+            procs::log_line(log, &format!("--- repair: worktree from {what} @ {}", short(&tip)));
+            self.store.set_start(id, &tip)?;
+            gitops::add_worktree(&self.root, ws, branch, &tip).context("creating repair worktree")?;
+            self.store.set_workspace(id, branch, &ws.to_string_lossy())?;
+            let attributes = (!self.cfg.integration.union_files.is_empty()).then(|| self.union_attributes());
+            let options = gitops::repair_options(&self.root, attributes.as_deref());
+            let message = format!("{}\n\nRepair the merge conflict of ForgeTrain task {id}", task.title);
+            let files = gitops::merge_leaving_conflicts(ws, &options, work, &message)?;
+            (tip, files)
+        };
+        let stop = || self.stopping() || self.store.cancel_requested(id);
+        if !files.is_empty() {
+            let parents = [tip.as_str(), work];
+            if let Some(f) = files.iter().find(|f| !gitops::has_conflict_markers(ws, f, &parents)) {
+                bail!("{f} conflicts without markers (a binary, deleted or renamed file)");
+            }
+            let extra = self.prompt_extra();
+            let prompt = agent::repair_prompt(
+                task,
+                &files,
+                &agent::PromptContext {
+                    target: &self.cfg.project.target_branch,
+                    task_checks: self.cfg.validation.task_checks(),
+                    train_checks: self.cfg.validation.train_checks(),
+                    auto_commit: self.cfg.agent.auto_commit,
+                    extra: &extra,
+                    fresh: false,
+                    retriage: false,
+                },
+            );
+            let prompt_file = state_dir(&self.root).join("logs").join(format!("{id}.repair.prompt.md"));
+            std::fs::write(&prompt_file, &prompt)?;
+            let limits = self.repair_limits(task)?;
+            let budget = limits.budget_usd;
+            let run = match self.run_agent(&self.cfg.agent, task, ws, &prompt, &prompt_file, log, limits, &stop)? {
+                AgentRun::Deferred(why) => return Ok(End::Deferred(why)),
+                AgentRun::LimitHit(why) => {
+                    return Ok(End::Deferred(format!("{why}; requeued for another account")));
+                }
+                AgentRun::Ran(run) => run,
+            };
+            if !run.check(log, self.cfg.agent.timeout_minutes)? {
+                return Ok(self.stop_reason());
+            }
+            let spent = run.result.as_ref().and_then(|r| r.cost_usd).unwrap_or(0.0);
+            if let Some(b) = budget
+                && !agent::enforces_budget(&self.cfg.agent.provider)
+                && spent > b
+            {
+                bail!("the agent spent {}, over the repair budget of {}", usd(spent), usd(b));
+            }
+            let left: Vec<&str> =
+                files.iter().filter(|f| gitops::has_conflict_markers(ws, f, &parents)).map(String::as_str).collect();
+            if !left.is_empty() {
+                bail!("conflict markers left in: {}", left.join(", "));
+            }
+        }
+        if gitops::merging(ws) || gitops::is_dirty(ws)? {
+            if !self.cfg.agent.auto_commit {
+                bail!("agent left uncommitted changes (auto_commit = false)");
+            }
+            gitops::commit_all(ws, &format!("{}\n\nRepair the merge conflict of ForgeTrain task {id}", task.title))?;
+            procs::log_line(log, "--- forgetrain: committed the repaired merge");
+        }
+        if !gitops::is_ancestor(ws, work, "HEAD") || !gitops::is_ancestor(ws, &tip, "HEAD") {
+            bail!("the merge of the task's work was not committed");
+        }
+        match self.validate(ws, log, &stop, self.cfg.validation.task_checks(), Stage::Task)? {
+            Check::Pass => {}
+            Check::Fail(why, _) => bail!("{why}"),
+            Check::Stopped => return Ok(self.stop_reason()),
+        }
+        Ok(End::Completed(gitops::rev(ws, "HEAD")?))
+    }
+
+    /// Model and budget of a conflict repair: `integration.repair_model` (or a cheap model of the
+    /// provider) and `integration.repair_budget_usd`, within what is left of the task's own budget.
+    fn repair_limits(&self, task: &Task) -> Result<agent::RunLimits> {
+        let (task_limits, _) = self.limits_for(task);
+        let provider = self.cfg.agent.provider.as_str();
+        let model = Some(self.cfg.integration.repair_model.trim().to_string())
+            .filter(|m| !m.is_empty())
+            .or_else(|| agent::cheap_model(provider).map(str::to_string))
+            // OpenCode without a model picks a free one.
+            .or_else(|| task_limits.model.filter(|_| provider != "opencode"));
+        if task_limits.budget_usd.is_some_and(|left| left <= 0.0) {
+            bail!("the task's budget is exhausted");
+        }
+        let repair = Some(self.cfg.integration.repair_budget_usd).filter(|b| *b > 0.0);
+        let budget_usd = [repair, task_limits.budget_usd].into_iter().flatten().reduce(f64::min);
+        Ok(agent::RunLimits { model, budget_usd })
     }
 
     // ---------------------------------------------------------------- split
@@ -1193,27 +1361,40 @@ impl Engine {
         let mut requeued = 0;
         for (t, why) in &rejected {
             let mut why = format!("rejected by train {tid}: {why}");
-            // A conflict is not the agent's fault: redo the task on top of the code it conflicted with.
-            let mut requeue = conflicted.contains(&t.id) && t.attempts <= self.cfg.integration.conflict_retries as i64;
+            // A conflict is not the agent's fault: repair it, or redo the task on top of the code it
+            // conflicted with.
+            let conflict = conflicted.contains(&t.id);
+            let retries = self.cfg.integration.conflict_retries as i64;
+            let mut repair = conflict && self.cfg.integration.conflict_repair && t.repairs <= retries;
+            let mut requeue = repair || (conflict && t.attempts - t.repairs <= retries);
+            let mut work = None;
             if requeue {
-                // Redoing discards the branch, so another ref keeps the work reachable.
+                // Requeuing discards the branch, so another ref keeps the work reachable.
                 match self.keep_previous(t) {
-                    Ok(kept) => why.push_str(&format!("; the previous work is kept in branch {kept}")),
+                    Ok((kept, head)) => {
+                        why.push_str(&format!("; the previous work is kept in branch {kept}"));
+                        work = Some(head);
+                    }
                     Err(e) => {
-                        requeue = false;
+                        (requeue, repair) = (false, false);
                         why.push_str(&format!("; not requeued, its branch could not be kept: {e:#}"));
                     }
                 }
             }
             if requeue {
                 self.store.transition_requeuing(&t.id, "failed", Some(&why))?;
-                self.retry(&t.id, true)?;
-                self.store.event(
-                    Some(&t.id),
-                    Some(&tid),
-                    "requeued",
-                    "merge conflict; retrying from the current code",
-                )?;
+                let note = if repair {
+                    // Marked before it is ready, so that a scheduler cannot start it as a redo.
+                    self.discard_workspace(t)?;
+                    self.store.reset_branch(&t.id)?;
+                    self.store.set_repair(&t.id, work.as_deref())?;
+                    self.store.transition(&t.id, "ready", None)?;
+                    "merge conflict; repairing it"
+                } else {
+                    self.retry(&t.id, true)?;
+                    "merge conflict; retrying from the current code"
+                };
+                self.store.event(Some(&t.id), Some(&tid), "requeued", note)?;
                 requeued += 1;
             } else {
                 self.store.transition(&t.id, "failed", Some(&why))?;
@@ -1639,13 +1820,13 @@ impl Engine {
     }
 
     /// Point `forgetrain/prev-<id>` at the task's branch, so a redo does not lose the work.
-    fn keep_previous(&self, t: &Task) -> Result<String> {
+    fn keep_previous(&self, t: &Task) -> Result<(String, String)> {
         let branch = t.branch.as_deref().ok_or_else(|| anyhow!("task {} has no branch", t.id))?;
         let kept = format!("forgetrain/prev-{}", t.id);
         let _g = self.git_lock.lock().unwrap();
         let head = gitops::rev(&self.root, branch)?;
         gitops::git(&self.root, &["update-ref", &format!("refs/heads/{kept}"), &head])?;
-        Ok(kept)
+        Ok((kept, head))
     }
 
     /// Discard an accepted candidate (and every train stacked on it): its tasks go back to
@@ -1680,6 +1861,13 @@ impl Engine {
             t.start_commit.as_deref().is_some_and(|s| {
                 !gitops::is_ancestor(&self.root, s, &base)
                     && heads.iter().any(|h| gitops::is_ancestor(&self.root, s, h))
+            })
+            // Work waiting for a repair has no start commit: look at what it shares with the candidates.
+            || t.repair.as_deref().is_some_and(|work| {
+                heads.iter().any(|h| {
+                    gitops::git(&self.root, &["merge-base", work, h])
+                        .is_ok_and(|shared| !gitops::is_ancestor(&self.root, &shared, &base))
+                })
             })
         };
         let all = self.store.tasks(None)?;
