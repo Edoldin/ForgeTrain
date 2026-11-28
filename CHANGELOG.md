@@ -8,6 +8,10 @@ configuration keys but existing `ForgeTrain.toml` files keep working.
 Makes the pipeline work for large projects (slow test suites, remote-first workflows) without workarounds.
 
 ### Added
+- **Options tab in the dashboard** (`#options`): agent accounts, agent CLIs, server status with version
+  and updates, and all project and server settings (an inline form grouped by section, replacing the
+  Settings dialog and now including `integration.union_files`). The Work tab only shows tasks, epics,
+  trains and activity.
 - **Splitting tasks**: `forgetrain task split ID [--ready]` (`POST /api/tasks/{id}/split`, MCP
   `forgetrain_split_task`, "Split" in the dashboard) runs the agent read-only on the integration tip and
   creates one subtask per open point, with dependencies; points already done are recorded instead. With
@@ -127,7 +131,7 @@ Makes the pipeline work for large projects (slow test suites, remote-first workf
   default it shows backlog, ready, running and failed tasks, most urgent first; **Reset** restores that
   view. Filters are kept in the URL and remembered per project; a status counter shows only that status.
 
-- **Settings panel**: the dashboard's **Settings** button (and `GET`/`POST /api/settings`) changes
+- **Settings panel**: the dashboard (and `GET`/`POST /api/settings`) changes
   parameters such as `max_parallel`, agent, budgets and integration options. They are written to
   `ForgeTrain.toml` keeping its comments, and the project is reloaded without restarting the server.
 - **Server resources**: `GET /api/system` and a *Server* panel in the dashboard show CPU, memory, swap,

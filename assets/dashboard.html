@@ -43,15 +43,23 @@ button.update:hover:not(:disabled) { border-color: var(--s-integrable); backgrou
 .live.stale { color: var(--s-failed); font-weight: 600; }
 .live.stale .dot { background: var(--s-failed); }
 
-.projects { display: flex; gap: 4px; padding: 0 20px; background: var(--panel); border-bottom: 1px solid var(--line); overflow-x: auto; position: sticky; top: var(--head-h, 56px); z-index: 4; }
-.projects button { border: 0; border-bottom: 2px solid transparent; border-radius: 0; background: none; padding: 9px 12px 8px; font-size: 13px; color: var(--muted); white-space: nowrap; display: inline-flex; gap: 8px; align-items: center; }
-.projects button:hover:not(:disabled) { color: var(--ink); border-color: transparent; border-bottom-color: var(--line); }
-.projects button[aria-current="true"] { color: var(--ink); font-weight: 600; border-bottom-color: var(--accent); }
-.projects .badge { font-size: 11px; font-weight: 600; font-variant-numeric: tabular-nums; padding: 0 6px; border-radius: 9px; line-height: 17px; }
-.projects .badge.run { background: color-mix(in srgb, var(--s-running) 16%, transparent); color: var(--s-running); }
-.projects .badge.bad { background: color-mix(in srgb, var(--s-failed) 16%, transparent); color: var(--s-failed); }
-main { max-width: 1240px; margin: 0 auto; padding: 18px 16px 60px; display: grid; gap: 18px; grid-template-columns: minmax(0, 1fr) 340px; align-items: start; }
-@media (max-width: 960px) { main { grid-template-columns: minmax(0, 1fr); } }
+.tabbar { display: flex; padding: 0 20px; background: var(--panel); border-bottom: 1px solid var(--line); position: sticky; top: var(--head-h, 56px); z-index: 4; }
+.projects, .views { display: flex; gap: 4px; }
+.projects { min-width: 0; overflow-x: auto; border-right: 1px solid var(--line); padding-right: 8px; margin-right: 8px; }
+.views { flex: none; }
+.tabbar button { border: 0; border-bottom: 2px solid transparent; border-radius: 0; background: none; padding: 9px 12px 8px; font-size: 13px; color: var(--muted); white-space: nowrap; display: inline-flex; gap: 8px; align-items: center; }
+.tabbar button:focus-visible { outline-offset: -2px; }
+.tabbar button:hover:not(:disabled) { color: var(--ink); border-color: transparent; border-bottom-color: var(--line); }
+.tabbar button[aria-current="true"], .tabbar button[aria-selected="true"] { color: var(--ink); font-weight: 600; border-bottom-color: var(--accent); }
+.tabbar .badge { font-size: 11px; font-weight: 600; font-variant-numeric: tabular-nums; padding: 0 6px; border-radius: 9px; line-height: 17px; }
+.tabbar .badge.run { background: color-mix(in srgb, var(--s-running) 16%, transparent); color: var(--s-running); }
+.tabbar .badge.new { background: color-mix(in srgb, var(--s-integrable) 16%, transparent); color: var(--s-integrable); }
+.tabbar .badge.bad { background: color-mix(in srgb, var(--s-failed) 16%, transparent); color: var(--s-failed); }
+main { max-width: 1240px; margin: 0 auto; padding: 18px 16px 60px; display: grid; gap: 18px; grid-template-columns: minmax(0, 1fr); }
+.view { display: grid; gap: 18px; grid-template-columns: minmax(0, 1fr) 340px; align-items: start; }
+.view.options { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+@media (max-width: 960px) { .view, .view.options { grid-template-columns: minmax(0, 1fr); } }
+.column { display: grid; gap: 18px; align-content: start; min-width: 0; }
 section { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; min-width: 0; }
 h2 { font-size: 16px; margin: 0; font-weight: 650; }
 .section-head { display: flex; align-items: baseline; gap: 10px; margin-bottom: 10px; }
@@ -217,19 +225,18 @@ dialog .head { display: flex; align-items: center; gap: 10px; padding: 10px 14px
 dialog pre { margin: 0; padding: 12px 14px; font-family: var(--mono); font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; overflow: auto; height: calc(100% - 50px); }
 
 /* Settings */
-dialog.settings { width: min(560px, 94vw); height: auto; max-height: min(90vh, 900px); }
-dialog.settings[open] { display: flex; flex-direction: column; }
-dialog.settings form { display: flex; flex-direction: column; min-height: 0; }
-#settingsFields { overflow-y: auto; padding: 4px 14px 14px; display: grid; gap: 12px; }
+#settingsFields { margin-bottom: 12px; display: grid; gap: 12px; }
 #settingsFields fieldset { border: 0; border-top: 1px solid var(--line); margin: 0; padding: 10px 0 0; display: grid; gap: 12px; min-width: 0; }
 #settingsFields fieldset:first-of-type { border-top: 0; }
 #settingsFields legend { float: left; width: 100%; padding: 0; font-weight: 650; }
 #settingsFields label.check { display: flex; gap: 8px; align-items: center; color: var(--ink); }
 .setting { display: grid; gap: 3px; }
-.dialog-foot { border-top: 1px solid var(--line); padding: 10px 14px; display: grid; gap: 8px; }
-.dialog-foot .err { margin: 0; }
+.form-foot { position: sticky; bottom: 0; background: var(--panel); border-top: 1px solid var(--line); padding: 10px 0; display: grid; gap: 8px; }
+.form-foot .err { margin: 0; }
+#configMeta { margin-bottom: 12px; }
 
-.banner { grid-column: 1 / -1; border: 1px solid var(--s-failed); color: var(--s-failed); background: var(--panel); border-radius: 10px; padding: 10px 14px; }
+.banner { border: 1px solid var(--s-failed); color: var(--s-failed); background: var(--panel); border-radius: 10px; padding: 10px 14px; }
+#banner { position: sticky; top: calc(var(--head-h, 56px) + 48px); z-index: 3; }
 .banner.warn { border-color: var(--s-running); color: var(--ink); background: var(--warn-bg); }
 [hidden] { display: none !important; }
 .pulse { animation: pulse 1.4s ease-in-out infinite; }
@@ -243,16 +250,20 @@ dialog.settings form { display: flex; flex-direction: column; min-height: 0; }
   <div class="meta" id="meta">Connecting…</div>
   <div class="spacer"></div>
   <span class="live" id="live" role="status" aria-live="polite"><span class="dot"></span><span id="liveText">connecting</span></span>
-  <span class="small" id="version"></span>
-  <button id="updateBtn" class="update" hidden></button>
   <button id="importBtn" hidden title="Import new tickets from the configured connectors">Import tickets</button>
-  <button id="settingsBtn" title="Change the settings of this project">Settings</button>
   <button id="trainBtn" class="primary">Run train</button>
 </header>
-<nav class="projects" id="projects" aria-label="Repositories served by this server" hidden></nav>
+<div class="tabbar">
+  <nav class="projects" id="projects" aria-label="Repositories served by this server" hidden></nav>
+  <div class="views" id="views" role="tablist" aria-label="View">
+    <button type="button" role="tab" id="tab-work" data-tab="work" aria-controls="work" aria-selected="true">Work</button>
+    <button type="button" role="tab" id="tab-options" data-tab="options" aria-controls="options" aria-selected="false" tabindex="-1">Options <span class="badge new" id="updateBadge" hidden>update</span></button>
+  </div>
+</div>
 <main>
   <div class="banner warn" id="offline" hidden></div>
   <div class="banner" id="banner" role="alert" hidden></div>
+  <div class="view" id="work" role="tabpanel" aria-labelledby="tab-work">
   <div class="counts" id="counts" role="group" aria-label="Filter tasks by status"></div>
   <section aria-labelledby="tasksHead">
     <details class="new" id="newWrap">
@@ -298,7 +309,19 @@ dialog.settings form { display: flex; flex-direction: column; min-height: 0; }
       <tbody id="tasks"><tr><td colspan="5" class="empty">Loading…</td></tr></tbody>
     </table>
   </section>
-  <div style="display:grid; gap:18px; align-content:start; min-width:0">
+  <div class="column">
+    <section aria-labelledby="trainsHead">
+      <div class="section-head"><h2 id="trainsHead">Integration trains</h2></div>
+      <div class="list" id="trains"></div>
+    </section>
+    <section class="events" aria-labelledby="eventsHead">
+      <div class="section-head"><h2 id="eventsHead">Activity</h2></div>
+      <div class="list" id="events"></div>
+    </section>
+  </div>
+  </div>
+  <div class="view options" id="options" role="tabpanel" aria-labelledby="tab-options" hidden>
+  <div class="column">
     <section aria-labelledby="acctHead">
       <div class="section-head"><h2 id="acctHead">Agent accounts</h2><span class="small" id="acctNote"></span></div>
       <div class="list" id="accounts"></div>
@@ -321,38 +344,33 @@ dialog.settings form { display: flex; flex-direction: column; min-height: 0; }
           <div class="row" style="align-items:center"><span class="small" id="aHint"></span><div class="spacer"></div><button class="primary" type="submit">Add account</button></div>
         </form>
       </details>
-      <details class="panel" id="provPanel">
-        <summary>Agent CLIs</summary>
-        <div id="providers"><div class="empty">Loading…</div></div>
-      </details>
+    </section>
+    <section aria-labelledby="provHead">
+      <div class="section-head"><h2 id="provHead">Agent CLIs</h2></div>
+      <div id="providers"><div class="empty">Loading…</div></div>
     </section>
     <section aria-labelledby="sysHead">
       <div class="section-head"><h2 id="sysHead">Server</h2><span class="small" id="sysNote"></span></div>
       <div class="sys" id="system"><div class="empty">Loading…</div></div>
+      <div class="row" style="align-items:center; margin-top:10px"><span class="small" id="version"></span><div class="spacer"></div><button type="button" id="updateBtn" class="update" hidden></button></div>
     </section>
-    <section aria-labelledby="trainsHead">
-      <div class="section-head"><h2 id="trainsHead">Integration trains</h2></div>
-      <div class="list" id="trains"></div>
-    </section>
-    <section class="events" aria-labelledby="eventsHead">
-      <div class="section-head"><h2 id="eventsHead">Activity</h2></div>
-      <div class="list" id="events"></div>
-    </section>
+  </div>
+  <section aria-labelledby="settingsTitle">
+    <div class="section-head"><h2 id="settingsTitle">Settings</h2></div>
+    <div class="meta" id="configMeta"></div>
+    <form id="settingsForm" novalidate>
+      <div id="settingsFields"><div class="empty">Loading…</div></div>
+      <div class="form-foot">
+        <div class="err" id="settingsError" role="alert" hidden></div>
+        <div class="row" style="align-items:center"><span class="small" id="settingsNote" role="status">Saved to ForgeTrain.toml</span><div class="spacer"></div><button type="button" id="settingsReset" disabled>Discard changes</button><button class="primary" type="submit" id="settingsSave" disabled>Save</button></div>
+      </div>
+    </form>
+  </section>
   </div>
 </main>
 <dialog id="logDlg" aria-labelledby="logTitle">
   <div class="head"><b id="logTitle">Log</b><div class="spacer"></div><label class="small"><input type="checkbox" id="follow" checked> follow</label><button id="logClose">Close</button></div>
   <pre id="logBody" tabindex="0"></pre>
-</dialog>
-<dialog id="settingsDlg" class="settings" aria-labelledby="settingsTitle">
-  <div class="head"><b id="settingsTitle">Settings</b><div class="spacer"></div><button type="button" id="settingsClose">Close</button></div>
-  <form id="settingsForm" novalidate>
-    <div id="settingsFields"></div>
-    <div class="dialog-foot">
-      <div class="err" id="settingsError" role="alert" hidden></div>
-      <div class="row" style="align-items:center"><span class="small">Saved to ForgeTrain.toml</span><div class="spacer"></div><button class="primary" type="submit" id="settingsSave">Save</button></div>
-    </div>
-  </form>
 </dialog>
 <script>
 const STATUSES = ["backlog","ready","running","completed","integrable","merged","no_change","failed","cancelled"];
@@ -668,9 +686,10 @@ async function refresh() {
       }).join(""));
       document.documentElement.style.setProperty("--head-h", document.querySelector("header").offsetHeight + "px");
       const repoName = st.repo.split(/[\\/]/).pop();
-      render("meta", `<span><b>${esc(repoName)}</b></span><span>base <b>${esc(st.base)}</b></span>` +
+      render("configMeta", `<span><b>${esc(repoName)}</b></span><span>base <b>${esc(st.base)}</b></span>` +
         `<span>agent <b>${esc(st.provider)}</b> (${esc(st.permissions)}) × ${st.max_parallel}</span>` +
-        `<span>isolation <b>${esc(st.isolation)}</b>${st.chain ? " · chained" : ""}</span>` +
+        `<span>isolation <b>${esc(st.isolation)}</b>${st.chain ? " · chained" : ""}</span>`);
+      render("meta", `<span><b>${esc(repoName)}</b></span>` +
         `<span>${st.active.length} running${st.train_running ? " · <b>train running</b>" : ""}</span>` +
         `<span>spent <b>$${st.spend.last_24h.toFixed(2)}</b>/24h${st.spend.daily_budget > 0 ? ` of $${st.spend.daily_budget.toFixed(2)}` : ""}</span>` +
         (st.budget_paused ? `<span><b>${esc(st.budget_paused)}</b></span>` : "") +
@@ -717,13 +736,15 @@ async function refresh() {
         : `<div class="empty">Nothing has happened yet.</div>`);
     } catch (e) {
       lastError = e.message;
-      if (/^unknown project/.test(e.message)) { selectProject(null); again = true; } // it was detached
+      // It was detached. While its settings are saved, the server detaches it only to reload it.
+      if (/^unknown project/.test(e.message) && !saving) { selectProject(null); again = true; }
     } finally {
       inFlight = null;
       updateLive();
     }
     if (logTarget) loadLog();
     loadProviders(false);
+    loadSettings();
     loadUpdate(false);
     if (again) { again = false; await refresh(); }
   })();
@@ -752,7 +773,8 @@ function selectProject(name) {
   for (const k of VIEW_KEYS) u.searchParams.delete(k); // the next project has its own filters
   if (name) u.searchParams.set("project", name); else u.searchParams.delete("project");
   history.replaceState(null, "", u);
-  for (const id of ["counts", "tasks", "trains", "events", "meta", "parent"]) $(id)._html = null;
+  for (const id of ["counts", "tasks", "trains", "events", "meta", "configMeta", "parent"]) $(id)._html = null;
+  resetSettings();
   $("parent").innerHTML = `<option value="">None</option>`; $("dependsOn").value = ""; // ids of the previous project
 }
 
@@ -808,7 +830,7 @@ function renderAccounts(list, st) {
 
 let providersAt = 0;
 async function loadProviders(force) {
-  if (!$("provPanel").open || (!force && Date.now() - providersAt < 15000)) return;
+  if (tab !== "options" || (!force && Date.now() - providersAt < 15000)) return;
   providersAt = Date.now();
   try {
     const list = await api("/api/providers");
@@ -832,7 +854,7 @@ async function watchInstall(id) {
     if (pre) { pre.hidden = !r.log; pre.textContent = r.log; pre.scrollTop = pre.scrollHeight; }
     if (!r.running) {
       if (r.installed) showError(new Error(`${PROVIDER_NAMES[id] || id} installed: ${r.installed}`));
-      else showError(new Error(`Installing ${PROVIDER_NAMES[id] || id} failed; see its log in the Agent CLIs panel`));
+      else showError(new Error(`Installing ${PROVIDER_NAMES[id] || id} failed; see its log under Agent CLIs in Options`));
       loadProviders(true);
       return;
     }
@@ -892,6 +914,7 @@ async function loadUpdate(force) {
     const u = updateInfo, b = $("updateBtn");
     render("version", `v${esc(u.current)} · <button class="link" id="checkUpdate" title="${u.checked_at ? "Last checked " + new Date(u.checked_at).toLocaleString() : ""}">check for updates</button>`);
     b.hidden = !(u.available && u.supported);
+    $("updateBadge").hidden = b.hidden;
     b.textContent = `Update to ${u.latest}`;
     b.title = u.release_url ? `Release notes: ${u.release_url}` : "";
     if (force) {
@@ -925,33 +948,76 @@ async function runUpdate() {
   off.textContent = "The server has not come back after 3 minutes. Check the server log, or start it again with 'forgetrain serve --detach'.";
 }
 
+// ---------------------------------------------------------------- tabs
+// "Work" and "Options" (all configuration). The open one is kept in the URL hash.
+const TABS = ["work", "options"];
+const tabFromHash = () => location.hash === "#options" ? "options" : "work";
+let tab = "work";
+function showTab(name) {
+  tab = name;
+  for (const t of TABS) {
+    const selected = t === name, b = $("tab-" + t);
+    b.setAttribute("aria-selected", selected); b.tabIndex = selected ? 0 : -1;
+    $(t).hidden = !selected;
+  }
+}
+function selectTab(name) {
+  const u = new URL(location.href);
+  u.hash = name === "work" ? "" : name;
+  try { history.replaceState(null, "", u); } catch {}
+  openTab(name);
+}
+function openTab(name) {
+  showTab(name);
+  if (lastOk) { loadProviders(true); loadSettings(); }
+}
+
 // ---------------------------------------------------------------- settings
 const SAVE_TIMEOUT_MS = 90000; // saving waits for running agents to stop
 // [key, label, help, minimum of a number]; the control follows from the value and its allowed options.
+// A setting the server offers that is not listed here is shown, under its key, in its table's section.
 const SETTING_GROUPS = [
-  ["Agents", [
-    ["project.max_parallel", "Agents at the same time", "How many tasks run in parallel. More is faster, but needs more CPU, memory and usage allowance.", 1],
+  ["Project", [
+    ["project.keep_worktrees", "Keep worktrees", "Task worktrees kept once done: failed (for inspection), all or none. Branches are always kept."],
+  ]],
+  ["Agent", [
     ["agent.provider", "Agent", "Coding agent CLI that runs the tasks. \"custom\" needs agent.executable in ForgeTrain.toml."],
     ["agent.model", "Model", "Default model, e.g. opus. Empty uses the agent's own default."],
     ["agent.permissions", "Permissions", "edit: change files only. auto: may also run commands. full: no approvals at all."],
     ["agent.timeout_minutes", "Time limit per run (minutes)", "An agent running longer is stopped and the attempt fails. 0 = no limit.", 0],
-    ["project.keep_worktrees", "Keep worktrees", "Task worktrees kept once done: failed (for inspection), all or none. Branches are always kept."],
-    ["server.poll_seconds", "Scheduler interval (seconds)", "How often the server looks for work to start.", 1],
-  ]],
-  ["Integration", [
-    ["integration.auto_train", "Start trains automatically", "Integrate completed tasks without pressing Run train."],
-    ["integration.batch_size", "Tasks per train", "Maximum completed tasks validated together.", 1],
-    ["integration.chain", "Chain trains", "Build each train on the previous accepted candidate until it lands in the base."],
-    ["integration.isolation", "Finding the culprit", "When a train fails: bisect (fewest runs), linear (one task at a time), parallel (each task alone) or none (reject the batch)."],
-    ["validation.flaky_retries", "Retries of a failing check", "Run a failing check again this many times before blaming a task.", 0],
-  ]],
-  ["Budget", [
     ["agent.max_budget_usd", "Budget per task (USD)", "Spending limit over all attempts of a task (Claude Code only). 0 = no limit.", 0],
     ["agent.daily_budget_usd", "Daily budget (USD)", "No new attempts once this was spent in the last 24 hours. 0 = no limit.", 0],
   ]],
+  ["Validation", [
+    ["validation.flaky_retries", "Retries of a failing check", "Run a failing check again this many times before blaming a task.", 0],
+  ]],
+  ["Integration", [
+    ["integration.batch_size", "Tasks per train", "Maximum completed tasks validated together.", 1],
+    ["integration.chain", "Chain trains", "Build each train on the previous accepted candidate until it lands in the base."],
+    ["integration.isolation", "Finding the culprit", "When a train fails: bisect (fewest runs), linear (one task at a time), parallel (each task alone) or none (reject the batch)."],
+    ["integration.union_files", "Append-only files", "One pattern per line, e.g. CHANGELOG.md. Trains solve their conflicts by keeping both sides."],
+  ]],
+  ["Scheduler", [
+    ["project.max_parallel", "Agents at the same time", "How many tasks run in parallel. More is faster, but needs more CPU, memory and usage allowance.", 1],
+    ["integration.auto_train", "Start trains automatically", "Integrate completed tasks without pressing Run train."],
+  ]],
+  ["Server", [
+    ["server.poll_seconds", "Scheduler interval (seconds)", "How often the server looks for work to start.", 1],
+  ]],
 ];
-let settings = null; // { project, values } as loaded into the open dialog
+let settings = null; // { project, values, options } as shown in the form
+let saving = false, settingsSeq = 0; // answers to requests older than the latest change are ignored
 const settingId = (key) => "set-" + key.replace(".", "-");
+
+function settingGroups(values) {
+  const groups = SETTING_GROUPS.map(([group, fields]) => [group, fields.filter(f => f[0] in values)]);
+  const listed = new Set(SETTING_GROUPS.flatMap(([, fields]) => fields.map(f => f[0])));
+  for (const key of Object.keys(values).filter(k => !listed.has(k))) {
+    const table = key.split(".")[0];
+    (groups.find(([group]) => group.toLowerCase() === table) || groups[0])[1].push([key, key, "", 0]);
+  }
+  return groups.filter(([, fields]) => fields.length);
+}
 
 function settingField([key, name, help, min], value, options) {
   const id = settingId(key), attrs = `id="${id}" data-key="${key}" aria-describedby="${id}-help"`;
@@ -961,9 +1027,11 @@ function settingField([key, name, help, min], value, options) {
   } else {
     const input = options
       ? `<select ${attrs}>${options.map(o => `<option${o === value ? " selected" : ""}>${esc(o)}</option>`).join("")}</select>`
-      : typeof value === "number"
-        ? `<input type="number" ${attrs} value="${value}" min="${min}" step="${key.endsWith("_usd") ? "any" : 1}">`
-        : `<input type="text" ${attrs} value="${esc(value)}" autocomplete="off" spellcheck="false">`;
+      : Array.isArray(value)
+        ? `<textarea ${attrs} data-list autocomplete="off" spellcheck="false">${esc(value.join("\n"))}</textarea>`
+        : typeof value === "number"
+          ? `<input type="number" ${attrs} value="${value}" min="${min}" step="${key.endsWith("_usd") ? "any" : 1}">`
+          : `<input type="text" ${attrs} value="${esc(value)}" autocomplete="off" spellcheck="false">`;
     control = `<label class="field">${esc(name)} ${input}</label>`;
   }
   return `<div class="setting">${control}<span class="small" id="${id}-help">${esc(help)}</span></div>`;
@@ -974,46 +1042,90 @@ function settingsError(message) {
   $("settingsError").hidden = !message;
 }
 
-async function openSettings() {
-  const b = $("settingsBtn"); b.disabled = true;
+// Values are compared and saved without surrounding blanks and empty list lines.
+const cleanList = (list) => list.map(s => s.trim()).filter(Boolean);
+const cleanValue = (v) => Array.isArray(v) ? cleanList(v) : typeof v === "string" ? v.trim() : v;
+function fieldValue(el) {
+  if (el.type === "checkbox") return el.checked;
+  if (el.type === "number") return el.validity.badInput || el.value.trim() === "" ? null : Number(el.value);
+  return el.hasAttribute("data-list") ? cleanList(el.value.split("\n")) : el.value.trim();
+}
+// The fields the user changed since they were loaded.
+function changedFields() {
+  if (!settings) return [];
+  return [...$("settingsFields").querySelectorAll("[data-key]")]
+    .filter(el => JSON.stringify(fieldValue(el)) !== JSON.stringify(cleanValue(settings.values[el.dataset.key])));
+}
+function updateSettingsButtons() {
+  const clean = !changedFields().length;
+  $("settingsSave").disabled = saving || clean;
+  $("settingsReset").disabled = saving || clean;
+  $("settingsSave").textContent = saving ? "Saving…" : "Save";
+}
+
+function showSettings(name, s) {
+  settings = { project: name, values: s.values, options: s.options };
+  $("settingsTitle").textContent = name ? `Settings · ${name}` : "Settings";
+  render("settingsFields", settingGroups(s.values).map(([group, fields]) =>
+    `<fieldset><legend>${group}</legend>${fields.map(f => settingField(f, s.values[f[0]], s.options[f[0]])).join("")}</fieldset>`).join(""));
+  updateSettingsButtons();
+}
+
+function resetSettings() {
+  settings = null; settingsSeq++;
+  $("settingsFields")._html = null;
+  $("settingsFields").innerHTML = `<div class="empty">Loading…</div>`;
+  $("settingsTitle").textContent = "Settings";
+  $("settingsNote").textContent = "Saved to ForgeTrain.toml";
+  settingsError("");
+  updateSettingsButtons();
+}
+
+// Refreshed with the rest of the page, but never over edits that are not saved yet.
+async function loadSettings() {
+  if (tab !== "options" || saving || changedFields().length) return;
+  const name = project, seq = ++settingsSeq;
   try {
-    const name = project, s = await api("/api/settings");
-    settings = { project: name, values: s.values };
-    $("settingsTitle").textContent = name ? `Settings · ${name}` : "Settings";
-    $("settingsFields").innerHTML = SETTING_GROUPS.map(([group, fields]) =>
-      `<fieldset><legend>${group}</legend>${fields.map(f => settingField(f, s.values[f[0]], s.options[f[0]])).join("")}</fieldset>`).join("");
-    settingsError("");
-    $("settingsDlg").showModal();
-    $(settingId("project.max_parallel")).focus();
-  } catch (e) { showError(e); }
-  finally { b.disabled = false; }
+    const s = await api("/api/settings" + (name ? `?project=${encodeURIComponent(name)}` : ""));
+    if (seq !== settingsSeq || changedFields().length) return;
+    if (!settings) settingsError("");
+    showSettings(name, s);
+  } catch (e) { if (seq === settingsSeq && !settings) settingsError(e.message); }
+}
+
+function discardSettings() {
+  $("settingsFields")._html = null;
+  settingsError("");
+  showSettings(settings.project, settings);
+  loadSettings();
 }
 
 async function saveSettings(ev) {
   ev.preventDefault();
-  const changes = {};
-  for (const el of $("settingsFields").querySelectorAll("[data-key]")) {
-    const key = el.dataset.key, old = settings.values[key];
-    if (el.type === "number" && (el.validity.badInput || el.value.trim() === "")) {
-      settingsError(`${el.closest("label").textContent.trim()}: enter a number.`); el.focus(); return;
-    }
-    const value = el.type === "checkbox" ? el.checked : el.type === "number" ? Number(el.value) : el.value.trim();
-    if (value !== old) changes[key] = value;
+  const target = settings, changes = {};
+  if (saving || !target) return;
+  for (const el of changedFields()) {
+    const value = fieldValue(el);
+    if (value === null) { settingsError(`${el.closest("label").textContent.trim()}: enter a number.`); el.focus(); return; }
+    changes[el.dataset.key] = value;
   }
-  if (!Object.keys(changes).length) { $("settingsDlg").close(); return; }
-  const b = $("settingsSave"); b.disabled = true; b.textContent = "Saving…"; settingsError("");
-  // The request goes to the project the dialog was opened for.
-  const query = settings.project ? `?project=${encodeURIComponent(settings.project)}` : "";
+  if (!Object.keys(changes).length) return;
+  saving = true; settingsSeq++; updateSettingsButtons(); settingsError("");
+  // The request goes to the project the form was loaded for, even if another one is opened meanwhile.
+  const query = target.project ? `?project=${encodeURIComponent(target.project)}` : "";
   try {
     const st = await api("/api/status" + query);
     const n = st.active.length;
     const running = [n ? `${n} running agent(s)` : "", st.train_running ? "the running train" : ""].filter(Boolean).join(" and ");
     if (running && !confirm(`Saving reloads the project: ${running} will be stopped, and unfinished tasks requeued. Save now?`)) return;
-    await api("/api/settings" + query, { method: "POST", body: JSON.stringify(changes) }, SAVE_TIMEOUT_MS);
-    $("settingsDlg").close();
-    refresh();
-  } catch (e) { settingsError(e.message); }
-  finally { b.disabled = false; b.textContent = "Save"; }
+    const saved = await api("/api/settings" + query, { method: "POST", body: JSON.stringify(changes) }, SAVE_TIMEOUT_MS);
+    if (settings === target) {
+      $("settingsFields")._html = null;
+      showSettings(target.project, saved);
+      $("settingsNote").textContent = "Changes saved to ForgeTrain.toml";
+    }
+  } catch (e) { if (settings === target) settingsError(e.message); else showError(e); }
+  finally { saving = false; updateSettingsButtons(); refresh(); }
 }
 
 // Poll on a self-scheduling loop (not setInterval) so slow answers never pile up.
@@ -1073,7 +1185,12 @@ document.addEventListener("click", (ev) => {
     req?.then(refresh).catch(showError);
     return;
   }
-  if (el.dataset.project) { if (el.dataset.project !== project) { selectProject(el.dataset.project); refresh(); } return; }
+  if (el.dataset.project) {
+    if (el.dataset.project !== project && (!changedFields().length || confirm("Discard the unsaved settings of this project?"))) {
+      selectProject(el.dataset.project); refresh();
+    }
+    return;
+  }
   if (el.dataset.act) {
     el.closest("details.menu")?.removeAttribute("open");
     if (el.dataset.act === "resolve") {
@@ -1110,7 +1227,15 @@ $("statusChips").innerHTML = STATUSES.map(s =>
 $("search").addEventListener("input", () => setView({ q: $("search").value }));
 $("sort").addEventListener("change", () => setView({ sort: $("sort").value }));
 $("resetFilters").onclick = () => setView(parseView(() => null));
-$("provPanel").addEventListener("toggle", () => loadProviders(true));
+for (const t of TABS) $("tab-" + t).onclick = () => selectTab(t);
+$("views").addEventListener("keydown", (ev) => {
+  const i = TABS.indexOf(tab), last = TABS.length - 1;
+  const next = { ArrowRight: i === last ? 0 : i + 1, ArrowLeft: i === 0 ? last : i - 1, Home: 0, End: last }[ev.key];
+  if (next === undefined) return;
+  ev.preventDefault();
+  selectTab(TABS[next]); $("tab-" + TABS[next]).focus();
+});
+window.addEventListener("hashchange", () => openTab(tabFromHash()));
 $("updateBtn").onclick = runUpdate;
 document.addEventListener("click", (ev) => { if (ev.target.id === "checkUpdate") loadUpdate(true); });
 document.querySelectorAll('input[name="aMode"]').forEach(r => r.addEventListener("change", () => {
@@ -1135,9 +1260,12 @@ $("acctForm").addEventListener("submit", async (ev) => {
     refresh();
   } catch (e) { showError(e); }
 });
-$("settingsBtn").onclick = openSettings;
-$("settingsClose").onclick = () => $("settingsDlg").close();
 $("settingsForm").addEventListener("submit", saveSettings);
+for (const type of ["input", "change"]) $("settingsFields").addEventListener(type, () => {
+  $("settingsNote").textContent = "Saved to ForgeTrain.toml";
+  updateSettingsButtons();
+});
+$("settingsReset").onclick = discardSettings;
 $("logClose").onclick = () => $("logDlg").close();
 $("logDlg").addEventListener("close", () => logTarget = null);
 $("newTask").addEventListener("submit", async (ev) => {
@@ -1173,6 +1301,7 @@ $("importBtn").onclick = async () => {
   finally { b.disabled = false; b.textContent = "Import tickets"; }
 };
 $("trainBtn").onclick = async () => { try { await api("/api/trains", { method: "POST", body: "{}" }); setTimeout(refresh, 300); } catch (e) { showError(e); } };
+showTab(tabFromHash());
 loop();
 systemLoop();
 </script>

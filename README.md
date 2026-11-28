@@ -63,6 +63,10 @@ if `create_pr = true`) and merge it like any other contribution.
 
 To start the server automatically when you log in: `forgetrain service install`.
 
+The dashboard's **Work** tab shows the tasks, epics, integration trains and recent activity. All
+configuration is in its **Options** tab (`#options`): agent accounts, agent CLIs, server status and
+updates, and the project and server settings.
+
 **One server for all your repositories.** Run `forgetrain serve --detach` in another repository and it
 joins the server that is already running, under the same address. Every repository keeps its own
 `ForgeTrain.toml`, queue, agents, worktrees and state. The dashboard shows one tab per repository, and
@@ -97,7 +101,7 @@ An optional agent skill describing the workflow is in [`skills/forgetrain/SKILL.
 | `opencode` | OpenCode | **free models, no account needed** | tokens counted by ForgeTrain |
 
 `forgetrain provider list` shows which are installed. `forgetrain provider install opencode` (or the
-**Install** button in the dashboard's *Agent CLIs* panel) installs one. With `provider = "opencode"` and no
+**Install** button under *Agent CLIs* in the dashboard's *Options* tab) installs one. With `provider = "opencode"` and no
 `model`, ForgeTrain picks one of OpenCode's free models.
 
 **Several accounts per provider.** If you have more than one subscription (two Claude Max accounts, a
@@ -115,8 +119,8 @@ Claude and Codex report their own 5-hour and weekly usage. For the others, set a
 ForgeTrain counts the tokens of every run against it. When an agent hits a usage limit, its account is
 paused until the window resets and the task is requeued on another account. When every account is out of
 usage, tasks wait in `ready`. Accounts belong to the user, so every repository served by the server
-shares them. Without any account, each CLI uses its current login as before. The dashboard shows them in
-*Agent accounts*, where you can also add, pause and remove them.
+shares them. Without any account, each CLI uses its current login as before. The dashboard shows them under
+*Agent accounts* in its *Options* tab, where you can also add, pause and remove them.
 
 ## Tickets and connectors
 
