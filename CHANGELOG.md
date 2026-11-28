@@ -102,6 +102,9 @@ Makes the pipeline work for large projects (slow test suites, remote-first workf
   github connector does), and `priority_labels` on a connector turns labels such as `prio:P0` into task
   priorities. Ready tasks, and completed tasks waiting for a train, are taken by priority, then by age.
   `task add/edit --priority N`, `priority` in `POST /api/tasks`.
+- Dashboard: task filter bar (status toggles, search over id, title, labels and ticket, sorting). By
+  default it shows backlog, ready, running and failed tasks, most urgent first; **Reset** restores that
+  view. Filters are kept in the URL and remembered per project; a status counter shows only that status.
 
 ### Changed
 - `create_pr = true` now delivers through the built-in github connector (same behaviour; PR bodies link
