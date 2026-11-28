@@ -8,6 +8,10 @@ fetch = true
 #   fetch the remote of `base` before creating worktrees and trains
 work_dir = ".forgetrain/worktrees"
 max_parallel = 2
+keep_worktrees = "failed"
+#   task worktrees kept once done: failed (for inspection) | all | none; branches are always kept
+# env = { CARGO_TARGET_DIR = "/home/me/.cache/forgetrain-target" }
+#   extra environment for agents and checks, e.g. a build cache shared by all worktrees
 
 [agent]
 provider = "claude"
@@ -26,6 +30,17 @@ instructions = ""
 #   text appended to every task prompt, e.g. "Do not run the GPU tests."
 prompt_file = ""
 #   file with more prompt text, relative to the repository root
+model = ""
+#   default model, e.g. "opus"; empty = the agent's default
+max_budget_usd = 0
+#   spending limit per task over all its attempts (Claude Code only), 0 = none
+daily_budget_usd = 0
+#   stop starting attempts once this was spent in the last 24 hours, 0 = none
+# [[agent.route]]
+# labels = ["mechanical", "docs"]
+# model = "haiku"
+# max_budget_usd = 1.0
+#   first rule whose labels match the task wins; task-level --model / --budget override it
 
 [validation]
 commands = ["cargo test"]
@@ -44,18 +59,37 @@ flaky_retries = 0
 batch_size = 3
 auto_train = true
 chain = true
-#   stack a new train on the previous accepted candidate until it lands in `base`
+#   stack new trains (and new tasks) on the previous accepted candidate until it lands in `base`
 isolation = "bisect"
-#   when a train fails: bisect (fewest runs) | linear (one task at a time) | none (reject the batch)
+#   when a train fails: bisect (fewest runs) | linear (one task at a time)
+#   | parallel (each task alone, several at once) | none (reject the batch)
 # isolation_checks = ["cargo test --lib"]
-#   cheaper checks used while looking for the culprit (default: train checks)
+#   checks used while looking for the culprit (default: only the train check that failed)
+isolation_workers = 2
+#   worktrees used at the same time by isolation = "parallel"
+conflict_retries = 1
+#   requeue a task rejected for a merge conflict, from scratch on top of the current code
 push = false
 remote = "origin"
 create_pr = false
-#   open a PR with the GitHub CLI (implies push)
+#   open a PR with the GitHub CLI (implies push); same as delivery = a github connector
+delivery = ""
+#   name of a [[connectors]] entry that opens pull/merge requests (implies push)
 
 [server]
 bind = "127.0.0.1:7878"
 token = ""
 #   required for non-loopback binds (or set FORGETRAIN_TOKEN)
 poll_seconds = 5
+
+# Ticket connectors: import tickets as tasks and report progress back.
+# Built-in: "github" (Issues + PRs through the gh CLI) and "files" (Markdown files in a folder).
+# Your own: any program speaking the protocol in docs/connectors.md, e.g. command = ["python", "tools/jira.py"].
+#
+# [[connectors]]
+# name = "issues"
+# builtin = "github"
+# import_as = "ready"
+#   backlog: review imported tasks first | ready: run them right away
+# report = ["started", "integrable", "merged", "failed"]
+# options = { labels = ["forgetrain"], state = "open" }

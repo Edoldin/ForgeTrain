@@ -185,11 +185,16 @@ fn run_then_train_isolates_failing_task() {
         "{files}"
     );
 
-    // Retry from scratch, clean up integrated worktrees.
+    // Finished tasks lose their worktree automatically (keep_worktrees = "failed"); branches stay.
+    let wt = r.root.join(".forgetrain/worktrees");
+    assert!(!wt.join(&normal).exists(), "completed task worktree is removed");
+    assert!(git(&r.root, &["branch", "--list", &format!("forgetrain/task-{normal}")]).contains(&normal));
+    assert!(wt.join(&fail).exists(), "failed task worktree is kept for inspection");
+    // Retry from scratch; nothing is left for `clean`.
     ft_ok(&r.root, &["task", "retry", &fail, "--fresh"]);
     assert_eq!(status_of(&r.root, &fail), "ready");
-    let out = ft_ok(&r.root, &["clean"]);
-    assert!(out.contains("Removed 2"), "{out}");
+    let out = ft_ok(&r.root, &["clean", "--failed"]);
+    assert!(out.contains("Removed 1"), "only the noop task's failed worktree remains: {out}");
 }
 
 #[test]
@@ -660,4 +665,131 @@ fn server_imports_and_reports_in_the_background() {
         std::fs::read_to_string(r.root.join("tickets/.forgetrain-status.json"))
             .is_ok_and(|s| s.contains("\"integrable\""))
     });
+}
+
+fn task_file(root: &Path, id: &str) -> String {
+    git(root, &["show", &format!("forgetrain/task-{id}:task-{id}.txt")])
+}
+
+fn field(root: &Path, id: &str, key: &str) -> Value {
+    tasks(root).iter().find(|t| t["id"] == id).unwrap()[key].clone()
+}
+
+#[test]
+fn models_routes_and_costs() {
+    let r = setup(3, "");
+    let cfg = std::fs::read_to_string(r.root.join("ForgeTrain.toml")).unwrap().replace(
+        "timeout_minutes = 5\n",
+        "timeout_minutes = 5\nmodel = \"opus-default\"\n\n[[agent.route]]\nlabels = [\"mechanical\"]\nmodel = \"haiku-cheap\"\n",
+    );
+    std::fs::write(r.root.join("ForgeTrain.toml"), cfg).unwrap();
+    let plain = add(&r.root, "Plain change");
+    let out = ft_ok(&r.root, &["task", "add", "Mechanical change", "--ready", "--label", "mechanical"]);
+    assert!(out.contains("model=haiku-cheap"), "{out}");
+    let mech = out.split_whitespace().nth(2).unwrap().to_string();
+    let out =
+        ft_ok(&r.root, &["task", "add", "Pinned change", "--ready", "--label", "mechanical", "--model", "sonnet-x"]);
+    let pinned = out.split_whitespace().nth(2).unwrap().to_string();
+
+    ft_ok(&r.root, &["run", "--limit", "5"]);
+    assert!(task_file(&r.root, &plain).contains("model=opus-default"));
+    assert!(task_file(&r.root, &mech).contains("model=haiku-cheap"), "route by label");
+    assert!(task_file(&r.root, &pinned).contains("model=sonnet-x"), "task model wins over routes");
+    assert_eq!(field(&r.root, &plain, "cost_usd"), 0.25, "cost from the agent's JSON result");
+    let status = ft_ok(&r.root, &["status"]);
+    assert!(status.contains("$0.75 last 24h"), "{status}");
+    let list = ft_ok(&r.root, &["task", "list"]);
+    assert!(list.contains("$0.25"), "{list}");
+
+    // Edit an existing task.
+    let out = ft_ok(&r.root, &["task", "edit", &plain, "--model", "", "--label", "mechanical"]);
+    assert!(out.contains("model=haiku-cheap") && out.contains("labels=[mechanical]"), "{out}");
+}
+
+#[test]
+fn task_budget_caps_all_attempts() {
+    let r = setup(1, "");
+    let out = ft_ok(&r.root, &["task", "add", "Normal with budget", "--ready", "--budget", "1"]);
+    let ok = out.split_whitespace().nth(2).unwrap().to_string();
+    ft_ok(&r.root, &["run"]);
+    assert!(task_file(&r.root, &ok).contains("budget=1.0000"), "remaining budget reaches the agent");
+
+    let out = ft_ok(&r.root, &["task", "add", "FAIL with budget", "--ready", "--budget", "0.4"]);
+    let id = out.split_whitespace().nth(2).unwrap().to_string();
+    ft(&r.root, &["run"]);
+    assert_eq!(field(&r.root, &id, "cost_usd"), 0.25);
+    ft_ok(&r.root, &["task", "retry", &id]);
+    ft(&r.root, &["run"]);
+    assert_eq!(field(&r.root, &id, "cost_usd"), 0.5, "second attempt ran with the remaining $0.15");
+    ft_ok(&r.root, &["task", "retry", &id]);
+    ft(&r.root, &["run"]);
+    let err = field(&r.root, &id, "last_error");
+    assert!(err.as_str().unwrap().contains("budget exhausted"), "{err}");
+    assert_eq!(field(&r.root, &id, "cost_usd"), 0.5, "no agent ran once the budget was spent");
+    let log = ft_ok(&r.root, &["task", "log", &id]);
+    assert_eq!(log.matches("--- agent:").count(), 2, "{log}");
+}
+
+#[test]
+fn daily_budget_pauses_new_attempts() {
+    let r = setup(1, "");
+    let cfg = std::fs::read_to_string(r.root.join("ForgeTrain.toml"))
+        .unwrap()
+        .replace("timeout_minutes = 5\n", "timeout_minutes = 5\ndaily_budget_usd = 0.3\n");
+    std::fs::write(r.root.join("ForgeTrain.toml"), cfg).unwrap();
+    let ids = [add(&r.root, "One"), add(&r.root, "Two"), add(&r.root, "Three")];
+    let out = ft_ok(&r.root, &["run", "--limit", "5"]);
+    assert!(out.contains("daily budget reached"), "{out}");
+    let statuses: Vec<String> = ids.iter().map(|i| status_of(&r.root, i)).collect();
+    assert_eq!(statuses, ["completed", "completed", "ready"]);
+}
+
+#[test]
+fn project_env_reaches_checks() {
+    let r = setup(1, "");
+    let check = if cfg!(windows) { "if not \"%FT_SHARED%\"==\"yes\" exit 1" } else { "test \"$FT_SHARED\" = yes" };
+    write_config(&r.root, 1, &format!("commands = {}", cmds(&[check.to_string()])), "");
+    let cfg = std::fs::read_to_string(r.root.join("ForgeTrain.toml"))
+        .unwrap()
+        .replace("max_parallel = 1\n", "max_parallel = 1\nenv = { FT_SHARED = \"yes\" }\n");
+    std::fs::write(r.root.join("ForgeTrain.toml"), cfg).unwrap();
+    let id = add(&r.root, "Normal change");
+    ft_ok(&r.root, &["run"]);
+    assert_eq!(status_of(&r.root, &id), "completed");
+}
+
+#[test]
+fn isolation_reruns_only_the_failed_check_by_default() {
+    let r = setup(4, "");
+    let counter = r.root.parent().unwrap().join("expensive-runs");
+    let c = counter.to_string_lossy().replace('\\', "/");
+    let expensive = if cfg!(windows) { format!("echo run>> \"{c}\"") } else { format!("echo run >> '{c}'") };
+    let validation = format!("task = []\ntrain = {}", cmds(&[expensive, no_file("b.flag")]));
+    write_config(&r.root, 4, &validation, "[integration]\nbatch_size = 10\n");
+    for t in ["One", "Two", "Three", "FLAG-B culprit"] {
+        add(&r.root, t);
+    }
+    ft_ok(&r.root, &["run", "--limit", "10"]);
+    let out = ft_ok(&r.root, &["train"]);
+    assert!(out.contains("3 accepted, 1 rejected"), "{out}");
+    let runs = std::fs::read_to_string(&counter).unwrap().lines().count();
+    assert_eq!(runs, 2, "the passing expensive check ran for the batch and once on the accepted set only");
+}
+
+#[test]
+fn parallel_isolation_tests_tasks_side_by_side() {
+    let (r, ids, out) = culprit_batch("parallel", "isolation_workers = 2\n");
+    assert!(out.contains("3 accepted, 1 rejected"), "{out}");
+    assert_eq!(status_of(&r.root, &ids[3]), "failed");
+    let log = train_log(&r.root, &out);
+    assert!(log.contains("testing 4 task(s) alone, 2 at a time"), "{log}");
+    assert_eq!(log.matches("--- alone [").count(), 4);
+    assert!(
+        !r.root
+            .join(".forgetrain/worktrees")
+            .read_dir()
+            .unwrap()
+            .any(|e| { e.unwrap().file_name().to_string_lossy().contains("-iso-") }),
+        "isolation worktrees are removed"
+    );
 }

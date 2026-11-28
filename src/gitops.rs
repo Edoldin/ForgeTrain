@@ -110,6 +110,16 @@ pub fn add_worktree(root: &Path, path: &Path, branch: &str, start: &str) -> Resu
     Ok(())
 }
 
+/// Worktree at `start` without a branch (scratch space, e.g. for parallel isolation).
+pub fn add_detached_worktree(root: &Path, path: &Path, start: &str) -> Result<()> {
+    if path.exists() {
+        remove_worktree(root, path)?;
+    }
+    let _ = git(root, &["worktree", "prune"]);
+    git(root, &["worktree", "add", "--detach", "--force", &path_arg(path), start])?;
+    Ok(())
+}
+
 pub fn remove_worktree(root: &Path, path: &Path) -> Result<()> {
     if path.exists() {
         let r = git(root, &["worktree", "remove", "--force", &path_arg(path)]);

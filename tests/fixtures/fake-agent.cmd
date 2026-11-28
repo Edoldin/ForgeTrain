@@ -1,14 +1,23 @@
 @echo off
 rem Fake coding agent for ForgeTrain end-to-end tests. Behaviour depends on the task title.
+rem Like Claude Code with --output-format json, it ends with a JSON result line carrying the cost.
 more > prompt-received.txt
 set "T=%FORGETRAIN_TASK_TITLE%"
 if not "%T:SLEEP=%"=="%T%" (ping -n 121 127.0.0.1 >NUL & goto done)
-if not "%T:FAIL=%"=="%T%" (echo fake agent failing on purpose& del prompt-received.txt & exit /b 4)
+if not "%T:FAIL=%"=="%T%" goto fail
 if not "%T:NOOP=%"=="%T%" (del prompt-received.txt & exit /b 0)
 if not "%T:FLAG-A=%"=="%T%" (echo a> a.flag& goto done)
 if not "%T:FLAG-B=%"=="%T%" (echo b> b.flag& goto done)
 if not "%T:CONFLICT=%"=="%T%" (echo %FORGETRAIN_TASK_ID%> shared.txt& goto done)
 move /Y prompt-received.txt task-%FORGETRAIN_TASK_ID%.txt >NUL
+echo model=%FORGETRAIN_MODEL% budget=%FORGETRAIN_BUDGET_USD% >> task-%FORGETRAIN_TASK_ID%.txt
 :done
 if exist prompt-received.txt del prompt-received.txt
 echo fake agent done: %T%
+echo {"type":"result","total_cost_usd":0.25,"is_error":false,"result":"fake done"}
+exit /b 0
+:fail
+echo fake agent failing on purpose
+del prompt-received.txt
+echo {"type":"result","total_cost_usd":0.25,"is_error":true,"result":"fake agent failing on purpose"}
+exit /b 4

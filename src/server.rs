@@ -119,6 +119,8 @@ pub fn status_json(e: &Engine) -> Result<Value> {
         "chain": e.cfg.integration.chain,
         "connectors": e.cfg.connectors.iter().map(|c| json!({ "name": c.name, "import": c.import })).collect::<Vec<_>>(),
         "reports": { "pending": reports.0, "failed": reports.1 },
+        "spend": { "last_24h": e.store.spend(Some(24))?, "total": e.store.spend(None)?, "daily_budget": e.cfg.agent.daily_budget_usd },
+        "budget_paused": e.daily_budget_reached()?,
         "counts": counts,
         "active": e.active_tasks(),
         "train_running": e.train_running(),
@@ -143,11 +145,23 @@ struct NewTask {
     description: String,
     #[serde(default)]
     ready: bool,
+    model: Option<String>,
+    max_budget_usd: Option<f64>,
+    #[serde(default)]
+    labels: Vec<String>,
 }
 
 async fn add_task(State(st): State<AppState>, Json(body): Json<NewTask>) -> ApiResult {
     let e = Arc::clone(&st.engine);
-    let t = blocking(move || e.store.add_task(&body.title, &body.description, body.ready)).await?;
+    let t = blocking(move || {
+        let t = e.store.add_task(&body.title, &body.description, body.ready)?;
+        if body.model.is_some() || body.max_budget_usd.is_some() || !body.labels.is_empty() {
+            let labels = (!body.labels.is_empty()).then_some(body.labels.as_slice());
+            return e.store.set_options(&t.id, body.model.as_deref(), body.max_budget_usd, labels);
+        }
+        Ok(t)
+    })
+    .await?;
     let _ = st.wake.send(());
     Ok(Json(json!(t)))
 }

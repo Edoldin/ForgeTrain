@@ -111,6 +111,26 @@ pub enum TaskCommands {
         /// Queue it for execution immediately
         #[arg(long)]
         ready: bool,
+        /// Model for this task (overrides [[agent.route]] and agent.model)
+        #[arg(long)]
+        model: Option<String>,
+        /// Spending limit over all attempts, in USD
+        #[arg(long, value_name = "USD")]
+        budget: Option<f64>,
+        /// Label used by [[agent.route]] rules (repeatable)
+        #[arg(long = "label", value_name = "LABEL")]
+        labels: Vec<String>,
+    },
+    /// Change a task's model, budget or labels ("" / 0 clears)
+    Edit {
+        id: String,
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long, value_name = "USD")]
+        budget: Option<f64>,
+        /// Replace the labels (repeatable; pass --label "" to clear)
+        #[arg(long = "label", value_name = "LABEL")]
+        labels: Option<Vec<String>>,
     },
     /// List tasks
     List {
@@ -297,6 +317,14 @@ pub fn main(cli: Cli) -> Result<()> {
                 e.cfg.agent.provider, e.cfg.agent.permissions, e.cfg.project.max_parallel
             );
             println!("Base:       {}", e.cfg.project.base_ref());
+            let day = e.store.spend(Some(24))?;
+            let cap = e.cfg.agent.daily_budget_usd;
+            println!(
+                "Spend:      ${:.2} last 24h{}   ${:.2} total",
+                day,
+                if cap > 0.0 { format!(" (daily budget ${cap:.2})") } else { String::new() },
+                e.store.spend(None)?
+            );
             for (s, n) in e.store.counts()? {
                 println!("  {s:<11} {n}");
             }
@@ -391,12 +419,44 @@ fn init(repo: Option<&Path>, force: bool) -> Result<()> {
 fn task(root: &Path, command: TaskCommands) -> Result<()> {
     let e = Engine::open(root)?;
     match command {
-        TaskCommands::Add { title, description, ready } => {
+        TaskCommands::Add { title, description, ready, model, budget, labels } => {
             let t = e.store.add_task(&title, &description, ready)?;
-            println!("Created task {} [{}]: {}", t.id, t.status, t.title);
+            let t = if model.is_some() || budget.is_some() || !labels.is_empty() {
+                e.store.set_options(
+                    &t.id,
+                    model.as_deref(),
+                    budget,
+                    (!labels.is_empty()).then_some(labels.as_slice()),
+                )?
+            } else {
+                t
+            };
+            let (limits, total) = e.limits_for(&t);
+            println!(
+                "Created task {} [{}]: {}{}{}",
+                t.id,
+                t.status,
+                t.title,
+                limits.model.map(|m| format!("  model={m}")).unwrap_or_default(),
+                total.map(|b| format!("  budget={}", engine::usd(b))).unwrap_or_default()
+            );
             if ready && server::running_server(root).is_none() {
                 println!("No server running; start one with 'forgetrain serve --detach' or run 'forgetrain run'.");
             }
+        }
+        TaskCommands::Edit { id, model, budget, labels } => {
+            if model.is_none() && budget.is_none() && labels.is_none() {
+                bail!("nothing to change; pass --model, --budget or --label");
+            }
+            let t = e.store.set_options(&id, model.as_deref(), budget, labels.as_deref())?;
+            let (limits, total) = e.limits_for(&t);
+            println!(
+                "Task {}: model={} budget={} labels=[{}]",
+                t.id,
+                limits.model.as_deref().unwrap_or("(agent default)"),
+                total.map(engine::usd).unwrap_or_else(|| "none".into()),
+                t.labels.join(", ")
+            );
         }
         TaskCommands::List { status, json } => {
             let tasks = e.store.tasks(status.as_deref())?;
@@ -405,9 +465,10 @@ fn task(root: &Path, command: TaskCommands) -> Result<()> {
             } else if tasks.is_empty() {
                 println!("No tasks.");
             } else {
-                println!("{:<9} {:<11} {:>3}  TITLE", "ID", "STATUS", "TRY");
+                println!("{:<9} {:<11} {:>3} {:>8}  TITLE", "ID", "STATUS", "TRY", "COST");
                 for t in tasks {
-                    println!("{:<9} {:<11} {:>3}  {}", t.id, t.status, t.attempts, t.title);
+                    let cost = if t.cost_usd > 0.0 { format!("${:.2}", t.cost_usd) } else { "-".into() };
+                    println!("{:<9} {:<11} {:>3} {:>8}  {}", t.id, t.status, t.attempts, cost, t.title);
                 }
             }
         }
@@ -421,6 +482,19 @@ fn task(root: &Path, command: TaskCommands) -> Result<()> {
             );
             if let Some(tr) = &t.train_id {
                 println!("Train:     {tr}");
+            }
+            let (limits, total) = e.limits_for(&t);
+            println!(
+                "Model:     {}\nCost:      ${:.4}{}",
+                limits.model.as_deref().unwrap_or("(agent default)"),
+                t.cost_usd,
+                total.map(|b| format!(" of {} budget", engine::usd(b))).unwrap_or_default()
+            );
+            if !t.labels.is_empty() {
+                println!("Labels:    {}", t.labels.join(", "));
+            }
+            if let (Some(src), Some(ext)) = (&t.source, &t.ext_id) {
+                println!("Ticket:    {src} #{ext} {}", t.ext_url.as_deref().unwrap_or(""));
             }
             if let Some(err) = &t.last_error {
                 println!("Error:     {err}");
@@ -633,7 +707,11 @@ fn doctor(root: &Path) -> Result<()> {
         Ok(p) => line(Some(true), "agent", format!("{} -> {}", cfg.agent.provider, p.display())),
         Err(e) => line(Some(false), "agent", format!("{e:#}")),
     }
-    let args = crate::agent::effective_args(&cfg.agent).join(" ");
+    let default_limits = crate::agent::RunLimits {
+        model: Some(cfg.agent.model.clone()).filter(|m| !m.trim().is_empty()),
+        budget_usd: Some(cfg.agent.max_budget_usd).filter(|b| *b > 0.0),
+    };
+    let args = crate::agent::effective_args(&cfg.agent, &default_limits).join(" ");
     if cfg.agent.args.is_empty() {
         let what = match cfg.agent.permissions.as_str() {
             "edit" => "may edit files but not run commands (cannot run tests or tools itself)",
@@ -646,6 +724,48 @@ fn doctor(root: &Path) -> Result<()> {
             if cfg.agent.permissions != "edit" { " (agent.permissions is ignored because args is set)" } else { "" };
         line(None, "permissions", format!("explicit args: {args}{note}"));
     }
+    let a = &cfg.agent;
+    let mut models = vec![format!("default {}", if a.model.is_empty() { "(agent default)" } else { &a.model })];
+    for r in &a.route {
+        let mut what = vec![];
+        if !r.model.is_empty() {
+            what.push(r.model.clone());
+        }
+        if r.max_budget_usd > 0.0 {
+            what.push(engine::usd(r.max_budget_usd));
+        }
+        models.push(format!("[{}] -> {}", r.labels.join(", "), what.join(" ")));
+    }
+    line(Some(true), "models", models.join("; "));
+    let budgets = [
+        (a.max_budget_usd > 0.0).then(|| format!("${:.2} per task", a.max_budget_usd)),
+        (a.daily_budget_usd > 0.0).then(|| format!("${:.2} per 24h", a.daily_budget_usd)),
+    ];
+    let budgets: Vec<String> = budgets.into_iter().flatten().collect();
+    let any_budget = !budgets.is_empty() || a.route.iter().any(|r| r.max_budget_usd > 0.0);
+    if any_budget && !crate::agent::enforces_budget(&a.provider) {
+        line(
+            None,
+            "budget",
+            format!(
+                "{}: {} does not enforce a budget itself; ForgeTrain only stops further attempts once the \
+                 reported cost (a JSON line with total_cost_usd) exceeds it",
+                budgets.join(", "),
+                a.provider
+            ),
+        );
+    } else if any_budget {
+        line(Some(true), "budget", if budgets.is_empty() { "per route".into() } else { budgets.join(", ") });
+    }
+    let worktrees = std::fs::read_dir(cfg.work_root(root)).map(|d| d.count()).unwrap_or(0);
+    line(
+        Some(true),
+        "worktrees",
+        format!(
+            "{worktrees} in {} (keep_worktrees = {}; 'forgetrain clean --failed' frees the rest)",
+            cfg.project.work_dir, cfg.project.keep_worktrees
+        ),
+    );
     let v = &cfg.validation;
     if v.task_checks().is_empty() && v.train_checks().is_empty() {
         line(None, "validation", "no checks configured; agent work is only checked for producing commits".into());
