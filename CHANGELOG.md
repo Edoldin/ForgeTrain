@@ -65,7 +65,12 @@ Makes the pipeline work for large projects (slow test suites, remote-first workf
   [--reason]` does the same by hand. Without the marker, "no change" is still a failure, and the error now
   quotes the agent's final message.
 - `forgetrain task cancel` also closes a failed task so it is not retried (the failure reason is kept).
-  The dashboard has Close and No change buttons and shows when it last refreshed.
+- Dashboard: auto-refresh can no longer stall (requests time out after 8 s, never pile up, and API
+  responses are `no-store`); a live/offline indicator shows when data is stale and it recovers on its own.
+  It re-renders only what changed, so focus and open menus survive refreshes. Status counters are
+  keyboard-accessible filters, the new-task form is collapsible with labelled fields, secondary actions
+  (retry from scratch, close, mark as no change) live in a per-task menu, and on phones tasks become cards
+  with every action reachable.
 
 ### Changed
 - `create_pr = true` now delivers through the built-in github connector (same behaviour; PR bodies link

@@ -4,75 +4,151 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>ForgeTrain</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' rx='3' fill='%23c2410c'/%3E%3Cpath d='M4 11h8M4 8h5M4 5h8' stroke='white' stroke-width='1.6' stroke-linecap='round'/%3E%3C/svg%3E">
 <style>
 :root {
-  --bg: #f6f6f4; --panel: #ffffff; --ink: #1b1d1f; --muted: #6a6f75; --line: #e3e3df;
-  --accent: #c2410c; --accent-ink: #ffffff;
+  color-scheme: light dark;
+  --bg: #f6f6f4; --panel: #ffffff; --ink: #1b1d1f; --muted: #5f646a; --line: #e3e3df; --field: #f6f6f4;
+  --accent: #c2410c; --accent-ink: #ffffff; --focus: #2563eb; --warn-bg: #fff4e5;
   --s-backlog: #8a8f96; --s-ready: #2563eb; --s-running: #c2410c; --s-completed: #0f766e;
   --s-integrable: #15803d; --s-merged: #7c3aed; --s-no_change: #0e7490; --s-failed: #b91c1c; --s-cancelled: #6b7280;
   --mono: ui-monospace, "SF Mono", "Cascadia Code", Menlo, Consolas, monospace;
 }
 @media (prefers-color-scheme: dark) {
   :root {
-    --bg: #121315; --panel: #1b1d20; --ink: #e8e8e6; --muted: #9a9fa6; --line: #2c2f33;
-    --accent: #f97316; --accent-ink: #111;
+    --bg: #121315; --panel: #1b1d20; --ink: #e8e8e6; --muted: #a2a7ad; --line: #2c2f33; --field: #141518;
+    --accent: #f97316; --accent-ink: #111; --focus: #60a5fa; --warn-bg: #2a1d10;
     --s-backlog: #9aa0a6; --s-ready: #60a5fa; --s-running: #fb923c; --s-completed: #2dd4bf;
     --s-integrable: #4ade80; --s-merged: #a78bfa; --s-no_change: #22d3ee; --s-failed: #f87171; --s-cancelled: #9ca3af;
   }
 }
 * { box-sizing: border-box; }
+html { -webkit-text-size-adjust: 100%; }
 body { margin: 0; background: var(--bg); color: var(--ink); font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
-header { display: flex; flex-wrap: wrap; gap: 12px 24px; align-items: center; padding: 14px 20px; border-bottom: 1px solid var(--line); background: var(--panel); }
-header h1 { font-size: 17px; margin: 0; letter-spacing: .02em; }
+::selection { background: color-mix(in srgb, var(--accent) 28%, transparent); }
+:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+a { color: var(--accent); text-underline-offset: 2px; }
+
+header { position: sticky; top: 0; z-index: 5; display: flex; flex-wrap: wrap; gap: 10px 24px; align-items: center; padding: 12px 20px; border-bottom: 1px solid var(--line); background: var(--panel); }
+header h1 { font-size: 20px; margin: 0; letter-spacing: .02em; }
 header h1 span { color: var(--accent); }
 .meta { color: var(--muted); font-size: 13px; display: flex; flex-wrap: wrap; gap: 4px 16px; }
 .meta b { color: var(--ink); font-weight: 600; }
 .spacer { flex: 1; }
-main { max-width: 1200px; margin: 0 auto; padding: 18px 16px 60px; display: grid; gap: 18px; grid-template-columns: minmax(0, 1fr) 340px; }
-@media (max-width: 900px) { main { grid-template-columns: minmax(0, 1fr); } }
+.live { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); white-space: nowrap; font-variant-numeric: tabular-nums; }
+.live .dot { background: var(--s-integrable); }
+.live.stale { color: var(--s-failed); font-weight: 600; }
+.live.stale .dot { background: var(--s-failed); }
+
+main { max-width: 1240px; margin: 0 auto; padding: 18px 16px 60px; display: grid; gap: 18px; grid-template-columns: minmax(0, 1fr) 340px; align-items: start; }
+@media (max-width: 960px) { main { grid-template-columns: minmax(0, 1fr); } }
 section { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; min-width: 0; }
-section h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); margin: 0 0 10px; font-weight: 600; }
-.counts { grid-column: 1 / -1; display: grid; grid-template-columns: repeat(9, minmax(0, 1fr)); gap: 8px; padding: 0; background: none; border: 0; }
-@media (max-width: 700px) { .counts { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
-.count { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; cursor: pointer; }
-.count.active { outline: 2px solid var(--accent); }
-.count .n { font-size: 22px; font-weight: 650; font-variant-numeric: tabular-nums; }
-.count .l { font-size: 12px; color: var(--muted); display: flex; align-items: center; gap: 6px; }
+h2 { font-size: 16px; margin: 0; font-weight: 650; }
+.section-head { display: flex; align-items: baseline; gap: 10px; margin-bottom: 10px; }
+.section-head .small { margin-left: auto; }
+
+.counts { grid-column: 1 / -1; display: grid; grid-template-columns: repeat(9, minmax(0, 1fr)); gap: 8px; }
+@media (max-width: 1000px) { .counts { grid-template-columns: repeat(5, minmax(0, 1fr)); } }
+@media (max-width: 560px) { .counts { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+.count { text-align: left; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 9px 12px; cursor: pointer; color: var(--ink); min-height: 44px; }
+.count:hover { border-color: var(--muted); }
+.count[aria-pressed="true"] { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); }
+.count.zero .n { color: var(--muted); font-weight: 500; }
+.count .n { display: block; font-size: 22px; font-weight: 650; font-variant-numeric: tabular-nums; line-height: 1.2; }
+.count .l { font-size: 12px; color: var(--muted); display: flex; align-items: center; gap: 6px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.count.alert { border-color: color-mix(in srgb, var(--s-failed) 55%, var(--line)); }
+.count.alert .n { color: var(--s-failed); }
 .dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; flex: none; }
-form.new { display: grid; gap: 8px; margin-bottom: 14px; }
-input[type=text], textarea { width: 100%; font: inherit; color: var(--ink); background: var(--bg); border: 1px solid var(--line); border-radius: 7px; padding: 8px 10px; }
+
+details.new { margin-bottom: 16px; border: 1px solid var(--line); border-radius: 8px; }
+details.new > summary { cursor: pointer; padding: 9px 12px; font-weight: 600; list-style: none; display: flex; align-items: center; gap: 8px; }
+details.new > summary::-webkit-details-marker { display: none; }
+details.new > summary::before { content: ""; width: 7px; height: 7px; border-right: 2px solid currentColor; border-bottom: 2px solid currentColor; transform: rotate(-45deg); transition: transform .15s ease-out; }
+details.new[open] > summary::before { transform: rotate(45deg); }
+details.new > summary .small { font-weight: 400; }
+form.new { display: grid; gap: 8px; padding: 0 12px 12px; }
+label.field { display: grid; gap: 3px; font-size: 12px; color: var(--muted); min-width: 0; }
+input[type=text], textarea { width: 100%; font: inherit; color: var(--ink); background: var(--field); border: 1px solid var(--line); border-radius: 7px; padding: 8px 10px; }
+input[type=text]:hover, textarea:hover { border-color: var(--muted); }
+input::placeholder, textarea::placeholder { color: var(--muted); opacity: .85; }
 textarea { min-height: 64px; resize: vertical; }
-.row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+.row { display: flex; gap: 10px; align-items: end; flex-wrap: wrap; }
+.row > .field { flex: 1 1 140px; }
+.row > .field.wide { flex: 2 1 200px; }
+input[type=checkbox] { accent-color: var(--accent); }
+
 button { font: inherit; font-size: 13px; border: 1px solid var(--line); background: var(--panel); color: var(--ink); padding: 5px 11px; border-radius: 7px; cursor: pointer; }
-button:hover { border-color: var(--muted); }
+button:hover:not(:disabled) { border-color: var(--muted); }
 button.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); font-weight: 600; }
-button:disabled { opacity: .5; cursor: default; }
+button.primary:hover:not(:disabled) { filter: brightness(1.08); border-color: var(--accent); }
+button:disabled { opacity: .45; cursor: not-allowed; }
+button.link { border: 0; background: none; padding: 0; color: var(--muted); text-decoration: underline; text-underline-offset: 2px; font-size: 12px; }
+button.link:hover { color: var(--ink); }
+
 table { width: 100%; border-collapse: collapse; }
-th { text-align: left; font-size: 12px; color: var(--muted); font-weight: 600; padding: 6px 8px; border-bottom: 1px solid var(--line); }
-td { padding: 8px; border-bottom: 1px solid var(--line); vertical-align: top; }
-tr:last-child td { border-bottom: 0; }
+th { text-align: left; font-size: 12px; color: var(--muted); font-weight: 600; padding: 6px 8px; border-bottom: 1px solid var(--line); white-space: nowrap; }
+td { padding: 9px 8px; border-bottom: 1px solid var(--line); vertical-align: top; }
+tbody tr:last-child td { border-bottom: 0; }
 td.id { font-family: var(--mono); font-size: 12px; color: var(--muted); white-space: nowrap; }
-.title { font-weight: 550; overflow-wrap: anywhere; }
-.err { color: var(--s-failed); font-size: 12px; margin-top: 3px; overflow-wrap: anywhere; }
+td.num { font-variant-numeric: tabular-nums; white-space: nowrap; }
+.title { font-weight: 600; overflow-wrap: anywhere; }
+.desc { font-size: 12px; color: var(--muted); margin-top: 2px; overflow-wrap: anywhere; }
+.err { color: var(--s-failed); font-size: 12px; margin-top: 4px; overflow-wrap: anywhere; }
+.note { color: var(--s-no_change); font-size: 12px; margin-top: 4px; overflow-wrap: anywhere; }
+.sub { display: flex; flex-wrap: wrap; gap: 2px 12px; margin-top: 4px; align-items: center; }
 .status { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; white-space: nowrap; }
-.actions { display: flex; gap: 4px; flex-wrap: wrap; justify-content: flex-end; }
-.actions button { padding: 3px 8px; font-size: 12px; }
-.table-wrap { overflow-x: auto; }
-.empty { color: var(--muted); padding: 18px 4px; text-align: center; }
+.actions { display: flex; gap: 4px; justify-content: flex-end; align-items: start; }
+.actions button, .menu > summary { padding: 4px 9px; font-size: 12px; }
+.menu { position: relative; }
+.menu > summary { list-style: none; cursor: pointer; border: 1px solid var(--line); border-radius: 7px; background: var(--panel); }
+.menu > summary::-webkit-details-marker { display: none; }
+.menu > summary:hover { border-color: var(--muted); }
+.menu[open] > summary { border-color: var(--muted); }
+.menu .pop { position: absolute; right: 0; top: calc(100% + 4px); z-index: 3; display: grid; min-width: 200px; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; box-shadow: 0 8px 24px rgba(0,0,0,.14); padding: 4px; }
+.menu .pop button { border: 0; text-align: left; padding: 7px 10px; font-size: 13px; border-radius: 5px; }
+.menu .pop button:hover { background: var(--bg); }
+.menu .pop .hint { display: block; font-size: 11px; color: var(--muted); }
+.empty { color: var(--muted); padding: 22px 4px; text-align: center; }
+
+/* Narrow screens: each task becomes a card instead of a wide table row. */
+@media (max-width: 700px) {
+  thead { display: none; }
+  table, tbody { display: block; }
+  tbody tr { display: grid; grid-template-columns: 1fr auto; gap: 4px 10px; padding: 10px 0; border-bottom: 1px solid var(--line); }
+  tbody tr:last-child { border-bottom: 0; }
+  td { padding: 0; border: 0; }
+  td.id { grid-column: 1; grid-row: 1; }
+  td.st { grid-column: 2; grid-row: 1; text-align: right; }
+  td.main { grid-column: 1 / -1; }
+  td.num { grid-column: 1; }
+  td.act { grid-column: 2; }
+  td.st .small { display: inline; margin-left: 6px; }
+  td.num div { display: inline; margin-right: 8px; }
+  .actions button, .menu > summary { padding: 8px 12px; font-size: 13px; }
+  .count { min-height: 52px; }
+  details.new > summary .small { display: none; }
+}
+
 .list { display: grid; gap: 8px; }
 .item { border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; font-size: 13px; }
 .item .top { display: flex; justify-content: space-between; gap: 8px; }
-.mono { font-family: var(--mono); font-size: 12px; }
+.mono { font-family: var(--mono); font-size: 12px; overflow-wrap: anywhere; }
 .small { font-size: 12px; color: var(--muted); }
-.events .item { border: 0; padding: 3px 0; border-bottom: 1px solid var(--line); border-radius: 0; }
+.events .list { gap: 0; max-height: 70vh; overflow-y: auto; }
+.events .item { border: 0; padding: 5px 0; border-bottom: 1px solid var(--line); border-radius: 0; overflow-wrap: anywhere; }
+.events .item:last-child { border-bottom: 0; }
+.kind { font-weight: 600; }
+
 dialog { width: min(1000px, 94vw); height: min(80vh, 900px); border: 1px solid var(--line); border-radius: 10px; background: var(--panel); color: var(--ink); padding: 0; }
 dialog::backdrop { background: rgba(0,0,0,.45); }
 dialog .head { display: flex; align-items: center; gap: 10px; padding: 10px 14px; border-bottom: 1px solid var(--line); }
-dialog pre { margin: 0; padding: 12px 14px; font-family: var(--mono); font-size: 12px; white-space: pre-wrap; overflow: auto; height: calc(100% - 50px); }
-.banner { grid-column: 1 / -1; border: 1px solid var(--s-failed); color: var(--s-failed); background: var(--panel); border-radius: 10px; padding: 10px 14px; display: none; }
+dialog pre { margin: 0; padding: 12px 14px; font-family: var(--mono); font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; overflow: auto; height: calc(100% - 50px); }
+.banner { grid-column: 1 / -1; border: 1px solid var(--s-failed); color: var(--s-failed); background: var(--panel); border-radius: 10px; padding: 10px 14px; }
+.banner.warn { border-color: var(--s-running); color: var(--ink); background: var(--warn-bg); }
+[hidden] { display: none !important; }
 .pulse { animation: pulse 1.4s ease-in-out infinite; }
 @keyframes pulse { 50% { opacity: .35; } }
-@media (prefers-reduced-motion: reduce) { .pulse { animation: none; } }
+@media (prefers-reduced-motion: reduce) { .pulse { animation: none; } details.new > summary::before { transition: none; } }
 </style>
 </head>
 <body>
@@ -80,64 +156,82 @@ dialog pre { margin: 0; padding: 12px 14px; font-family: var(--mono); font-size:
   <h1>Forge<span>Train</span></h1>
   <div class="meta" id="meta">Connecting…</div>
   <div class="spacer"></div>
-  <button id="importBtn" style="display:none" title="Import new tickets from the configured connectors">Import tickets</button>
-  <button id="trainBtn" class="primary" title="Integrate completed tasks into a validated candidate branch">Run train</button>
+  <span class="live" id="live" role="status" aria-live="polite"><span class="dot"></span><span id="liveText">connecting</span></span>
+  <button id="importBtn" hidden title="Import new tickets from the configured connectors">Import tickets</button>
+  <button id="trainBtn" class="primary">Run train</button>
 </header>
 <main>
-  <div class="banner" id="banner"></div>
-  <div class="counts" id="counts"></div>
-  <section>
-    <h2>New task</h2>
-    <form class="new" id="newTask">
-      <input type="text" id="title" placeholder="What should be done? e.g. Add input validation to the signup form" required maxlength="300">
-      <textarea id="desc" placeholder="Details, constraints and acceptance criteria (optional, but agents do better with them)"></textarea>
-      <div class="row">
-        <input type="text" id="model" placeholder="model (optional)" style="width:auto;flex:1;min-width:120px">
-        <input type="text" id="budget" placeholder="budget USD (optional)" inputmode="decimal" style="width:auto;flex:1;min-width:120px">
-        <input type="text" id="labels" placeholder="labels, comma separated" style="width:auto;flex:2;min-width:160px">
-      </div>
-      <div class="row">
-        <label class="small"><input type="checkbox" id="ready" checked> Queue immediately</label>
-        <div class="spacer"></div>
-        <button class="primary" type="submit">Add task</button>
-      </div>
-    </form>
-    <h2 id="tasksHead">Tasks</h2>
-    <div class="table-wrap"><table>
-      <thead><tr><th>ID</th><th>Task</th><th>Status</th><th>Try · cost</th><th></th></tr></thead>
-      <tbody id="tasks"></tbody>
-    </table></div>
+  <div class="banner warn" id="offline" hidden></div>
+  <div class="banner" id="banner" role="alert" hidden></div>
+  <div class="counts" id="counts" role="group" aria-label="Filter tasks by status"></div>
+  <section aria-labelledby="tasksHead">
+    <details class="new" id="newWrap">
+      <summary>New task <span class="small">for an agent to run in its own worktree</span></summary>
+      <form class="new" id="newTask">
+        <label class="field">Title
+          <input type="text" id="title" placeholder="e.g. Add input validation to the signup form" required maxlength="300">
+        </label>
+        <label class="field">Details
+          <textarea id="desc" placeholder="Constraints and acceptance criteria (optional, but agents do better with them)"></textarea>
+        </label>
+        <div class="row">
+          <label class="field">Model <input type="text" id="model" placeholder="default"></label>
+          <label class="field">Budget (USD) <input type="text" id="budget" placeholder="no limit" inputmode="decimal"></label>
+          <label class="field wide">Labels <input type="text" id="labels" placeholder="comma separated"></label>
+        </div>
+        <div class="row" style="align-items:center">
+          <label class="small"><input type="checkbox" id="ready" checked> Queue immediately</label>
+          <div class="spacer"></div>
+          <button class="primary" type="submit" id="addBtn">Add task</button>
+        </div>
+      </form>
+    </details>
+    <div class="section-head"><h2 id="tasksHead">Tasks</h2><span class="small" id="tasksNote"></span></div>
+    <table>
+      <thead><tr><th>ID</th><th>Task</th><th>Status</th><th>Cost</th><th><span hidden>Actions</span></th></tr></thead>
+      <tbody id="tasks"><tr><td colspan="5" class="empty">Loading…</td></tr></tbody>
+    </table>
   </section>
   <div style="display:grid; gap:18px; align-content:start; min-width:0">
-    <section>
-      <h2>Integration trains</h2>
+    <section aria-labelledby="trainsHead">
+      <div class="section-head"><h2 id="trainsHead">Integration trains</h2></div>
       <div class="list" id="trains"></div>
     </section>
-    <section class="events">
-      <h2>Activity</h2>
+    <section class="events" aria-labelledby="eventsHead">
+      <div class="section-head"><h2 id="eventsHead">Activity</h2></div>
       <div class="list" id="events"></div>
     </section>
   </div>
 </main>
-<dialog id="logDlg">
+<dialog id="logDlg" aria-labelledby="logTitle">
   <div class="head"><b id="logTitle">Log</b><div class="spacer"></div><label class="small"><input type="checkbox" id="follow" checked> follow</label><button id="logClose">Close</button></div>
-  <pre id="logBody"></pre>
+  <pre id="logBody" tabindex="0"></pre>
 </dialog>
 <script>
 const STATUSES = ["backlog","ready","running","completed","integrable","merged","no_change","failed","cancelled"];
+const LABELS = { no_change: "no change" };
+const POLL_MS = 2500, TIMEOUT_MS = 8000, STALE_MS = 10000;
 const $ = (id) => document.getElementById(id);
-let filter = null, logTarget = null;
+let filter = null, logTarget = null, lastOk = 0, lastError = "", inFlight = null, again = false, timer = null, firstLoad = true;
 
 function token() { try { return localStorage.getItem("forgetrain-token") || ""; } catch { return ""; } }
 function setToken(t) { try { localStorage.setItem("forgetrain-token", t); } catch {} }
 
+// Every request has a timeout, so a stalled connection can never freeze the dashboard.
 async function api(path, opts = {}) {
   const headers = { "Content-Type": "application/json" };
   if (token()) headers["Authorization"] = "Bearer " + token();
-  const r = await fetch(path, { ...opts, headers });
+  const ctl = new AbortController();
+  const t = setTimeout(() => ctl.abort(), TIMEOUT_MS);
+  let r;
+  try {
+    r = await fetch(path, { ...opts, headers, cache: "no-store", signal: ctl.signal });
+  } catch (e) {
+    throw new Error(e.name === "AbortError" ? "the server did not answer in time" : "cannot reach the ForgeTrain server");
+  } finally { clearTimeout(t); }
   if (r.status === 401) {
-    const t = prompt("This ForgeTrain server requires an API token:");
-    if (t) { setToken(t); return api(path, opts); }
+    const tok = prompt("This ForgeTrain server requires an API token:");
+    if (tok) { setToken(tok); return api(path, opts); }
   }
   const text = await r.text();
   let data; try { data = JSON.parse(text); } catch { data = text; }
@@ -146,94 +240,173 @@ async function api(path, opts = {}) {
 }
 
 function esc(s) { return String(s ?? "").replace(/[&<>"']/g, c => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[c])); }
+function label(s) { return LABELS[s] || s; }
 function ago(ts) {
   if (!ts) return "";
   const s = Math.max(0, (Date.now() - new Date(ts).getTime()) / 1000);
-  if (s < 60) return Math.floor(s) + "s ago";
+  if (s < 60) return "just now";
   if (s < 3600) return Math.floor(s / 60) + "m ago";
   if (s < 86400) return Math.floor(s / 3600) + "h ago";
   return new Date(ts).toLocaleDateString();
 }
+function money(v) { return "$" + (v < 0.01 && v > 0 ? v.toFixed(4) : v.toFixed(2)); }
 function statusChip(s, running) {
-  return `<span class="status"><span class="dot ${running ? "pulse" : ""}" style="background:var(--s-${s})"></span>${s}</span>`;
+  return `<span class="status"><span class="dot ${running ? "pulse" : ""}" style="background:var(--s-${s})"></span>${esc(label(s))}</span>`;
 }
 const TRAIN_COLORS = { passed: "integrable", partial: "completed", landed: "merged", running: "running", dropped: "cancelled", empty: "backlog", interrupted: "cancelled" };
 function trainChip(s) {
   return `<span class="status"><span class="dot ${s === "running" ? "pulse" : ""}" style="background:var(--s-${TRAIN_COLORS[s] || "failed"})"></span>${esc(s)}</span>`;
 }
-function showError(e) { const b = $("banner"); b.textContent = e.message || String(e); b.style.display = "block"; setTimeout(() => b.style.display = "none", 6000); }
+let bannerTimer = null;
+function showError(e) {
+  const b = $("banner"); b.textContent = e.message || String(e); b.hidden = false;
+  clearTimeout(bannerTimer); bannerTimer = setTimeout(() => b.hidden = true, 8000);
+}
+// Replace a region only when its content changed: keeps focus, open menus and text selection.
+function render(id, html) { const el = $(id); if (el._html !== html) { el._html = html; el.innerHTML = html; } }
 
-async function act(id, action) {
-  try { await api(`/api/tasks/${id}/${action}`, { method: "POST", body: "{}" }); refresh(); } catch (e) { showError(e); }
+async function act(id, action, body = {}) {
+  try { await api(`/api/tasks/${id}/${action}`, { method: "POST", body: JSON.stringify(body) }); refresh(); } catch (e) { showError(e); }
 }
 
+const MENU = {
+  "retry-fresh": ["Retry from scratch", "Discard its branch and start again"],
+  cancel: ["Close", "Keep it in the history; it is not retried"],
+  resolve: ["Mark as no change", "Already solved or not needed"],
+};
 function actionsFor(t) {
-  const b = (a, label) => `<button data-id="${t.id}" data-act="${a}">${label}</button>`;
-  const out = [];
-  if (t.status === "backlog") out.push(b("ready", "Queue"));
-  if (t.status === "ready") out.push(b("backlog", "Unqueue"));
-  if (["failed","cancelled","no_change"].includes(t.status)) { out.push(b("retry", "Retry")); out.push(b("retry-fresh", "Retry fresh")); }
-  if (["backlog","ready","running"].includes(t.status)) out.push(b("cancel", "Cancel"));
-  if (t.status === "failed") out.push(`<button data-id="${t.id}" data-act="cancel" title="Close it without retrying">Close</button>`);
-  if (["failed","cancelled","backlog","ready"].includes(t.status)) out.push(`<button data-id="${t.id}" data-act="resolve" title="Nothing to do (already solved, obsolete): close it as no_change">No change</button>`);
-  if (t.attempts > 0) out.push(`<button data-log="${t.id}" data-name="${esc(t.title)}">Log</button>`);
-  return out.join("");
+  const b = (a, text) => `<button data-id="${t.id}" data-act="${a}">${text}</button>`;
+  const main = [], more = [];
+  if (t.status === "backlog") main.push(b("ready", "Queue"));
+  if (t.status === "ready") main.push(b("backlog", "Unqueue"));
+  if (["backlog","ready","running"].includes(t.status)) main.push(b("cancel", "Cancel"));
+  if (["failed","cancelled","no_change"].includes(t.status)) { main.push(b("retry", "Retry")); more.push("retry-fresh"); }
+  if (t.status === "failed") more.push("cancel");
+  if (["failed","cancelled","backlog","ready"].includes(t.status)) more.push("resolve");
+  if (more.length) {
+    main.push(`<details class="menu" data-menu="${t.id}"><summary aria-label="More actions for ${t.id}">More</summary><div class="pop">` +
+      more.map(a => `<button data-id="${t.id}" data-act="${a}">${MENU[a][0]}<span class="hint">${MENU[a][1]}</span></button>`).join("") +
+      `</div></details>`);
+  }
+  return main.join("");
+}
+
+function taskRow(t) {
+  const ticket = t.source ? (t.ext_url && /^https?:/.test(t.ext_url)
+    ? `<a href="${esc(t.ext_url)}" target="_blank" rel="noopener">${esc(t.source)} #${esc(t.ext_id)}</a>`
+    : `<span class="small">${esc(t.source)} #${esc(t.ext_id)}</span>`) : "";
+  const desc = t.description ? `<div class="desc">${esc(t.description.slice(0, 180))}${t.description.length > 180 ? "…" : ""}</div>` : "";
+  const why = !t.last_error ? "" : t.status === "no_change" ? `<div class="note">${esc(t.last_error)}</div>`
+    : ["failed","cancelled","ready"].includes(t.status) ? `<div class="err">${esc(t.last_error)}</div>` : "";
+  const sub = [ticket, t.branch ? `<span class="mono small">${esc(t.branch)}</span>` : "",
+    t.attempts > 0 ? `<button class="link" data-log="${t.id}" data-name="${esc(t.title)}">View log</button>` : ""].filter(Boolean).join("");
+  const cost = t.cost_usd > 0 ? `<div>${money(t.cost_usd)}${t.max_budget_usd ? ` / ${money(t.max_budget_usd)}` : ""}</div>` : "";
+  return `<tr>
+    <td class="id">${t.id}</td>
+    <td class="main"><div class="title">${esc(t.title)}</div>${desc}${why}${sub ? `<div class="sub">${sub}</div>` : ""}</td>
+    <td class="st">${statusChip(t.status, t.status === "running")}${t.cancel_requested ? `<div class="small">cancelling…</div>` : ""}<div class="small">${ago(t.updated_at)}</div></td>
+    <td class="num small"><div>${t.attempts} ${t.attempts === 1 ? "try" : "tries"}</div>${cost}${t.model ? `<div class="mono">${esc(t.model)}</div>` : ""}</td>
+    <td class="act"><div class="actions">${actionsFor(t)}</div></td></tr>`;
 }
 
 async function refresh() {
-  try {
-    const [st, tasks, trains, events] = await Promise.all([
-      api("/api/status"), api("/api/tasks" + (filter ? "?status=" + filter : "")), api("/api/trains"), api("/api/events?limit=40"),
-    ]);
-    const repoName = st.repo.split(/[\\/]/).pop();
-    $("meta").innerHTML = `<span><b>${esc(repoName)}</b></span><span>base <b>${esc(st.base)}</b></span>` +
-      `<span>agent <b>${esc(st.provider)}</b> (${esc(st.permissions)}) × ${st.max_parallel}</span>` +
-      `<span>isolation <b>${esc(st.isolation)}</b>${st.chain ? " · chained" : ""}</span>` +
-      `<span>${st.active.length} running${st.train_running ? " · <b>train running</b>" : ""}</span>` +
-      `<span>spent <b>$${st.spend.last_24h.toFixed(2)}</b>/24h${st.spend.daily_budget > 0 ? ` of $${st.spend.daily_budget.toFixed(2)}` : ""}</span>` +
-      (st.budget_paused ? `<span><b>${esc(st.budget_paused)}</b></span>` : "") +
-      (st.reports.failed ? `<span title="forgetrain connector status"><b>${st.reports.failed} ticket report(s) failed</b></span>` : "") +
-      (st.shutting_down ? `<span><b>stopping…</b></span>` : "") +
-      `<span class="small" title="The dashboard refreshes every few seconds">updated ${new Date().toLocaleTimeString()}</span>`;
-    document.title = `ForgeTrain · ${repoName}` + (st.active.length ? ` (${st.active.length} running)` : "");
-    $("trainBtn").disabled = st.train_running || !st.counts.completed;
-    $("importBtn").style.display = st.connectors.some(c => c.import) ? "" : "none";
-    $("counts").innerHTML = STATUSES.map(s => `<div class="count ${filter === s ? "active" : ""}" data-filter="${s}">
-      <div class="n">${st.counts[s] ?? 0}</div><div class="l"><span class="dot" style="background:var(--s-${s})"></span>${s}</div></div>`).join("");
-    $("tasksHead").textContent = filter ? `Tasks · ${filter}` : "Tasks";
-    const rows = tasks.slice().reverse();
-    $("tasks").innerHTML = rows.length ? rows.map(t => `<tr>
-      <td class="id">${t.id}</td>
-      <td><div class="title">${esc(t.title)}</div>${t.source ? `<div class="small">${t.ext_url && /^https?:/.test(t.ext_url) ? `<a href="${esc(t.ext_url)}" target="_blank" rel="noopener">${esc(t.source)} #${esc(t.ext_id)}</a>` : `${esc(t.source)} #${esc(t.ext_id)}`}</div>` : ""}${t.description ? `<div class="small">${esc(t.description.slice(0, 160))}${t.description.length > 160 ? "…" : ""}</div>` : ""}
-        ${t.last_error && ["failed","cancelled","ready"].includes(t.status) ? `<div class="err">${esc(t.last_error)}</div>` : ""}${t.last_error && t.status === "no_change" ? `<div class="small">${esc(t.last_error)}</div>` : ""}
-        ${t.branch ? `<div class="small mono">${esc(t.branch)}</div>` : ""}</td>
-      <td>${statusChip(t.status, t.status === "running")}${t.cancel_requested ? `<div class="small">cancelling…</div>` : ""}<div class="small">${ago(t.updated_at)}</div></td>
-      <td class="small">${t.attempts}${t.cost_usd > 0 ? `<div>$${t.cost_usd.toFixed(2)}${t.max_budget_usd ? ` / $${t.max_budget_usd.toFixed(2)}` : ""}</div>` : ""}${t.model ? `<div class="mono">${esc(t.model)}</div>` : ""}</td>
-      <td><div class="actions">${actionsFor(t)}</div></td></tr>`).join("")
-      : `<tr><td colspan="5" class="empty">${filter ? "No tasks with this status." : "No tasks yet. Add one above, or from your agent via the MCP server."}</td></tr>`;
-    $("trains").innerHTML = trains.length ? trains.slice(0, 8).map(t => `<div class="item">
-      <div class="top"><span class="mono">${t.id}</span>${trainChip(t.status)}</div>
-      <div class="mono small">${esc(t.branch)}</div>
-      <div class="small">${esc(t.details || "")} · ${ago(t.created_at)}</div>
-      ${t.parent ? `<div class="small">stacked on <span class="mono">${esc(t.parent)}</span></div>` : ""}
-      ${t.pr_url ? `<div><a href="${esc(t.pr_url)}" target="_blank" rel="noopener">Pull request</a></div>` : ""}
-      <div class="actions" style="justify-content:flex-start;margin-top:4px"><button data-trainlog="${t.id}">Log</button>
-      ${["passed","partial"].includes(t.status) ? `<button data-droptrain="${t.id}" title="Discard this candidate; its tasks are integrated again later">Drop</button>` : ""}</div></div>`).join("")
-      : `<div class="empty">Completed tasks are integrated here.</div>`;
-    $("events").innerHTML = events.map(e => `<div class="item"><span class="small">${ago(e.created_at)}</span>
-      <span class="mono">${e.task_id || (e.train_id ? "train " + e.train_id : "")}</span> ${esc(e.kind)} <span class="small">${esc(e.details).slice(0, 140)}</span></div>`).join("");
-  } catch (e) {
-    $("meta").textContent = `Disconnected (${new Date().toLocaleTimeString()}): ` + e.message;
-  }
-  if (logTarget) loadLog();
+  // Never stack requests on a slow connection; a change made meanwhile (filter, action) re-runs it once.
+  if (inFlight) { again = true; return inFlight; }
+  inFlight = (async () => {
+    try {
+      const [st, tasks, trains, events] = await Promise.all([
+        api("/api/status"), api("/api/tasks" + (filter ? "?status=" + filter : "")), api("/api/trains"), api("/api/events?limit=40"),
+      ]);
+      lastOk = Date.now(); lastError = "";
+      const repoName = st.repo.split(/[\\/]/).pop();
+      render("meta", `<span><b>${esc(repoName)}</b></span><span>base <b>${esc(st.base)}</b></span>` +
+        `<span>agent <b>${esc(st.provider)}</b> (${esc(st.permissions)}) × ${st.max_parallel}</span>` +
+        `<span>isolation <b>${esc(st.isolation)}</b>${st.chain ? " · chained" : ""}</span>` +
+        `<span>${st.active.length} running${st.train_running ? " · <b>train running</b>" : ""}</span>` +
+        `<span>spent <b>$${st.spend.last_24h.toFixed(2)}</b>/24h${st.spend.daily_budget > 0 ? ` of $${st.spend.daily_budget.toFixed(2)}` : ""}</span>` +
+        (st.budget_paused ? `<span><b>${esc(st.budget_paused)}</b></span>` : "") +
+        (st.reports.failed ? `<span title="forgetrain connector status"><b>${st.reports.failed} ticket report(s) failed</b></span>` : "") +
+        (st.shutting_down ? `<span><b>stopping…</b></span>` : ""));
+      document.title = `ForgeTrain · ${repoName}` + (st.active.length ? ` (${st.active.length} running)` : "");
+      const tb = $("trainBtn");
+      tb.disabled = st.train_running || !st.counts.completed;
+      tb.title = st.train_running ? "A train is already running"
+        : !st.counts.completed ? "No completed tasks to integrate yet"
+        : `Integrate ${st.counts.completed} completed task(s) into a validated candidate branch`;
+      $("importBtn").hidden = !st.connectors.some(c => c.import);
+      const total = STATUSES.reduce((n, s) => n + (st.counts[s] || 0), 0);
+      render("counts", STATUSES.map(s => {
+        const n = st.counts[s] ?? 0;
+        const cls = ["count", n ? "" : "zero", s === "failed" && n ? "alert" : ""].join(" ");
+        return `<button class="${cls}" data-filter="${s}" aria-pressed="${filter === s}" title="${filter === s ? "Show all tasks" : "Show only " + label(s)}">
+          <span class="n">${n}</span><span class="l"><span class="dot" style="background:var(--s-${s})"></span>${esc(label(s))}</span></button>`;
+      }).join(""));
+      render("tasksHead", filter ? `Tasks · ${esc(label(filter))}` : "Tasks");
+      render("tasksNote", filter ? `${tasks.length} of ${total} · <button class="link" data-filter="${filter}">show all</button>` : total ? `${total} total` : "");
+      if (firstLoad) { $("newWrap").open = total === 0; firstLoad = false; }
+      const rows = tasks.slice().reverse();
+      const openMenu = document.querySelector("details.menu[open]")?.dataset.menu;
+      render("tasks", rows.length ? rows.map(taskRow).join("")
+        : `<tr><td colspan="5" class="empty">${filter ? `No ${esc(label(filter))} tasks.` : "No tasks yet. Add one above, import tickets, or ask your coding agent through the MCP server."}</td></tr>`);
+      if (openMenu) { const m = document.querySelector(`details.menu[data-menu="${openMenu}"]`); if (m) m.open = true; }
+      render("trains", trains.length ? trains.slice(0, 8).map(t => `<div class="item">
+        <div class="top"><span class="mono">${t.id}</span>${trainChip(t.status)}</div>
+        <div class="mono small">${esc(t.branch)}</div>
+        <div class="small">${t.details ? esc(t.details) + " · " : ""}${ago(t.created_at)}</div>
+        ${t.parent ? `<div class="small">stacked on <span class="mono">${esc(t.parent)}</span></div>` : ""}
+        ${t.pr_url ? `<div><a href="${esc(t.pr_url)}" target="_blank" rel="noopener">Pull request</a></div>` : ""}
+        <div class="sub"><button class="link" data-trainlog="${t.id}">View log</button>
+        ${["passed","partial"].includes(t.status) ? `<button class="link" data-droptrain="${t.id}" title="Discard this candidate; its tasks are integrated again later">Drop</button>` : ""}</div></div>`).join("")
+        : `<div class="empty">Completed tasks are integrated here.</div>`);
+      render("events", events.length ? events.map(e => `<div class="item"><span class="small">${ago(e.created_at)}</span>
+        <span class="mono">${e.task_id || (e.train_id ? "train " + e.train_id : "")}</span> <span class="kind">${esc(e.kind)}</span>
+        <span class="small">${esc(String(e.details).replaceAll(" -> ", " → ").slice(0, 160))}</span></div>`).join("")
+        : `<div class="empty">Nothing has happened yet.</div>`);
+    } catch (e) {
+      lastError = e.message;
+    } finally {
+      inFlight = null;
+      updateLive();
+    }
+    if (logTarget) loadLog();
+    if (again) { again = false; await refresh(); }
+  })();
+  return inFlight;
 }
+
+function updateLive() {
+  const age = lastOk ? Date.now() - lastOk : Infinity;
+  const stale = age > STALE_MS || (!lastOk && lastError);
+  const live = $("live");
+  live.classList.toggle("stale", !!stale);
+  $("liveText").textContent = !lastOk ? (lastError ? "offline" : "connecting")
+    : stale ? `offline · last update ${Math.round(age / 1000)}s ago`
+    : "live";
+  live.title = lastOk ? `Updated ${new Date(lastOk).toLocaleTimeString()}; refreshes every ${POLL_MS / 1000}s` : "";
+  const off = $("offline");
+  off.hidden = !(stale && lastError);
+  if (!off.hidden) off.textContent = `Not updating: ${lastError}. Retrying automatically; is 'forgetrain serve' still running?`;
+}
+
+// Poll on a self-scheduling loop (not setInterval) so slow answers never pile up.
+async function loop() {
+  clearTimeout(timer);
+  await refresh();
+  clearTimeout(timer);
+  timer = setTimeout(loop, document.hidden ? POLL_MS * 4 : POLL_MS);
+}
+setInterval(updateLive, 1000);
+document.addEventListener("visibilitychange", () => { if (!document.hidden) loop(); });
+window.addEventListener("focus", () => loop());
+window.addEventListener("online", () => loop());
 
 async function loadLog() {
   try {
-    const r = await fetch(logTarget.url, { headers: token() ? { Authorization: "Bearer " + token() } : {} });
+    const r = await fetch(logTarget.url, { cache: "no-store", headers: token() ? { Authorization: "Bearer " + token() } : {} });
     const pre = $("logBody");
     const atBottom = pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 30;
-    pre.textContent = (await r.text()) || "(no output yet)";
+    const text = (await r.text()) || "(no output yet)";
+    if (pre.textContent !== text) pre.textContent = text;
     if ($("follow").checked && atBottom) pre.scrollTop = pre.scrollHeight;
   } catch {}
 }
@@ -243,9 +416,19 @@ function openLog(url, title) {
 }
 
 document.addEventListener("click", (ev) => {
+  // Close an open action menu when clicking elsewhere.
+  document.querySelectorAll("details.menu[open]").forEach(m => { if (!m.contains(ev.target)) m.open = false; });
   const el = ev.target.closest("[data-act],[data-log],[data-trainlog],[data-droptrain],[data-filter]");
   if (!el) return;
-  if (el.dataset.act) act(el.dataset.id, el.dataset.act);
+  if (el.dataset.act) {
+    el.closest("details.menu")?.removeAttribute("open");
+    if (el.dataset.act === "resolve") {
+      const reason = prompt("Why does this task need no change? (kept with the task and sent to its ticket)", "already solved");
+      if (reason !== null) act(el.dataset.id, "resolve", { reason });
+    } else if (el.dataset.act === "cancel" && el.closest(".pop")) {
+      if (confirm(`Close task ${el.dataset.id}? It stays in the history and is not retried.`)) act(el.dataset.id, "cancel");
+    } else act(el.dataset.id, el.dataset.act);
+  }
   else if (el.dataset.log) openLog(`/api/tasks/${el.dataset.log}/log`, `Task ${el.dataset.log} · ${el.dataset.name}`);
   else if (el.dataset.droptrain) {
     if (confirm(`Drop train ${el.dataset.droptrain}? Its tasks (and those of trains stacked on it) go back to completed.`))
@@ -254,33 +437,42 @@ document.addEventListener("click", (ev) => {
   else if (el.dataset.trainlog) openLog(`/api/trains/${el.dataset.trainlog}/log`, `Train ${el.dataset.trainlog}`);
   else if (el.dataset.filter) { filter = filter === el.dataset.filter ? null : el.dataset.filter; refresh(); }
 });
+document.addEventListener("keydown", (ev) => {
+  if (ev.key === "Escape") document.querySelectorAll("details.menu[open]").forEach(m => { m.open = false; m.querySelector("summary").focus(); });
+});
 $("logClose").onclick = () => $("logDlg").close();
 $("logDlg").addEventListener("close", () => logTarget = null);
 $("newTask").addEventListener("submit", async (ev) => {
   ev.preventDefault();
+  const btn = $("addBtn");
+  const budget = $("budget").value.trim();
+  if (budget && !(parseFloat(budget) > 0)) { showError(new Error("Budget must be a positive number of US dollars, e.g. 2.50")); $("budget").focus(); return; }
+  btn.disabled = true; btn.textContent = "Adding…";
   try {
-    const body = { title: $("title").value, description: $("desc").value, ready: $("ready").checked };
+    const body = { title: $("title").value.trim(), description: $("desc").value, ready: $("ready").checked };
     if ($("model").value.trim()) body.model = $("model").value.trim();
-    if ($("budget").value.trim()) body.max_budget_usd = parseFloat($("budget").value);
+    if (budget) body.max_budget_usd = parseFloat(budget);
     const labels = $("labels").value.split(",").map(s => s.trim()).filter(Boolean);
     if (labels.length) body.labels = labels;
     await api("/api/tasks", { method: "POST", body: JSON.stringify(body) });
     for (const id of ["title", "desc", "model", "budget", "labels"]) $(id).value = "";
+    $("title").focus();
     refresh();
   } catch (e) { showError(e); }
+  finally { btn.disabled = false; btn.textContent = "Add task"; }
 });
 $("importBtn").onclick = async () => {
+  const b = $("importBtn"); b.disabled = true; b.textContent = "Importing…";
   try {
     const r = await api("/api/import", { method: "POST", body: "{}" });
     const errors = Object.entries(r).filter(([, v]) => v.error).map(([k, v]) => `${k}: ${v.error}`);
     if (errors.length) showError(new Error(errors.join("; ")));
     refresh();
   } catch (e) { showError(e); }
+  finally { b.disabled = false; b.textContent = "Import tickets"; }
 };
 $("trainBtn").onclick = async () => { try { await api("/api/trains", { method: "POST", body: "{}" }); setTimeout(refresh, 300); } catch (e) { showError(e); } };
-refresh();
-setInterval(refresh, 2500);
-document.addEventListener("visibilitychange", () => { if (!document.hidden) refresh(); });
+loop();
 </script>
 </body>
 </html>

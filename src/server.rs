@@ -85,7 +85,13 @@ async fn auth(State(st): State<AppState>, headers: HeaderMap, req: Request, next
             }
         }
     }
-    next.run(req).await
+    let api = path.starts_with("/api/");
+    let mut resp = next.run(req).await;
+    if api {
+        // Live data: never let a browser or proxy serve a stale copy to the dashboard's polling.
+        resp.headers_mut().insert(header::CACHE_CONTROL, header::HeaderValue::from_static("no-store"));
+    }
+    resp
 }
 
 async fn dashboard() -> impl IntoResponse {
