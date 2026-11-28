@@ -1,0 +1,42 @@
+mod agent;
+mod cli;
+mod config;
+mod engine;
+mod gitops;
+mod mcp;
+mod procs;
+mod server;
+mod store;
+
+use clap::Parser;
+use std::sync::atomic::Ordering;
+
+#[cfg(unix)]
+fn default_sigpipe() {
+    // Behave like a normal Unix CLI when piped into `head` etc. (exit quietly instead of panicking).
+    unsafe extern "C" {
+        fn signal(sig: i32, handler: usize) -> usize;
+    }
+    unsafe {
+        signal(13 /* SIGPIPE */, 0 /* SIG_DFL */);
+    }
+}
+
+fn main() {
+    let args = cli::Cli::parse();
+    #[cfg(unix)]
+    if !matches!(args.command, cli::Commands::Serve { .. }) {
+        default_sigpipe();
+    }
+    let _ = ctrlc::set_handler(|| {
+        if engine::SHUTDOWN.swap(true, Ordering::SeqCst) {
+            eprintln!("\nForced exit.");
+            std::process::exit(130);
+        }
+        eprintln!("\nShutting down: stopping agents and requeueing their tasks (Ctrl+C again to force)...");
+    });
+    if let Err(e) = cli::main(args) {
+        eprintln!("error: {e:#}");
+        std::process::exit(1);
+    }
+}

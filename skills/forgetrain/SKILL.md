@@ -1,0 +1,66 @@
+---
+name: forgetrain
+description: Queue coding tasks for autonomous agents with ForgeTrain, which runs each task in an isolated git worktree, validates it and integrates passing work into a reviewed candidate branch. Use when the user wants to delegate several independent changes, run agents in parallel/background, or asks about ForgeTrain tasks, trains or its dashboard.
+---
+
+# ForgeTrain
+
+ForgeTrain is a local server that executes coding tasks with an agent CLI (Claude Code or Codex),
+one git worktree per task, validates each result with the project's test commands and merges
+passing tasks into a candidate branch (`forgetrain/train-*`). It never modifies the target branch.
+
+## 1. Make sure it is installed
+
+Run `forgetrain --version`. If the command is missing, install it:
+
+- Linux: `curl -fsSL https://github.com/Edoldin/ForgeTrain/releases/latest/download/install.sh | sh`
+- Windows (PowerShell): `irm https://github.com/Edoldin/ForgeTrain/releases/latest/download/install.ps1 | iex`
+
+Ask the user before installing software.
+
+## 2. Initialize the repository (once)
+
+From the repository root:
+
+```sh
+forgetrain init      # writes ForgeTrain.toml, auto-detects the test command
+forgetrain doctor    # must report "Everything looks good"
+```
+
+Check `[validation].commands` in `ForgeTrain.toml` with the user: it is what decides whether agent work is accepted.
+
+## 3. Prefer the MCP tools
+
+If the `forgetrain_*` tools are available, use them. Otherwise suggest registering the MCP server:
+
+```sh
+claude mcp add forgetrain -- forgetrain mcp
+```
+
+Tools: `forgetrain_status`, `forgetrain_add_task`, `forgetrain_list_tasks`, `forgetrain_show_task`,
+`forgetrain_task_action` (ready, backlog, retry, retry-fresh, cancel), `forgetrain_list_trains`, `forgetrain_start_server`.
+
+## 4. CLI equivalents
+
+```sh
+forgetrain task add "Title" -d "Self-contained description with acceptance criteria" --ready
+forgetrain serve --detach      # scheduler + dashboard in the background
+forgetrain open                # dashboard in the browser
+forgetrain status
+forgetrain task show <id>      # history and last error
+forgetrain task log <id>       # full agent + validation log
+forgetrain task retry <id> [--fresh]
+forgetrain trains              # integration results and candidate branches
+forgetrain stop
+```
+
+## Writing good tasks
+
+- One independent, reviewable change per task; tasks run in parallel and must not depend on each other.
+- The agent only sees the title and description: include file paths, expected behaviour and how to verify it.
+- Tasks that touch the same lines will conflict in the train; the later one is rejected and can be retried on top of the new target.
+
+## Results
+
+- `integrable`: merged into a passing candidate branch. Review/merge that branch (or the PR, when `create_pr = true`).
+- `failed`: see `last_error` and the log; retry or rewrite the task.

@@ -1,0 +1,267 @@
+//! Cross-platform child process supervision: logging, stdin prompts, timeouts and
+//! cancellation that kill the entire process tree.
+
+use anyhow::{Context, Result};
+use std::ffi::OsString;
+use std::fs::{File, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Outcome {
+    Exited(Option<i32>),
+    TimedOut,
+    Cancelled,
+}
+
+impl Outcome {
+    #[allow(dead_code)]
+    pub fn success(&self) -> bool {
+        matches!(self, Outcome::Exited(Some(0)))
+    }
+}
+
+pub struct Spec {
+    pub program: OsString,
+    pub args: Vec<OsString>,
+    /// Windows only: argument string passed verbatim (used for `cmd /S /C "..."`).
+    pub raw_args: Option<String>,
+    pub cwd: PathBuf,
+    pub env: Vec<(String, String)>,
+    pub env_remove: Vec<String>,
+    pub stdin: Option<String>,
+    pub log: PathBuf,
+    pub timeout: Option<Duration>,
+}
+
+impl Spec {
+    pub fn new(program: impl Into<OsString>, cwd: &Path, log: &Path) -> Self {
+        Self {
+            program: program.into(),
+            args: vec![],
+            raw_args: None,
+            cwd: cwd.to_path_buf(),
+            env: vec![],
+            env_remove: vec![],
+            stdin: None,
+            log: log.to_path_buf(),
+            timeout: None,
+        }
+    }
+}
+
+/// Build a Spec that runs `command` through the configured (or platform default) shell.
+pub fn shell_spec(shell: &[String], command: &str, cwd: &Path, log: &Path) -> Spec {
+    if let Some((prog, rest)) = shell.split_first() {
+        let mut s = Spec::new(prog, cwd, log);
+        s.args = rest.iter().map(OsString::from).collect();
+        s.args.push(command.into());
+        return s;
+    }
+    if cfg!(windows) {
+        let mut s = Spec::new("cmd.exe", cwd, log);
+        // /S + outer quotes: cmd strips exactly the outer pair and runs the rest verbatim.
+        s.raw_args = Some(format!("/D /S /C \"{command}\""));
+        s
+    } else {
+        let mut s = Spec::new("sh", cwd, log);
+        s.args = vec!["-c".into(), command.into()];
+        s
+    }
+}
+
+pub fn open_log(path: &Path) -> Result<File> {
+    if let Some(p) = path.parent() {
+        std::fs::create_dir_all(p)?;
+    }
+    OpenOptions::new().create(true).append(true).open(path).with_context(|| format!("opening log {}", path.display()))
+}
+
+pub fn log_line(path: &Path, line: &str) {
+    if let Ok(mut f) = open_log(path) {
+        let _ = writeln!(f, "{line}");
+    }
+}
+
+/// Run a supervised child. `should_stop` is polled a few times per second.
+pub fn run(spec: Spec, should_stop: &dyn Fn() -> bool) -> Result<Outcome> {
+    let log = open_log(&spec.log)?;
+    let mut cmd = Command::new(&spec.program);
+    cmd.args(&spec.args)
+        .current_dir(&spec.cwd)
+        .stdout(Stdio::from(log.try_clone()?))
+        .stderr(Stdio::from(log))
+        .stdin(if spec.stdin.is_some() { Stdio::piped() } else { Stdio::null() });
+    for k in &spec.env_remove {
+        cmd.env_remove(k);
+    }
+    for (k, v) in &spec.env {
+        cmd.env(k, v);
+    }
+    platform::prepare(&mut cmd, spec.raw_args.as_deref());
+
+    let mut child = cmd
+        .spawn()
+        .with_context(|| format!("starting {} in {}", Path::new(&spec.program).display(), spec.cwd.display()))?;
+    if let Some(input) = spec.stdin {
+        let mut pipe = child.stdin.take().expect("stdin piped");
+        // Separate thread: a child that never reads stdin must not block supervision.
+        std::thread::spawn(move || {
+            let _ = pipe.write_all(input.as_bytes());
+        });
+    }
+    let start = Instant::now();
+    let mut last_poll = Instant::now() - Duration::from_secs(10);
+    loop {
+        if let Some(status) = child.try_wait()? {
+            // A child killed as part of a shutdown/cancel (e.g. SIGTERM from systemd) is a stop, not a failure.
+            if !status.success() && should_stop() {
+                return Ok(Outcome::Cancelled);
+            }
+            return Ok(Outcome::Exited(status.code()));
+        }
+        if spec.timeout.is_some_and(|t| start.elapsed() >= t) {
+            platform::kill_tree(&mut child);
+            return Ok(Outcome::TimedOut);
+        }
+        if last_poll.elapsed() >= Duration::from_millis(500) {
+            last_poll = Instant::now();
+            if should_stop() {
+                platform::kill_tree(&mut child);
+                return Ok(Outcome::Cancelled);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// Read up to `max` bytes from the end of a file (lossy UTF-8).
+pub fn tail(path: &Path, max: u64) -> String {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut f) = File::open(path) else { return String::new() };
+    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+    let start = len.saturating_sub(max);
+    let _ = f.seek(SeekFrom::Start(start));
+    let mut buf = Vec::new();
+    let _ = f.read_to_end(&mut buf);
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
+#[cfg(unix)]
+mod platform {
+    use std::os::unix::process::CommandExt;
+    use std::process::{Child, Command};
+
+    pub fn prepare(cmd: &mut Command, _raw: Option<&str>) {
+        // Own process group so the whole tree can be signalled.
+        cmd.process_group(0);
+    }
+
+    pub fn kill_tree(child: &mut Child) {
+        let pgid = format!("-{}", child.id());
+        let _ = Command::new("kill").args(["-KILL", "--", &pgid]).status();
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
+
+#[cfg(windows)]
+mod platform {
+    use std::os::windows::process::CommandExt;
+    use std::process::{Child, Command, Stdio};
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+
+    pub fn prepare(cmd: &mut Command, raw: Option<&str>) {
+        cmd.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
+        if let Some(r) = raw {
+            cmd.raw_arg(r);
+        }
+    }
+
+    pub fn kill_tree(child: &mut Child) {
+        let _ = Command::new("taskkill")
+            .args(["/PID", &child.id().to_string(), "/T", "/F"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmp() -> tempfile::TempDir {
+        tempfile::tempdir().unwrap()
+    }
+
+    #[test]
+    fn shell_runs_and_logs() {
+        let d = tmp();
+        let log = d.path().join("x.log");
+        let out = run(shell_spec(&[], "echo hello-forge", d.path(), &log), &|| false).unwrap();
+        assert!(out.success());
+        assert!(tail(&log, 1000).contains("hello-forge"));
+    }
+
+    #[test]
+    fn shell_reports_failure() {
+        let d = tmp();
+        let log = d.path().join("x.log");
+        let out = run(shell_spec(&[], "exit 3", d.path(), &log), &|| false).unwrap();
+        assert_eq!(out, Outcome::Exited(Some(3)));
+    }
+
+    #[test]
+    fn shell_handles_quotes() {
+        let d = tmp();
+        let log = d.path().join("x.log");
+        let cmd = if cfg!(windows) { r#"echo "a b">q.txt"# } else { r#"echo "a b" > q.txt"# };
+        assert!(run(shell_spec(&[], cmd, d.path(), &log), &|| false).unwrap().success());
+        assert!(std::fs::read_to_string(d.path().join("q.txt")).unwrap().contains("a b"));
+    }
+
+    fn sleeper() -> &'static str {
+        if cfg!(windows) { "ping -n 30 127.0.0.1 >NUL" } else { "sleep 30" }
+    }
+
+    #[test]
+    fn timeout_kills_tree() {
+        let d = tmp();
+        let log = d.path().join("x.log");
+        let mut s = shell_spec(&[], sleeper(), d.path(), &log);
+        s.timeout = Some(Duration::from_millis(800));
+        let t = Instant::now();
+        assert_eq!(run(s, &|| false).unwrap(), Outcome::TimedOut);
+        assert!(t.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn cancel_stops_process() {
+        let d = tmp();
+        let log = d.path().join("x.log");
+        let t = Instant::now();
+        let out =
+            run(shell_spec(&[], sleeper(), d.path(), &log), &|| t.elapsed() > Duration::from_millis(600)).unwrap();
+        assert_eq!(out, Outcome::Cancelled);
+        assert!(t.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn stdin_is_delivered() {
+        let d = tmp();
+        let log = d.path().join("x.log");
+        let cmd = if cfg!(windows) { "more > got.txt" } else { "cat > got.txt" };
+        let mut s = shell_spec(&[], cmd, d.path(), &log);
+        s.stdin = Some("prompt-body\n".into());
+        assert!(run(s, &|| false).unwrap().success());
+        assert!(std::fs::read_to_string(d.path().join("got.txt")).unwrap().contains("prompt-body"));
+    }
+}

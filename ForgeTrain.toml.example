@@ -1,0 +1,32 @@
+# ForgeTrain configuration. Reference: https://github.com/Edoldin/ForgeTrain#configuration
+
+[project]
+target_branch = "main"     # tasks start here; trains integrate onto it
+work_dir = ".forgetrain/worktrees"    # one git worktree per task (relative or absolute path)
+max_parallel = 2                      # agents running at the same time
+
+[agent]
+provider = "claude"                   # claude | codex | custom
+executable = ""                       # empty = "claude" / "codex" from PATH
+args = []                             # empty = provider defaults; the prompt is sent on stdin
+extra_args = []                       # appended to args, e.g. ["--model", "sonnet"]
+timeout_minutes = 60                  # hard limit; the agent process tree is killed
+auto_commit = true                    # commit changes the agent left uncommitted
+
+[validation]
+# Every command must pass in the task worktree and in each integration candidate.
+commands = ["cargo test"]                # e.g. ["npm ci", "npm test"]; auto-detected by forgetrain init
+shell = []                            # empty = "sh -c" (Linux/macOS) or "cmd /C" (Windows)
+timeout_minutes = 30
+
+[integration]
+batch_size = 3                        # completed tasks per integration train
+auto_train = true                     # server starts trains automatically
+push = false                          # push passing candidate branches to `remote`
+remote = "origin"
+create_pr = false                     # open a PR with the GitHub CLI (implies push)
+
+[server]
+bind = "127.0.0.1:7878"               # dashboard + API
+token = ""                            # required for non-loopback binds (or set FORGETRAIN_TOKEN)
+poll_seconds = 5

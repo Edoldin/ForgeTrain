@@ -1,0 +1,697 @@
+use crate::config::{self, Config};
+use crate::engine::{self, Engine};
+use crate::{gitops, mcp, procs, server};
+use anyhow::{Context, Result, bail};
+use clap::{Parser, Subcommand};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+#[derive(Parser)]
+#[command(name = "forgetrain", version, about = "Autonomous software engineering pipeline for AI coding agents")]
+pub struct Cli {
+    /// Repository to operate on (default: the git repository containing the current directory)
+    #[arg(long, global = true, value_name = "PATH")]
+    pub repo: Option<PathBuf>,
+    #[command(subcommand)]
+    pub command: Commands,
+}
+
+#[derive(Subcommand)]
+pub enum Commands {
+    /// Create ForgeTrain.toml (validation commands are auto-detected)
+    Init {
+        #[arg(long)]
+        force: bool,
+    },
+    /// Manage tasks
+    Task {
+        #[command(subcommand)]
+        command: TaskCommands,
+    },
+    /// Start the server: scheduler + dashboard + HTTP API
+    Serve {
+        /// Listen address (default: server.bind from ForgeTrain.toml)
+        #[arg(long)]
+        bind: Option<String>,
+        /// Dashboard/API only; do not execute tasks
+        #[arg(long)]
+        no_scheduler: bool,
+        /// Run in the background (logs to .forgetrain/server.log)
+        #[arg(long)]
+        detach: bool,
+    },
+    /// Stop the background server for this repository
+    Stop,
+    /// Open the dashboard in the browser
+    Open,
+    /// Run ready tasks once without the server, then exit
+    Run {
+        #[arg(long, default_value_t = 1)]
+        limit: usize,
+        /// Run an integration train afterwards
+        #[arg(long)]
+        train: bool,
+    },
+    /// Integrate completed tasks into a validated candidate branch
+    Train {
+        #[arg(long)]
+        batch: Option<usize>,
+    },
+    /// List recent integration trains
+    Trains,
+    /// Queue summary
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Remove worktrees of integrated and cancelled tasks (branches are kept)
+    Clean {
+        /// Also remove worktrees of failed tasks
+        #[arg(long)]
+        failed: bool,
+    },
+    /// Check that everything needed is installed and configured
+    Doctor,
+    /// Run as an MCP server on stdio (for Claude Code, Codex, Cursor...)
+    Mcp,
+    /// Start the server automatically when you log in
+    Service {
+        #[command(subcommand)]
+        command: ServiceCommands,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum TaskCommands {
+    /// Add a task
+    Add {
+        title: String,
+        #[arg(long, short, default_value = "")]
+        description: String,
+        /// Queue it for execution immediately
+        #[arg(long)]
+        ready: bool,
+    },
+    /// List tasks
+    List {
+        #[arg(long)]
+        status: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show task details and history
+    Show { id: String },
+    /// Print the task execution log
+    Log { id: String },
+    /// Queue a task for execution
+    Ready { id: String },
+    /// Move a ready task back to the backlog
+    Backlog { id: String },
+    /// Requeue a failed or cancelled task
+    Retry {
+        id: String,
+        /// Discard the previous branch and worktree
+        #[arg(long)]
+        fresh: bool,
+    },
+    /// Cancel a queued or running task
+    Cancel { id: String },
+}
+
+#[derive(Subcommand)]
+pub enum ServiceCommands {
+    Install,
+    Uninstall,
+    Status,
+}
+
+pub fn repo_root(repo: Option<&Path>) -> Result<PathBuf> {
+    let start = match repo {
+        Some(p) => p.to_path_buf(),
+        None => std::env::current_dir()?,
+    };
+    if !start.exists() {
+        bail!("{} does not exist", start.display());
+    }
+    gitops::toplevel(&start)
+}
+
+pub fn main(cli: Cli) -> Result<()> {
+    if let Commands::Init { force } = cli.command {
+        return init(cli.repo.as_deref(), force);
+    }
+    let root = repo_root(cli.repo.as_deref())?;
+    match cli.command {
+        Commands::Init { .. } => unreachable!(),
+        Commands::Mcp => mcp::serve_stdio(&root),
+        Commands::Task { command } => task(&root, command),
+        Commands::Serve { bind, no_scheduler, detach } => {
+            if detach {
+                if let Some(v) = server::running_server(&root) {
+                    println!("Already running at {}", v["url"].as_str().unwrap_or("?"));
+                    return Ok(());
+                }
+                let url = spawn_detached_with(&root, bind.as_deref(), no_scheduler)?;
+                println!("ForgeTrain server running in the background: {url}/");
+                println!("Logs: {}", engine::state_dir(&root).join("server.log").display());
+                println!("Stop with: forgetrain stop");
+                return Ok(());
+            }
+            server::serve(Engine::open(&root)?, server::ServeOptions { bind, scheduler: !no_scheduler })
+        }
+        Commands::Stop => stop(&root),
+        Commands::Open => {
+            let v = server::running_server(&root)
+                .context("no server running for this repository; start it with 'forgetrain serve --detach'")?;
+            let url = format!("{}/", v["url"].as_str().unwrap_or(""));
+            open_browser(&url);
+            println!("{url}");
+            Ok(())
+        }
+        Commands::Run { limit, train } => {
+            let e = Arc::new(Engine::open(&root)?);
+            let lock = e.lock_runner()?;
+            let n = e.recover(&lock)?;
+            if n > 0 {
+                println!("Recovered {n} interrupted task(s).");
+            }
+            let results = e.run_batch(limit)?;
+            if results.is_empty() {
+                println!("No ready tasks. Add one with: forgetrain task add \"...\" --ready");
+            }
+            if train && !engine::shutting_down() {
+                print_train(e.train(None)?);
+            }
+            if results.iter().any(|(_, s)| s == "failed") {
+                std::process::exit(2);
+            }
+            Ok(())
+        }
+        Commands::Train { batch } => {
+            let e = Engine::open(&root)?;
+            let _lock = e.lock_runner()?;
+            print_train(e.train(batch)?);
+            Ok(())
+        }
+        Commands::Trains => {
+            let e = Engine::open(&root)?;
+            let trains = e.store.trains(20)?;
+            if trains.is_empty() {
+                println!("No trains yet.");
+            }
+            for t in trains {
+                println!(
+                    "{}  {:<11} {}  accepted={} rejected={}  {}{}",
+                    t.id,
+                    t.status,
+                    t.branch,
+                    t.accepted.len(),
+                    t.rejected.len(),
+                    t.details,
+                    t.pr_url.map(|u| format!("  {u}")).unwrap_or_default()
+                );
+            }
+            Ok(())
+        }
+        Commands::Status { json } => {
+            let e = Engine::open(&root)?;
+            let mut v = server::status_json(&e)?;
+            let srv = server::running_server(&root);
+            if json {
+                v["server"] = srv.unwrap_or(serde_json::Value::Null);
+                println!("{}", serde_json::to_string_pretty(&v)?);
+                return Ok(());
+            }
+            println!("Repository: {}", root.display());
+            match srv {
+                Some(s) => println!("Server:     running at {}/ (pid {})", s["url"].as_str().unwrap_or("?"), s["pid"]),
+                None => println!("Server:     not running (start with: forgetrain serve --detach)"),
+            }
+            println!("Agent:      {}   max_parallel={}", e.cfg.agent.provider, e.cfg.project.max_parallel);
+            for (s, n) in e.store.counts()? {
+                println!("  {s:<11} {n}");
+            }
+            Ok(())
+        }
+        Commands::Clean { failed } => {
+            let e = Engine::open(&root)?;
+            let n = e.clean(failed)?;
+            println!("Removed {n} worktree(s).");
+            Ok(())
+        }
+        Commands::Doctor => doctor(&root),
+        Commands::Service { command } => service(&root, command),
+    }
+}
+
+fn print_train(t: Option<crate::store::Train>) {
+    match t {
+        None => println!("No completed tasks to integrate."),
+        Some(t) => {
+            println!("Train {} {}: {}", t.id, t.status, t.details);
+            if !t.accepted.is_empty() {
+                println!("Candidate branch: {} (contains {})", t.branch, t.accepted.join(", "));
+            }
+            if !t.rejected.is_empty() {
+                println!("Rejected (marked failed): {}", t.rejected.join(", "));
+            }
+            if let Some(u) = t.pr_url {
+                println!("Pull request: {u}");
+            }
+        }
+    }
+}
+
+fn init(repo: Option<&Path>, force: bool) -> Result<()> {
+    let root =
+        repo_root(repo).context("ForgeTrain must be initialized inside a git repository (run 'git init' first)")?;
+    let path = Config::path(&root);
+    if path.exists() && !force {
+        println!("{} already exists (use --force to overwrite).", path.display());
+    } else {
+        let branch = gitops::current_branch(&root).unwrap_or_else(|| "main".into());
+        let validation = config::detect_validation(&root);
+        std::fs::write(&path, Config::render_template(&branch, &validation))?;
+        println!("Created {}", path.display());
+        println!("  target branch: {branch}");
+        if validation.is_empty() {
+            println!("  validation:    none detected; add your test command to [validation].commands");
+        } else {
+            println!("  validation:    {}", validation.join(", "));
+        }
+    }
+    gitops::ensure_excluded(&root, "/.forgetrain/")?;
+    let e = Engine::open(&root)?;
+    drop(e);
+    println!("\nNext steps:");
+    println!("  forgetrain doctor                       # check agent CLI, git, validation");
+    println!("  forgetrain task add \"Describe a task\" --ready");
+    println!("  forgetrain serve --detach && forgetrain open");
+    Ok(())
+}
+
+fn task(root: &Path, command: TaskCommands) -> Result<()> {
+    let e = Engine::open(root)?;
+    match command {
+        TaskCommands::Add { title, description, ready } => {
+            let t = e.store.add_task(&title, &description, ready)?;
+            println!("Created task {} [{}]: {}", t.id, t.status, t.title);
+            if ready && server::running_server(root).is_none() {
+                println!("No server running; start one with 'forgetrain serve --detach' or run 'forgetrain run'.");
+            }
+        }
+        TaskCommands::List { status, json } => {
+            let tasks = e.store.tasks(status.as_deref())?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&tasks)?);
+            } else if tasks.is_empty() {
+                println!("No tasks.");
+            } else {
+                println!("{:<9} {:<11} {:>3}  TITLE", "ID", "STATUS", "TRY");
+                for t in tasks {
+                    println!("{:<9} {:<11} {:>3}  {}", t.id, t.status, t.attempts, t.title);
+                }
+            }
+        }
+        TaskCommands::Show { id } => {
+            let t = e.store.task(&id)?;
+            println!("ID:        {}\nTitle:     {}\nStatus:    {}\nAttempts:  {}", t.id, t.title, t.status, t.attempts);
+            println!(
+                "Branch:    {}\nWorkspace: {}",
+                t.branch.as_deref().unwrap_or("-"),
+                t.workspace.as_deref().unwrap_or("-")
+            );
+            if let Some(tr) = &t.train_id {
+                println!("Train:     {tr}");
+            }
+            if let Some(err) = &t.last_error {
+                println!("Error:     {err}");
+            }
+            println!("Created:   {}\nUpdated:   {}", t.created_at, t.updated_at);
+            if !t.description.is_empty() {
+                println!("\n{}", t.description);
+            }
+            println!("\nHistory:");
+            for ev in e.store.events(Some(&t.id), 50)?.into_iter().rev() {
+                println!("  {}  {:<16} {}", ev.created_at, ev.kind, ev.details);
+            }
+        }
+        TaskCommands::Log { id } => {
+            let t = e.store.task(&id)?;
+            print!("{}", procs::tail(&e.log_path(&t.id), u64::MAX));
+        }
+        TaskCommands::Ready { id } => report(server::task_action(&e, &id, "ready")?),
+        TaskCommands::Backlog { id } => report(server::task_action(&e, &id, "backlog")?),
+        TaskCommands::Retry { id, fresh } => report(e.retry(&id, fresh)?),
+        TaskCommands::Cancel { id } => {
+            let t = e.store.request_cancel(&id)?;
+            if t.status == "running" {
+                println!("Cancellation requested for {}; the runner will stop the agent shortly.", t.id);
+            } else {
+                report(t);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn report(t: crate::store::Task) {
+    println!("Task {} is now {}.", t.id, t.status);
+}
+
+pub fn spawn_detached(root: &Path) -> Result<String> {
+    spawn_detached_with(root, None, false)
+}
+
+fn spawn_detached_with(root: &Path, bind: Option<&str>, no_scheduler: bool) -> Result<String> {
+    Config::load(root)?;
+    let exe = std::env::current_exe()?;
+    let log_path = engine::state_dir(root).join("server.log");
+    let log = procs::open_log(&log_path)?;
+    let mut cmd = std::process::Command::new(exe);
+    cmd.arg("--repo").arg(root).arg("serve");
+    if let Some(b) = bind {
+        cmd.args(["--bind", b]);
+    }
+    if no_scheduler {
+        cmd.arg("--no-scheduler");
+    }
+    cmd.current_dir(root)
+        .stdin(std::process::Stdio::null())
+        .stdout(log.try_clone()?)
+        .stderr(log)
+        .env_remove("CLAUDECODE");
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+        // Windows children inherit every inheritable handle. Our own stdio may be a pipe owned by
+        // whoever launched us (a terminal wrapper, an MCP client, a test); if the long-lived server
+        // inherited it, that caller would never see EOF and hang.
+        win::disinherit_std_handles();
+    }
+    let mut child = cmd.spawn().context("starting background server")?;
+    for _ in 0..100 {
+        std::thread::sleep(Duration::from_millis(100));
+        if let Some(v) = server::running_server(root) {
+            return Ok(v["url"].as_str().unwrap_or("").to_string());
+        }
+        if let Ok(Some(status)) = child.try_wait() {
+            bail!("server exited ({status}):\n{}", procs::tail(&log_path, 4000));
+        }
+    }
+    bail!("server did not become ready in 10s; see {}", log_path.display())
+}
+
+fn stop(root: &Path) -> Result<()> {
+    let Some(v) = server::running_server(root) else {
+        println!("No server running for this repository.");
+        return Ok(());
+    };
+    let url = v["url"].as_str().unwrap_or("").to_string();
+    let token = Config::load(root)?.token();
+    let (code, body) = server::local_request(&url, "POST", "/api/shutdown", token.as_deref(), Some("{}"))?;
+    if code != 200 {
+        bail!("server refused shutdown ({code}): {body}");
+    }
+    println!("Stopping server at {url} (running agents are stopped and their tasks requeued)...");
+    // The server removes server.json as its very last step.
+    let file = server::server_file(root);
+    let mut unreachable_since: Option<std::time::Instant> = None;
+    for _ in 0..1200 {
+        std::thread::sleep(Duration::from_millis(100));
+        if !file.exists() {
+            println!("Stopped.");
+            return Ok(());
+        }
+        if server::running_server(root).is_none() {
+            let since = *unreachable_since.get_or_insert_with(std::time::Instant::now);
+            if since.elapsed() > Duration::from_secs(70) {
+                let _ = std::fs::remove_file(&file);
+                println!("Stopped (stale server file removed).");
+                return Ok(());
+            }
+        }
+    }
+    bail!("server still running after 120s")
+}
+
+fn open_browser(url: &str) {
+    let attempts: &[(&str, &[&str])] = if cfg!(windows) {
+        &[("explorer.exe", &[])]
+    } else if cfg!(target_os = "macos") {
+        &[("open", &[])]
+    } else {
+        &[("xdg-open", &[]), ("wslview", &[]), ("explorer.exe", &[])]
+    };
+    for (prog, pre) in attempts {
+        if std::process::Command::new(prog)
+            .args(*pre)
+            .arg(url)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .is_ok()
+        {
+            return;
+        }
+    }
+}
+
+fn doctor(root: &Path) -> Result<()> {
+    let mut problems = 0;
+    let mut line = |ok: Option<bool>, what: &str, detail: String| {
+        let tag = match ok {
+            Some(true) => " ok ",
+            Some(false) => {
+                problems += 1;
+                "FAIL"
+            }
+            None => "warn",
+        };
+        println!("[{tag}] {what}: {detail}");
+    };
+    line(
+        Some(true),
+        "forgetrain",
+        format!("{} ({} {})", env!("CARGO_PKG_VERSION"), std::env::consts::OS, std::env::consts::ARCH),
+    );
+    match gitops::git(root, &["--version"]) {
+        Ok(v) => line(Some(true), "git", v),
+        Err(e) => line(Some(false), "git", format!("{e:#}")),
+    }
+    line(Some(true), "repository", root.display().to_string());
+    let cfg = match Config::load(root) {
+        Ok(c) => {
+            line(Some(true), "config", Config::path(root).display().to_string());
+            c
+        }
+        Err(e) => {
+            line(Some(false), "config", format!("{e:#}"));
+            println!("\n{problems} problem(s) found.");
+            std::process::exit(1);
+        }
+    };
+    let target = &cfg.project.target_branch;
+    match gitops::rev(root, target) {
+        Ok(r) => line(Some(true), "target branch", format!("{target} @ {}", &r[..r.len().min(10)])),
+        Err(_) => line(Some(false), "target branch", format!("'{target}' does not exist or has no commits")),
+    }
+    match crate::agent::resolve(&cfg.agent, root) {
+        Ok(p) => line(Some(true), "agent", format!("{} -> {}", cfg.agent.provider, p.display())),
+        Err(e) => line(Some(false), "agent", format!("{e:#}")),
+    }
+    if cfg.validation.commands.is_empty() {
+        line(None, "validation", "no commands configured; agent work is only checked for producing commits".into());
+    } else {
+        let shell = cfg
+            .validation
+            .shell
+            .first()
+            .cloned()
+            .unwrap_or_else(|| if cfg!(windows) { "cmd.exe".into() } else { "sh".into() });
+        match which::which(&shell) {
+            Ok(_) => {
+                line(Some(true), "validation", format!("{} (shell: {shell})", cfg.validation.commands.join(" && ")))
+            }
+            Err(_) => line(Some(false), "validation", format!("shell '{shell}' not found")),
+        }
+    }
+    if cfg.integration.push || cfg.integration.create_pr {
+        let remote = &cfg.integration.remote;
+        match gitops::git(root, &["remote", "get-url", remote]) {
+            Ok(u) => line(Some(true), "remote", format!("{remote} -> {u}")),
+            Err(_) => line(Some(false), "remote", format!("remote '{remote}' not configured")),
+        }
+    }
+    if cfg.integration.create_pr {
+        match which::which("gh") {
+            Ok(_) => line(Some(true), "gh", "GitHub CLI found".into()),
+            Err(_) => {
+                line(Some(false), "gh", "create_pr = true requires the GitHub CLI (https://cli.github.com)".into())
+            }
+        }
+    }
+    match server::running_server(root) {
+        Some(v) => line(Some(true), "server", format!("running at {}", v["url"].as_str().unwrap_or("?"))),
+        None => line(None, "server", "not running (forgetrain serve --detach)".into()),
+    }
+    println!();
+    if problems == 0 {
+        println!("Everything looks good.");
+        Ok(())
+    } else {
+        println!("{problems} problem(s) found.");
+        std::process::exit(1);
+    }
+}
+
+fn slug(root: &Path) -> String {
+    let name: String = root
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "repo".into())
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
+        .collect();
+    // Stable short hash of the path so two repos with the same folder name don't collide.
+    let mut h: u32 = 2166136261;
+    for b in root.to_string_lossy().bytes() {
+        h = (h ^ b as u32).wrapping_mul(16777619);
+    }
+    format!("{name}-{:06x}", h & 0xff_ffff)
+}
+
+fn service(root: &Path, command: ServiceCommands) -> Result<()> {
+    Config::load(root)?;
+    let exe = std::env::current_exe()?;
+    let name = format!("forgetrain-{}", slug(root));
+    platform_service(root, &exe, &name, command)
+}
+
+#[cfg(windows)]
+fn platform_service(root: &Path, exe: &Path, name: &str, command: ServiceCommands) -> Result<()> {
+    let appdata = std::env::var("APPDATA").context("APPDATA not set")?;
+    let file =
+        PathBuf::from(appdata).join(r"Microsoft\Windows\Start Menu\Programs\Startup").join(format!("{name}.cmd"));
+    match command {
+        ServiceCommands::Install => {
+            let script = format!("@echo off\r\n\"{}\" --repo \"{}\" serve --detach\r\n", exe.display(), root.display());
+            std::fs::write(&file, script)?;
+            println!("Installed autostart: {}", file.display());
+            if server::running_server(root).is_none() {
+                let url = spawn_detached(root)?;
+                println!("Server started: {url}/");
+            }
+        }
+        ServiceCommands::Uninstall => {
+            if file.exists() {
+                std::fs::remove_file(&file)?;
+                println!("Removed {}", file.display());
+            } else {
+                println!("Autostart was not installed.");
+            }
+            stop(root)?;
+        }
+        ServiceCommands::Status => {
+            println!("Autostart: {}", if file.exists() { file.display().to_string() } else { "not installed".into() });
+            println!(
+                "Server:    {}",
+                server::running_server(root)
+                    .map(|v| v["url"].as_str().unwrap_or("?").to_string())
+                    .unwrap_or("not running".into())
+            );
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn platform_service(root: &Path, exe: &Path, name: &str, command: ServiceCommands) -> Result<()> {
+    let home = std::env::var("HOME").context("HOME not set")?;
+    let dir = PathBuf::from(home).join(".config/systemd/user");
+    let unit = dir.join(format!("{name}.service"));
+    let systemctl = |args: &[&str]| -> Result<()> {
+        let st = std::process::Command::new("systemctl")
+            .arg("--user")
+            .args(args)
+            .status()
+            .context("running systemctl (is systemd available?)")?;
+        if !st.success() {
+            bail!("systemctl --user {} failed", args.join(" "));
+        }
+        Ok(())
+    };
+    let unit_name = format!("{name}.service");
+    match command {
+        ServiceCommands::Install => {
+            if server::running_server(root).is_some() {
+                stop(root)?;
+            }
+            std::fs::create_dir_all(&dir)?;
+            let path = std::env::var("PATH").unwrap_or_default();
+            let text = format!(
+                "[Unit]\nDescription=ForgeTrain server for {root}\nAfter=network-online.target\n\n\
+                 [Service]\nType=simple\nWorkingDirectory={root}\nExecStart=\"{exe}\" --repo \"{root}\" serve\n\
+                 Environment=\"PATH={path}\"\nRestart=on-failure\nRestartSec=5\nKillMode=mixed\nTimeoutStopSec=90\n\n\
+                 [Install]\nWantedBy=default.target\n",
+                root = root.display(),
+                exe = exe.display(),
+            );
+            std::fs::write(&unit, text)?;
+            systemctl(&["daemon-reload"])?;
+            systemctl(&["enable", "--now", &unit_name])?;
+            println!("Installed and started {unit_name} ({})", unit.display());
+            println!("Logs: journalctl --user -u {unit_name} -f");
+            println!("To keep it running while logged out: loginctl enable-linger $USER");
+        }
+        ServiceCommands::Uninstall => {
+            let _ = systemctl(&["disable", "--now", &unit_name]);
+            if unit.exists() {
+                std::fs::remove_file(&unit)?;
+            }
+            let _ = systemctl(&["daemon-reload"]);
+            println!("Removed {unit_name}");
+        }
+        ServiceCommands::Status => {
+            let _ =
+                std::process::Command::new("systemctl").args(["--user", "status", "--no-pager", &unit_name]).status();
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+fn platform_service(_root: &Path, _exe: &Path, _name: &str, _command: ServiceCommands) -> Result<()> {
+    bail!("autostart is supported on Linux (systemd) and Windows; use 'forgetrain serve --detach' instead")
+}
+
+#[cfg(windows)]
+mod win {
+    type Handle = *mut core::ffi::c_void;
+    unsafe extern "system" {
+        fn GetStdHandle(n: u32) -> Handle;
+        fn SetHandleInformation(h: Handle, mask: u32, flags: u32) -> i32;
+    }
+    const HANDLE_FLAG_INHERIT: u32 = 1;
+
+    pub fn disinherit_std_handles() {
+        // STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE
+        for n in [-10i32, -11, -12] {
+            unsafe {
+                let h = GetStdHandle(n as u32);
+                if !h.is_null() && h as isize != -1 {
+                    SetHandleInformation(h, HANDLE_FLAG_INHERIT, 0);
+                }
+            }
+        }
+    }
+}

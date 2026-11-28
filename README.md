@@ -1,2 +1,214 @@
 # ForgeTrain
-Open-source autonomous software engineering orchestration. Coordinate AI coding agents, manage isolated development tasks, validate changes, recover from failures, and integrate completed work through controlled batch pipelines.
+
+**From backlog to integrated software, autonomously.**
+
+ForgeTrain is a local server that runs AI coding agents (Claude Code, Codex, or any CLI) on a queue of
+tasks. Each task gets its own git worktree, the result is validated with your project's own test
+commands, and passing work is combined into a validated **candidate branch** by an *integration train*.
+Tasks that break the build are isolated and rejected one by one. Your target branch is never touched.
+
+Agents write the code. ForgeTrain runs the engineering process.
+
+- Single self-contained binary for **Linux** and **Windows** (no runtime, no database server)
+- Dashboard + HTTP API (`forgetrain serve`)
+- MCP server (`forgetrain mcp`) so your agent can queue and inspect tasks from a conversation
+- Parallel agents with hard timeouts, cancellation and crash recovery
+- Autostart at login (systemd user service on Linux, Startup entry on Windows)
+
+## Install
+
+**Linux (x86_64)**
+
+```sh
+curl -fsSL https://github.com/Edoldin/ForgeTrain/releases/latest/download/install.sh | sh
+```
+
+**Windows (x86_64, PowerShell, no admin needed)**
+
+```powershell
+irm https://github.com/Edoldin/ForgeTrain/releases/latest/download/install.ps1 | iex
+```
+
+Or download `forgetrain-linux-x86_64.tar.gz` / `forgetrain-windows-x86_64.zip` from
+[Releases](https://github.com/Edoldin/ForgeTrain/releases), extract it and run the included
+`install.sh` / `install.ps1`, or just put the binary on your PATH. The Linux binary is statically
+linked (any distribution); the Windows binary needs no Visual C++ runtime.
+
+Requirements: `git`, and an agent CLI that is installed and logged in, for example
+[Claude Code](https://docs.anthropic.com/en/docs/claude-code) (`npm install -g @anthropic-ai/claude-code`)
+or [Codex](https://github.com/openai/codex).
+
+From source: `cargo install --git https://github.com/Edoldin/ForgeTrain`.
+
+## Quick start
+
+Inside the git repository you want agents to work on:
+
+```sh
+forgetrain init                 # creates ForgeTrain.toml, detects your test command
+forgetrain doctor               # checks git, agent CLI and validation setup
+forgetrain serve --detach       # scheduler + dashboard in the background
+forgetrain open                 # http://127.0.0.1:7878/
+
+forgetrain task add "Add a --json flag to the export command" \
+  -d "Print the export as JSON when --json is passed. Add a test." --ready
+```
+
+The server picks up ready tasks, runs up to `max_parallel` agents, validates each result, and when
+work is available starts an integration train. Review the resulting `forgetrain/train-*` branch (or the PR,
+if `create_pr = true`) and merge it like any other contribution.
+
+To start the server automatically when you log in: `forgetrain service install`.
+
+## Use it from your agent (MCP)
+
+```sh
+claude mcp add forgetrain -- forgetrain mcp          # Claude Code, from the repository root
+codex mcp add forgetrain -- forgetrain mcp           # Codex
+```
+
+For other MCP clients, run `forgetrain mcp` (stdio) with the repository as working directory, or pass
+`--repo <path>`. Tools: `forgetrain_status`, `forgetrain_add_task`, `forgetrain_list_tasks`,
+`forgetrain_show_task`, `forgetrain_task_action`, `forgetrain_list_trains`, `forgetrain_start_server`.
+
+An optional agent skill describing the workflow is in [`skills/forgetrain/SKILL.md`](skills/forgetrain/SKILL.md)
+(also shipped in each release archive).
+
+## How it works
+
+```
+backlog ─► ready ─► running ─► completed ─► integrable
+                      │            │
+                      ▼            ▼
+              failed / cancelled   failed (rejected by a train)
+```
+
+1. **Run.** For a ready task ForgeTrain creates branch `forgetrain/task-<id>` and a worktree under
+   `.forgetrain/worktrees/<id>`, then starts the agent there with the task as a prompt on stdin.
+   The agent's process tree is killed when it exceeds `timeout_minutes` or the task is cancelled.
+2. **Check.** Leftover changes are committed (`auto_commit`). The task fails if nothing changed or any
+   validation command fails. Logs: `forgetrain task log <id>`.
+3. **Integrate.** A train takes up to `batch_size` completed tasks in queue order, merges them onto the
+   current target branch in a fresh candidate branch and validates the result. If that fails, it adds the
+   tasks one at a time and rejects only the ones that conflict or break validation, so one bad task
+   doesn't block the others.
+4. **Deliver.** Accepted tasks become `integrable`. With `push`/`create_pr` the candidate is pushed and a
+   pull request opened with the GitHub CLI. Nothing is ever merged into the target branch automatically.
+
+Restarting is safe. If the server dies, tasks left `running` are requeued on the next start. On
+`forgetrain stop`, Ctrl+C or a service stop, running agents are stopped and their tasks go back to `ready`.
+
+## CLI
+
+| Command | |
+|---|---|
+| `forgetrain init [--force]` | Create `ForgeTrain.toml` (and git-exclude `.forgetrain/`) |
+| `forgetrain doctor` | Verify the setup |
+| `forgetrain serve [--detach] [--bind ADDR] [--no-scheduler]` | Server: scheduler, dashboard, API |
+| `forgetrain stop` / `forgetrain open` | Stop the background server / open the dashboard |
+| `forgetrain task add TITLE [-d TEXT] [--ready]` | Add a task |
+| `forgetrain task list [--status S] [--json]` | List tasks |
+| `forgetrain task show ID` / `task log ID` | Details and history / full log |
+| `forgetrain task ready\|backlog\|cancel ID` | Queue, unqueue, cancel (also stops a running agent) |
+| `forgetrain task retry ID [--fresh]` | Requeue a failed task (`--fresh` discards its branch) |
+| `forgetrain run [--limit N] [--train]` | Run ready tasks once without a server |
+| `forgetrain train [--batch N]` / `forgetrain trains` | Run / list integration trains |
+| `forgetrain status [--json]` | Queue summary |
+| `forgetrain clean [--failed]` | Remove worktrees of finished tasks (branches are kept) |
+| `forgetrain service install\|uninstall\|status` | Autostart at login |
+| `forgetrain mcp` | MCP server on stdio |
+
+Task ids can be shortened to any unique prefix. All commands accept `--repo PATH`.
+
+## Configuration
+
+`ForgeTrain.toml` in the repository root (see [`ForgeTrain.toml.example`](ForgeTrain.toml.example)):
+
+```toml
+[project]
+target_branch = "main"
+work_dir = ".forgetrain/worktrees"   # use a short absolute path on Windows for deep trees
+max_parallel = 2
+
+[agent]
+provider = "claude"                  # claude | codex | custom
+executable = ""                      # default: claude / codex from PATH
+args = []                            # default args, see below
+extra_args = []                      # e.g. ["--model", "sonnet"]
+timeout_minutes = 60
+auto_commit = true
+
+[validation]
+commands = ["npm ci", "npm test"]
+shell = []                           # default: sh -c / cmd /C. e.g. ["pwsh", "-NoProfile", "-Command"]
+timeout_minutes = 30
+
+[integration]
+batch_size = 3
+auto_train = true
+push = false
+remote = "origin"
+create_pr = false                    # requires the GitHub CLI (gh), implies push
+
+[server]
+bind = "127.0.0.1:7878"
+token = ""                           # required for non-loopback binds; or env FORGETRAIN_TOKEN
+poll_seconds = 5
+```
+
+**Agent defaults.** The prompt is always sent on stdin.
+
+| provider | default command |
+|---|---|
+| `claude` | `claude -p --permission-mode acceptEdits --output-format text` |
+| `codex` | `codex exec --full-auto -` |
+| `custom` | `executable` + `args`; env `FORGETRAIN_TASK_ID`, `FORGETRAIN_TASK_TITLE`, `FORGETRAIN_PROMPT_FILE`, `FORGETRAIN_WORKSPACE` |
+
+`acceptEdits` lets Claude edit files but not run arbitrary shell commands without approval, so it cannot
+run your tests itself. ForgeTrain runs validation independently. To let the agent run commands, set
+`args` explicitly, for example `["-p", "--permission-mode", "bypassPermissions"]`. Only do that on
+a machine and repository where unattended command execution is acceptable.
+
+## HTTP API
+
+All endpoints are JSON. Send `Authorization: Bearer <token>` when a token is configured.
+
+| | |
+|---|---|
+| `GET /api/status` | Counts, running tasks, config summary |
+| `GET /api/tasks[?status=S]`, `POST /api/tasks` `{title, description, ready}` | List / add |
+| `GET /api/tasks/{id}`, `GET /api/tasks/{id}/log` | Details + events / log text |
+| `POST /api/tasks/{id}/{ready\|backlog\|retry\|retry-fresh\|cancel}` | Actions |
+| `GET /api/trains`, `POST /api/trains` `{batch?}`, `GET /api/trains/{id}/log` | Trains |
+| `GET /api/events?limit=N`, `GET /api/health`, `POST /api/shutdown` | Misc |
+
+## Security
+
+- Agents run with your user's permissions. ForgeTrain isolates work in git worktrees; it is not a sandbox.
+- Validation commands are trusted configuration and run through the shell.
+- The server listens on `127.0.0.1` by default. Without a token it only accepts requests with a local
+  `Host` header (DNS-rebinding protection), and it refuses to bind to a non-loopback address without a token.
+- State lives in `.forgetrain/` (SQLite database, logs, worktrees), which `init` adds to `.git/info/exclude`.
+
+## Development
+
+```sh
+cargo test        # unit tests + end-to-end tests with real git repos and a scripted fake agent
+cargo clippy --all-targets
+```
+
+The tests run on Linux and Windows. CI runs only when a `v*` tag is pushed: it tests on both platforms,
+builds the release binaries and publishes the GitHub Release (`.github/workflows/release.yml`).
+To release, bump `version` in `Cargo.toml`, then tag `vX.Y.Z` and push the tag.
+
+## Roadmap
+
+- GitHub Issues / Projects import and status sync
+- Automatic retries with model escalation, per-task cost tracking and budgets
+- Detection of duplicate tasks and tasks already solved on the target branch
+- macOS and ARM builds
+- Optional container sandbox for agents
+
+## License
+
+MIT. See [LICENSE](LICENSE).
