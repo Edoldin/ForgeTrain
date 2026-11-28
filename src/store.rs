@@ -259,6 +259,13 @@ fn apply_links(c: &Connection, id: &str, parent: Option<Option<&str>>, depends_o
             }
         }
         c.execute("UPDATE tasks SET parent_id=?2, updated_at=?3 WHERE id=?1", params![id, parent, now()])?;
+        // A local subtask of an imported epic may get a ticket of its own (see `create_subissues`).
+        c.execute(
+            "INSERT INTO outbox(task_id,event,created_at) SELECT t.id,'split',?3 FROM tasks t, tasks p
+             WHERE t.id=?1 AND p.id=?2 AND t.source IS NULL AND p.source IS NOT NULL
+               AND NOT EXISTS (SELECT 1 FROM outbox WHERE task_id=?1 AND event='split' AND sent_at IS NULL)",
+            params![id, parent, now()],
+        )?;
     }
     if let Some(list) = depends_on {
         c.execute("DELETE FROM task_deps WHERE task_id=?1", [id])?;
@@ -673,6 +680,35 @@ impl Store {
         }
         self.event(Some(&t.id), None, "imported", &format!("{source} #{ext_id}"))?;
         Ok(Some(self.task(&t.id)?))
+    }
+
+    /// The task imported from ticket `ext_id` of connector `source`.
+    pub fn ticket_task(&self, source: &str, ext_id: &str) -> Result<Option<Task>> {
+        let id: Option<String> = self
+            .conn()?
+            .query_row("SELECT id FROM tasks WHERE source=?1 AND ext_id=?2", params![source, ext_id], |r| r.get(0))
+            .optional()?;
+        id.map(|id| self.task(&id)).transpose()
+    }
+
+    /// Record the ticket created for a local task. A landing that happened before is reported to it.
+    pub fn set_ticket(&self, id: &str, source: &str, ext_id: &str, ext_url: Option<&str>) -> Result<()> {
+        // An import may have picked the new ticket up already; its task keeps it.
+        if let Some(other) = self.ticket_task(source, ext_id)? {
+            // Not an error: retrying would create yet another ticket.
+            let why = format!("{source} #{ext_id} already belongs to task {}", other.id);
+            return self.event(Some(id), None, "ticket_conflict", &why);
+        }
+        self.conn()?.execute(
+            "UPDATE tasks SET source=?2, ext_id=?3, ext_url=?4 WHERE id=?1",
+            params![id, source, ext_id, ext_url],
+        )?;
+        self.event(Some(id), None, "ticket_created", &format!("{source} #{ext_id}"))?;
+        let status = self.task(id)?.status;
+        if matches!(status.as_str(), "merged" | "no_change") {
+            self.enqueue_report(id, &status)?;
+        }
+        Ok(())
     }
 
     /// Set (or, with an empty string / zero, clear) the task's model, budget and labels.

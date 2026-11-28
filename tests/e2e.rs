@@ -1430,6 +1430,97 @@ fn tickets_import_oldest_first_and_priorities_order_the_queue() {
     assert_eq!(order, ["Core P0", "Urgent fix", "Docs P2", "No priority"]);
 }
 
+#[test]
+fn ticket_parents_become_epics() {
+    let Some(py) = python() else {
+        eprintln!("skipping: no Python 3 interpreter found");
+        return;
+    };
+    let r = setup(2, "[integration]\nbatch_size = 10\n");
+    let store = r.root.parent().unwrap().join("tracker.json");
+    // The subtask is the oldest ticket: it is imported before its epic.
+    std::fs::write(
+        &store,
+        r#"[{"id": "E", "title": "Epic", "created_at": "2026-01-02T00:00:00Z"},
+            {"id": "A", "title": "Child A", "parent": "E", "created_at": "2026-01-01T00:00:00Z"}]"#,
+    )
+    .unwrap();
+    let template = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("examples/connectors/template_connector.py");
+    append_config(
+        &r.root,
+        &format!(
+            "[[connectors]]\nname = \"tracker\"\ncommand = [{:?}, {}]\nimport_as = \"ready\"\noptions = {{ file = {} }}\n",
+            py,
+            toml_str(&template),
+            toml_str(&store)
+        ),
+    );
+    assert!(ft_ok(&r.root, &["import"]).contains("tracker: 2 new task(s)"));
+    let by_title = |title: &str| tasks(&r.root).into_iter().find(|t| t["title"] == title).unwrap();
+    let epic = by_title("Epic");
+    assert_eq!(by_title("Child A")["parent_id"], epic["id"]);
+    assert_eq!((epic["status"].as_str(), epic["derived_status"].as_str()), (Some("ready"), Some("ready")));
+
+    // A later subtask joins the epic imported earlier.
+    let mut data: Value = serde_json::from_str(&std::fs::read_to_string(&store).unwrap()).unwrap();
+    let list = if data.is_array() { &mut data } else { &mut data["tickets"] };
+    list.as_array_mut().unwrap().push(serde_json::json!({ "id": "B", "title": "Child B", "parent": "E" }));
+    std::fs::write(&store, data.to_string()).unwrap();
+    assert!(ft_ok(&r.root, &["import"]).contains("tracker: 1 new task(s)"));
+    assert_eq!(by_title("Child B")["parent_id"], epic["id"]);
+
+    ft_ok(&r.root, &["run", "--limit", "5"]);
+    assert_eq!(by_title("Epic")["attempts"], 0, "epics are never run");
+    assert_eq!(by_title("Child A")["status"], "completed");
+    assert_eq!(by_title("Child B")["status"], "completed");
+    ft_ok(&r.root, &["train"]);
+    assert_eq!(by_title("Epic")["derived_status"], "integrable");
+    let data: Value = serde_json::from_str(&std::fs::read_to_string(&store).unwrap()).unwrap();
+    let child = data["tickets"].as_array().unwrap().iter().find(|t| t["id"] == "A").unwrap().clone();
+    assert_eq!(child["history"][0]["parent"], "E", "reports name the epic ticket: {child}");
+}
+
+#[test]
+fn subtasks_of_imported_epics_get_their_own_ticket_when_enabled() {
+    let Some(py) = python() else {
+        eprintln!("skipping: no Python 3 interpreter found");
+        return;
+    };
+    let r = setup(1, "");
+    let script = r.root.parent().unwrap().join("splitter.py");
+    std::fs::write(
+        &script,
+        r#"import json, sys
+req = json.load(sys.stdin)
+if req["op"] == "capabilities":
+    resp = {"protocol": 1, "ops": ["list", "update"]}
+elif req["op"] == "list":
+    resp = {"tickets": [{"id": "E", "title": "Epic"}]}
+elif req["event"] == "split":
+    assert req["ticket"]["id"] == "E" and req["task"]["description"] == "Details"
+    resp = {"ok": True, "ticket": {"id": "S-1", "url": "https://x/S-1"}}
+else:
+    resp = {"ok": True}
+print(json.dumps(resp))
+"#,
+    )
+    .unwrap();
+    append_config(
+        &r.root,
+        &format!(
+            "[[connectors]]\nname = \"tracker\"\ncommand = [{:?}, {}]\noptions = {{ create_subissues = true }}\n",
+            py,
+            toml_str(&script)
+        ),
+    );
+    ft_ok(&r.root, &["import"]);
+    let epic = tasks(&r.root)[0]["id"].as_str().unwrap().to_string();
+    ft_ok(&r.root, &["task", "add", "Part one", "--description", "Details", "--parent", &epic]);
+    ft_ok(&r.root, &["import"]);
+    let child = tasks(&r.root).into_iter().find(|t| t["title"] == "Part one").unwrap();
+    assert_eq!((child["source"].as_str(), child["ext_id"].as_str()), (Some("tracker"), Some("S-1")), "{child}");
+}
+
 /// Names of the ForgeTrain branches in a repository, sorted.
 fn forgetrain_branches(repo: &Path) -> Vec<String> {
     git(repo, &["for-each-ref", "--format=%(refname:short)", "refs/heads/forgetrain/"])

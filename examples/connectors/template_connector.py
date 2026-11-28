@@ -40,7 +40,9 @@ def fetch_tickets(options, repo):
     """Return the tickets ForgeTrain should turn into tasks.
 
     Each ticket: {"id": str, "title": str, "body": str, "url": str | None, "labels": [str],
-    "created_at": "RFC 3339 date" | None}.
+    "created_at": "RFC 3339 date" | None, "parent": str | None}.
+    "parent" (optional) is the id of the epic ticket this one is part of: ForgeTrain imports it as a
+    subtask, and the epic is never handed to an agent itself.
     Return only tickets that are ready for an agent (e.g. filtered by label or status): ForgeTrain
     never imports the same id twice, so returning old tickets again is harmless.
     """
@@ -53,6 +55,7 @@ def fetch_tickets(options, repo):
             "url": t.get("url"),
             "labels": t.get("labels", []),
             "created_at": t.get("created_at"),  # optional (RFC 3339): imports go oldest first
+            "parent": t.get("parent"),  # optional: id of the epic ticket
         }
         for t in store["tickets"]
         if t.get("status", "open") == "open"
@@ -64,7 +67,7 @@ def report_progress(options, repo, ticket, event, message, task, dry_run):
 
     event is one of: started, completed, integrable, merged, failed, cancelled.
     message is a ready-to-post human sentence; task has id, title, status, branch, attempts,
-    last_error and train. Raise an exception to report an error (ForgeTrain retries later).
+    last_error and train. ticket.parent, if present, is the id of the epic ticket. Raise an exception to report an error (ForgeTrain retries later).
     """
     store = _load(options, repo)
     match = [t for t in store["tickets"] if str(t["id"]) == str(ticket["id"])]
@@ -73,7 +76,8 @@ def report_progress(options, repo, ticket, event, message, task, dry_run):
     if dry_run:
         return
     t = match[0]
-    t.setdefault("history", []).append({"event": event, "message": message, "task": task.get("id")})
+    t.setdefault("history", []).append(
+        {"event": event, "message": message, "task": task.get("id"), "parent": ticket.get("parent")})
     if event == "merged":
         t["status"] = "done"
     _save(options, repo, store)

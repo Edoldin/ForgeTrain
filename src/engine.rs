@@ -114,6 +114,9 @@ pub struct Engine {
     last_pause_note: Mutex<Option<Instant>>,
     importing: AtomicBool,
     reporting: AtomicBool,
+    /// Held while importing and while creating sub-tickets, so an import never picks up a new
+    /// ticket before its task has recorded it.
+    tickets: Mutex<()>,
     /// Set when this project is detached from a running server (the server itself keeps going).
     stop: AtomicBool,
 }
@@ -160,6 +163,7 @@ impl Engine {
             last_pause_note: Mutex::new(None),
             importing: AtomicBool::new(false),
             reporting: AtomicBool::new(false),
+            tickets: Mutex::new(()),
             stop: AtomicBool::new(false),
         })
     }
@@ -1407,6 +1411,7 @@ impl Engine {
         let mut results = vec![];
         for cfg in self.cfg.connectors.iter().filter(|c| c.import && only.is_none_or(|n| n == c.name)) {
             let r = (|| {
+                let _guard = self.tickets.lock().unwrap();
                 let mut tickets = Connector::new(cfg, &self.root).list()?;
                 // Oldest first, so the queue follows the order tickets were filed in.
                 if tickets.iter().all(|t| t.created_at.is_some()) {
@@ -1416,12 +1421,19 @@ impl Engine {
                     });
                 }
                 let mut n = 0;
+                // Epics wait in the backlog until their subtasks are linked, so none is run itself.
+                let epics: HashSet<String> = tickets.iter().filter_map(|t| t.parent.clone()).collect();
+                let mut new = HashSet::new();
+                let mut links = vec![];
                 for t in tickets {
                     let mut description = t.body.trim().to_string();
                     if let Some(u) = &t.url {
                         description.push_str(&format!("\n\nTicket: {u}"));
                     }
-                    let ready = cfg.import_as == "ready";
+                    let ready = cfg.import_as == "ready" && !epics.contains(&t.id);
+                    if let Some(p) = &t.parent {
+                        links.push((t.id.clone(), p.clone()));
+                    }
                     if let Some(task) = self.store.import_ticket(
                         &cfg.name,
                         &t.id,
@@ -1435,6 +1447,19 @@ impl Engine {
                             self.store.set_priority(&task.id, Some(p as i64))?;
                         }
                         n += 1;
+                        new.insert(t.id);
+                    }
+                }
+                self.link_tickets(&cfg.name, &links, &new)?;
+                if cfg.import_as == "ready" {
+                    for id in new.intersection(&epics) {
+                        if let Some(t) = self.store.ticket_task(&cfg.name, id)?
+                            && t.status == "backlog"
+                            // Without subtasks (links refused) it stays for the user to review.
+                            && t.derived_status.is_some()
+                        {
+                            self.store.transition(&t.id, "ready", None)?;
+                        }
                     }
                 }
                 Ok(n)
@@ -1446,6 +1471,55 @@ impl Engine {
             results.push((cfg.name.clone(), r));
         }
         Ok(results)
+    }
+
+    /// Apply the (child, parent) ticket relations of an import. Only relations involving a newly
+    /// imported ticket are applied, so later manual changes are not undone.
+    fn link_tickets(&self, source: &str, links: &[(String, String)], new: &HashSet<String>) -> Result<()> {
+        for (child, parent) in links.iter().filter(|(c, p)| new.contains(c) || new.contains(p)) {
+            let (Some(c), Some(p)) = (self.store.ticket_task(source, child)?, self.store.ticket_task(source, parent)?)
+            else {
+                continue;
+            };
+            if c.parent_id.is_none()
+                && let Err(e) = self.store.set_parent(&c.id, Some(&p.id))
+            {
+                let why = format!("{source} #{child} under #{parent}: {e:#}");
+                self.store.event(Some(&c.id), None, "link_failed", &why)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Have the connector of an imported epic create a ticket for its new subtask `t`, if it is
+    /// configured to (`create_subissues`). Returns whether a ticket was created.
+    fn create_sub_ticket(&self, t: &Task) -> Result<bool> {
+        let _guard = self.tickets.lock().unwrap();
+        // Re-read under the lock.
+        let t = &self.store.task(&t.id)?;
+        if t.source.is_some() {
+            return Ok(false);
+        }
+        let Some(epic) = t.parent_id.as_deref().map(|p| self.store.task(p)).transpose()? else { return Ok(false) };
+        let (Some(source), Some(ext_id)) = (&epic.source, &epic.ext_id) else { return Ok(false) };
+        let Some(cfg) = self
+            .connector(source)
+            .filter(|c| c.options.get("create_subissues").and_then(toml::Value::as_bool) == Some(true))
+        else {
+            return Ok(false);
+        };
+        let mut task = task_json(t);
+        task["description"] = json!(t.description);
+        let ticket = json!({ "id": ext_id, "url": epic.ext_url });
+        let message = "ForgeTrain: create a ticket for this subtask.";
+        let r = Connector::new(cfg, &self.root).update(&ticket, "split", message, task, false)?;
+        let id = match &r["ticket"]["id"] {
+            Value::String(s) if !s.is_empty() => s.clone(),
+            Value::Number(n) => n.to_string(),
+            _ => bail!("connector '{source}' (split) answered without ticket.id"),
+        };
+        self.store.set_ticket(&t.id, source, &id, r["ticket"]["url"].as_str())?;
+        Ok(true)
     }
 
     fn report_message(&self, item: &OutboxItem, t: &Task) -> String {
@@ -1536,6 +1610,22 @@ impl Engine {
                 self.store.outbox_done(item.id, Some("task no longer exists"))?;
                 continue;
             };
+            if item.event == "split" {
+                match self.create_sub_ticket(&t) {
+                    Ok(created) => {
+                        let note = (!created).then_some("no ticket to create");
+                        self.store.outbox_done(item.id, note)?;
+                        sent += usize::from(created);
+                    }
+                    Err(e) => {
+                        let msg = format!("{e:#}");
+                        self.store.outbox_failed(item.id, &msg)?;
+                        self.store.event(Some(&t.id), None, "report_failed", &format!("split: {msg}"))?;
+                        failed += 1;
+                    }
+                }
+                continue;
+            }
             let (Some(source), Some(ext_id)) = (t.source.clone(), t.ext_id.clone()) else {
                 self.store.outbox_done(item.id, Some("task has no ticket"))?;
                 continue;
@@ -1549,9 +1639,14 @@ impl Engine {
                 continue;
             }
             let message = self.report_message(&item, &t);
-            let ticket = json!({ "id": ext_id, "url": t.ext_url });
+            let mut ticket = json!({ "id": ext_id, "url": t.ext_url });
+            if let Some(p) = t.parent_id.as_deref().and_then(|p| self.store.task(p).ok())
+                && p.source.as_ref() == Some(&source)
+            {
+                ticket["parent"] = json!(p.ext_id);
+            }
             match Connector::new(cfg, &self.root).update(&ticket, &item.event, &message, task_json(&t), false) {
-                Ok(()) => {
+                Ok(_) => {
                     self.store.outbox_done(item.id, None)?;
                     sent += 1;
                 }

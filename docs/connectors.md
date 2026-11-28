@@ -97,6 +97,14 @@ most urgent first), then by creation. ForgeTrain never imports the same `(connec
 twice, so returning already-imported tickets is harmless. Filter by label, status or query in the
 connector, using `options`. The task description is the body plus a `Ticket: <url>` line.
 
+Optional `parent` (a ticket id, string or number): this ticket is part of that one, an *epic*. ForgeTrain
+makes its task a subtask of the epic's task, whether the epic is in the same response or was imported
+earlier (an unknown parent is ignored). An epic is never run by an agent: its status follows its subtasks.
+With `import_as = "ready"`, a new epic becomes ready once its subtasks are linked, so return an epic
+together with at least one of them. Relations are applied when either ticket is first imported, so later
+changes made in ForgeTrain are kept; a relation that cannot be applied (a cycle, or an epic whose own work
+is already under way) is logged as a `link_failed` event.
+
 ### `update`
 
 Sent when a task created from one of your tickets reaches an event listed in `report`.
@@ -128,6 +136,15 @@ A task with subtasks (an epic) is never run; its events follow the status derive
 no change), `failed` (blocked by a failed or cancelled subtask) and `cancelled` (the epic was cancelled).
 `task.status` then holds the derived status, which can be `blocked`. `task.parent_id` is the ForgeTrain id
 of a subtask's epic, or null.
+
+`ticket.parent` (optional) is the ticket id of the task's epic, when it was imported from this connector
+too.
+
+With `options = { create_subissues = true }`, adding a subtask without a ticket under an imported epic also
+sends the event `split` (regardless of `report`): `ticket` is the epic's, `task` is the new subtask and
+includes its `description`. Create a ticket for it and answer
+`{"ok": true, "ticket": {"id": "124", "url": "https://..."}}`; the subtask then reports to that ticket.
+Connectors without the option never receive it.
 
 `message` is a ready-to-post sentence. Post it as a comment, or use `event` to move the ticket on a
 board, close it, add labels...
@@ -164,8 +181,16 @@ Uses `gh`, so authentication, GitHub Enterprise and proxies follow your `gh` set
 | `repo` | current repository | `owner/name` |
 | `close_on_merged` | `false` | close the issue when the task lands (PRs it delivers already say `Closes #n`) |
 | `draft` | `false` | open pull requests as drafts |
+| `create_subissues` | `false` | when you add subtasks to an imported issue, create their issues (`Part of #N`) and link them as sub-issues (or as checklist entries where that fails) |
 
 Reports are posted as issue comments.
+
+**Epics.** An issue with GitHub sub-issues, or with checklist lines such as `- [ ] #12` / `- [x] #12` in its
+body, is an epic. The listed issues it contains are imported as its subtasks (native sub-issues win over
+checklists). An epic none of whose subtasks matches the listing (`labels`, `state`, `limit`...) is not
+imported until one does, so that no agent works on an epic. When a subtask lands or needs no change, its box
+is ticked in the epic's body and the epic gets a comment. With `close_on_merged`, an epic is closed only
+once all its sub-issues and checklist entries are closed.
 
 ### `files`: a folder of Markdown tickets
 

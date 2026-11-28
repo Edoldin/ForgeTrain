@@ -24,6 +24,8 @@ pub struct Ticket {
     pub labels: Vec<String>,
     /// When the ticket was created (RFC 3339), used to import oldest first.
     pub created_at: Option<String>,
+    /// Id of the ticket (an epic) this one is part of.
+    pub parent: Option<String>,
 }
 
 pub struct Connector<'a> {
@@ -106,12 +108,12 @@ impl<'a> Connector<'a> {
         parse_tickets(&self.call("list", json!({}))?)
     }
 
-    pub fn update(&self, ticket: &Value, event: &str, message: &str, task: Value, dry_run: bool) -> Result<()> {
+    /// Returns the connector's response.
+    pub fn update(&self, ticket: &Value, event: &str, message: &str, task: Value, dry_run: bool) -> Result<Value> {
         self.call(
             "update",
             json!({ "ticket": ticket, "event": event, "message": message, "task": task, "dry_run": dry_run }),
-        )?;
-        Ok(())
+        )
     }
 
     pub fn deliver(&self, request: Value) -> Result<Option<String>> {
@@ -179,7 +181,14 @@ pub fn parse_tickets(r: &Value) -> Result<Vec<Ticket>> {
                 Some(Value::Array(a)) => a.iter().filter_map(|l| l.as_str().map(str::to_string)).collect(),
                 _ => bail!("ticket {id}: 'labels' must be an array of strings"),
             };
+            let parent = match t.get("parent") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) => Some(s.trim().to_string()).filter(|s| !s.is_empty()),
+                Some(Value::Number(n)) => Some(n.to_string()),
+                _ => bail!("ticket {id}: 'parent' must be a ticket id (string or number)"),
+            };
             Ok(Ticket {
+                parent: parent.filter(|p| *p != id),
                 id,
                 title,
                 body: t.get("body").and_then(Value::as_str).unwrap_or("").to_string(),
@@ -240,16 +249,300 @@ fn ticket_id(req: &Value) -> Result<String> {
 /// enterprise hosts and proxies are whatever `gh` is configured with.
 mod github {
     use super::*;
+    use std::collections::{HashMap, HashSet};
     use std::process::{Command, Stdio};
 
+    /// A task list line pointing at an issue (`- [ ] #12 ...`): the number, whether it is ticked and
+    /// the byte offset of the mark between the brackets.
+    fn checklist_line(line: &str) -> Option<(u64, bool, usize)> {
+        let item = line.trim_start().strip_prefix(['-', '*', '+'])?;
+        let boxed = item.strip_prefix(' ')?.trim_start().strip_prefix('[')?;
+        let mark = line.len() - boxed.len();
+        let ticked = match boxed.chars().next()? {
+            ' ' => false,
+            'x' | 'X' => true,
+            _ => return None,
+        };
+        let rest = boxed[1..].strip_prefix("] ")?.trim_start().strip_prefix('#')?;
+        let end = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
+        if rest[end..].starts_with(char::is_alphanumeric) {
+            return None;
+        }
+        Some((rest[..end].parse().ok()?, ticked, mark))
+    }
+
+    /// The lines of `body`, with their checklist entry; lines in fenced code blocks have none.
+    fn lines(body: &str) -> impl Iterator<Item = (&str, Option<(u64, bool, usize)>)> {
+        let mut fence: Option<&str> = None;
+        body.split_inclusive('\n').map(move |line| {
+            let start = line.trim_start();
+            let marker = ["```", "~~~"].into_iter().find(|m| start.starts_with(m));
+            let entry = match (fence, marker) {
+                (None, Some(m)) => {
+                    fence = Some(m);
+                    None
+                }
+                (Some(open), m) => {
+                    if m == Some(open) {
+                        fence = None;
+                    }
+                    None
+                }
+                (None, None) => checklist_line(line),
+            };
+            (line, entry)
+        })
+    }
+
+    /// Issues listed in the checklist of `body`, as (number, ticked).
+    pub fn checklist(body: &str) -> Vec<(u64, bool)> {
+        lines(body).filter_map(|(_, e)| e.map(|(n, ticked, _)| (n, ticked))).collect()
+    }
+
+    /// `body` with the boxes of issue `number` ticked; None if there is nothing to change.
+    pub fn tick(body: &str, number: u64) -> Option<String> {
+        let mut changed = false;
+        let out = lines(body)
+            .map(|(line, entry)| match entry {
+                Some((n, false, mark)) if n == number => {
+                    changed = true;
+                    format!("{}x{}", &line[..mark], &line[mark + 1..])
+                }
+                _ => line.to_string(),
+            })
+            .collect();
+        changed.then_some(out)
+    }
+
+    /// An issue's place in the hierarchy.
+    #[derive(Debug, Default)]
+    pub struct Issue {
+        pub open: bool,
+        pub body: String,
+        /// Native parent issue, if in the same repository.
+        pub parent: Option<u64>,
+        /// Native sub-issues of the same repository, as (number, open).
+        pub subs: Vec<(u64, bool)>,
+        /// Native sub-issues in other repositories: (any, any of them open).
+        pub foreign: (bool, bool),
+    }
+
+    const RELATIONS: &str = "state body parent { number repository { nameWithOwner } } \
+        subIssues(first: 100) { nodes { number state repository { nameWithOwner } } }";
+
+    fn parse_issue(v: &Value, repository: &Value) -> Issue {
+        let local = |i: &Value| i["repository"]["nameWithOwner"] == *repository;
+        let mut issue = Issue {
+            open: v["state"] == "OPEN",
+            body: v["body"].as_str().unwrap_or("").to_string(),
+            parent: Some(&v["parent"]).filter(|p| local(p)).and_then(|p| p["number"].as_u64()),
+            ..Default::default()
+        };
+        for s in v["subIssues"]["nodes"].as_array().into_iter().flatten() {
+            let open = s["state"] == "OPEN";
+            match s["number"].as_u64() {
+                Some(n) if local(s) => issue.subs.push((n, open)),
+                _ => issue.foreign = (true, issue.foreign.1 || open),
+            }
+        }
+        issue
+    }
+
+    /// Parent of each listed issue (native sub-issues first, then epics' checklists), and the epics
+    /// to leave out: those with no listed subtask, which would otherwise be handed to an agent.
+    pub fn hierarchy(listed: &[(u64, String)], native: &HashMap<u64, Issue>) -> (HashMap<u64, u64>, HashSet<u64>) {
+        let numbers: HashSet<u64> = listed.iter().map(|(n, _)| *n).collect();
+        let mut parents: HashMap<u64, u64> =
+            listed.iter().filter_map(|(n, _)| Some((*n, native.get(n)?.parent?))).collect();
+        let mut epics = vec![];
+        for (n, body) in listed {
+            let items: Vec<u64> = checklist(body).into_iter().map(|(i, _)| i).filter(|i| i != n).collect();
+            if !items.is_empty() || native.get(n).is_some_and(|i| !i.subs.is_empty() || i.foreign.0) {
+                epics.push(*n);
+            }
+            for i in items.into_iter().filter(|i| numbers.contains(i)) {
+                parents.entry(i).or_insert(*n);
+            }
+        }
+        let mut skip = HashSet::new();
+        // Leaving out a nested epic may leave its own epic without subtasks.
+        loop {
+            let empty = epics
+                .iter()
+                .find(|e| !skip.contains(*e) && !parents.iter().any(|(child, p)| p == *e && !skip.contains(child)));
+            let Some(&e) = empty else { break };
+            skip.insert(e);
+        }
+        (parents, skip)
+    }
+
+    /// Run a GraphQL request with `fields` as variables; `$owner` and `$name` are the repository.
+    fn graphql(repo: &Path, opts: &Value, query: &str, fields: &[(&str, &str)]) -> Result<Value> {
+        let mut args: Vec<String> = vec!["api".into(), "graphql".into()];
+        let mut field = |flag: &str, k: &str, v: &str| args.extend([flag.to_string(), format!("{k}={v}")]);
+        match opt_str(opts, "repo") {
+            Some(r) => {
+                let mut parts = r.rsplit('/');
+                let (name, owner) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+                field("-f", "owner", owner);
+                field("-f", "name", name);
+                if let Some(host) = parts.next() {
+                    args.extend(["--hostname".into(), host.into()]);
+                }
+            }
+            // Placeholders gh fills in from the current repository.
+            None => {
+                field("-F", "owner", "{owner}");
+                field("-F", "name", "{repo}");
+            }
+        }
+        for (k, v) in fields.iter().chain(&[("query", query)]) {
+            args.extend(["-f".into(), format!("{k}={v}")]);
+        }
+        let argv: Vec<&str> = args.iter().map(String::as_str).collect();
+        // `gh api` takes no -R: the repository is part of the variables.
+        let out = run_gh(repo, &argv)?;
+        let mut response: Value = serde_json::from_str(&out).context("parsing gh output")?;
+        Ok(response["data"].take())
+    }
+
+    /// Native relations of the issues; None where the server has no sub-issues (older Enterprise).
+    fn relations(repo: &Path, opts: &Value, numbers: &[u64]) -> Result<Option<HashMap<u64, Issue>>> {
+        let mut found = HashMap::new();
+        for chunk in numbers.chunks(50) {
+            let issues: String = chunk.iter().map(|n| format!(" i{n}: issue(number: {n}) {{ {RELATIONS} }}")).collect();
+            let query = format!(
+                "query($owner: String!, $name: String!) {{ repository(owner: $owner, name: $name) \
+                 {{ nameWithOwner{issues} }} }}"
+            );
+            let data = match graphql(repo, opts, &query, &[]) {
+                Ok(d) => d,
+                Err(e) if e.to_string().contains("doesn't exist on type") => return Ok(None),
+                Err(e) => return Err(e),
+            };
+            let r = &data["repository"];
+            for n in chunk {
+                found.insert(*n, parse_issue(&r[format!("i{n}")], &r["nameWithOwner"]));
+            }
+        }
+        Ok(Some(found))
+    }
+
+    fn view(repo: &Path, opts: &Value, number: u64) -> Result<Issue> {
+        let out = gh(repo, opts, &["issue", "view", &number.to_string(), "--json", "state,body"])?;
+        Ok(parse_issue(&serde_json::from_str(&out).context("parsing gh output")?, &Value::Null))
+    }
+
+    fn issue_info(repo: &Path, opts: &Value, number: u64) -> Result<Issue> {
+        match relations(repo, opts, &[number])?.and_then(|mut m| m.remove(&number)) {
+            Some(i) => Ok(i),
+            None => view(repo, opts, number),
+        }
+    }
+
+    /// Whether every sub-issue and checklist entry of epic `number` is closed (true without any).
+    fn children_closed(repo: &Path, opts: &Value, number: u64, epic: &Issue) -> bool {
+        !epic.foreign.1
+            && epic.subs.iter().all(|(_, open)| !open)
+            && checklist(&epic.body)
+                .into_iter()
+                .filter(|(n, _)| *n != number && !epic.subs.iter().any(|(s, _)| s == n))
+                // An entry that cannot be looked up does not count as closed.
+                .all(|(n, _)| view(repo, opts, n).is_ok_and(|i| !i.open))
+    }
+
+    /// Comment on an issue, closing it if asked to.
+    fn post(repo: &Path, opts: &Value, id: &str, message: &str, close: bool) -> Result<()> {
+        if close {
+            gh(repo, opts, &["issue", "close", id, "--comment", message])?;
+        } else {
+            gh(repo, opts, &["issue", "comment", id, "--body", message])?;
+        }
+        Ok(())
+    }
+
+    /// Subtask `child` landed or needs no change: tick it in its epic and tell the epic.
+    fn child_landed(repo: &Path, opts: &Value, req: &Value, child: u64, event: &str) -> Result<()> {
+        let given = match &req["ticket"]["parent"] {
+            Value::String(s) => s.parse().ok(),
+            v => v.as_u64(),
+        };
+        let Some(parent) = (match given {
+            Some(p) => Some(p),
+            None => issue_info(repo, opts, child)?.parent,
+        }) else {
+            return Ok(());
+        };
+        let mut epic = issue_info(repo, opts, parent)?;
+        let id = parent.to_string();
+        if let Some(body) = tick(&epic.body, child) {
+            gh(repo, opts, &["issue", "edit", &id, "--body", &body])?;
+            epic.body = body;
+        }
+        let what = if event == "merged" { "landed" } else { "needs no change" };
+        let close = opts.get("close_on_merged").and_then(Value::as_bool).unwrap_or(false)
+            && epic.open
+            // A parent without children on GitHub (linked only in ForgeTrain) is never closed from here.
+            && (!epic.subs.is_empty() || epic.foreign.0 || !checklist(&epic.body).is_empty())
+            && children_closed(repo, opts, parent, &epic);
+        post(repo, opts, &id, &format!("ForgeTrain: subtask #{child} {what}."), close)
+    }
+
+    /// Create an issue for a subtask of epic `parent` and link both; returns the new ticket.
+    fn create_subissue(repo: &Path, opts: &Value, req: &Value, parent: u64) -> Result<Value> {
+        let text = |k: &str| req["task"][k].as_str().unwrap_or("").trim().to_string();
+        let body = format!("Part of #{parent}\n\n{}", text("description"));
+        let out = gh(repo, opts, &["issue", "create", "--title", &text("title"), "--body", body.trim()])?;
+        let url = out.lines().last().unwrap_or("").trim().to_string();
+        let number: u64 = url
+            .rsplit('/')
+            .next()
+            .and_then(|n| n.parse().ok())
+            .ok_or_else(|| anyhow!("gh issue create did not print the new issue's URL: '{url}'"))?;
+        // The issue exists now: failing from here on would create it again on retry.
+        if let Err(e) = link_subissue(repo, opts, parent, number) {
+            eprintln!("could not link #{number} to #{parent}: {e:#}");
+        }
+        Ok(json!({ "id": number.to_string(), "url": url }))
+    }
+
+    /// Native sub-issue link, or a checklist entry in the epic where that is not possible.
+    fn link_subissue(repo: &Path, opts: &Value, parent: u64, child: u64) -> Result<()> {
+        let query = format!(
+            "query($owner: String!, $name: String!) {{ repository(owner: $owner, name: $name) \
+             {{ parent: issue(number: {parent}) {{ id }} child: issue(number: {child}) {{ id }} }} }}"
+        );
+        let native = graphql(repo, opts, &query, &[]).and_then(|d| {
+            let id = |k: &str| {
+                d["repository"][k]["id"].as_str().map(str::to_string).ok_or_else(|| anyhow!("no id for the {k}"))
+            };
+            let mutation = "mutation($parent: ID!, $child: ID!) { \
+                 addSubIssue(input: {issueId: $parent, subIssueId: $child}) { issue { number } } }";
+            graphql(repo, opts, mutation, &[("parent", &id("parent")?), ("child", &id("child")?)])
+        });
+        // An epic that uses a checklist gets the entry too.
+        let body = view(repo, opts, parent)?.body;
+        let listed = checklist(&body);
+        if (native.is_err() || !listed.is_empty()) && !listed.iter().any(|(n, _)| *n == child) {
+            let body = format!("{}\n- [ ] #{child}", body.trim_end()).trim_start().to_string();
+            gh(repo, opts, &["issue", "edit", &parent.to_string(), "--body", &body])?;
+        }
+        Ok(())
+    }
+
     fn gh(repo: &Path, opts: &Value, args: &[&str]) -> Result<String> {
+        let mut args = args.to_vec();
+        if let Some(r) = opt_str(opts, "repo") {
+            args.extend(["-R", r]);
+        }
+        run_gh(repo, &args)
+    }
+
+    fn run_gh(repo: &Path, args: &[&str]) -> Result<String> {
         let gh =
             which::which("gh").map_err(|_| anyhow!("GitHub CLI 'gh' not found on PATH (https://cli.github.com)"))?;
         let mut cmd = Command::new(gh);
         cmd.current_dir(repo).args(args).stdin(Stdio::null());
-        if let Some(r) = opt_str(opts, "repo") {
-            cmd.args(["-R", r]);
-        }
         let out = cmd.output().context("running gh")?;
         if !out.status.success() {
             bail!("gh {} failed: {}", args.first().unwrap_or(&""), String::from_utf8_lossy(&out.stderr).trim());
@@ -283,13 +576,24 @@ mod github {
                 }
                 let argv: Vec<&str> = args.iter().map(String::as_str).collect();
                 let issues: Value = serde_json::from_str(&gh(repo, opts, &argv)?).context("parsing gh output")?;
+                let listed: Vec<(u64, String)> = issues
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|i| Some((i["number"].as_u64()?, i["body"].as_str().unwrap_or("").to_string())))
+                    .collect();
+                let numbers: Vec<u64> = listed.iter().map(|(n, _)| *n).collect();
+                let native = relations(repo, opts, &numbers)?.unwrap_or_default();
+                let (parents, skip) = hierarchy(&listed, &native);
                 let tickets: Vec<Value> = issues
                     .as_array()
                     .into_iter()
                     .flatten()
+                    .filter(|i| !i["number"].as_u64().is_some_and(|n| skip.contains(&n)))
                     .map(|i| {
                         json!({
                             "id": i["number"].to_string(),
+                            "parent": i["number"].as_u64().and_then(|n| parents.get(&n)).map(u64::to_string),
                             "title": i["title"],
                             "body": i["body"],
                             "url": i["url"],
@@ -310,10 +614,20 @@ mod github {
                 }
                 let message = req.get("message").and_then(Value::as_str).unwrap_or("");
                 let event = req.get("event").and_then(Value::as_str).unwrap_or("");
-                if event == "merged" && opts.get("close_on_merged").and_then(Value::as_bool).unwrap_or(false) {
-                    gh(repo, opts, &["issue", "close", &id, "--comment", message])?;
-                } else {
-                    gh(repo, opts, &["issue", "comment", &id, "--body", message])?;
+                let number: u64 = id.parse().context("GitHub issue number")?;
+                if event == "split" {
+                    let ticket = create_subissue(repo, opts, req, number)?;
+                    return Ok(json!({ "ok": true, "ticket": ticket }));
+                }
+                let mut close =
+                    event == "merged" && opts.get("close_on_merged").and_then(Value::as_bool).unwrap_or(false);
+                if close {
+                    // An epic stays open while any of its sub-issues is.
+                    close = children_closed(repo, opts, number, &issue_info(repo, opts, number)?);
+                }
+                post(repo, opts, &id, message, close)?;
+                if matches!(event, "merged" | "no_change") {
+                    child_landed(repo, opts, req, number, event)?;
                 }
                 Ok(json!({ "ok": true }))
             }
@@ -483,7 +797,7 @@ pub fn conformance(c: &Connector) -> Vec<String> {
     if ops.iter().any(|o| o == "update") {
         let task = json!({ "id": "conformance", "title": "connector test", "status": "running" });
         match c.update(&sample, "started", "ForgeTrain connector test (dry run)", task, true) {
-            Ok(()) => report(true, "update (dry run)", format!("ticket {}", sample["id"])),
+            Ok(_) => report(true, "update (dry run)", format!("ticket {}", sample["id"])),
             Err(e) => report(false, "update (dry run)", format!("{e:#}")),
         }
     }
@@ -530,6 +844,48 @@ mod tests {
         assert!(parse_capabilities(&json!({ "protocol": 2, "ops": [] })).is_err());
         assert!(parse_capabilities(&json!({ "protocol": 1, "ops": ["explode"] })).is_err());
         assert!(parse_capabilities(&json!({ "ops": [] })).is_err());
+    }
+
+    #[test]
+    fn ticket_parent_is_optional() {
+        let t = parse_tickets(&json!({ "tickets": [
+            { "id": 1, "title": "epic", "parent": null },
+            { "id": 2, "title": "child", "parent": 1 },
+            { "id": "3", "title": "own parent", "parent": "3" }
+        ]}))
+        .unwrap();
+        let parents: Vec<Option<&str>> = t.iter().map(|t| t.parent.as_deref()).collect();
+        assert_eq!(parents, [None, Some("1"), None]);
+        assert!(parse_tickets(&json!({ "tickets": [{ "id": 1, "title": "t", "parent": [] }] })).is_err());
+    }
+
+    #[test]
+    fn checklists_parse() {
+        let body = "Plan:\r\n- [ ] #12 first\r\n  * [x] #13\r\n- [X] #14: done\r\n- [ ] write docs\r\n\
+                    - [] #15\r\n- [ ] #16abc\r\nSee #17\r\n```\r\n- [ ] #18\r\n```\r\n+ [ ] #19";
+        assert_eq!(github::checklist(body), [(12, false), (13, true), (14, true), (19, false)]);
+    }
+
+    #[test]
+    fn checklists_tick() {
+        let body = "- [ ] #1\r\n- [ ] #12 keep\r\n```\n- [ ] #1\n```\n  - [ ] #1 again\n";
+        let ticked = github::tick(body, 1).unwrap();
+        assert_eq!(ticked, "- [x] #1\r\n- [ ] #12 keep\r\n```\n- [ ] #1\n```\n  - [x] #1 again\n");
+        assert!(github::tick(&ticked, 1).is_none(), "already ticked");
+        assert!(github::tick(body, 2).is_none());
+    }
+
+    #[test]
+    fn github_hierarchy() {
+        let listed: Vec<(u64, String)> =
+            [(1, "- [ ] #2\n- [ ] #3"), (2, ""), (3, ""), (4, "- [x] #99"), (5, "- [ ] #4"), (6, "")]
+                .map(|(n, b)| (n, b.to_string()))
+                .into();
+        let native = [(3, github::Issue { parent: Some(6), ..Default::default() })].into();
+        let (parents, skip) = github::hierarchy(&listed, &native);
+        assert_eq!(parents[&2], 1);
+        assert_eq!(parents[&3], 6, "native sub-issues win over checklists");
+        assert_eq!(skip, [4, 5].into(), "epics without listed subtasks, nested ones too");
     }
 
     #[test]
