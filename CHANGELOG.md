@@ -106,6 +106,10 @@ Makes the pipeline work for large projects (slow test suites, remote-first workf
   default it shows backlog, ready, running and failed tasks, most urgent first; **Reset** restores that
   view. Filters are kept in the URL and remembered per project; a status counter shows only that status.
 
+- **Server resources**: `GET /api/system` and a *Server* panel in the dashboard show CPU, memory, swap,
+  disk space and worktrees size per repository, and what each running task uses, to help size
+  `max_parallel`.
+
 ### Changed
 - `create_pr = true` now delivers through the built-in github connector (same behaviour; PR bodies link
   imported GitHub issues with `Closes #n`).

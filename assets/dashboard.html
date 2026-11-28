@@ -160,6 +160,12 @@ select { font: inherit; color: var(--ink); background: var(--field); border: 1px
 .prov .small { grid-column: 1 / -1; }
 .prov pre { grid-column: 1 / -1; margin: 4px 0 0; max-height: 140px; overflow: auto; font-family: var(--mono); font-size: 11px; background: var(--bg); border-radius: 6px; padding: 6px 8px; white-space: pre-wrap; overflow-wrap: anywhere; }
 
+/* Server resources */
+.sys { display: grid; gap: 6px; }
+.sys .group { display: grid; gap: 5px; border-top: 1px solid var(--line); padding-top: 8px; margin-top: 2px; }
+.sys .small { overflow-wrap: anywhere; }
+.sys b.name { font-size: 13px; overflow-wrap: anywhere; }
+
 /* Narrow screens: each task becomes a card instead of a wide table row. */
 @media (max-width: 700px) {
   thead { display: none; }
@@ -284,6 +290,10 @@ dialog pre { margin: 0; padding: 12px 14px; font-family: var(--mono); font-size:
         <summary>Agent CLIs</summary>
         <div id="providers"><div class="empty">Loading…</div></div>
       </details>
+    </section>
+    <section aria-labelledby="sysHead">
+      <div class="section-head"><h2 id="sysHead">Server</h2><span class="small" id="sysNote"></span></div>
+      <div class="sys" id="system"><div class="empty">Loading…</div></div>
     </section>
     <section aria-labelledby="trainsHead">
       <div class="section-head"><h2 id="trainsHead">Integration trains</h2></div>
@@ -616,11 +626,11 @@ function until(ts) {
   if (s < 86400) return `resets in ${Math.round(s / 3600)}h`;
   return `resets in ${Math.round(s / 86400)}d`;
 }
-function meter(label, w) {
+function meter(label, w, detail) {
   if (!w) return "";
   const p = Math.max(0, Math.min(100, w.used_pct));
   const cls = p >= 90 ? "full" : p >= 70 ? "warn" : "";
-  return `<div class="meter" title="${p.toFixed(0)}% used${w.resets_at ? " · " + until(w.resets_at) : ""}"><span>${label}</span>` +
+  return `<div class="meter" title="${p.toFixed(0)}% used${w.resets_at ? " · " + until(w.resets_at) : ""}${detail ? " · " + esc(detail) : ""}"><span>${label}</span>` +
     `<span class="bar" role="progressbar" aria-label="${label} usage" aria-valuenow="${p.toFixed(0)}" aria-valuemin="0" aria-valuemax="100"><span class="${cls}" style="width:${p}%"></span></span>` +
     `<b>${p.toFixed(0)}%</b></div>`;
 }
@@ -688,6 +698,48 @@ async function watchInstall(id) {
     }
     await new Promise(res => setTimeout(res, 1500));
   }
+}
+
+// ---------------------------------------------------------------- server resources
+const SYSTEM_MS = 5000;
+function fmtBytes(n) {
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  let i = 0;
+  while (n >= 1024 && i < units.length - 1) { n /= 1024; i++; }
+  return `${n.toFixed(i && n < 100 ? 1 : 0)} ${units[i]}`;
+}
+function duration(s) {
+  if (s < 60) return `${s}s`;
+  if (s < 3600) return `${Math.floor(s / 60)}m`;
+  if (s < 86400) return `${Math.floor(s / 3600)}h ${Math.floor(s % 3600 / 60)}m`;
+  return `${Math.floor(s / 86400)}d ${Math.floor(s % 86400 / 3600)}h`;
+}
+function renderSystem(s) {
+  const pct = (used, total) => ({ used_pct: total ? used / total * 100 : 0 });
+  const m = s.memory, w = s.swap, load = s.cpu.load_average;
+  const ram = `${fmtBytes(m.used)} of ${fmtBytes(m.total)} used, ${fmtBytes(m.available)} available`;
+  render("sysNote", esc(s.hostname || ""));
+  render("system",
+    meter("CPU", { used_pct: s.cpu.usage_percent }, `${s.cpu.count} CPUs`) +
+    `<div class="small">${s.cpu.count} CPUs${load ? ` · load ${load.map(l => l.toFixed(2)).join(" ")}` : ""}</div>` +
+    meter("RAM", pct(m.used, m.total), ram) + `<div class="small">${ram}</div>` +
+    (w.total ? meter("Swap", pct(w.used, w.total), `${fmtBytes(w.used)} of ${fmtBytes(w.total)}`) : "") +
+    s.projects.map(p => `<div class="group"><b class="name" title="${esc(p.repo)}">${esc(p.name)}</b>` +
+      (p.disk ? meter("Disk", pct(p.disk.total - p.disk.free, p.disk.total), p.disk.mount) +
+        `<div class="small">${fmtBytes(p.disk.free)} free of ${fmtBytes(p.disk.total)}</div>` : `<div class="small">disk space unknown</div>`) +
+      `<div class="small">worktrees ${p.worktrees_bytes == null ? "measuring…" : fmtBytes(p.worktrees_bytes)}</div></div>`).join("") +
+    (s.agents.length ? `<div class="group"><b class="name">Running tasks</b>` + s.agents.map(a =>
+      `<div class="small" title="${a.processes} process(es)"><span class="mono">${esc(a.task)}</span> ${esc(a.project)} · CPU ${a.cpu_percent.toFixed(0)}% · ${fmtBytes(a.memory)}</div>`).join("") + `</div>` : "") +
+    `<div class="group small"><div>ForgeTrain v${esc(s.server.version)} · up ${duration(s.server.uptime_seconds)}${s.server.memory != null ? ` · uses ${fmtBytes(s.server.memory)}` : ""}</div>` +
+    (s.os ? `<div>${esc(s.os)}</div>` : "") + `</div>`);
+}
+// Its own, slower loop. It waits for the first refresh, which asks for the API token if one is needed.
+async function systemLoop() {
+  if (lastOk && !document.hidden) {
+    try { renderSystem(await api("/api/system")); }
+    catch (e) { render("sysNote", `<span title="${esc(e.message)}">not updating</span>`); }
+  }
+  setTimeout(systemLoop, lastOk ? SYSTEM_MS : 500);
 }
 
 // ---------------------------------------------------------------- updates
@@ -879,6 +931,7 @@ $("importBtn").onclick = async () => {
 };
 $("trainBtn").onclick = async () => { try { await api("/api/trains", { method: "POST", body: "{}" }); setTimeout(refresh, 300); } catch (e) { showError(e); } };
 loop();
+systemLoop();
 </script>
 </body>
 </html>

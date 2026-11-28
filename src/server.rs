@@ -2,6 +2,7 @@
 
 use crate::engine::{self, Engine, RunnerLock, SHUTDOWN};
 use crate::procs;
+use crate::sysmon;
 use anyhow::{Context, Result, bail};
 use axum::extract::{Extension, Path as UrlPath, Query, Request, State};
 use axum::http::{HeaderMap, StatusCode, header};
@@ -15,12 +16,12 @@ use std::net::{SocketAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, RwLock, mpsc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const DASHBOARD: &str = include_str!("../assets/dashboard.html");
 
 /// API paths that concern the whole server rather than one project.
-const HUB_PATHS: &[&str] = &["/api/health", "/api/projects", "/api/hub/shutdown", "/api/hub/restart"];
+const HUB_PATHS: &[&str] = &["/api/health", "/api/projects", "/api/system", "/api/hub/shutdown", "/api/hub/restart"];
 
 /// Set when the server should start again after stopping (after an update).
 static RESTART: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -35,6 +36,7 @@ pub struct Project {
     wake: mpsc::Sender<()>,
     sched: Mutex<Option<std::thread::JoinHandle<()>>>,
     lock: Mutex<Option<RunnerLock>>,
+    worktrees_size: sysmon::DirSize,
 }
 
 /// The server: several projects behind one address, dashboard and API.
@@ -43,6 +45,8 @@ pub struct Hub {
     /// Provider CLIs being installed from the dashboard.
     installs: Mutex<std::collections::HashMap<String, std::process::Child>>,
     updating: std::sync::atomic::AtomicBool,
+    monitor: Mutex<sysmon::Monitor>,
+    started: Instant,
     url: String,
     token: Option<String>,
     scheduler: bool,
@@ -536,6 +540,53 @@ async fn list_projects(State(hub): State<Arc<Hub>>) -> ApiResult {
     .await
 }
 
+/// Resources of the machine, of this server and of the agents it runs.
+async fn system(State(hub): State<Arc<Hub>>) -> ApiResult {
+    blocking(move || Ok(Json(system_json(&hub)))).await
+}
+
+fn system_json(hub: &Hub) -> Value {
+    let projects = hub.projects.read().unwrap().clone();
+    let disks = sysmon::disks();
+    let project_list: Vec<Value> = projects
+        .iter()
+        .map(|p| {
+            let root = &p.engine.root;
+            json!({
+                "name": p.name,
+                "repo": root.to_string_lossy(),
+                "disk": sysmon::disk_of(&disks, root),
+                "worktrees_bytes": p.worktrees_size.get(p.engine.cfg.work_root(root)),
+            })
+        })
+        .collect();
+    let mut monitor = hub.monitor.lock().unwrap();
+    monitor.refresh();
+    let mut agents = vec![];
+    for p in &projects {
+        let work_root = p.engine.cfg.work_root(&p.engine.root);
+        for task in p.engine.active_tasks() {
+            let usage = monitor.tree_usage(&procs::running_in(&work_root.join(&task)));
+            if usage.processes > 0 {
+                agents.push(json!({
+                    "project": p.name, "task": task, "processes": usage.processes,
+                    "cpu_percent": usage.cpu_percent, "memory": usage.memory,
+                }));
+            }
+        }
+    }
+    let mut v = monitor.machine_json();
+    v["server"] = json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "pid": std::process::id(),
+        "uptime_seconds": hub.started.elapsed().as_secs(),
+        "memory": monitor.process_memory(std::process::id()),
+    });
+    v["projects"] = json!(project_list);
+    v["agents"] = json!(agents);
+    v
+}
+
 #[derive(Deserialize)]
 struct AttachReq {
     path: String,
@@ -551,6 +602,7 @@ fn router(hub: Arc<Hub>) -> Router {
         .route("/", get(dashboard))
         .route("/api/health", get(health))
         .route("/api/projects", get(list_projects).post(attach_project))
+        .route("/api/system", get(system))
         .route("/api/hub/shutdown", post(hub_shutdown))
         .route("/api/hub/restart", post(hub_restart))
         .route("/api/update", get(update_info).post(update_now))
@@ -724,7 +776,14 @@ impl Hub {
                 "version": env!("CARGO_PKG_VERSION"), "scheduler": self.scheduler, "project": name,
             }))?,
         )?;
-        let p = Arc::new(Project { name, engine, wake, sched: Mutex::new(sched), lock: Mutex::new(lock) });
+        let p = Arc::new(Project {
+            name,
+            engine,
+            wake,
+            sched: Mutex::new(sched),
+            lock: Mutex::new(lock),
+            worktrees_size: Default::default(),
+        });
         list.push(Arc::clone(&p));
         drop(list);
         self.save_registry();
@@ -812,6 +871,8 @@ pub fn serve(root: &Path, opts: ServeOptions) -> Result<()> {
         projects: RwLock::new(vec![]),
         installs: Mutex::new(Default::default()),
         updating: Default::default(),
+        monitor: Default::default(),
+        started: Instant::now(),
         url: url.clone(),
         token,
         scheduler: opts.scheduler,

@@ -9,6 +9,7 @@ mod mcp;
 mod procs;
 mod server;
 mod store;
+mod sysmon;
 mod update;
 
 use clap::Parser;
