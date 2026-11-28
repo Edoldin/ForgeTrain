@@ -138,6 +138,30 @@ pub fn delete_branch(root: &Path, branch: &str) -> Result<()> {
     Ok(())
 }
 
+/// True when any worktree (including the main checkout) has `branch` checked out, or that cannot be told.
+pub fn is_checked_out(root: &Path, branch: &str) -> bool {
+    let line = format!("branch refs/heads/{branch}");
+    git(root, &["worktree", "list", "--porcelain"]).map(|out| out.lines().any(|l| l == line)).unwrap_or(true)
+}
+
+/// Delete `branch` on `remote`. Ok(false) if the remote does not have it.
+pub fn delete_remote_branch(root: &Path, remote: &str, branch: &str) -> Result<bool> {
+    let full = format!("refs/heads/{branch}");
+    let out = base_cmd(root)
+        .env("LC_ALL", "C") // the error message is matched below
+        .args(["push", "--quiet", remote, "--delete", &full])
+        .output()
+        .context("running git push --delete (is git installed?)")?;
+    if out.status.success() {
+        return Ok(true);
+    }
+    let err = String::from_utf8_lossy(&out.stderr);
+    if err.contains("remote ref does not exist") {
+        return Ok(false);
+    }
+    bail!("git push {remote} --delete {branch} failed: {}", err.trim())
+}
+
 /// Ensure `pattern` is listed in the repository-local exclude file (not committed).
 pub fn ensure_excluded(root: &Path, pattern: &str) -> Result<()> {
     let common = git(root, &["rev-parse", "--git-common-dir"])?;

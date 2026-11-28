@@ -1168,3 +1168,91 @@ fn tickets_import_oldest_first_and_priorities_order_the_queue() {
     }
     assert_eq!(order, ["Core P0", "Urgent fix", "Docs P2", "No priority"]);
 }
+
+/// Names of the ForgeTrain branches in a repository, sorted.
+fn forgetrain_branches(repo: &Path) -> Vec<String> {
+    git(repo, &["for-each-ref", "--format=%(refname:short)", "refs/heads/forgetrain/"])
+        .lines()
+        .map(String::from)
+        .collect()
+}
+
+fn sorted<const N: usize>(mut names: [&String; N]) -> Vec<String> {
+    names.sort();
+    names.into_iter().cloned().collect()
+}
+
+#[test]
+fn merged_branches_are_deleted_only_when_enabled() {
+    for delete in [true, false] {
+        let r = setup(1, &format!("[integration]\npush = true\ndelete_merged_branches = {delete}\n"));
+        let root = &r.root;
+        let outside = root.parent().unwrap();
+        let remote = outside.join("remote.git");
+        let rs = remote.to_string_lossy().replace('\\', "/");
+        git(outside, &["init", "-q", "--bare", "-b", "main", &rs]);
+        git(root, &["remote", "add", "origin", &rs]);
+        let doctor = ft_ok(root, &["doctor"]);
+        assert!(doctor.contains(&format!("delete_merged_branches = {delete}")), "{doctor}");
+
+        // Two chained candidates. Only the first task branch is on the remote besides the candidates.
+        let mut ids = vec![];
+        let mut trains = vec![];
+        for title in ["First change", "Second change"] {
+            ids.push(add(root, title));
+            ft_ok(root, &["run"]);
+            let out = ft_ok(root, &["train"]);
+            assert!(out.contains("passed"), "{out}");
+            trains.push(out.split_whitespace().nth(1).unwrap().to_string());
+        }
+        let task1 = format!("forgetrain/task-{}", ids[0]);
+        let task2 = format!("forgetrain/task-{}", ids[1]);
+        let train1 = format!("forgetrain/train-{}", trains[0]);
+        let train2 = format!("forgetrain/train-{}", trains[1]);
+        git(root, &["push", "-q", "origin", &task1]);
+        let all_local = sorted([&task1, &task2, &train1, &train2]);
+        let all_remote = sorted([&task1, &train1, &train2]);
+        assert_eq!(forgetrain_branches(root), all_local);
+        assert_eq!(forgetrain_branches(&remote), all_remote);
+
+        // The first candidate lands; the second one is still stacked on it.
+        git(root, &["merge", "-q", "--no-ff", "--no-edit", &train1]);
+        ft_ok(root, &["sync"]);
+        assert_eq!(status_of(root, &ids[0]), "merged");
+        assert_eq!(status_of(root, &ids[1]), "integrable");
+        if delete {
+            assert_eq!(forgetrain_branches(root), sorted([&task2, &train1, &train2]));
+            assert_eq!(forgetrain_branches(&remote), sorted([&train1, &train2]));
+            let shown = ft_ok(root, &["task", "show", &ids[0]]);
+            assert!(shown.contains("branch_deleted") && shown.contains(&format!("{task1} on origin")), "{shown}");
+            assert!(!root.join(".forgetrain/worktrees").join(&ids[0]).exists());
+        } else {
+            assert_eq!(forgetrain_branches(root), all_local);
+            assert_eq!(forgetrain_branches(&remote), all_remote);
+        }
+
+        // The second one lands while the first candidate branch is checked out somewhere.
+        let checkout = outside.join("checkout");
+        let cs = checkout.to_string_lossy().replace('\\', "/");
+        git(root, &["worktree", "add", "-q", &cs, &train1]);
+        git(root, &["merge", "-q", "--no-ff", "--no-edit", &train2]);
+        ft_ok(root, &["sync"]);
+        assert_eq!(status_of(root, &ids[1]), "merged");
+        if delete {
+            assert_eq!(forgetrain_branches(root), sorted([&train1]));
+            assert_eq!(forgetrain_branches(&remote), sorted([&train1]));
+            // A task branch that was never pushed is not an error.
+            let shown = ft_ok(root, &["task", "show", &ids[1]]);
+            assert!(shown.contains("branch_deleted") && !shown.contains("branch_delete_failed"), "{shown}");
+        }
+        git(root, &["worktree", "remove", "--force", &cs]);
+        ft_ok(root, &["sync"]);
+        if delete {
+            assert!(forgetrain_branches(root).is_empty());
+            assert!(forgetrain_branches(&remote).is_empty());
+        } else {
+            assert_eq!(forgetrain_branches(root), all_local);
+            assert_eq!(forgetrain_branches(&remote), all_remote);
+        }
+    }
+}

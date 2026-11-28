@@ -103,6 +103,10 @@ Makes the pipeline work for large projects (slow test suites, remote-first workf
   priorities. Ready tasks, and completed tasks waiting for a train, are taken by priority, then by age.
   `task add/edit --priority N`, `priority` in `POST /api/tasks`.
 
+- `integration.delete_merged_branches = true` (off by default) deletes `forgetrain/task-<id>` and
+  `forgetrain/train-<id>` branches once they landed in the base, also on the remote when pushing.
+  `forgetrain doctor` shows the setting.
+
 ### Changed
 - `create_pr = true` now delivers through the built-in github connector (same behaviour; PR bodies link
   imported GitHub issues with `Closes #n`).

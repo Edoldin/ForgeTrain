@@ -166,6 +166,8 @@ pub struct IntegrationConfig {
     pub create_pr: bool,
     /// Connector (by name) that opens a pull/merge request for passing candidates. Implies push.
     pub delivery: String,
+    /// Delete task and train branches (locally, and on `remote` when pushing) once they landed in the base.
+    pub delete_merged_branches: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -230,6 +232,7 @@ impl Default for IntegrationConfig {
             remote: "origin".into(),
             create_pr: false,
             delivery: String::new(),
+            delete_merged_branches: false,
         }
     }
 }
@@ -371,7 +374,8 @@ fetch = true
 work_dir = ".forgetrain/worktrees"
 max_parallel = 2
 keep_worktrees = "failed"
-#   task worktrees kept once done: failed (for inspection) | all | none; branches are always kept
+#   task worktrees kept once done: failed (for inspection) | all | none
+#   (branches are kept, see integration.delete_merged_branches)
 # env = {{ CARGO_TARGET_DIR = "/home/me/.cache/forgetrain-target" }}
 #   extra environment for agents and checks, e.g. a build cache shared by all worktrees
 
@@ -437,6 +441,8 @@ create_pr = false
 #   open a PR with the GitHub CLI (implies push); same as delivery = a github connector
 delivery = ""
 #   name of a [[connectors]] entry that opens pull/merge requests (implies push)
+delete_merged_branches = false
+#   delete task and train branches once they landed in `base` (also on `remote` when pushing)
 
 [server]
 bind = "127.0.0.1:7878"
@@ -496,6 +502,7 @@ mod tests {
         assert_eq!(cfg.agent.provider, "claude");
         assert_eq!(cfg.integration.isolation, "bisect");
         assert!(cfg.integration.auto_train && cfg.integration.chain);
+        assert!(!cfg.integration.delete_merged_branches);
     }
 
     #[test]
