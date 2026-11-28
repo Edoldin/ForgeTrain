@@ -1122,7 +1122,22 @@ pub fn running_server(root: &Path) -> Option<Value> {
 
 #[cfg(test)]
 mod tests {
-    use super::is_loopback_host;
+    use super::{DASHBOARD, is_loopback_host};
+
+    #[test]
+    fn dashboard_keeps_configuration_in_the_options_tab() {
+        let between = |from: &str, to: &str| DASHBOARD.split_once(from).unwrap().1.split_once(to).unwrap().0;
+        let work = between(r#"id="work""#, r#"id="options""#);
+        let options = between(r#"id="options""#, "</main>");
+        for id in ["tasks", "filters", "trains", "events"] {
+            assert!(work.contains(&format!("id=\"{id}\"")), "the work view lacks {id}");
+        }
+        for id in ["accounts", "acctForm", "providers", "system", "version", "updateBtn", "settingsForm"] {
+            let attr = format!("id=\"{id}\"");
+            assert!(options.contains(&attr), "the options tab lacks {id}");
+            assert_eq!(DASHBOARD.matches(&attr).count(), 1, "{id}");
+        }
+    }
 
     #[test]
     fn loopback_hosts() {
