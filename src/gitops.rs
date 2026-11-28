@@ -1,6 +1,7 @@
 use anyhow::{Context, Result, bail};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::sync::OnceLock;
 
 fn base_cmd(cwd: &Path) -> Command {
     let mut c = Command::new("git");
@@ -85,6 +86,165 @@ pub fn commit_all(cwd: &Path, message: &str) -> Result<()> {
     git(cwd, &["add", "-A"])?;
     git_with_identity(cwd, &["commit", "--no-verify", "-q", "-m", message])?;
     Ok(())
+}
+
+/// "zdiff3" needs git 2.35; older versions refuse to merge with a style they do not know.
+fn conflict_style(cwd: &Path) -> &'static str {
+    static STYLE: OnceLock<&str> = OnceLock::new();
+    STYLE.get_or_init(|| {
+        let version = git(cwd, &["version"]).unwrap_or_default();
+        let mut parts = version.split_whitespace().nth(2).unwrap_or_default().split('.');
+        let mut next = || parts.next().and_then(|n| n.parse::<u32>().ok()).unwrap_or(0);
+        if (next(), next()) >= (2, 35) { "zdiff3" } else { "diff3" }
+    })
+}
+
+/// Options for the git commands that merge in a train workspace: conflict resolutions recorded by
+/// `rerere` (in the shared git directory) are reused, and `attributes` is an extra attributes file.
+/// They are passed on the command line, so the repository's configuration is never changed.
+pub fn merge_options(cwd: &Path, attributes: Option<&Path>) -> Vec<String> {
+    let mut settings = vec![
+        "rerere.enabled=true".to_string(),
+        "rerere.autoUpdate=true".to_string(),
+        format!("merge.conflictStyle={}", conflict_style(cwd)),
+    ];
+    if let Some(file) = attributes {
+        settings.push(format!("core.attributesFile={}", path_arg(file)));
+    }
+    settings.into_iter().flat_map(|s| ["-c".to_string(), s]).collect()
+}
+
+/// The user's own global attributes file, which `core.attributesFile` in [`merge_options`] replaces.
+pub fn global_attributes(cwd: &Path) -> String {
+    let configured = git(cwd, &["config", "--path", "core.attributesFile"]).ok().filter(|s| !s.is_empty());
+    let var = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from);
+    let file = configured.map(|f| cwd.join(f)).or_else(|| {
+        var("XDG_CONFIG_HOME")
+            .or_else(|| var("HOME").or_else(|| var("USERPROFILE")).map(|h| h.join(".config")))
+            .map(|d| d.join("git").join("attributes"))
+    });
+    file.and_then(|f| std::fs::read_to_string(f).ok()).unwrap_or_default()
+}
+
+/// Why a branch could not be merged.
+#[derive(Debug)]
+pub struct Conflict {
+    /// Paths left with conflicts.
+    pub files: Vec<String>,
+    pub error: String,
+}
+
+impl From<anyhow::Error> for Conflict {
+    fn from(e: anyhow::Error) -> Self {
+        Conflict { files: vec![], error: format!("{e:#}") }
+    }
+}
+
+fn merge_step(cwd: &Path, options: &[String], args: &[&str]) -> Result<Output> {
+    base_cmd(cwd)
+        .env("LC_ALL", "C") // rerere's messages are matched by `reused_resolution`
+        .env("GIT_EDITOR", ":")
+        .args(identity_args(cwd))
+        .args(options)
+        .args(args)
+        .output()
+        .with_context(|| format!("running git {} (is git installed?)", args.join(" ")))
+}
+
+/// True when a git command stopped on conflicts that `rerere` then resolved completely.
+fn reused_resolution(cwd: &Path, out: &Output) -> bool {
+    String::from_utf8_lossy(&out.stderr).contains("using previous resolution") && unmerged(cwd).is_empty()
+}
+
+fn unmerged(cwd: &Path) -> Vec<String> {
+    git(cwd, &["-c", "core.quotepath=false", "diff", "--name-only", "--diff-filter=U"])
+        .map(|s| s.lines().map(str::to_string).collect())
+        .unwrap_or_default()
+}
+
+fn failure(command: &str, out: &Output) -> String {
+    format!(
+        "git {command} failed: {}{}",
+        String::from_utf8_lossy(&out.stderr).trim(),
+        String::from_utf8_lossy(&out.stdout).trim()
+    )
+}
+
+/// Merge `rev` into HEAD with a merge commit. A failed merge leaves HEAD and the index as they were.
+pub fn merge(cwd: &Path, options: &[String], rev: &str, message: &str) -> std::result::Result<(), Conflict> {
+    let out = merge_step(cwd, options, &["merge", "--no-ff", "--no-edit", "-q", "-m", message, rev])?;
+    if out.status.success() {
+        return Ok(());
+    }
+    if reused_resolution(cwd, &out)
+        && git_ok(cwd, &["rev-parse", "--verify", "--quiet", "MERGE_HEAD"])
+        && merge_step(cwd, options, &["commit", "-q", "-m", message])?.status.success()
+    {
+        return Ok(());
+    }
+    let conflict = Conflict { files: unmerged(cwd), error: failure("merge", &out) };
+    let _ = git(cwd, &["merge", "--abort"]);
+    Err(conflict)
+}
+
+/// [`merge`], and when that conflicts, rebase a temporary copy of `branch` onto HEAD and merge the
+/// result. Conflicts reported are those of the plain merge.
+pub fn merge_branch(cwd: &Path, options: &[String], branch: &str, message: &str) -> std::result::Result<(), Conflict> {
+    let Err(conflict) = merge(cwd, options, branch, message) else { return Ok(()) };
+    merge_rebased(cwd, options, branch, message)
+        .map_err(|e| Conflict { error: format!("{}; after rebasing: {e:#}", conflict.error), files: conflict.files })
+}
+
+/// The merge commit keeps the original branch (not the rebased copy) as its second parent, so the
+/// task is still recognised as landed through ancestry. `branch` itself is not moved.
+fn merge_rebased(cwd: &Path, options: &[String], branch: &str, message: &str) -> Result<()> {
+    let onto = rev(cwd, "HEAD")?;
+    let tip = rev(cwd, branch)?;
+    let attached = current_branch(cwd);
+    git(cwd, &["checkout", "-q", "-f", "--detach", &tip])?;
+    let rebased = rebase(cwd, options, &onto, &tip);
+    match &attached {
+        Some(b) => git(cwd, &["checkout", "-q", "-f", b])?,
+        None => git(cwd, &["checkout", "-q", "-f", "--detach", &onto])?,
+    };
+    let tree = rebased?;
+    let commit = git_with_identity(cwd, &["commit-tree", &tree, "-p", &onto, "-p", &tip, "-m", message])?;
+    git(cwd, &["reset", "--hard", "-q", &commit])?;
+    Ok(())
+}
+
+/// Rebase the detached HEAD (at `tip`) onto `onto`; returns the resulting tree.
+fn rebase(cwd: &Path, options: &[String], onto: &str, tip: &str) -> Result<String> {
+    let mut stops = commits_ahead(cwd, onto, tip)?;
+    let mut out = merge_step(
+        cwd,
+        options,
+        &[
+            // Never move branches that point into the rebased range, such as the task's own.
+            "-c",
+            "rebase.updateRefs=false",
+            "-c",
+            "rebase.autoStash=false",
+            "rebase",
+            "--merge",
+            "--no-verify",
+            // A change picked upstream and reverted later must not be dropped silently.
+            "--reapply-cherry-picks",
+            "--empty=drop",
+            "-q",
+            onto,
+        ],
+    )?;
+    while !out.status.success() && stops > 0 && reused_resolution(cwd, &out) {
+        stops -= 1;
+        out = merge_step(cwd, options, &["rebase", "--continue"])?;
+    }
+    if !out.status.success() {
+        let error = failure("rebase", &out);
+        let _ = git(cwd, &["rebase", "--abort"]);
+        bail!(error);
+    }
+    tree(cwd, "HEAD")
 }
 
 /// Path string git accepts on every platform.
@@ -196,7 +356,14 @@ pub fn tree(cwd: &Path, rev: &str) -> Result<String> {
 /// Result tree of merging `a` and `b` without touching any worktree; None if it conflicts
 /// (or git is older than 2.38).
 pub fn merge_tree(cwd: &Path, a: &str, b: &str) -> Option<String> {
-    let out = output(cwd, &["merge-tree", "--write-tree", a, b]).ok()?;
+    merge_tree_with(cwd, &[], a, b)
+}
+
+/// [`merge_tree`] with extra git options (see [`merge_options`]).
+pub fn merge_tree_with(cwd: &Path, options: &[String], a: &str, b: &str) -> Option<String> {
+    let mut args: Vec<&str> = options.iter().map(String::as_str).collect();
+    args.extend(["merge-tree", "--write-tree", a, b]);
+    let out = output(cwd, &args).ok()?;
     if !out.status.success() {
         return None;
     }
@@ -242,4 +409,39 @@ pub fn ahead_behind(cwd: &Path, a: &str, b: &str) -> Option<(u64, u64)> {
 
 pub fn upstream_of(cwd: &Path, branch: &str) -> Option<String> {
     git(cwd, &["rev-parse", "--abbrev-ref", &format!("{branch}@{{upstream}}")]).ok().filter(|s| !s.is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rebasing_resolves_what_a_plain_merge_cannot() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        let write = |text: &str, message: &str| {
+            std::fs::write(d.join("f.txt"), text).unwrap();
+            commit_all(d, message).unwrap();
+        };
+        git(d, &["init", "-q", "-b", "main"]).unwrap();
+        git(d, &["config", "core.autocrlf", "false"]).unwrap();
+        write("a\n", "a");
+        git(d, &["checkout", "-q", "-b", "task"]).unwrap();
+        write("b\n", "a to b");
+        write("c\n", "b to c");
+        git(d, &["checkout", "-q", "main"]).unwrap();
+        // The first commit of the task is already upstream: merging sees both sides changing "a".
+        write("b\n", "the same change, made upstream");
+        let (onto, tip) = (rev(d, "HEAD").unwrap(), rev(d, "task").unwrap());
+        let options = merge_options(d, None);
+        let conflict = merge(d, &options, "task", "merge").unwrap_err();
+        assert_eq!(conflict.files, ["f.txt"]);
+        assert_eq!(rev(d, "HEAD").unwrap(), onto);
+
+        merge_branch(d, &options, "task", "merge task").unwrap();
+        assert_eq!(std::fs::read_to_string(d.join("f.txt")).unwrap(), "c\n");
+        assert_eq!(current_branch(d).as_deref(), Some("main"));
+        assert_eq!(git(d, &["log", "-1", "--format=%P"]).unwrap(), format!("{onto} {tip}"));
+        assert_eq!(rev(d, "task").unwrap(), tip, "the task branch is not moved");
+    }
 }

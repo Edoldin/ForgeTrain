@@ -222,10 +222,17 @@ fn conflicting_task_is_requeued_on_top_of_the_candidate() {
     let b = add(&r.root, "CONFLICT two");
     ft_ok(&r.root, &["run", "--limit", "5"]);
     let out = ft_ok(&r.root, &["train"]);
-    assert!(out.contains("1 requeued after a merge conflict"), "{out}");
+    assert!(out.contains("1 deferred") && !out.contains("requeued"), "{out}");
     let (winner, loser) = if status_of(&r.root, &a) == "integrable" { (a, b) } else { (b, a) };
-    assert_eq!(status_of(&r.root, &loser), "ready", "conflicting task goes back to the queue");
+    assert_eq!(status_of(&r.root, &loser), "completed", "a conflict inside the batch is not a rejection");
     let train1 = out.split_whitespace().nth(1).unwrap().to_string();
+    let first_head = git(&r.root, &["rev-parse", &format!("forgetrain/task-{loser}")]);
+
+    // The winner is now part of what the next train starts from: a conflict with that is a rejection.
+    let out = ft_ok(&r.root, &["train"]);
+    assert!(out.contains("1 requeued after a merge conflict"), "{out}");
+    assert_eq!(status_of(&r.root, &loser), "ready", "conflicting task goes back to the queue");
+    assert_eq!(git(&r.root, &["rev-parse", &format!("forgetrain/prev-{loser}")]), first_head);
 
     // The retry starts from the unlanded candidate, so the next (stacked) train merges cleanly.
     ft_ok(&r.root, &["run"]);
@@ -233,21 +240,100 @@ fn conflicting_task_is_requeued_on_top_of_the_candidate() {
     assert!(log.contains(&format!("worktree from candidate of train {train1}")), "{log}");
     let prompt = std::fs::read_to_string(r.root.join(format!(".forgetrain/logs/{loser}.prompt.md"))).unwrap();
     assert!(prompt.contains("previous attempt was discarded"), "{prompt}");
+    assert!(prompt.contains("merge conflict with the base in: shared.txt"), "{prompt}");
+    assert!(prompt.contains(&format!("kept in branch forgetrain/prev-{loser}")), "{prompt}");
     let out = ft_ok(&r.root, &["train"]);
     assert!(out.contains("passed") && out.contains(&format!("Stacked on train {train1}")), "{out}");
     assert_eq!(status_of(&r.root, &winner), "integrable");
     assert_eq!(status_of(&r.root, &loser), "integrable");
 
-    // With retries exhausted a further conflict is final.
+    // With retries exhausted a further conflict with the base is final.
     let mut cfg = std::fs::read_to_string(r.root.join("ForgeTrain.toml")).unwrap();
     cfg.push_str("\n[integration]\nconflict_retries = 0\nchain = false\n");
     std::fs::write(r.root.join("ForgeTrain.toml"), cfg).unwrap();
     let c = add(&r.root, "CONFLICT three");
     let d = add(&r.root, "CONFLICT four");
     ft_ok(&r.root, &["run", "--limit", "5"]);
+    let out = ft_ok(&r.root, &["train"]);
+    assert!(out.contains("1 deferred"), "{out}");
+    let candidate = out.lines().find(|l| l.starts_with("Candidate branch:")).unwrap();
+    let candidate = candidate.split_whitespace().nth(2).unwrap();
+    let (winner, loser) = if status_of(&r.root, &c) == "integrable" { (c, d) } else { (d, c) };
+    // Without chaining, the deferred task waits for the winner to land.
+    let out = ft_ok(&r.root, &["train"]);
+    assert!(out.contains("No completed tasks"), "{out}");
+    assert_eq!(status_of(&r.root, &loser), "completed");
+    git(&r.root, &["merge", "-q", "--no-ff", "--no-edit", candidate]);
     ft_ok(&r.root, &["train"]);
-    let statuses = [status_of(&r.root, &c), status_of(&r.root, &d)];
-    assert!(statuses.contains(&"failed".to_string()), "{statuses:?}");
+    assert_eq!(status_of(&r.root, &winner), "merged");
+    assert_eq!(status_of(&r.root, &loser), "failed");
+}
+
+#[test]
+fn tasks_appending_to_a_union_file_both_land() {
+    let r = setup(2, "[integration]\nunion_files = [\"CHANGELOG.md\", \"docs/*backlog*.md\"]\n");
+    std::fs::create_dir_all(r.root.join("docs")).unwrap();
+    for file in ["CHANGELOG.md", "docs/11-backlog-sim.md"] {
+        std::fs::write(r.root.join(file), "# Entries\n").unwrap();
+    }
+    git(&r.root, &["add", "CHANGELOG.md", "docs"]);
+    git(&r.root, &["commit", "-q", "-m", "append-only files"]);
+    let a = add(&r.root, "APPEND one");
+    let b = add(&r.root, "APPEND two");
+    ft_ok(&r.root, &["run", "--limit", "5"]);
+    let out = ft_ok(&r.root, &["train"]);
+    assert!(out.contains("passed") && out.contains("2 accepted, 0 rejected") && !out.contains("deferred"), "{out}");
+    let train = out.split_whitespace().nth(1).unwrap();
+    for file in ["CHANGELOG.md", "docs/11-backlog-sim.md"] {
+        let text = git(&r.root, &["show", &format!("forgetrain/train-{train}:{file}")]);
+        assert!(text.contains(&a) && text.contains(&b) && !text.contains("<<<<<<<"), "{file}: {text}");
+    }
+    // The rules apply to train merges only: nothing in the repository's own settings changed.
+    assert!(!r.root.join(".git/info/attributes").exists());
+    let config = std::fs::read_to_string(r.root.join(".git/config")).unwrap();
+    assert!(!config.contains("rerere") && !config.contains("attributesFile"), "{config}");
+}
+
+#[test]
+fn deferred_task_lands_in_a_later_train_without_a_new_agent_run() {
+    let r = setup(2, "");
+    let a = add(&r.root, "CONFLICT one");
+    let b = add(&r.root, "CONFLICT two");
+    ft_ok(&r.root, &["run", "--limit", "5"]);
+    let out = ft_ok(&r.root, &["train"]);
+    assert!(out.contains("1 accepted, 0 rejected, 1 deferred"), "{out}");
+    let train1 = out.split_whitespace().nth(1).unwrap().to_string();
+    let (winner, loser) = if status_of(&r.root, &a) == "integrable" { (a, b) } else { (b, a) };
+    assert_eq!(status_of(&r.root, &loser), "completed");
+    let shown = ft_ok(&r.root, &["task", "show", &loser]);
+    assert!(shown.contains("deferred") && shown.contains(&format!("conflicts with {winner} in this batch")), "{shown}");
+    let branch = format!("forgetrain/task-{loser}");
+    assert!(git(&r.root, &["branch", "--list", &branch]).contains(&loser), "the branch is kept");
+    let cost = field(&r.root, &loser, "cost_usd");
+
+    // Someone resolves the conflict once, elsewhere in the repository: rerere records it.
+    let scratch = r.root.parent().unwrap().join("scratch");
+    let path = scratch.to_string_lossy().replace('\\', "/");
+    git(&r.root, &["worktree", "add", "-q", "--detach", &path, &format!("forgetrain/train-{train1}")]);
+    let merge = Command::new("git")
+        .current_dir(&scratch)
+        .args(["-c", "rerere.enabled=true", "merge", "--no-edit", &branch])
+        .output()
+        .unwrap();
+    assert!(!merge.status.success(), "the two tasks conflict");
+    std::fs::write(scratch.join("shared.txt"), format!("{winner}\n{loser}\n")).unwrap();
+    git(&scratch, &["add", "shared.txt"]);
+    git(&scratch, &["-c", "rerere.enabled=true", "commit", "-q", "--no-edit"]);
+    git(&r.root, &["worktree", "remove", "--force", &path]);
+
+    let out = ft_ok(&r.root, &["train"]);
+    assert!(out.contains("passed") && out.contains(&format!("Stacked on train {train1}")), "{out}");
+    let train2 = out.split_whitespace().nth(1).unwrap();
+    assert_eq!(status_of(&r.root, &loser), "integrable");
+    assert_eq!(field(&r.root, &loser, "attempts"), 1, "no new agent run");
+    assert_eq!(field(&r.root, &loser, "cost_usd"), cost);
+    let shared = git(&r.root, &["show", &format!("forgetrain/train-{train2}:shared.txt")]);
+    assert_eq!(shared, format!("{winner}\n{loser}"));
 }
 
 #[test]
@@ -386,6 +472,7 @@ fn server_settings_are_saved_and_applied_without_a_restart() {
     assert_eq!(s["values"]["project.max_parallel"], 1, "{s}");
     assert_eq!(s["values"]["integration.auto_train"], false, "{s}");
     assert!(s["options"]["integration.isolation"].as_array().unwrap().contains(&"bisect".into()), "{s}");
+    assert_eq!(s["values"]["integration.union_files"], serde_json::json!([]), "{s}");
 
     // Saving requeues the running task, which the reloaded project picks up again.
     let sleeper = add(&r.root, "SLEEP reload");

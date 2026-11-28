@@ -22,6 +22,8 @@ pub enum SettingKind {
     /// Amount in USD.
     Amount,
     Flag,
+    /// List of text values.
+    List,
 }
 
 /// Settings the dashboard and `/api/settings` may change, as "table.key".
@@ -38,6 +40,7 @@ pub const SETTINGS: &[(&str, SettingKind)] = &[
     ("integration.auto_train", SettingKind::Flag),
     ("integration.isolation", SettingKind::Text),
     ("integration.chain", SettingKind::Flag),
+    ("integration.union_files", SettingKind::List),
     ("validation.flaky_retries", SettingKind::Count),
     ("server.poll_seconds", SettingKind::Count),
 ];
@@ -191,6 +194,9 @@ pub struct IntegrationConfig {
     pub isolation_workers: usize,
     /// Requeue a task rejected for a merge conflict this many times, from scratch on top of the current code.
     pub conflict_retries: u32,
+    /// Glob patterns (gitattributes syntax) of append-only files: trains merge them with `merge=union`,
+    /// keeping the lines of both sides.
+    pub union_files: Vec<String>,
     /// Push successful candidate branches to `remote`.
     pub push: bool,
     pub remote: String,
@@ -262,6 +268,7 @@ impl Default for IntegrationConfig {
             isolation_checks: None,
             isolation_workers: 2,
             conflict_retries: 1,
+            union_files: vec![],
             push: false,
             remote: "origin".into(),
             create_pr: false,
@@ -331,6 +338,12 @@ impl Config {
         }
         if self.integration.isolation_workers == 0 {
             bail!("integration.isolation_workers must be at least 1");
+        }
+        let bad = |p: &&String| {
+            p.trim().is_empty() || p.starts_with('!') || p.starts_with("[attr]") || p.contains(['\n', '\r'])
+        };
+        if let Some(p) = self.integration.union_files.iter().find(bad) {
+            bail!("integration.union_files: invalid pattern {p:?} (no empty, negated or multi-line patterns)");
         }
         if !KEEP_WORKTREES.contains(&self.project.keep_worktrees.as_str()) {
             bail!("project.keep_worktrees must be \"failed\", \"all\" or \"none\"");
@@ -412,6 +425,13 @@ impl Config {
             let mut value: toml_edit::Value = match kind {
                 SettingKind::Text => new.as_str().with_context(|| format!("{key} must be a text value"))?.into(),
                 SettingKind::Flag => new.as_bool().with_context(|| format!("{key} must be true or false"))?.into(),
+                SettingKind::List => new
+                    .as_array()
+                    .and_then(|list| list.iter().map(Json::as_str).collect::<Option<Vec<&str>>>())
+                    .with_context(|| format!("{key} must be a list of text values"))?
+                    .into_iter()
+                    .collect::<toml_edit::Array>()
+                    .into(),
                 SettingKind::Count => i64::from(
                     new.as_u64()
                         .and_then(|n| u32::try_from(n).ok())
@@ -542,6 +562,9 @@ isolation_workers = 2
 #   worktrees used at the same time by isolation = "parallel"
 conflict_retries = 1
 #   requeue a task rejected for a merge conflict, from scratch on top of the current code
+union_files = []
+#   append-only files whose conflicts trains solve by keeping both sides (merge=union),
+#   e.g. ["CHANGELOG.md", "docs/*backlog*.md"]
 push = false
 remote = "origin"
 create_pr = false
@@ -718,6 +741,13 @@ mod tests {
         // Missing tables and keys are added.
         let (out, cfg) = Config::edit_settings("# mine\r\n", &change(r#"{"integration.chain": false}"#)).unwrap();
         assert!(!cfg.integration.chain);
+        let globs = r#"{"integration.union_files": ["CHANGELOG.md", "docs/*backlog*.md"]}"#;
+        let (_, cfg) = Config::edit_settings("", &change(globs)).unwrap();
+        assert_eq!(cfg.integration.union_files, ["CHANGELOG.md", "docs/*backlog*.md"]);
+        for bad in [r#""CHANGELOG.md""#, "[1]", r#"[""]"#, r#"["!a.md"]"#] {
+            let bad = format!(r#"{{"integration.union_files": {bad}}}"#);
+            assert!(Config::edit_settings("", &change(&bad)).is_err(), "{bad}");
+        }
         assert!(out.contains("# mine\r\n") && out.contains("chain = false\r\n"), "{out:?}");
 
         for bad in [

@@ -3,6 +3,7 @@
 use crate::config::{AgentConfig, Config, ConnectorConfig};
 use crate::connectors::Connector;
 use crate::epics::Progress;
+use crate::gitops::Conflict;
 use crate::store::{NewSubtask, OutboxItem, Store, Task, Train, short_id};
 use crate::{accounts, agent, gitops, procs, split};
 use anyhow::{Context, Result, anyhow, bail};
@@ -137,6 +138,8 @@ struct Assembly {
     redundant: Vec<Task>,
     /// Rejected tasks whose only problem was a merge conflict.
     conflicted: HashSet<String>,
+    /// Tasks left for a later train, with the earlier tasks of this batch they conflict with.
+    deferred: Vec<(Task, Vec<String>)>,
 }
 
 /// State for culprit search during a failed train.
@@ -1040,6 +1043,76 @@ impl Engine {
         Ok(None)
     }
 
+    /// The accepted candidate the next train stacks on, if any, and a note when that is not possible.
+    fn train_parent(&self, base: &str, no_chain: bool) -> Result<(Option<Train>, String)> {
+        if !self.cfg.integration.chain || no_chain {
+            return Ok((None, String::new()));
+        }
+        let Some(p) = self.chain_parent(base)? else { return Ok((None, String::new())) };
+        let head = p.head_commit.clone().unwrap_or_default();
+        if !gitops::is_ancestor(&self.root, base, &head)
+            && gitops::merge_tree_with(&self.root, &self.merge_options(), &head, base).is_none()
+        {
+            let note = format!("; not chained on train {} (it conflicts with the updated base)", p.id);
+            return Ok((None, note));
+        }
+        Ok((Some(p), String::new()))
+    }
+
+    /// Completed tasks a train starting at `floor` can take, in queue order. A deferred task waits
+    /// until the tasks it conflicted with are no longer pending in a candidate outside `floor`.
+    fn train_queue(&self, floor: &str) -> Result<Vec<Task>> {
+        let mut queue = vec![];
+        for t in self.store.tasks(Some("completed"))? {
+            let waits = self.store.deferred_on(&t.id)?.iter().any(|id| {
+                self.store.task(id).is_ok_and(|other| {
+                    other.status == "integrable"
+                        && other.head_commit.is_some_and(|h| !gitops::is_ancestor(&self.root, &h, floor))
+                })
+            });
+            if !waits {
+                queue.push(t);
+            }
+        }
+        Ok(queue)
+    }
+
+    fn union_attributes(&self) -> PathBuf {
+        state_dir(&self.root).join("union.attributes")
+    }
+
+    /// Write the attributes file that applies `integration.union_files` to train merges. Git ignores
+    /// `info/attributes` of a linked worktree, and the shared one would affect the user's own merges.
+    fn write_union_attributes(&self) -> Result<()> {
+        let patterns = &self.cfg.integration.union_files;
+        if patterns.is_empty() {
+            return Ok(());
+        }
+        let mut text = gitops::global_attributes(&self.root);
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        for p in patterns {
+            // Patterns with blanks (or looking like comments) are quoted, C style.
+            if p.contains(char::is_whitespace) || p.starts_with(['#', '"']) {
+                let escaped = p.replace('\\', "\\\\").replace('"', "\\\"").replace('\t', "\\t");
+                text.push_str(&format!("\"{escaped}\" merge=union\n"));
+            } else {
+                text.push_str(&format!("{p} merge=union\n"));
+            }
+        }
+        let file = self.union_attributes();
+        if std::fs::read_to_string(&file).ok().as_deref() != Some(text.as_str()) {
+            std::fs::write(&file, text).with_context(|| format!("writing {}", file.display()))?;
+        }
+        Ok(())
+    }
+
+    fn merge_options(&self) -> Vec<String> {
+        let attributes = (!self.cfg.integration.union_files.is_empty()).then(|| self.union_attributes());
+        gitops::merge_options(&self.root, attributes.as_deref())
+    }
+
     /// Integrate a batch of completed tasks in a candidate branch on top of the base (or of the
     /// previous accepted candidate, when chaining). Failing tasks are isolated and rejected.
     pub fn train(&self, batch: Option<usize>, no_chain: bool) -> Result<Option<Train>> {
@@ -1057,29 +1130,20 @@ impl Engine {
         // Refresh the base and retire work that already landed, so it is neither re-integrated nor chained on.
         self.sync_landed(true)?;
         let base = self.base_commit(false)?;
+        self.write_union_attributes()?;
+        let (parent, chain_note) = self.train_parent(&base, no_chain)?;
+        let start = parent.as_ref().and_then(|p| p.head_commit.clone()).unwrap_or_else(|| base.clone());
         let n = batch.unwrap_or(self.cfg.integration.batch_size).max(1);
-        let mut tasks = self.store.tasks(Some("completed"))?; // queue (creation) order
+        let mut tasks = self.train_queue(&start)?;
         tasks.truncate(n);
         if tasks.is_empty() {
             return Ok(None);
-        }
-
-        let mut parent = if self.cfg.integration.chain && !no_chain { self.chain_parent(&base)? } else { None };
-        let mut chain_note = String::new();
-        if let Some(p) = &parent {
-            let head = p.head_commit.clone().unwrap_or_default();
-            if !gitops::is_ancestor(&self.root, &base, &head) && gitops::merge_tree(&self.root, &head, &base).is_none()
-            {
-                chain_note = format!("; not chained on train {} (it conflicts with the updated base)", p.id);
-                parent = None;
-            }
         }
 
         let tid = short_id();
         let branch = format!("forgetrain/train-{tid}");
         let ws = self.cfg.work_root(&self.root).join(format!("train-{tid}"));
         let log = self.log_path(&format!("train-{tid}"));
-        let start = parent.as_ref().and_then(|p| p.head_commit.clone()).unwrap_or_else(|| base.clone());
         self.store.create_train(&tid, &branch, &base, parent.as_ref().map(|p| p.id.as_str()))?;
         procs::log_line(
             &log,
@@ -1100,8 +1164,8 @@ impl Engine {
             }
             if parent.is_some() && !gitops::is_ancestor(&ws, &base, "HEAD") {
                 let msg = format!("Update ForgeTrain train {tid} with {}", self.cfg.project.base_ref());
-                gitops::git_with_identity(&ws, &["merge", "--no-ff", "--no-edit", "-q", "-m", &msg, &base])
-                    .context("merging the updated base into the chained candidate")?;
+                gitops::merge(&ws, &self.merge_options(), &base, &msg)
+                    .map_err(|c| anyhow!("merging the updated base into the chained candidate: {}", c.error))?;
             }
             Ok(())
         })();
@@ -1112,7 +1176,7 @@ impl Engine {
             let _ = gitops::remove_worktree(&self.root, &ws);
         }
 
-        let Assembly { accepted, rejected, redundant, conflicted } = match outcome {
+        let Assembly { accepted, rejected, redundant, conflicted, deferred } = match outcome {
             Ok(Some(r)) => r,
             Ok(None) => {
                 self.store.finish_train(&tid, "interrupted", head.as_deref(), &[], &[], None, "stopped by shutdown")?;
@@ -1128,9 +1192,19 @@ impl Engine {
 
         let mut requeued = 0;
         for (t, why) in &rejected {
-            let why = format!("rejected by train {tid}: {why}");
+            let mut why = format!("rejected by train {tid}: {why}");
             // A conflict is not the agent's fault: redo the task on top of the code it conflicted with.
-            let requeue = conflicted.contains(&t.id) && t.attempts <= self.cfg.integration.conflict_retries as i64;
+            let mut requeue = conflicted.contains(&t.id) && t.attempts <= self.cfg.integration.conflict_retries as i64;
+            if requeue {
+                // Redoing discards the branch, so another ref keeps the work reachable.
+                match self.keep_previous(t) {
+                    Ok(kept) => why.push_str(&format!("; the previous work is kept in branch {kept}")),
+                    Err(e) => {
+                        requeue = false;
+                        why.push_str(&format!("; not requeued, its branch could not be kept: {e:#}"));
+                    }
+                }
+            }
             if requeue {
                 self.store.transition_requeuing(&t.id, "failed", Some(&why))?;
                 self.retry(&t.id, true)?;
@@ -1144,6 +1218,11 @@ impl Engine {
             } else {
                 self.store.transition(&t.id, "failed", Some(&why))?;
             }
+        }
+        for (t, others) in &deferred {
+            self.store.set_deferred_on(&t.id, others)?;
+            let why = format!("conflicts with {} in this batch", others.join(", "));
+            self.store.event(Some(&t.id), Some(&tid), "deferred", &why)?;
         }
         for t in &redundant {
             self.store.transition(&t.id, "merged", None)?;
@@ -1162,6 +1241,9 @@ impl Engine {
         let mut details = format!("{} accepted, {} rejected", accepted.len(), rejected.len());
         if !redundant.is_empty() {
             details.push_str(&format!(", {} already in base", redundant.len()));
+        }
+        if !deferred.is_empty() {
+            details.push_str(&format!(", {} deferred", deferred.len()));
         }
         if requeued > 0 {
             details.push_str(&format!(", {requeued} requeued after a merge conflict"));
@@ -1190,18 +1272,45 @@ impl Engine {
     fn assemble(&self, ws: &Path, tasks: &[Task], log: &Path) -> Result<Option<Assembly>> {
         let stop = || self.stopping();
         let floor = gitops::rev(ws, "HEAD")?;
-        let mut out = Assembly { accepted: vec![], rejected: vec![], redundant: vec![], conflicted: HashSet::new() };
+        let mut out = Assembly {
+            accepted: vec![],
+            rejected: vec![],
+            redundant: vec![],
+            conflicted: HashSet::new(),
+            deferred: vec![],
+        };
 
         // 1. Merge everything. Conflicts are deterministic and need no tests to attribute.
         let mut merged = vec![];
         for t in tasks {
             let prev = gitops::rev(ws, "HEAD")?;
             match self.merge(ws, t) {
-                Err(e) => {
-                    procs::log_line(log, &format!("--- reject {}: merge conflict ({e:#})", t.id));
+                Err(conflict) => {
                     gitops::git(ws, &["reset", "--hard", "-q", &prev])?;
-                    out.conflicted.insert(t.id.clone());
-                    out.rejected.push((t.clone(), "merge conflict with the base or earlier tasks in the batch".into()));
+                    // Only a task that also conflicts without the rest of the batch is to blame.
+                    let found = if merged.is_empty() {
+                        Err(conflict)
+                    } else {
+                        let found = self.conflicting_with(ws, &floor, &merged, t);
+                        gitops::git(ws, &["reset", "--hard", "-q", &prev])?;
+                        found?
+                    };
+                    match found {
+                        Ok(others) => {
+                            let ids = others.join(", ");
+                            procs::log_line(log, &format!("--- defer {}: conflicts with {ids} in this batch", t.id));
+                            out.deferred.push((t.clone(), others));
+                        }
+                        Err(c) => {
+                            procs::log_line(log, &format!("--- reject {}: merge conflict ({})", t.id, c.error));
+                            let mut why = "merge conflict with the base".to_string();
+                            if !c.files.is_empty() {
+                                why.push_str(&format!(" in: {}", c.files.join(", ")));
+                            }
+                            out.conflicted.insert(t.id.clone());
+                            out.rejected.push((t.clone(), why));
+                        }
+                    }
                 }
                 Ok(()) if gitops::tree(ws, "HEAD")? == gitops::tree(ws, &prev)? => {
                     procs::log_line(log, &format!("--- {}: changes already in the base", t.id));
@@ -1320,6 +1429,33 @@ impl Engine {
         }
         out.rejected.extend(rejected);
         Ok(Some(out))
+    }
+
+    /// Why `t` did not merge after `earlier`: the conflict it has with `floor` alone (Err), or the
+    /// ids of the earlier tasks it conflicts with (all of them if only their combination does).
+    /// Moves the workspace; the caller resets it.
+    fn conflicting_with(
+        &self,
+        ws: &Path,
+        floor: &str,
+        earlier: &[Task],
+        t: &Task,
+    ) -> Result<std::result::Result<Vec<String>, Conflict>> {
+        gitops::git(ws, &["reset", "--hard", "-q", floor])?;
+        if let Err(c) = self.merge(ws, t) {
+            return Ok(Err(c));
+        }
+        let mut ids = vec![];
+        for e in earlier {
+            gitops::git(ws, &["reset", "--hard", "-q", floor])?;
+            if self.merge(ws, e).is_ok() && self.merge(ws, t).is_err() {
+                ids.push(e.id.clone());
+            }
+        }
+        if ids.is_empty() {
+            ids = earlier.iter().map(|e| e.id.clone()).collect();
+        }
+        Ok(Ok(ids))
     }
 
     /// isolation = "parallel": test every task alone on top of the floor, several at once in their
@@ -1496,14 +1632,20 @@ impl Engine {
         Ok(false)
     }
 
-    fn merge(&self, ws: &Path, t: &Task) -> Result<()> {
+    fn merge(&self, ws: &Path, t: &Task) -> std::result::Result<(), Conflict> {
         let branch = t.branch.as_deref().ok_or_else(|| anyhow!("task {} has no branch", t.id))?;
         let msg = format!("Merge ForgeTrain task {}: {}", t.id, t.title);
-        let r = gitops::git_with_identity(ws, &["merge", "--no-ff", "--no-edit", "-q", "-m", &msg, branch]);
-        if r.is_err() {
-            let _ = gitops::git(ws, &["merge", "--abort"]);
-        }
-        r.map(|_| ())
+        gitops::merge_branch(ws, &self.merge_options(), branch, &msg)
+    }
+
+    /// Point `forgetrain/prev-<id>` at the task's branch, so a redo does not lose the work.
+    fn keep_previous(&self, t: &Task) -> Result<String> {
+        let branch = t.branch.as_deref().ok_or_else(|| anyhow!("task {} has no branch", t.id))?;
+        let kept = format!("forgetrain/prev-{}", t.id);
+        let _g = self.git_lock.lock().unwrap();
+        let head = gitops::rev(&self.root, branch)?;
+        gitops::git(&self.root, &["update-ref", &format!("refs/heads/{kept}"), &head])?;
+        Ok(kept)
     }
 
     /// Discard an accepted candidate (and every train stacked on it): its tasks go back to
@@ -1993,8 +2135,9 @@ impl Engine {
                 eprintln!("[forgetrain] sync: {e:#}");
             }
         }
-        if auto_train && !self.train_running() {
-            let completed = self.store.count("completed")? as usize;
+        if auto_train && !self.train_running() && self.store.count("completed")? > 0 {
+            // Deferred tasks that cannot be integrated yet do not start trains.
+            let completed = self.train_queue(&self.integration_tip()?.0)?.len();
             // Ready tasks waiting for dependencies may need this very train, so they do not count.
             let idle = self.store.runnable()?.is_empty() && self.active.lock().unwrap().is_empty();
             if completed > 0 && (completed >= self.cfg.integration.batch_size || idle) {
