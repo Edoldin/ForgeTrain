@@ -1,0 +1,14 @@
+[project]
+target_branch = "main"
+work_dir = ".forgetrain/worktrees"
+max_parallel = 2
+train_batch_size = 3
+
+[agent]
+provider = "claude" # supported: claude, codex
+executable = "" # optional command override
+extra_args = []
+timeout_minutes = 60 # advisory only in current MVP
+
+[validation]
+commands = ["cargo test"]

@@ -4,131 +4,163 @@
 
 ForgeTrain is an open-source orchestration engine for autonomous software development. It coordinates AI coding agents across a controlled engineering lifecycle: task intake, scheduling, isolated execution, validation, batch integration, and recovery.
 
-Agents implement changes. ForgeTrain owns the workflow, state transitions, guardrails, and evidence needed to move those changes safely through a repository.
+Agents implement changes. ForgeTrain owns workflow state, guardrails, workspaces, and validation evidence.
 
-## Why ForgeTrain?
+## Status
 
-Running several coding agents is easy. Operating them as a reliable engineering team is not. Without centralized state and explicit policies, teams end up with duplicate tasks, conflicting worktrees, repeated tests, unbounded model spend, and integrations that depend on a human coordinator remembering every step.
+**Early MVP.** The current CLI supports task creation and tracking, ready-state transitions, isolated Git worktrees, Claude Code/Codex CLI execution, configured validation commands, and batch integration candidate creation. It is not yet a production-grade autonomous scheduler: concurrent execution, GitHub Issues sync, detailed telemetry, robust failure isolation, and automatic PR publishing remain future work.
 
-ForgeTrain aims to make that process repeatable and observable.
+## Quick start
 
-## Core workflow
+Requirements:
+- Rust stable toolchain
+- Git
+- Claude Code CLI (claude) or Codex CLI (codex) authenticated and installed
+- Shell environment capable of running configured validation commands
 
-```mermaid
-flowchart TD
-  A[Backlog] --> B[Readiness checks]
-  B --> C[Scheduler]
-  C --> D[Isolated agent workspace]
-  D --> E[Task validation]
-  E -->|Needs work| D
-  E -->|Complete| F[Integration queue]
-  F --> G[Batch integration]
-  G --> H[Full validation]
-  H -->|Pass| I[Controlled delivery]
-  H -->|Fail| J[Isolate failing task]
-  J --> C
-```
+Build from source:
 
-1. **Backlog:** import work from an issue tracker and maintain one canonical task identity.
-2. **Triage:** verify that a task is still relevant, sufficiently specified, and not already solved on the target branch.
-3. **Scheduling:** dispatch ready tasks within configurable concurrency and budget limits.
-4. **Development:** run each agent in an isolated workspace with repository-specific instructions.
-5. **Task validation:** require the configured build, tests, and acceptance checks before a task can enter the integration queue.
-6. **Integration trains:** group completed tasks and validate a batch against a stable target revision.
-7. **Recovery:** isolate failed work, preserve successful candidates, and requeue only what needs more development.
-8. **Delivery:** update the target branch only after the configured integration gates pass.
+    git clone https://github.com/Edoldin/ForgeTrain.git
+    cd ForgeTrain
+    cargo build --release
 
-## Design principles
+Initialize inside the repository agents will work on:
 
-- **Deterministic orchestration:** scripts and state machines handle routine transitions; models are invoked for reasoning and implementation.
-- **Isolation by default:** concurrent agents never share a mutable working directory.
-- **Explicit state:** task and execution state is persisted, not held only in chat history.
-- **Evidence-based transitions:** a task cannot become integrable without recorded validation results.
-- **Failure isolation:** one failing task should not discard unrelated successful work, provided independence can be demonstrated.
-- **Provider independence:** orchestration is separate from the coding-agent runtime.
-- **Least privilege:** agents should not receive credentials or permissions they do not need.
-- **Human-controlled delivery:** protected branches and merge policy remain authoritative.
+    forgetrain init
 
-## Planned components
+Review ForgeTrain.toml and configure agent/provider settings and project validation. The default example validation command is cargo test; change it to the target repository's actual test command.
 
-| Component | Responsibility |
-|---|---|
-| Backlog adapter | Synchronize tasks and tracker metadata |
-| Triage engine | Detect duplicates, stale work, dependencies, and readiness |
-| Scheduler | Enforce concurrency, priorities, and budgets |
-| Agent adapters | Launch Claude Code, Codex, OpenCode, local, or custom agents |
-| Workspace manager | Create and clean up isolated Git worktrees |
-| Validation engine | Run project-defined checks and capture evidence |
-| Integration train | Build and validate batches against a stable base |
-| Recovery manager | Retry, isolate, or escalate failed work |
-| Observability | Expose state, cost, throughput, and failure metrics |
+**Warning:** Review agent permissions and validation commands before running on important repositories.
 
-## Repository configuration
+## CLI
 
-ForgeTrain is intended to adapt to each repository. A project configuration will define:
+    # Create a task
+    forgetrain task add "Fix parser edge case" --description "Add regression coverage and fix the parsing bug."
 
-- build and test commands;
-- acceptance checks and quality gates;
-- agent instructions and available tools;
-- target branch and branch naming conventions;
-- maximum concurrent development agents;
-- integration batch size;
-- retry limits and timeout policies;
-- model preferences and execution budgets;
-- merge and approval requirements.
+    # List tasks
+    forgetrain task list
 
-The exact configuration schema and runtime are still under design.
+    # Inspect task
+    forgetrain task show 1a2b3c4d
 
-## Agent runtimes
+    # Mark a task ready for execution
+    forgetrain task ready 1a2b3c4d
 
-The architecture is intended to support multiple execution backends, including:
+    # Run a limited number of ready tasks (sequential in this MVP)
+    forgetrain run --limit 2
 
-- Claude Code;
-- OpenAI Codex;
-- OpenCode;
-- local model runtimes;
-- custom agent adapters.
+    # Assemble completed task branches into an integration candidate
+    forgetrain train
 
-No provider is required by the project vision. Runtime support will be added through explicit adapters rather than provider-specific orchestration logic.
+    # Set batch size for this train
+    forgetrain train --batch 4
 
-## Metrics
+    # Retry a failed task
+    forgetrain task retry 1a2b3c4d
 
-ForgeTrain should measure engineering outcomes, not just agent activity:
+    # Queue summary
+    forgetrain status
 
-- task cycle time;
-- active agent time versus queue and integration wait time;
-- throughput of successfully integrated tasks;
-- integration pass rate;
-- retries and recovery rate;
-- cost per task and per successful integration;
-- regression and rollback frequency.
+## Task lifecycle
 
-## Project status
+    Backlog -> Ready -> Running -> Completed -> Integrable
 
-ForgeTrain is at the initial design / MVP stage. The repository currently establishes the project direction and architecture; production orchestration, agent adapters, persistence, and integrations are not yet implemented.
+Task state is persisted in .forgetrain/state.sqlite3. Tasks must be explicitly marked ready. ForgeTrain creates one Git branch and worktree per task. The agent receives instructions to read repository guidance, stay within task scope, run relevant tests, and commit its work. ForgeTrain independently checks that a commit was created, the workspace is clean, and configured validation passes.
 
-The first implementation milestones are:
+## Agent providers
 
-1. Define a versioned task and execution state model.
-2. Implement a local persistent task queue and safe state transitions.
-3. Add a workspace manager based on Git worktrees.
-4. Add a provider-neutral agent runner interface.
-5. Implement task-level validation and evidence storage.
-6. Implement batch integration with failure isolation.
-7. Add GitHub Issues integration and a minimal operational CLI.
-8. Add metrics, restart recovery, and a dashboard.
+Claude Code:
 
-## Safety model
+    [agent]
+    provider = "claude"
+    executable = ""
+    extra_args = []
+    timeout_minutes = 60
 
-ForgeTrain must not treat an agent's claim that work is complete as proof. State transitions should be validated by the orchestrator. Integration must use a pinned base revision, preserve test evidence, and reject unexpected repository state changes. Destructive cleanup, credential access, and delivery to protected branches require explicit policy checks.
+Codex CLI:
+
+    [agent]
+    provider = "codex"
+    executable = ""
+    extra_args = []
+    timeout_minutes = 60
+
+Claude is invoked using print mode. Codex is invoked using exec mode. Verify the non-interactive CLI behavior against your installed version before unattended use.
+
+## Configuration
+
+ForgeTrain.toml is local and ignored by Git. ForgeTrain.toml.example is the reference template:
+
+    [project]
+    target_branch = "main"
+    work_dir = ".forgetrain/worktrees"
+    max_parallel = 2
+    train_batch_size = 3
+
+    [agent]
+    provider = "claude"
+    executable = ""
+    extra_args = []
+    timeout_minutes = 60
+
+    [validation]
+    commands = ["cargo test"]
+
+Validation commands execute through the local shell in each worktree. Only configure trusted commands. max_parallel is reserved for a future concurrent scheduler; current task execution is sequential.
+
+## Integration train
+
+The train command:
+1. Pins the current target branch commit as the candidate base.
+2. Creates an isolated train worktree and candidate branch.
+3. Merges selected completed task branches.
+4. Runs the configured validation suite on the combined candidate.
+5. Marks tasks integrable only when validation passes.
+
+ForgeTrain does not push, merge, or modify the target branch. Candidate branches should be reviewed and delivered through your normal branch protection and PR process. Failed batch validation leaves tasks in completed state and the candidate branch available for investigation. Conflict candidates are also preserved.
+
+## Safety and limitations
+
+- Agents run with the local user's permissions; ForgeTrain is not a sandbox.
+- Never put secrets in task descriptions or prompts.
+- Do not run agents against untrusted repositories without reviewing their permissions.
+- Agent CLIs can execute arbitrary code.
+- Shell validation commands are trusted project configuration.
+- No automated push or target-branch merge is performed.
+- Worktrees are retained for auditability and manual cleanup.
+- Timeout configuration is currently advisory; enforcement is not implemented.
+- Current task execution is sequential; max_parallel is not yet active.
+- Batch failure attribution and automatic task isolation are not yet implemented.
+
+## Roadmap
+
+- [x] CLI and local SQLite task store
+- [x] Explicit ready-state workflow
+- [x] Git worktree task isolation
+- [x] Initial Claude Code and Codex CLI adapters
+- [x] Project-defined validation commands
+- [x] Batch integration candidate creation
+- [x] Candidate safety: never modify target branch
+- [ ] Concurrent scheduler and hard resource limits
+- [ ] Timeout enforcement and cancellation
+- [ ] Structured validation evidence
+- [ ] Batch failure isolation / bisect
+- [ ] GitHub Issues and Projects synchronization
+- [ ] Automatic task deduplication and main-branch relevance checks
+- [ ] Restart recovery and idempotent jobs
+- [ ] Cost budgets and model routing
+- [ ] PR creation and approval flow
+- [ ] Dashboard and telemetry
+- [ ] Provider adapter/plugin interface
+- [ ] Sandboxing and permission controls
 
 ## Contributing
 
-Design discussions, bug reports, and implementation contributions are welcome. Until the runtime and contribution conventions are established, open an issue describing the proposed change and its expected behavior.
+Issues and pull requests are welcome. Discuss large architectural changes in an issue before implementation.
 
 ## License
 
-A license has not yet been selected. No reuse or redistribution terms should be assumed until a license is added.
+MIT. See LICENSE.
 
 ---
 
