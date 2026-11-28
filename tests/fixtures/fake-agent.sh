@@ -3,6 +3,16 @@
 # Like Claude Code with --output-format json, it ends with a JSON result line carrying the cost.
 cat > prompt-received.txt
 result() { printf '{"type":"result","total_cost_usd":0.25,"is_error":%s,"result":"%s","usage":{"input_tokens":100,"output_tokens":20}}\n' "$1" "$2"; }
+# Conflict repair: echo the prompt and keep both sides of shared.txt (unless KEEPMARKERS).
+if grep -q 'You are resolving a merge conflict' prompt-received.txt; then
+  cat prompt-received.txt; rm -f prompt-received.txt
+  case "$FORGETRAIN_TASK_TITLE" in
+    *KEEPMARKERS*) ;;
+    *) grep -v -e '^<<<<<<<' -e '^|||||||' -e '^=======' -e '^>>>>>>>' shared.txt > shared.tmp; mv shared.tmp shared.txt ;;
+  esac
+  printf '\nmodel=%s budget=%s\n' "$FORGETRAIN_MODEL" "$FORGETRAIN_BUDGET_USD"
+  result false "fake repair"; exit 0
+fi
 case "$FORGETRAIN_TASK_TITLE" in
   *SPLIT-BAD*) rm -f prompt-received.txt; result false 'I could not split this task.'; exit 0 ;;
   *SPLIT*) rm -f prompt-received.txt; echo changed > README.md

@@ -550,7 +550,7 @@ function taskRow(t, tree) {
   return `<tr${tree.depth ? ` class="nested" style="--depth:${Math.min(tree.depth, 4)}"` : ""}>
     <td class="id">${t.id}</td>
     <td class="main"><div class="tree"><div class="title">${esc(t.title)}</div>${desc}${why}${waits}${sub ? `<div class="sub">${sub}</div>` : ""}${epic}</div></td>
-    <td class="st">${statusChip(state, state === "running")}${t.priority != null ? ` <span class="chip" title="Priority ${t.priority}: lower runs first">P${t.priority}</span>` : ""}${t.cancel_requested ? `<div class="small">cancelling…</div>` : ""}<div class="small">${ago(t.updated_at)}</div></td>
+    <td class="st">${statusChip(state, state === "running")}${t.priority != null ? ` <span class="chip" title="Priority ${t.priority}: lower runs first">P${t.priority}</span>` : ""}${t.repair && ["ready","running"].includes(state) ? ` <span class="chip" title="This run only resolves a merge conflict">repair</span>` : ""}${t.cancel_requested ? `<div class="small">cancelling…</div>` : ""}<div class="small">${ago(t.updated_at)}</div></td>
     <td class="num small">${t.progress && !t.attempts ? "" : `<div>${t.attempts} ${t.attempts === 1 ? "try" : "tries"}</div>`}${cost}${t.model ? `<div class="mono">${esc(t.model)}</div>` : ""}${t.account ? `<div title="Agent account of the latest attempt">${esc(t.account)}</div>` : ""}</td>
     <td class="act"><div class="actions">${actionsFor(t)}</div></td></tr>`;
 }
@@ -996,6 +996,9 @@ const SETTING_GROUPS = [
     ["integration.chain", "Chain trains", "Build each train on the previous accepted candidate until it lands in the base."],
     ["integration.isolation", "Finding the culprit", "When a train fails: bisect (fewest runs), linear (one task at a time), parallel (each task alone) or none (reject the batch)."],
     ["integration.union_files", "Append-only files", "One pattern per line, e.g. CHANGELOG.md. Trains solve their conflicts by keeping both sides."],
+    ["integration.conflict_repair", "Repair conflicts", "Let an agent resolve only the conflict markers of a conflicting task before redoing it from scratch."],
+    ["integration.repair_model", "Repair model", "Model of conflict repairs. Empty uses the cheapest model of the agent."],
+    ["integration.repair_budget_usd", "Budget per repair (USD)", "Spending limit of one conflict repair. 0 = no limit.", 0],
   ]],
   ["Scheduler", [
     ["project.max_parallel", "Agents at the same time", "How many tasks run in parallel. More is faster, but needs more CPU, memory and usage allowance.", 1],

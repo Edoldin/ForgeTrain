@@ -8,6 +8,11 @@ configuration keys but existing `ForgeTrain.toml` files keep working.
 Makes the pipeline work for large projects (slow test suites, remote-first workflows) without workarounds.
 
 ### Added
+- **Conflict repair** (`integration.conflict_repair`, on by default): a task that conflicts with the base
+  is no longer redone right away. Its next run (phase "repair") merges its work into the integration tip
+  and a cheap agent (`integration.repair_model`, `integration.repair_budget_usd`) resolves only the
+  conflict markers, with a short prompt. The history shows e.g. "repaired conflict ($0.12)". If the repair
+  fails, the task is redone from scratch as `conflict_retries` allows.
 - **Options tab in the dashboard** (`#options`): agent accounts, agent CLIs, server status with version
   and updates, and all project and server settings (an inline form grouped by section, replacing the
   Settings dialog and now including `integration.union_files`). The Work tab only shows tasks, epics,

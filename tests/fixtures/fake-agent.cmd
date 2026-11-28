@@ -3,6 +3,7 @@ rem Fake coding agent for ForgeTrain end-to-end tests. Behaviour depends on the 
 rem Like Claude Code with --output-format json, it ends with a JSON result line carrying the cost.
 more > prompt-received.txt
 set "T=%FORGETRAIN_TASK_TITLE%"
+findstr /c:"You are resolving a merge conflict" prompt-received.txt >NUL && goto repair
 if not "%T:SPLIT-BAD=%"=="%T%" goto splitbad
 if not "%T:SPLIT=%"=="%T%" goto split
 if not "%T:SLEEP=%"=="%T%" (ping -n 121 127.0.0.1 >NUL & goto done)
@@ -47,4 +48,16 @@ exit /b 0
 :splitbad
 del prompt-received.txt
 echo {"type":"result","total_cost_usd":0.25,"is_error":false,"result":"I could not split this task."}
+exit /b 0
+:repair
+rem Conflict repair: echo the prompt and keep both sides of shared.txt (unless KEEPMARKERS).
+type prompt-received.txt
+del prompt-received.txt
+if not "%T:KEEPMARKERS=%"=="%T%" goto repaired
+findstr /v /b /c:"<<<<<<<" /c:"|||||||" /c:"=======" /c:">>>>>>>" shared.txt > shared.tmp
+move /Y shared.tmp shared.txt >NUL
+:repaired
+echo.
+echo model=%FORGETRAIN_MODEL% budget=%FORGETRAIN_BUDGET_USD%
+echo {"type":"result","total_cost_usd":0.25,"is_error":false,"result":"fake repair"}
 exit /b 0

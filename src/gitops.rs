@@ -114,6 +114,18 @@ pub fn merge_options(cwd: &Path, attributes: Option<&Path>) -> Vec<String> {
     settings.into_iter().flat_map(|s| ["-c".to_string(), s]).collect()
 }
 
+/// Options for the merge of a conflict repair. `rerere` is off, so that a resolution is not recorded
+/// (and reused by later trains) before it passed any check.
+pub fn repair_options(cwd: &Path, attributes: Option<&Path>) -> Vec<String> {
+    let mut options = merge_options(cwd, attributes);
+    for o in &mut options {
+        if o.starts_with("rerere.") {
+            *o = o.replace("=true", "=false");
+        }
+    }
+    options
+}
+
 /// The user's own global attributes file, which `core.attributesFile` in [`merge_options`] replaces.
 pub fn global_attributes(cwd: &Path) -> String {
     let configured = git(cwd, &["config", "--path", "core.attributesFile"]).ok().filter(|s| !s.is_empty());
@@ -185,6 +197,45 @@ pub fn merge(cwd: &Path, options: &[String], rev: &str, message: &str) -> std::r
     let conflict = Conflict { files: unmerged(cwd), error: failure("merge", &out) };
     let _ = git(cwd, &["merge", "--abort"]);
     Err(conflict)
+}
+
+/// Merge `rev` into HEAD with a merge commit, leaving a conflicted merge in progress. Returns the
+/// conflicted paths (none if the merge was committed).
+pub fn merge_leaving_conflicts(cwd: &Path, options: &[String], rev: &str, message: &str) -> Result<Vec<String>> {
+    let out = merge_step(cwd, options, &["merge", "--no-ff", "--no-edit", "-q", "-m", message, rev])?;
+    if out.status.success() {
+        return Ok(vec![]);
+    }
+    let files = unmerged(cwd);
+    if files.is_empty() {
+        bail!(failure("merge", &out));
+    }
+    Ok(files)
+}
+
+pub fn merging(cwd: &Path) -> bool {
+    git_ok(cwd, &["rev-parse", "--verify", "--quiet", "MERGE_HEAD"])
+}
+
+fn marker_lines(content: &[u8]) -> usize {
+    let marker = |l: &&[u8]| {
+        [&b"<<<<<<<"[..], b"|||||||", b">>>>>>>"]
+            .iter()
+            .any(|m| l.strip_prefix(*m).is_some_and(|rest| rest.first().is_none_or(u8::is_ascii_whitespace)))
+    };
+    content.split(|&b| b == b'\n').filter(marker).count()
+}
+
+/// Whether the worktree copy of `file` has more conflict marker lines than any of `revs` has.
+pub fn has_conflict_markers(cwd: &Path, file: &str, revs: &[&str]) -> bool {
+    let found = std::fs::read(cwd.join(file)).map(|c| marker_lines(&c)).unwrap_or(0);
+    let own = |rev: &&str| {
+        output(cwd, &["show", &format!("{rev}:{file}")])
+            .ok()
+            .filter(|o| o.status.success())
+            .map_or(0, |o| marker_lines(&o.stdout))
+    };
+    found > revs.iter().map(own).max().unwrap_or(0)
 }
 
 /// [`merge`], and when that conflicts, rebase a temporary copy of `branch` onto HEAD and merge the
