@@ -1188,6 +1188,9 @@ fn doctor(root: &Path) -> Result<()> {
             cfg.project.work_dir, cfg.project.keep_worktrees
         ),
     );
+    let delete = cfg.integration.delete_merged_branches;
+    let effect = if delete { "task and train branches are deleted once merged" } else { "branches are kept" };
+    line(Some(true), "merged branches", format!("delete_merged_branches = {delete} ({effect})"));
     let v = &cfg.validation;
     if v.task_checks().is_empty() && v.train_checks().is_empty() {
         line(None, "validation", "no checks configured; agent work is only checked for producing commits".into());

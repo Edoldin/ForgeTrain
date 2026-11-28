@@ -217,7 +217,7 @@ Restarting is safe. If the server dies, tasks left `running` are requeued on the
 | `forgetrain connector list\|status` | Connectors and their capabilities / pending and failed reports |
 | `forgetrain connector test NAME` or `-- CMD...` | Check a connector against the protocol (dry runs) |
 | `forgetrain status [--json]` | Queue summary |
-| `forgetrain clean [--failed]` | Remove worktrees of finished tasks (branches are kept) |
+| `forgetrain clean [--failed]` | Remove worktrees of finished tasks (branches are not touched) |
 | `forgetrain service install\|uninstall\|status` | Autostart at login |
 | `forgetrain mcp` | MCP server on stdio |
 | `forgetrain account list\|add\|login\|enable\|disable\|limit\|remove` | Agent accounts and their usage |
@@ -280,6 +280,7 @@ push = false
 remote = "origin"
 delivery = ""                        # [[connectors]] name that opens PRs/MRs (implies push)
 create_pr = false                    # shorthand for delivery through the built-in github connector
+delete_merged_branches = false       # delete task and train branches once they landed in the base
 
 [server]
 bind = "127.0.0.1:7878"               # used by the repository that starts the server; others join it
@@ -292,6 +293,14 @@ candidate; isolation checks (if set) run while looking for culprits, followed by
 checks on the accepted set. Every command gets `FORGETRAIN_STAGE=task|train|isolation`. The agent prompt
 lists the task checks and tells the agent *not* to run the full train suite itself. That instruction takes
 precedence over repository guidance such as a CLAUDE.md that says "run all tests before finishing".
+
+**Merged branches.** By default `forgetrain/task-<id>` and `forgetrain/train-<id>` branches are kept.
+With `delete_merged_branches = true`, the sync that detects landed work (`forgetrain sync`, also run by
+the server and before every train) deletes the branch and worktree of each task it marks merged, and the
+branches of landed trains. When ForgeTrain pushes (`push`, `delivery` or `create_pr`), they are deleted on
+`remote` too. A branch is kept while it is checked out or has further changes that are not in the base,
+and a train branch while a later candidate that has not landed is stacked on it. Each deletion is recorded
+as an event; a failed one is recorded too and does not fail the sync.
 
 **Isolation cost.** Only the train check that failed is re-run while looking for culprits. The checks that
 passed for the batch run once more at the end, on the accepted set. A failed batch of n tasks with one
@@ -312,8 +321,8 @@ exceed the limit by the cost of one step. Other agents can report cost by printi
 `forgetrain status`, `task list` and the dashboard show the spend.
 
 **Disk.** Each task worktree has its own build directory. Once a task is done its worktree is removed
-(`keep_worktrees = "failed"` keeps only failed ones for inspection; the branch always stays, and a retry
-recreates it). To share build output between worktrees, point the build cache at one place with
+(`keep_worktrees = "failed"` keeps only failed ones for inspection; the branch stays until it is merged and
+`delete_merged_branches` is on, and a retry recreates the worktree). To share build output between worktrees, point the build cache at one place with
 `project.env`, for example `CARGO_TARGET_DIR` (worktrees then wait for each other's builds) or
 `RUSTC_WRAPPER = "sccache"` (shared cache, parallel builds).
 

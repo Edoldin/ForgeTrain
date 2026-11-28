@@ -9,7 +9,8 @@ fetch = true
 work_dir = ".forgetrain/worktrees"
 max_parallel = 2
 keep_worktrees = "failed"
-#   task worktrees kept once done: failed (for inspection) | all | none; branches are always kept
+#   task worktrees kept once done: failed (for inspection) | all | none
+#   (branches are kept, see integration.delete_merged_branches)
 # env = { CARGO_TARGET_DIR = "/home/me/.cache/forgetrain-target" }
 #   extra environment for agents and checks, e.g. a build cache shared by all worktrees
 

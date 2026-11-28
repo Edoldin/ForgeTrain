@@ -228,6 +228,7 @@ impl Engine {
 
     /// Mark integrated (or completed) tasks whose changes are already in the base as `merged`,
     /// and trains whose tasks all landed as `landed`. Returns the number of tasks marked.
+    /// With `integration.delete_merged_branches`, their branches are deleted.
     pub fn sync_landed(&self, force_fetch: bool) -> Result<usize> {
         let base = self.base_commit(force_fetch)?;
         let mut n = 0;
@@ -241,10 +242,19 @@ impl Engine {
                     if status == "integrable" { "landed in the base" } else { "changes already present in the base" };
                 self.store.transition(&t.id, "merged", None)?;
                 self.store.event(Some(&t.id), None, "merged", note)?;
-                self.retire_worktree(&t.id, "merged");
+                if self.cfg.integration.delete_merged_branches {
+                    // The worktree goes too, whatever `keep_worktrees` says: it holds the branch.
+                    self.remove_task_worktree(&t.id);
+                    if let Some(branch) = &t.branch {
+                        self.delete_merged_branch((Some(&t.id), None), branch, head, &base);
+                    }
+                } else {
+                    self.retire_worktree(&t.id, "merged");
+                }
                 n += 1;
             }
         }
+        let mut landed = HashSet::new();
         for train in self.store.trains(200)? {
             if !matches!(train.status.as_str(), "passed" | "partial") || train.accepted.is_empty() {
                 continue;
@@ -254,10 +264,66 @@ impl Engine {
             let head_in_base = train.head_commit.as_deref().is_some_and(|h| gitops::is_ancestor(&self.root, h, &base));
             if all_merged || head_in_base {
                 self.store.set_train_status(&train.id, "landed", "all accepted tasks are in the base")?;
+                landed.insert(train.id);
             }
+        }
+        if self.cfg.integration.delete_merged_branches {
+            self.delete_landed_train_branches(&landed, &base)?;
         }
         *self.last_sync.lock().unwrap() = Some(Instant::now());
         Ok(n)
+    }
+
+    /// Delete the branches of landed trains, except those a train that has not landed yet is stacked on.
+    /// Looks at every landed train still having a branch, so one kept for that reason is deleted later.
+    fn delete_landed_train_branches(&self, just_landed: &HashSet<String>, base: &str) -> Result<()> {
+        let trains = self.store.trains(200)?;
+        let stacked_on: HashSet<&str> = trains
+            .iter()
+            .filter(|t| matches!(t.status.as_str(), "running" | "passed" | "partial"))
+            .filter_map(|t| t.parent.as_deref())
+            .collect();
+        for t in trains.iter().filter(|t| t.status == "landed" && !stacked_on.contains(t.id.as_str())) {
+            // Without a local branch there is only something left to do (on the remote) when it just landed.
+            if let Some(head) = t.head_commit.as_deref()
+                && (just_landed.contains(&t.id) || gitops::branch_exists(&self.root, &t.branch))
+            {
+                self.delete_merged_branch((None, Some(&t.id)), &t.branch, head, base);
+            }
+        }
+        Ok(())
+    }
+
+    /// Delete a merged ForgeTrain branch, locally and (when ForgeTrain pushes) on the remote. It is kept
+    /// if it is checked out, or if it moved past `head` with changes that are not in the base.
+    /// Failures are recorded as events; they never fail the caller.
+    fn delete_merged_branch(&self, (task, train): (Option<&str>, Option<&str>), branch: &str, head: &str, base: &str) {
+        let record = |kind: &str, details: String| {
+            let _ = self.store.event(task, train, kind, &details);
+        };
+        {
+            let _g = self.git_lock.lock().unwrap();
+            if gitops::branch_exists(&self.root, branch) {
+                let merged = gitops::rev(&self.root, &format!("refs/heads/{branch}"))
+                    .is_ok_and(|tip| tip == head || gitops::already_contains(&self.root, base, &tip));
+                if !merged || gitops::is_checked_out(&self.root, branch) {
+                    return;
+                }
+                if let Err(e) = gitops::delete_branch(&self.root, branch) {
+                    record("branch_delete_failed", format!("{branch}: {e:#}"));
+                    return;
+                }
+                record("branch_deleted", branch.to_string());
+            }
+        }
+        if self.cfg.integration.push || self.delivery_connector().is_some() {
+            let remote = &self.cfg.integration.remote;
+            match gitops::delete_remote_branch(&self.root, remote, branch) {
+                Ok(true) => record("branch_deleted", format!("{branch} on {remote}")),
+                Ok(false) => {}
+                Err(e) => record("branch_delete_failed", format!("{e:#}")),
+            }
+        }
     }
 
     // ---------------------------------------------------------------- tasks
@@ -346,9 +412,12 @@ impl Engine {
             "none" => false,
             _ => status == "failed",
         };
-        if keep {
-            return;
+        if !keep {
+            self.remove_task_worktree(id);
         }
+    }
+
+    fn remove_task_worktree(&self, id: &str) {
         if let Ok(t) = self.store.task(id)
             && let Some(ws) = &t.workspace
         {
