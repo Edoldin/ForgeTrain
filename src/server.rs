@@ -188,6 +188,7 @@ pub fn status_json(e: &Engine) -> Result<Value> {
         "train_checks": e.cfg.validation.train_checks(),
         "isolation": e.cfg.integration.isolation,
         "chain": e.cfg.integration.chain,
+        "land": e.cfg.integration.land,
         "connectors": e.cfg.connectors.iter().map(|c| json!({ "name": c.name, "import": c.import })).collect::<Vec<_>>(),
         "reports": { "pending": reports.0, "failed": reports.1 },
         "spend": { "last_24h": e.store.spend(Some(24))?, "total": e.store.spend(None)?, "daily_budget": e.cfg.agent.daily_budget_usd },
@@ -416,7 +417,12 @@ async fn sync(Extension(st): Extension<Arc<Project>>) -> ApiResult {
     if e.train_running() {
         return Err(ApiError(StatusCode::CONFLICT, "an integration train is running".into()));
     }
-    let n = blocking(move || e.sync_landed(true)).await?;
+    let n = blocking(move || {
+        let n = e.sync_landed(true)?;
+        e.land()?;
+        Ok(n)
+    })
+    .await?;
     Ok(Json(json!({ "merged": n })))
 }
 
