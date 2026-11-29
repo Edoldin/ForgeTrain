@@ -12,6 +12,7 @@ mod login;
 mod mcp;
 mod overlap;
 mod procs;
+mod remote;
 mod server;
 mod split;
 mod store;

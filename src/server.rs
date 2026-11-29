@@ -3,6 +3,7 @@
 use crate::config::Config;
 use crate::engine::{self, Engine, RunnerLock, SHUTDOWN};
 use crate::procs;
+use crate::remote;
 use crate::sysmon;
 use anyhow::{Context, Result, bail};
 use axum::extract::{Extension, Path as UrlPath, Query, Request, State};
@@ -55,7 +56,15 @@ pub struct Hub {
     monitor: Mutex<sysmon::Monitor>,
     started: Instant,
     url: String,
+    /// The address listened on.
+    addr: SocketAddr,
     token: Option<String>,
+    /// Where `token` comes from: "env", "config" or "stored".
+    token_source: Option<&'static str>,
+    /// `serve --bind`, which a restart keeps unless another address was saved meanwhile.
+    cli_bind: Option<String>,
+    /// A listen address was saved from the dashboard since this server started.
+    bind_saved: std::sync::atomic::AtomicBool,
     scheduler: bool,
 }
 
@@ -123,6 +132,7 @@ async fn auth(State(hub): State<Arc<Hub>>, headers: HeaderMap, mut req: Request,
         || path.starts_with("/api/accounts")
         || path.starts_with("/api/providers")
         || path.starts_with("/api/github")
+        || path.starts_with("/api/remote")
         || path.starts_with("/api/update");
     if api && !hub_wide {
         // Pick the project: ?project=NAME or the X-ForgeTrain-Project header; default: the first one.
@@ -159,7 +169,9 @@ async fn dashboard() -> impl IntoResponse {
 }
 
 async fn health() -> Json<Value> {
-    Json(json!({ "ok": true, "version": env!("CARGO_PKG_VERSION") }))
+    // `instance` tells a restarted server from the one before it.
+    static INSTANCE: std::sync::LazyLock<String> = std::sync::LazyLock::new(crate::store::short_id);
+    Json(json!({ "ok": true, "version": env!("CARGO_PKG_VERSION"), "instance": *INSTANCE }))
 }
 
 async fn status(Extension(st): Extension<Arc<Project>>) -> ApiResult {
@@ -845,6 +857,58 @@ async fn update_now(State(hub): State<Arc<Hub>>) -> ApiResult {
     Ok(Json(json!({ "updated": tag, "restarting": true })))
 }
 
+/// Where the server listens and with which token, now and after a restart.
+async fn remote_info(State(hub): State<Arc<Hub>>) -> ApiResult {
+    blocking(move || Ok(Json(hub.remote_json()?))).await
+}
+
+#[derive(Deserialize)]
+struct RemoteReq {
+    mode: String,
+    #[serde(default)]
+    address: String,
+}
+
+/// Save the address to listen on; it applies when the server restarts.
+async fn remote_save(State(hub): State<Arc<Hub>>, Json(body): Json<RemoteReq>) -> ApiResult {
+    blocking(move || {
+        let bind = remote::bind_for(&body.mode, &body.address, hub.addr.port(), remote::tailscale_ip())?;
+        let addr = remote::check_bind(&bind, hub.addr)?;
+        if !addr.ip().is_loopback() && remote::startup_token(&hub.configured()?.token).is_none() {
+            bail!("generate an API token first: other devices can only be let in with one");
+        }
+        remote::save_bind(&bind)?;
+        hub.bind_saved.store(true, Ordering::SeqCst);
+        Ok(Json(hub.remote_json()?))
+    })
+    .await
+}
+
+/// The token (the one in force after a restart) and QR codes that include it. Only for a dashboard
+/// that authenticated itself, which an open server never asks for.
+async fn remote_token(State(hub): State<Arc<Hub>>) -> ApiResult {
+    if hub.token.is_none() {
+        return Err(ApiError(StatusCode::FORBIDDEN, "the token is only shown to an authenticated dashboard".into()));
+    }
+    blocking(move || {
+        let token = remote::startup_token(&hub.configured()?.token).map(|(t, _)| t).or_else(|| hub.token.clone());
+        let urls = remote::urls(hub.next_addr()?.1, remote::tailscale_ip(), token.as_deref());
+        Ok(Json(json!({ "token": token, "urls": urls })))
+    })
+    .await
+}
+
+/// Generate or rotate the stored token; it applies when the server restarts.
+async fn remote_rotate(State(hub): State<Arc<Hub>>, Json(_): Json<Value>) -> ApiResult {
+    let configured = Arc::clone(&hub);
+    let external = blocking(move || Ok(remote::external_token(&configured.configured()?.token))).await?;
+    if external.is_some() {
+        let msg = "the token is set by FORGETRAIN_TOKEN or server.token; remove that to manage it here";
+        return Err(ApiError(StatusCode::CONFLICT, msg.into()));
+    }
+    blocking(|| Ok(Json(json!({ "token": remote::generate_token()?, "restart_needed": true })))).await
+}
+
 async fn hub_restart() -> ApiResult {
     RESTART.store(true, Ordering::SeqCst);
     SHUTDOWN.store(true, Ordering::SeqCst);
@@ -941,6 +1005,8 @@ fn router(hub: Arc<Hub>) -> Router {
         .route("/api/system", get(system))
         .route("/api/hub/shutdown", post(hub_shutdown))
         .route("/api/hub/restart", post(hub_restart))
+        .route("/api/remote", get(remote_info).post(remote_save))
+        .route("/api/remote/token", get(remote_token).post(remote_rotate))
         .route("/api/update", get(update_info).post(update_now))
         .route("/api/accounts", get(list_accounts).post(add_account))
         .route("/api/accounts/{id}", post(update_account).delete(remove_account))
@@ -1039,7 +1105,9 @@ pub fn attach_to_hub(root: &Path, token: Option<&str>) -> Result<Option<(String,
     let v: Value = serde_json::from_str(&resp).unwrap_or(Value::Null);
     match code {
         200 => Ok(Some((url, v["name"].as_str().unwrap_or_default().to_string()))),
-        401 => bail!("the ForgeTrain server at {url} uses a different API token (server.token / FORGETRAIN_TOKEN)"),
+        401 => {
+            bail!("the ForgeTrain server at {url} uses a different API token (check FORGETRAIN_TOKEN and server.token)")
+        }
         _ => bail!(
             "the ForgeTrain server at {url} could not add this repository: {}",
             v["error"].as_str().unwrap_or(&resp)
@@ -1063,6 +1131,46 @@ impl Hub {
             Some(n) => list.iter().find(|p| p.name == n).cloned(),
             None => list.first().cloned(),
         }
+    }
+
+    /// The [server] configuration a restart would read: that of the first project, as it is on disk.
+    fn configured(&self) -> Result<crate::config::ServerConfig> {
+        let first = self.project(None).context("no project is attached to this server")?;
+        Ok(Config::load(&first.engine.root)?.server)
+    }
+
+    /// The listen address a restart would use, as written and resolved.
+    fn next_addr(&self) -> Result<(String, SocketAddr)> {
+        let cli = self.cli_bind.clone().filter(|_| !self.bind_saved.load(Ordering::SeqCst));
+        let bind = match cli.or_else(remote::saved_bind) {
+            Some(b) => b,
+            None => self.configured()?.bind,
+        };
+        let mut addr = remote::resolve(&bind)?;
+        if addr.port() == 0 {
+            addr.set_port(self.addr.port());
+        }
+        Ok((bind, addr))
+    }
+
+    fn remote_json(&self) -> Result<Value> {
+        let tailscale = remote::tailscale_ip();
+        let (bind, next) = self.next_addr()?;
+        let external = remote::external_token(&self.configured()?.token).map(|(_, source)| source);
+        let pending = external.is_none() && remote::token_pending();
+        Ok(json!({
+            "listen": self.addr.to_string(),
+            "bind": bind,
+            "mode": remote::mode(next, tailscale),
+            "tailscale_ip": tailscale,
+            "urls": remote::urls(self.addr, tailscale, None),
+            "next_urls": remote::urls(next, tailscale, None),
+            "token": {
+                "required": self.token.is_some(), "source": self.token_source,
+                "external": external, "pending": pending,
+            },
+            "restart_needed": pending || next != self.addr,
+        }))
     }
 
     fn save_registry(&self) {
@@ -1284,6 +1392,30 @@ fn project_name(root: &Path) -> String {
 pub struct ServeOptions {
     pub bind: Option<String>,
     pub scheduler: bool,
+    /// On a restart, the address the previous server listened on: its port is kept when the address
+    /// to use names none (port 0), and it is used again if the new one cannot be.
+    pub previous: Option<SocketAddr>,
+}
+
+fn listen(
+    rt: &tokio::runtime::Runtime,
+    bind: &str,
+    previous: Option<SocketAddr>,
+    has_token: bool,
+) -> Result<tokio::net::TcpListener> {
+    let mut addr = remote::resolve(bind)?;
+    if addr.port() == 0
+        && let Some(p) = previous
+    {
+        addr.set_port(p.port());
+    }
+    if !addr.ip().is_loopback() && !has_token {
+        bail!(
+            "refusing to listen on non-loopback address {addr} without an API token (generate one in the dashboard's Options while listening locally, or set server.token or FORGETRAIN_TOKEN)"
+        );
+    }
+    rt.block_on(tokio::net::TcpListener::bind(addr))
+        .with_context(|| format!("cannot listen on {addr} (port in use? change server.bind or pass --bind)"))
 }
 
 /// Serve `root`. If this user's shared server is already running, the repository is added to it;
@@ -1296,21 +1428,19 @@ pub fn serve(root: &Path, opts: ServeOptions) -> Result<()> {
         println!("Dashboard: {url}/?project={name}");
         return Ok(());
     }
-    let bind = opts.bind.unwrap_or_else(|| cfg.server.bind.clone());
-    let addr: SocketAddr = bind
-        .to_socket_addrs()
-        .with_context(|| format!("invalid bind address '{bind}'"))?
-        .next()
-        .with_context(|| format!("cannot resolve '{bind}'"))?;
-    if !addr.ip().is_loopback() && token.is_none() {
-        bail!(
-            "refusing to listen on non-loopback address {addr} without an API token (set server.token or FORGETRAIN_TOKEN)"
-        );
-    }
+    let (token, token_source) = remote::startup_token(&cfg.server.token).unzip();
+    let bind = opts.bind.clone().or_else(remote::saved_bind).unwrap_or_else(|| cfg.server.bind.clone());
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
-    let listener = rt
-        .block_on(tokio::net::TcpListener::bind(addr))
-        .with_context(|| format!("cannot listen on {addr} (port in use? change server.bind or pass --bind)"))?;
+    let listener = match (listen(&rt, &bind, opts.previous, token.is_some()), opts.previous) {
+        (Ok(l), _) => l,
+        // A restart must not leave the user without a server.
+        (Err(e), Some(previous)) => {
+            eprintln!("[forgetrain] {e:#}; listening on {previous} as before");
+            listen(&rt, &previous.to_string(), None, token.is_some())?
+        }
+        (Err(e), None) => return Err(e),
+    };
+    remote::activate_token()?;
     let local = listener.local_addr()?;
     let url = format!(
         "http://{}",
@@ -1326,7 +1456,11 @@ pub fn serve(root: &Path, opts: ServeOptions) -> Result<()> {
         monitor: Default::default(),
         started: Instant::now(),
         url: url.clone(),
+        addr: local,
         token,
+        token_source,
+        cli_bind: opts.bind.clone(),
+        bind_saved: Default::default(),
         scheduler: opts.scheduler,
     });
     let remembered = load_registry(); // read before attaching rewrites it
@@ -1351,6 +1485,9 @@ pub fn serve(root: &Path, opts: ServeOptions) -> Result<()> {
     println!("Dashboard: {url}/");
     if hub.token.is_some() {
         println!("API token required (Authorization: Bearer <token>).");
+    }
+    if hub.token_source == Some("stored") {
+        println!("The token is stored in {}; the CLI uses it by itself.", hub_dir().join("api-token").display());
     }
     println!(
         "Scheduler: {}. Other repositories join with 'forgetrain serve --detach'. Press Ctrl+C to stop.",
@@ -1396,8 +1533,10 @@ pub fn serve(root: &Path, opts: ServeOptions) -> Result<()> {
             std::process::exit(RESTART_EXIT_CODE);
         }
         let root = first_root.unwrap_or_else(|| root.to_path_buf());
-        let bind = local.to_string();
-        crate::cli::spawn_server(&root, Some(&bind), !opts.scheduler).context("restarting the server")?;
+        // The new server reads the configuration, listen address and token anew.
+        let bind = opts.bind.filter(|_| !hub.bind_saved.load(Ordering::SeqCst));
+        crate::cli::spawn_server(&root, bind.as_deref(), !opts.scheduler, Some(local))
+            .context("restarting the server")?;
         println!("ForgeTrain server restarted in the background.");
         return Ok(());
     }
@@ -1466,6 +1605,9 @@ mod tests {
         }
         assert!(DASHBOARD.contains("id=\"usageBtn\"") && DASHBOARD.contains("\"options/usage\""));
         for id in [
+            "remote",
+            "remoteForm",
+            "restartBtn",
             "usage",
             "accounts",
             "acctForm",

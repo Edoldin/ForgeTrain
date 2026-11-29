@@ -28,10 +28,14 @@ impl Isolated for Command {
         for var in ["ANTHROPIC_API_KEY", "GEMINI_API_KEY", "XAI_API_KEY"] {
             self.env_remove(var);
         }
+        for var in ["FORGETRAIN_TOKEN", "FORGETRAIN_SUPERVISED"] {
+            self.env_remove(var);
+        }
         self.env("FORGETRAIN_HOME", ft_home)
             .env("HOME", &user)
             .env("USERPROFILE", &user)
             .env("FORGETRAIN_CODEX", ft_home.join("no-codex"))
+            .env("FORGETRAIN_TAILSCALE", ft_home.join("no-tailscale"))
     }
 }
 
@@ -106,13 +110,71 @@ fn flag_check() -> &'static str {
     if cfg!(windows) { "if exist a.flag if exist b.flag exit 1" } else { "test ! -f a.flag || test ! -f b.flag" }
 }
 
+/// A test's temporary directory. Dropping it, also while a failed test unwinds, kills every process
+/// still running for it (servers and their agents) before the files are deleted.
+struct TestDir(tempfile::TempDir);
+
+impl TestDir {
+    fn new() -> Self {
+        TestDir(tempfile::tempdir().unwrap())
+    }
+
+    fn path(&self) -> &Path {
+        self.0.path()
+    }
+}
+
+impl Drop for TestDir {
+    fn drop(&mut self) {
+        let start = Instant::now();
+        // Again until none is left: a server being killed may just have started another process.
+        while kill_processes_of(self.path()) > 0 && start.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+/// Live processes working in a test directory or naming it in their command line (as a server
+/// does with `--repo`).
+fn processes_of(system: &mut sysinfo::System, dir: &Path) -> Vec<sysinfo::Pid> {
+    use sysinfo::{ProcessRefreshKind, ProcessStatus, ProcessesToUpdate, UpdateKind};
+    // The unique folder name, which survives symlinks and path spellings.
+    let name = dir.file_name().unwrap().to_string_lossy().into_owned();
+    let what = ProcessRefreshKind::nothing().with_cmd(UpdateKind::Always).with_cwd(UpdateKind::Always);
+    system.refresh_processes_specifics(ProcessesToUpdate::All, true, what);
+    system
+        .processes()
+        .iter()
+        .filter(|(pid, p)| {
+            pid.as_u32() != std::process::id()
+                && p.thread_kind().is_none()
+                && !matches!(p.status(), ProcessStatus::Zombie | ProcessStatus::Dead)
+                && (p.cmd().iter().any(|a| a.to_string_lossy().contains(&name))
+                    || p.cwd().is_some_and(|c| c.to_string_lossy().contains(&name)))
+        })
+        .map(|(pid, _)| *pid)
+        .collect()
+}
+
+/// Kill the processes of a test directory; returns how many were found.
+fn kill_processes_of(dir: &Path) -> usize {
+    let mut system = sysinfo::System::new();
+    let found = processes_of(&mut system, dir);
+    for pid in &found {
+        if let Some(p) = system.process(*pid) {
+            p.kill();
+        }
+    }
+    found.len()
+}
+
 struct Repo {
-    _dir: tempfile::TempDir,
+    _dir: TestDir,
     root: PathBuf,
 }
 
 fn setup(max_parallel: usize, extra: &str) -> Repo {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = TestDir::new();
     let root = dir.path().join("project");
     init_repo(&root, max_parallel, extra);
     Repo { _dir: dir, root }
@@ -575,11 +637,23 @@ fn completed_tasks_are_rebased_when_a_train_lands() {
 }
 
 fn http(url: &str, method: &str, path: &str, host: Option<&str>, body: Option<&str>) -> (u16, String) {
+    http_with(url, method, path, host, None, body)
+}
+
+fn http_with(
+    url: &str,
+    method: &str,
+    path: &str,
+    host: Option<&str>,
+    token: Option<&str>,
+    body: Option<&str>,
+) -> (u16, String) {
     let hostport = url.trim_start_matches("http://");
     let mut s = std::net::TcpStream::connect(hostport).unwrap();
     let body = body.unwrap_or("");
+    let auth = token.map(|t| format!("Authorization: Bearer {t}\r\n")).unwrap_or_default();
     let req = format!(
-        "{method} {path} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        "{method} {path} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n{auth}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
         host.unwrap_or(hostport),
         body.len()
     );
@@ -933,7 +1007,7 @@ fn flaky_check_is_retried() {
 
 #[test]
 fn remote_base_chained_trains_drop_and_landing() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = TestDir::new();
     let remote = dir.path().join("remote.git");
     let root = dir.path().join("project");
     let other = dir.path().join("other");
@@ -1504,7 +1578,7 @@ fn serve_dir(dir: PathBuf) -> String {
 #[cfg(target_os = "linux")]
 #[test]
 fn update_installs_a_verified_release() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = TestDir::new();
     let home = dir.path().join("ft-home");
     // A copy of the binary, so the update does not replace the one cargo built.
     let bin = dir.path().join("bin/forgetrain");
@@ -2328,7 +2402,7 @@ fn execution_placement_routes_between_this_machine_and_the_cloud() {
 
 /// A clone of a bare `remote.git` whose tasks start from `origin/main`.
 fn remote_repo(extra: &str) -> (Repo, PathBuf) {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = TestDir::new();
     let remote = dir.path().join("remote.git");
     let root = dir.path().join("project");
     let rs = remote.to_string_lossy().replace('\\', "/");
@@ -2883,4 +2957,114 @@ fn current_codex_login_reports_live_usage_and_falls_back_to_sessions() {
     assert_eq!((u["source"].as_str(), u["data_at"].as_str()), (Some("session"), Some("2026-01-01T00:00:00Z")), "{u}");
     assert_eq!(u["weekly"]["used_pct"], 33.0, "{u}");
     assert!(u["note"].as_str().unwrap().contains("live check failed"), "{u}");
+}
+
+#[test]
+fn harness_never_leaks_servers() {
+    let mut started = None;
+    let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let r = setup(1, "[server]\nbind = \"127.0.0.1:0\"\npoll_seconds = 1\n");
+        ft_ok(&r.root, &["serve", "--detach"]);
+        let dir = r._dir.path().to_path_buf();
+        assert!(!processes_of(&mut sysinfo::System::new(), &dir).is_empty(), "the running server is found");
+        started = Some((dir, server_url(&r.root)));
+        panic!("a test failing without stopping its server (expected)");
+    }));
+    assert!(failed.is_err());
+    let (dir, url) = started.expect("the server started");
+    assert!(!dir.exists());
+    assert_eq!(processes_of(&mut sysinfo::System::new(), &dir), vec![], "no process outlives its test");
+    assert!(std::net::TcpStream::connect(url.trim_start_matches("http://")).is_err(), "{url} is still served");
+}
+
+/// pid and URL of the server of `root`, as far as its file says.
+fn server_instance(root: &Path) -> (u64, String) {
+    let text = std::fs::read_to_string(root.join(".forgetrain/server.json")).unwrap_or_default();
+    let v: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+    (v["pid"].as_u64().unwrap_or(0), v["url"].as_str().unwrap_or_default().to_string())
+}
+
+#[test]
+fn rotated_token_and_new_address_apply_on_restart() {
+    let r = setup(1, "[integration]\nauto_train = false\n\n[server]\nbind = \"127.0.0.1:0\"\npoll_seconds = 1\n");
+    struct Guard(PathBuf);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let _ = ft(&self.0, &["stop", "--all"]);
+        }
+    }
+    let _guard = Guard(r.root.clone());
+    // No server yet and the output is a pipe: `serve` detaches by itself.
+    let out = ft_ok(&r.root, &["serve"]);
+    assert!(out.contains("is serving this repository") && out.contains("Server log:"), "{out}");
+    let url = server_url(&r.root);
+    let call = |url: &str, method: &str, path: &str, token: Option<&str>, body: Option<&str>| {
+        let (code, body) = http_with(url, method, path, None, token, body);
+        (code, serde_json::from_str::<Value>(&body).unwrap_or(Value::Null))
+    };
+    let restart = |url: &str, token: Option<&str>, new_url: &str| {
+        let before = server_instance(&r.root).0;
+        let (code, body) = call(url, "POST", "/api/hub/restart", token, Some("{}"));
+        assert_eq!(code, 200, "{body}");
+        wait_for("restarted", Duration::from_secs(60), || {
+            let (pid, url) = server_instance(&r.root);
+            pid != 0 && pid != before && url == new_url
+        });
+    };
+    let rotate = |url: &str, token: Option<&str>| {
+        let (code, body) = call(url, "POST", "/api/remote/token", token, Some("{}"));
+        assert_eq!(code, 200, "{body}");
+        body["token"].as_str().unwrap().to_string()
+    };
+
+    // An open server never reveals a token, and cannot be opened to others without one.
+    assert_eq!(call(&url, "GET", "/api/remote/token", None, None).0, 403);
+    let (code, body) = call(&url, "POST", "/api/remote", None, Some(r#"{"mode":"all"}"#));
+    assert!(code == 400 && body.to_string().contains("generate an API token first"), "{body}");
+    let (code, body) = call(&url, "GET", "/api/remote", None, None);
+    assert_eq!((code, body["mode"].as_str(), body["restart_needed"].as_bool()), (200, Some("local"), Some(false)));
+
+    let first = rotate(&url, None);
+    // Not in force before the restart: the server and the CLI go on as before.
+    assert_eq!(call(&url, "GET", "/api/status", None, None).0, 200);
+    ft_ok(&r.root, &["projects"]);
+    restart(&url, None, &url);
+    assert_eq!(call(&url, "GET", "/api/status", None, None).0, 401);
+    assert_eq!(call(&url, "GET", "/api/status", Some(&first), None).0, 200);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let file = home_for(&r.root).join("api-token");
+        assert_eq!(std::fs::metadata(file).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+    assert!(ft_ok(&r.root, &["projects"]).contains(&url), "the CLI uses the stored token");
+
+    // Rotate and move to another port; one restart applies both.
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let moved = format!("http://127.0.0.1:{port}");
+    let choice = json!({ "mode": "custom", "address": format!("127.0.0.1:{port}") }).to_string();
+    let (code, body) = call(&url, "POST", "/api/remote", Some(&first), Some(&choice));
+    assert_eq!((code, body["restart_needed"].as_bool()), (200, Some(true)), "{body}");
+    assert_eq!(body["next_urls"][0]["url"], format!("{moved}/"), "{body}");
+    let second = rotate(&url, Some(&first));
+    assert_ne!(first, second);
+    let (code, body) = call(&url, "GET", "/api/remote/token", Some(&first), None);
+    assert_eq!((code, body["token"].as_str()), (200, Some(second.as_str())), "{body}");
+    ft_ok(&r.root, &["projects"]);
+    restart(&url, Some(&first), &moved);
+    assert_eq!(call(&moved, "GET", "/api/status", Some(&first), None).0, 401);
+    assert_eq!(call(&moved, "GET", "/api/status", Some(&second), None).0, 200);
+    let (_, body) = call(&moved, "GET", "/api/remote", Some(&second), None);
+    assert_eq!(body["restart_needed"], false, "{body}");
+    assert_eq!(body["token"]["source"], "stored", "{body}");
+    assert!(!body.to_string().contains(&second), "{body}");
+    assert!(ft_ok(&r.root, &["projects"]).contains(&moved));
+    assert!(ft_ok(&r.root, &["stop", "--all"]).contains("Stopped"));
+
+    // A new start uses the saved address and token too.
+    ft_ok(&r.root, &["serve", "--detach"]);
+    assert_eq!(server_url(&r.root), moved);
+    assert_eq!(call(&moved, "GET", "/api/status", None, None).0, 401);
+    assert_eq!(call(&moved, "GET", "/api/status", Some(&second), None).0, 200);
+    assert!(ft_ok(&r.root, &["stop"]).contains("Stop"));
 }

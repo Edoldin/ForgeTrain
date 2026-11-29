@@ -193,6 +193,9 @@ details.panel[open] > summary::before { transform: rotate(45deg); }
 form.acct-form { display: grid; gap: 8px; margin-top: 8px; }
 select { font: inherit; color: var(--ink); background: var(--field); border: 1px solid var(--line); border-radius: 7px; padding: 7px 8px; width: 100%; }
 .seg { display: flex; flex-wrap: wrap; gap: 4px 12px; font-size: 12px; color: var(--muted); }
+.remote { display: flex; flex-direction: column; gap: 8px; font-size: 13px; }
+.remote .url { display: flex; flex-wrap: wrap; gap: 4px 10px; align-items: baseline; overflow-wrap: anywhere; }
+.remote .qr { flex-basis: 100%; } .remote .qr svg { display: block; width: 180px; height: 180px; border-radius: 6px; }
 .prov { display: grid; grid-template-columns: 1fr auto; gap: 2px 8px; align-items: center; padding: 7px 0; border-bottom: 1px solid var(--line); font-size: 13px; }
 .prov:last-child { border-bottom: 0; }
 .prov .small { grid-column: 1 / -1; }
@@ -410,6 +413,24 @@ button.help { flex: none; width: 18px; height: 18px; padding: 0; border-radius: 
         </form>
       </details>
     </section>
+    <section id="remote" aria-labelledby="remoteHead">
+      <div class="section-head"><h2 id="remoteHead">Remote access</h2><span class="small" id="remoteNote" role="status"></span></div>
+      <div class="remote">
+        <form class="acct-form" id="remoteForm">
+          <div class="seg" role="radiogroup" aria-label="Listen on">
+            <label><input type="radio" name="rMode" value="local"> This computer only (127.0.0.1)</label>
+            <label><input type="radio" name="rMode" value="all"> All interfaces</label>
+            <label id="rTailscaleWrap" hidden><input type="radio" name="rMode" value="tailscale"> Tailscale <span class="mono" id="rTailscale"></span></label>
+            <label><input type="radio" name="rMode" value="custom"> Custom</label>
+          </div>
+          <label class="field" id="rAddressWrap" hidden>Address <input type="text" id="rAddress" placeholder="IP or host, optionally with :port" autocomplete="off" autocapitalize="off" spellcheck="false"></label>
+          <div class="row" style="align-items:center"><span class="small">Applies when the server restarts.</span><div class="spacer"></div><button class="primary" type="submit" id="remoteSave">Save address</button></div>
+        </form>
+        <div id="remoteToken"></div>
+        <div id="remoteUrls"></div>
+        <div class="row" style="align-items:center"><span class="small" id="remotePending"></span><div class="spacer"></div><button type="button" id="restartBtn">Restart server</button></div>
+      </div>
+    </section>
     <section aria-labelledby="sysHead">
       <div class="section-head"><h2 id="sysHead">Server</h2><span class="small" id="sysNote"></span></div>
       <div class="sys" id="system"><div class="empty">Loading…</div></div>
@@ -465,11 +486,23 @@ let logTarget = null, lastOk = 0, lastError = "", inFlight = null, again = false
 
 function token() { try { return localStorage.getItem("forgetrain-token") || ""; } catch { return ""; } }
 function setToken(t) { try { localStorage.setItem("forgetrain-token", t); } catch {} }
+// A token generated here, which the server asks for once it has restarted.
+function nextToken() { try { return localStorage.getItem("forgetrain-next-token") || ""; } catch { return ""; } }
+function setNextToken(t) { try { t ? localStorage.setItem("forgetrain-next-token", t) : localStorage.removeItem("forgetrain-next-token"); } catch {} }
+// The QR code of Remote access can carry the token in the URL fragment, which is never sent anywhere.
+function takeUrlToken() {
+  const m = location.hash.match(/^#token=(.+)$/);
+  if (!m) return;
+  try { setToken(decodeURIComponent(m[1])); } catch {}
+  try { history.replaceState(null, "", location.pathname + location.search); } catch {}
+}
+takeUrlToken();
 
 // Every request has a timeout, so a stalled connection can never freeze the dashboard.
 async function api(path, opts = {}, timeout = TIMEOUT_MS) {
   const headers = { "Content-Type": "application/json" };
-  if (token()) headers["Authorization"] = "Bearer " + token();
+  const sent = token();
+  if (sent) headers["Authorization"] = "Bearer " + sent;
   if (project) headers["X-ForgeTrain-Project"] = project;
   const ctl = new AbortController();
   const t = setTimeout(() => ctl.abort(), timeout);
@@ -480,6 +513,9 @@ async function api(path, opts = {}, timeout = TIMEOUT_MS) {
     throw new Error(e.name === "AbortError" ? "the server did not answer in time" : "cannot reach the ForgeTrain server");
   } finally { clearTimeout(t); }
   if (r.status === 401) {
+    if (token() !== sent) return api(path, opts, timeout); // another request already got the new one
+    const next = nextToken();
+    if (next && next !== sent) { setToken(next); setNextToken(""); return api(path, opts, timeout); }
     const tok = prompt("This ForgeTrain server requires an API token:");
     if (tok) { setToken(tok); return api(path, opts, timeout); }
   }
@@ -1024,6 +1060,7 @@ async function refresh() {
     if (logTarget) loadLog();
     loadProviders(false);
     loadGithub(false);
+    loadRemote(false);
     loadSettings();
     loadUpdate(false);
     if (again) { again = false; await refresh(); }
@@ -1360,6 +1397,89 @@ function githubAction(el) {
   }
 }
 
+// ---------------------------------------------------------------- remote access
+let remote = null, remoteSecret = null, remoteAt = 0, remoteDirty = false, tokenQr = false;
+const TOKEN_SOURCES = { env: "the FORGETRAIN_TOKEN environment variable", config: "server.token in ForgeTrain.toml" };
+async function loadRemote(force) {
+  if (tab !== "options" || (!force && Date.now() - remoteAt < 15000)) return;
+  remoteAt = Date.now();
+  try {
+    const r = await api("/api/remote");
+    // Only a dashboard that logged in with the token can read it back.
+    remoteSecret = r.token.required ? await api("/api/remote/token") : null;
+    remote = r;
+    renderRemote();
+  } catch (e) { render("remoteNote", `<span title="${esc(e.message)}">not available</span>`); }
+}
+const remoteMode = () => document.querySelector('input[name="rMode"]:checked')?.value;
+function renderRemote() {
+  const r = remote, t = r.token;
+  render("remoteNote", `listening on <span class="mono">${esc(r.listen)}</span>`);
+  $("rTailscaleWrap").hidden = !r.tailscale_ip && r.mode !== "tailscale";
+  $("rTailscale").textContent = r.tailscale_ip || "";
+  if (!remoteDirty) {
+    for (const radio of document.querySelectorAll('input[name="rMode"]')) radio.checked = radio.value === r.mode;
+    $("rAddress").value = r.mode === "custom" ? r.bind : "";
+  }
+  $("rAddressWrap").hidden = remoteMode() !== "custom";
+  const state = t.external ? `Set by ${TOKEN_SOURCES[t.external]}; remove it there to manage the token here.`
+    : t.pending ? "A new token was generated. It applies when the server restarts."
+    : t.required ? "The API asks for a token." : "No token: only this computer can use the dashboard.";
+  render("remoteToken", `<div class="row" style="align-items:center"><span class="small">${esc(state)}</span><div class="spacer"></div>
+    ${remoteSecret ? `<button type="button" data-remote="copy" data-tip-id="remote-copy">Copy token</button>
+      <button type="button" data-remote="qr" data-tip-id="remote-qr" aria-pressed="${tokenQr}">${tokenQr ? "QR without token" : "QR with token"}</button>` : ""}
+    ${t.external ? "" : `<button type="button" data-remote="rotate" data-tip-id="remote-rotate">${t.required || t.pending ? "Rotate token" : "Generate token"}</button>`}</div>`);
+  const list = (urls) => urls.map(u => `<div class="url"><a href="${esc(u.url)}" target="_blank" rel="noopener noreferrer">${esc(u.url)}</a><span class="small">${esc(u.label)}</span>${u.qr ? `<div class="qr">${u.qr}</div>` : ""}</div>`).join("");
+  // With the token in it, a code logs the phone in; it matches the address and token after a restart.
+  const withToken = tokenQr && remoteSecret;
+  render("remoteUrls", (withToken ? `<div class="small">These codes contain the API token: anyone who scans one controls this server.${r.restart_needed ? " They work after the restart." : ""}</div>` + list(remoteSecret.urls)
+    : list(r.urls) + (r.restart_needed ? `<div class="small">After the restart:</div>` + list(r.next_urls) : "")));
+  $("remotePending").textContent = r.restart_needed ? "Restart to apply the changes." : "";
+  $("restartBtn").classList.toggle("primary", r.restart_needed);
+}
+function remoteAction(el) {
+  const action = el.dataset.remote;
+  if (action === "copy") copyText(remoteSecret.token).then(() => { el.textContent = "Copied"; setTimeout(() => { el.textContent = "Copy token"; }, 1500); })
+    .catch(() => prompt("Copy the API token:", remoteSecret.token));
+  if (action === "qr") { tokenQr = !tokenQr; renderRemote(); }
+  if (action === "rotate") {
+    if (remote.token.required && !confirm("Generate a new token? After the restart the old one stops working: other devices must log in again.")) return;
+    api("/api/remote/token", { method: "POST", body: "{}" }).then(r => { setNextToken(r.token); loadRemote(true); }).catch(showError);
+  }
+}
+async function saveRemote(ev) {
+  ev.preventDefault();
+  const body = { mode: remoteMode(), address: $("rAddress").value.trim() };
+  if (!body.mode) return;
+  try {
+    remote = await api("/api/remote", { method: "POST", body: JSON.stringify(body) });
+    remoteDirty = false;
+    loadRemote(true);
+  } catch (e) { showError(e); }
+}
+async function health() { return (await fetch("/api/health", { cache: "no-store", signal: AbortSignal.timeout(3000) })).json(); }
+async function restartServer() {
+  const agents = activeAgents ? ` ${activeAgents} running agent(s) will be stopped and their tasks requeued.` : "";
+  if (!confirm(`Restart the ForgeTrain server?${agents}`)) return;
+  const b = $("restartBtn"), off = $("offline");
+  let before, after;
+  try {
+    after = await api("/api/remote");
+    before = await health();
+    updating = true; b.disabled = true; // the restart owns the banner
+    await api("/api/hub/restart", { method: "POST", body: "{}" });
+  } catch (e) { updating = false; b.disabled = false; showError(e); return; }
+  off.hidden = false;
+  // The new address may not be this page's: link it, passing the token on as another origin lacks it.
+  const t = nextToken() || token(), login = t ? "#token=" + encodeURIComponent(t) : "";
+  off.innerHTML = "Restarting the server; this page reloads when it is back. If it does not, the server now listens elsewhere: " +
+    after.next_urls.map(u => `<a href="${esc(u.url + login)}">${esc(u.url)}</a>`).join(" ");
+  for (;;) {
+    await new Promise(r => setTimeout(r, 1000));
+    try { if ((await health()).instance !== before.instance) { location.reload(); return; } } catch {}
+  }
+}
+
 // ---------------------------------------------------------------- server resources
 const SYSTEM_MS = 5000;
 function fmtBytes(n) {
@@ -1471,7 +1591,7 @@ function openTab(name) {
   // Content above may still be loading: scroll now and again once the accounts are drawn.
   scrollToUsage = location.hash === "#" + USAGE_HASH;
   showUsageSection();
-  if (lastOk) { loadProviders(true); loadGithub(true); loadSettings(); }
+  if (lastOk) { loadProviders(true); loadGithub(true); loadRemote(true); loadSettings(); }
 }
 
 // ---------------------------------------------------------------- settings
@@ -1780,11 +1900,12 @@ $("legendClose").onclick = () => $("legendDlg").close();
 document.addEventListener("click", (ev) => {
   // Close an open action menu when clicking elsewhere.
   document.querySelectorAll("details.menu[open]").forEach(m => { if (!m.contains(ev.target)) m.open = false; });
-  const el = ev.target.closest("[data-act],[data-log],[data-trainlog],[data-droptrain],[data-filter],[data-chip],[data-showall],[data-project],[data-acct],[data-install],[data-github],[data-copy],[data-epic],[data-edit]");
+  const el = ev.target.closest("[data-act],[data-log],[data-trainlog],[data-droptrain],[data-filter],[data-chip],[data-showall],[data-project],[data-acct],[data-install],[data-github],[data-copy],[data-epic],[data-edit],[data-remote]");
   if (!el) return;
   if (el.dataset.epic) { toggleEpic(el.dataset.epic); return; }
   if (el.dataset.copy) { copyText(el.dataset.copy).then(() => { el.textContent = "copied"; setTimeout(() => el.textContent = "copy", 1500); }).catch(() => {}); return; }
   if (el.dataset.github) { githubAction(el); return; }
+  if (el.dataset.remote) { remoteAction(el); return; }
   if (el.dataset.install) {
     if (confirm(`Install ${PROVIDER_NAMES[el.dataset.install] || el.dataset.install} on the server's computer by running:\n\n${el.dataset.cmd}`)) {
       api(`/api/providers/${el.dataset.install}/install`, { method: "POST", body: "{}" })
@@ -1877,7 +1998,10 @@ $("views").addEventListener("keydown", (ev) => {
   ev.preventDefault();
   selectTab(TABS[next]); $("tab-" + TABS[next]).focus();
 });
-window.addEventListener("hashchange", () => openTab(tabFromHash()));
+window.addEventListener("hashchange", () => { takeUrlToken(); openTab(tabFromHash()); });
+$("restartBtn").onclick = restartServer;
+$("remoteForm").addEventListener("submit", saveRemote);
+$("remoteForm").addEventListener("input", () => { remoteDirty = true; $("rAddressWrap").hidden = remoteMode() !== "custom"; });
 $("updateBtn").onclick = runUpdate;
 $("usageBtn").onclick = () => selectTab(USAGE_HASH);
 $("cleanBtn").onclick = cleanMerged;

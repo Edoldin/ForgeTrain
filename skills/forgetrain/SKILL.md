@@ -49,7 +49,8 @@ Tools: `forgetrain_status`, `forgetrain_add_task`, `forgetrain_list_tasks`, `for
 
 ```sh
 forgetrain task add "Title" -d "Self-contained description with acceptance criteria" --ready
-forgetrain serve --detach      # scheduler + dashboard in the background (joins the running server if any)
+forgetrain serve --detach      # scheduler + dashboard in the background (joins the running server if any;
+                               # without a terminal plain `serve` detaches too, --foreground keeps it attached)
 forgetrain open                # dashboard in the browser
 forgetrain status
 forgetrain task show <id>      # history and last error
@@ -82,6 +83,14 @@ If an account `needs login`, the user can do it from any device: *Options* tab, 
 through the web* (claude, codex, grok, antigravity). `forgetrain account login NAME` does it in a terminal
 on the server. Logins and API keys are the user's: never ask them to paste codes, tokens or keys into the
 chat. Gemini CLI no longer serves free personal Google accounts; use the `antigravity` provider.
+
+## Remote access
+
+To use ForgeTrain from a phone or another computer, the user does it in the dashboard's Options tab,
+*Remote access*: generate a token, choose where to listen (this computer, all interfaces, Tailscale or
+custom) and *Restart server* (running tasks are requeued). Nothing to put in `.bashrc` or the config: the CLI
+reads the stored token by itself. Exposing the server and rotating the token are the user's decisions; never
+read the token file or ask them to paste the token into the chat.
 
 ## Settings
 

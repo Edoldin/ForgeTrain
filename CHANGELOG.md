@@ -8,6 +8,16 @@ configuration keys but existing `ForgeTrain.toml` files keep working.
 Makes the pipeline work for large projects (slow test suites, remote-first workflows) without workarounds.
 
 ### Added
+- **Remote access from the Options tab**: listen on this computer only, all interfaces, the detected
+  Tailscale address or a custom one, and generate or rotate the API token, with the access addresses, QR
+  codes drawn locally and a *Copy token* button. The token is stored in the per-user ForgeTrain directory
+  (owner-only) and used by the CLI and the server when neither `server.token` nor `FORGETRAIN_TOKEN` is
+  set. A **Restart server** button applies the changes: restarting now reads the configuration, listen
+  address and token anew instead of reusing the old address (and falls back to it if the new one fails).
+- `forgetrain serve` detaches by itself when no server runs and its output is not a terminal, printing the
+  log path; `--foreground` keeps it attached. Re-run `forgetrain service install` to update an installed
+  systemd unit (older units keep working).
+- The end-to-end tests kill every server they started, also when a test fails.
 - **Edit a task's title and description** after creating it: `forgetrain task edit ID --title ...
   --description ...` (or `--description-file FILE`), the `edit` action of the MCP
   `forgetrain_task_action` tool and an **Edit** button on the task in the dashboard. Allowed for backlog,

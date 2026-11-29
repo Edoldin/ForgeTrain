@@ -282,7 +282,8 @@ pub struct SchedulerConfig {
 pub struct ServerConfig {
     /// Address for the dashboard and HTTP API.
     pub bind: String,
-    /// API token. Required when binding to a non-loopback address. Env FORGETRAIN_TOKEN overrides.
+    /// API token. Required when binding to a non-loopback address. Env FORGETRAIN_TOKEN overrides;
+    /// without either, the token generated in the dashboard is used.
     pub token: String,
     /// Scheduler tick interval in seconds: how often the server looks for work to start.
     pub poll_seconds: u64,
@@ -603,11 +604,9 @@ impl Config {
         if p.is_absolute() { p } else { root.join(p) }
     }
 
+    /// The API token: FORGETRAIN_TOKEN, else server.token, else the one stored from the dashboard.
     pub fn token(&self) -> Option<String> {
-        std::env::var("FORGETRAIN_TOKEN")
-            .ok()
-            .filter(|t| !t.is_empty())
-            .or_else(|| Some(self.server.token.clone()).filter(|t| !t.is_empty()))
+        crate::remote::token(&self.server.token).map(|(t, _)| t)
     }
 
     /// Human-friendly config file written by `forgetrain init`.
@@ -729,7 +728,8 @@ avoid_overlap = true
 [server]
 bind = "127.0.0.1:7878"
 token = ""
-#   required for non-loopback binds (or set FORGETRAIN_TOKEN)
+#   required for non-loopback binds; leave empty and generate one in the dashboard (Options > Remote
+#   access), which also chooses the listen address, or set FORGETRAIN_TOKEN
 poll_seconds = 5
 
 [accounts]

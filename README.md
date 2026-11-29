@@ -71,9 +71,14 @@ ForgeTrain [do that](#landing).
 
 To start the server automatically when you log in: `forgetrain service install`.
 
+When no server is running and its output is not a terminal (a script, an agent, CI), `forgetrain serve`
+detaches by itself, as with `--detach`, and prints where the log is. Use `--foreground` to keep it attached,
+for example under a process supervisor or as a container's main process (`forgetrain service install`
+already does).
+
 The dashboard's **Work** tab shows the tasks, epics, integration trains and recent activity. All
 configuration is in its **Options** tab (`#options`): AI providers and usage (agent accounts and CLIs),
-server status and updates, and the project and server settings. The **Usage** button in the top bar shows
+[remote access](#remote-access), server status and updates, and the project and server settings. The **Usage** button in the top bar shows
 the fullest usage window (e.g. *Claude 68% wk*) and opens `#options/usage`.
 
 **One server for all your repositories.** Run `forgetrain serve --detach` in another repository and it
@@ -84,6 +89,32 @@ when none is left. `forgetrain stop --all` stops everything. The server remember
 serves them all again the next time it starts, so a single `forgetrain service install` is enough. The
 server's address, list of repositories and log live in a per-user folder (`~/.local/state/forgetrain`,
 `%LOCALAPPDATA%\forgetrain` on Windows, or `FORGETRAIN_HOME`).
+
+## Remote access
+
+To use the dashboard from a phone or another computer, open **Remote access** in the dashboard's *Options*
+tab on the server's computer. No file or environment variable needs editing:
+
+1. **Generate token**. Every device then needs it.
+2. Choose where to listen: *This computer only* (`127.0.0.1`), *All interfaces* (`0.0.0.0`), *Tailscale*
+   (offered when `tailscale ip -4` reports an address; `FORGETRAIN_TAILSCALE` names another executable) or
+   a *custom* address, and **Save address**. An address this computer cannot listen on is refused.
+3. **Restart server**. It reads the configuration, address and token anew, with all its repositories
+   (running agents are requeued). If the new address fails then, it listens on the previous one.
+
+The section lists the addresses to open, with a QR code (drawn locally) for those other devices can reach.
+A logged-in dashboard also has **Copy token** and **QR with token**, which logs a phone in by scanning it;
+show that code to nobody else. **Rotate token** replaces the token at the next restart: the old one stops
+working and other devices are asked for the new one.
+
+The token is kept as `api-token` in the per-user ForgeTrain directory, readable by your user only (mode
+0600; a user-only ACL on Windows). The CLI and the server use it by themselves when neither
+`FORGETRAIN_TOKEN` nor `server.token` is set; those two take precedence and are managed outside the
+dashboard. The chosen address is kept next to it in `remote.json` and takes precedence over `server.bind`
+(`serve --bind` wins when starting a server). To go back, choose *This computer only*; deleting those files
+while the server is stopped removes the token and the choice.
+
+The server speaks plain HTTP: reach it over a network you trust or an encrypted one such as Tailscale.
 
 ## Use it from your agent (MCP)
 
@@ -497,7 +528,7 @@ environment, push or session start), the task runs local with a `cloud_fallback`
 |---|---|
 | `forgetrain init [--force]` | Create `ForgeTrain.toml` (and git-exclude `.forgetrain/`) |
 | `forgetrain doctor` | Verify the setup: base freshness, agent permissions, checks per stage |
-| `forgetrain serve [--detach] [--bind ADDR] [--no-scheduler]` | Server: scheduler, dashboard, API |
+| `forgetrain serve [--detach\|--foreground] [--bind ADDR] [--no-scheduler]` | Server: scheduler, dashboard, API. Detaches by itself when no server runs and the output is not a terminal |
 | `forgetrain stop [--all]` / `forgetrain open` | Stop serving this repository (or everything) / open its dashboard |
 | `forgetrain projects [--json]` | Repositories served by the running server |
 | `forgetrain task add TITLE [-d TEXT] [--ready] [--model M] [--budget USD] [--label L] [--priority N] [--parent ID] [--depends-on ID] [--execution local\|cloud\|auto]` | Add a task, optionally as a subtask and after other tasks |
@@ -602,7 +633,7 @@ avoid_overlap = true                 # run other tasks before one touching the s
 
 [server]
 bind = "127.0.0.1:7878"               # used by the repository that starts the server; others join it
-token = ""                           # required for non-loopback binds; or env FORGETRAIN_TOKEN
+token = ""                           # or env FORGETRAIN_TOKEN, or generate one under Options > Remote access
 poll_seconds = 5
 
 [accounts]
@@ -686,10 +717,12 @@ All endpoints are JSON. Send `Authorization: Bearer <token>` when a token is con
 | `POST /api/trains/{id}/land` `{}` | With `land = "manual"`, land a candidate in the background; failures show in the events |
 | `GET /api/clean/merged-branches`, `POST /api/clean/merged-branches` `{}` | List / delete merged branches and worktrees (`local_branches`, `remote_branches`, `worktrees`, `warnings`, `total`) |
 | `POST /api/import` | Import new tickets from the connectors |
-| `GET /api/events?limit=N`, `GET /api/health`, `POST /api/shutdown` | Misc |
+| `GET /api/events?limit=N`, `GET /api/health`, `POST /api/shutdown` | Misc (`health`, which needs no token, has an `instance` that changes with every server start) |
 | `GET /api/projects`, `POST /api/projects` `{path}`, `POST /api/hub/shutdown` | Repositories served by the server |
 | `GET /api/update[?refresh=1]`, `POST /api/update` | Latest release (`current`, `latest`, `available`, `supported`, `release_url`, `checked_at`, `error`) / install it and restart the server |
-| `POST /api/hub/restart` | Restart the server |
+| `POST /api/hub/restart` | Restart the server; it reads the configuration, listen address and token anew |
+| `GET /api/remote`, `POST /api/remote` `{mode, address?}` | [Remote access](#remote-access): `listen`, the `bind` and `mode` of the next start, `tailscale_ip`, `urls` and `next_urls` (`url`, `label`, `qr` as SVG), `token` (`required`, `source`, `external`, `pending`; never the token itself) and `restart_needed` / save the address (`mode`: `local`, `all`, `tailscale` or `custom`), applied on restart |
+| `GET /api/remote/token`, `POST /api/remote/token` `{}` | The token in force after a restart and QR codes that include it (403 on a server without token) / generate or rotate it, applied on restart (409 when `FORGETRAIN_TOKEN` or `server.token` set it) |
 | `GET /api/system` | Server resources: `hostname`, `os`, `cpu` (`count`, `usage_percent`, `load_average`, null on Windows), `memory` and `swap`, `server` (`version`, `uptime_seconds`, own `memory`), `projects` (`disk` `total`/`free` of the repository's volume, `worktrees_bytes`, measured in the background at most once a minute and null until the first result) and `agents` (processes, `cpu_percent` of the machine and `memory` of each running task's process tree). Sizes in bytes |
 | `GET /api/accounts[?refresh=1]`, `POST /api/accounts` `{name, provider, mode, api_key?, weekly_limit?}` | Agent accounts, including current logins (`implicit`), with cached usage (`refresh=1`: check now) / add. `usage`: `source` (`live`, `session`, `local`, `none`), `five_hour`, `weekly`, `models` (per-model windows), `model_tokens` (ledger by model), `data_at`, `checked_at` |
 | `POST /api/accounts/{id}/refresh` | Check one account's usage now |
@@ -710,6 +743,8 @@ Project-specific endpoints take `?project=NAME` (or `X-ForgeTrain-Project`); def
 - Validation commands are trusted configuration and run through the shell.
 - The server listens on `127.0.0.1` by default. Without a token it only accepts requests with a local
   `Host` header (DNS-rebinding protection), and it refuses to bind to a non-loopback address without a token.
+  A token generated in the dashboard is stored readable by your user only; agents run as that user and can
+  read it.
 - State lives in `.forgetrain/` (SQLite database, logs, worktrees), which `init` adds to `.git/info/exclude`.
 
 ## Development
