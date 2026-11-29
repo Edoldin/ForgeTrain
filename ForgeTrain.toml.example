@@ -116,6 +116,10 @@ token = ""
 #   required for non-loopback binds (or set FORGETRAIN_TOKEN)
 poll_seconds = 5
 
+[accounts]
+usage_refresh_minutes = 5
+#   server: how often agent usage is checked in the background, without spending tokens (0 = off)
+
 # Ticket connectors: import tickets as tasks and report progress back.
 # Built-in: "github" (Issues + PRs through the gh CLI) and "files" (Markdown files in a folder).
 # Your own: any program speaking the protocol in docs/connectors.md, e.g. command = ["python", "tools/jira.py"].

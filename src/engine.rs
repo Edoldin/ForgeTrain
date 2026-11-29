@@ -1045,9 +1045,13 @@ impl Engine {
             let tokens = agent::parse_tokens(&output).unwrap_or(0);
             let cost = result.as_ref().and_then(|r| r.cost_usd).unwrap_or(0.0);
             let project = self.root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            if let Err(e) =
-                accounts::Accounts::open_default().and_then(|s| s.record(&a.id, &project, &task.id, tokens, cost))
-            {
+            let model = limits.model.as_deref().unwrap_or("");
+            let recorded = accounts::Accounts::open_default().and_then(|s| {
+                s.record(&a.id, &project, &task.id, model, tokens, cost)?;
+                s.check_in_background(a);
+                Ok(())
+            });
+            if let Err(e) = recorded {
                 procs::log_line(log, &format!("--- forgetrain: could not record account usage: {e:#}"));
             }
         }
@@ -1332,11 +1336,13 @@ impl Engine {
         };
         let mut env: Vec<(String, String)> = self.cfg.project.env.clone().into_iter().collect();
         let mut account = None;
+        let mut _check = None;
         match accounts::Accounts::open_default()?.pick(&self.cfg.agent.provider)? {
             accounts::Pick::Default => {}
             accounts::Pick::Chosen(c) => {
                 env.extend(accounts::env_for(&c.0));
                 account = Some(c.0.name.clone());
+                _check = Some(accounts::CheckAfter(c.0));
             }
             accounts::Pick::Exhausted(why) => return Ok(CloudRun::Deferred(why)),
         }
@@ -2992,7 +2998,7 @@ impl Engine {
         }
         if free > 0
             && !self.store.runnable()?.is_empty()
-            && let Some(why) = self.accounts_exhausted()
+            && let Some(why) = self.accounts_exhausted(false)
         {
             free = 0;
             let mut last = self.last_pause_note.lock().unwrap();
@@ -3238,11 +3244,15 @@ impl Engine {
     }
 
     /// Why no agent account can take a task now, when accounts are configured and all are used up.
-    pub fn accounts_exhausted(&self) -> Option<String> {
-        if !accounts::ACCOUNT_PROVIDERS.contains(&self.cfg.agent.provider.as_str()) {
+    /// With `cached`, from the usage already known, without waiting for a provider.
+    pub fn accounts_exhausted(&self, cached: bool) -> Option<String> {
+        let provider = &self.cfg.agent.provider;
+        if !accounts::ACCOUNT_PROVIDERS.contains(&provider.as_str()) {
             return None;
         }
-        match accounts::Accounts::open_default().and_then(|a| a.pick(&self.cfg.agent.provider)) {
+        let pick = accounts::Accounts::open_default()
+            .and_then(|a| if cached { a.pick_cached(provider) } else { a.pick(provider) });
+        match pick {
             Ok(accounts::Pick::Exhausted(why)) => Some(why),
             _ => None,
         }

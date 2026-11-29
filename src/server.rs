@@ -195,7 +195,7 @@ pub fn status_json(e: &Engine) -> Result<Value> {
         "reports": { "pending": reports.0, "failed": reports.1 },
         "spend": { "last_24h": e.store.spend(Some(24))?, "total": e.store.spend(None)?, "daily_budget": e.cfg.agent.daily_budget_usd },
         "budget_paused": e.daily_budget_reached()?,
-        "accounts_exhausted": e.accounts_exhausted(),
+        "accounts_exhausted": e.accounts_exhausted(true),
         "counts": counts,
         "active": e.active_tasks(),
         "train_running": e.train_running(),
@@ -521,7 +521,9 @@ struct RefreshQuery {
 async fn list_accounts(State(hub): State<Arc<Hub>>, Query(q): Query<RefreshQuery>) -> ApiResult {
     let force = q.refresh.is_some_and(|r| r != "0");
     blocking(move || {
-        let mut list = json!(crate::accounts::Accounts::open_default()?.views(force)?);
+        let store = crate::accounts::Accounts::open_default()?;
+        // Polling never waits for a provider: usage is checked in the background.
+        let mut list = json!(if force { store.views(true)? } else { store.cached_views()? });
         // So that a reloaded dashboard can follow a login in progress.
         for a in list.as_array_mut().into_iter().flatten() {
             a["logging_in"] = json!(a["id"].as_str().is_some_and(|id| hub.logins.running(id)));
@@ -529,6 +531,11 @@ async fn list_accounts(State(hub): State<Arc<Hub>>, Query(q): Query<RefreshQuery
         Ok(Json(list))
     })
     .await
+}
+
+/// Check one account's usage now.
+async fn refresh_account(UrlPath(id): UrlPath<String>) -> ApiResult {
+    blocking(move || Ok(Json(json!(crate::accounts::Accounts::open_default()?.refreshed_view(&id)?)))).await
 }
 
 async fn add_account(Json(body): Json<crate::accounts::NewAccount>) -> ApiResult {
@@ -924,6 +931,7 @@ fn router(hub: Arc<Hub>) -> Router {
         .route("/api/update", get(update_info).post(update_now))
         .route("/api/accounts", get(list_accounts).post(add_account))
         .route("/api/accounts/{id}", post(update_account).delete(remove_account))
+        .route("/api/accounts/{id}/refresh", post(refresh_account))
         .route("/api/accounts/{id}/login", get(account_login_state).post(account_login).delete(account_login_cancel))
         .route("/api/accounts/{id}/login/input", post(account_login_input))
         .route("/api/providers", get(list_providers))
@@ -1131,6 +1139,31 @@ impl Hub {
         Ok(())
     }
 
+    /// Check the usage of the agent accounts every `accounts.usage_refresh_minutes` (the shortest
+    /// non-zero value of the projects served), until the server stops. No model tokens are spent.
+    fn refresh_usage(&self) {
+        let mut last: Option<Instant> = None;
+        while !engine::shutting_down() {
+            let minutes = self
+                .projects
+                .read()
+                .unwrap()
+                .iter()
+                .map(|p| p.engine.cfg.accounts.usage_refresh_minutes)
+                .filter(|m| *m > 0)
+                .min();
+            if let Some(m) = minutes
+                && last.is_none_or(|t| t.elapsed() >= Duration::from_secs(m.saturating_mul(60)))
+            {
+                last = Some(Instant::now());
+                if let Err(e) = crate::accounts::Accounts::open_default().and_then(|a| a.refresh_all()) {
+                    eprintln!("[forgetrain] could not check agent usage: {e:#}");
+                }
+            }
+            std::thread::sleep(Duration::from_secs(1));
+        }
+    }
+
     fn lock_changes(&self) -> std::sync::MutexGuard<'_, ()> {
         self.changes.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -1311,6 +1344,8 @@ pub fn serve(root: &Path, opts: ServeOptions) -> Result<()> {
         if opts.scheduler { "on" } else { "off" }
     );
 
+    let usage_hub = Arc::clone(&hub);
+    std::thread::spawn(move || usage_hub.refresh_usage());
     let app = router(Arc::clone(&hub));
     let idle_hub = Arc::clone(&hub);
     let login_hub = Arc::clone(&hub);
@@ -1416,7 +1451,9 @@ mod tests {
         for id in ["tasks", "filters", "bulk", "trains", "events"] {
             assert!(work.contains(&format!("id=\"{id}\"")), "the work view lacks {id}");
         }
+        assert!(DASHBOARD.contains("id=\"usageBtn\"") && DASHBOARD.contains("\"options/usage\""));
         for id in [
+            "usage",
             "accounts",
             "acctForm",
             "github",

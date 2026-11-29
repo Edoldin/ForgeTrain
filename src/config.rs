@@ -75,6 +75,7 @@ pub const SETTINGS: &[(&str, SettingKind)] = &[
     ("validation.flaky_retries", SettingKind::Count),
     ("scheduler.avoid_overlap", SettingKind::Flag),
     ("server.poll_seconds", SettingKind::Count),
+    ("accounts.usage_refresh_minutes", SettingKind::Count),
 ];
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -86,6 +87,7 @@ pub struct Config {
     pub integration: IntegrationConfig,
     pub scheduler: SchedulerConfig,
     pub server: ServerConfig,
+    pub accounts: AccountsConfig,
     /// Ticket sources and delivery targets (`[[connectors]]` tables).
     pub connectors: Vec<ConnectorConfig>,
 }
@@ -284,6 +286,20 @@ pub struct ServerConfig {
     pub token: String,
     /// Scheduler tick interval in seconds: how often the server looks for work to start.
     pub poll_seconds: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AccountsConfig {
+    /// Server: how often the usage of agent accounts is checked in the background, without spending
+    /// tokens. With several projects the shortest interval applies; 0 turns it off.
+    pub usage_refresh_minutes: u64,
+}
+
+impl Default for AccountsConfig {
+    fn default() -> Self {
+        Self { usage_refresh_minutes: 5 }
+    }
 }
 
 impl Default for ProjectConfig {
@@ -715,6 +731,10 @@ bind = "127.0.0.1:7878"
 token = ""
 #   required for non-loopback binds (or set FORGETRAIN_TOKEN)
 poll_seconds = 5
+
+[accounts]
+usage_refresh_minutes = 5
+#   server: how often agent usage is checked in the background, without spending tokens (0 = off)
 
 # Ticket connectors: import tickets as tasks and report progress back.
 # Built-in: "github" (Issues + PRs through the gh CLI) and "files" (Markdown files in a folder).

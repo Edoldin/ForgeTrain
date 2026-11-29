@@ -17,6 +17,7 @@ mod split;
 mod store;
 mod sysmon;
 mod update;
+mod usage;
 
 use clap::Parser;
 use std::sync::atomic::Ordering;
