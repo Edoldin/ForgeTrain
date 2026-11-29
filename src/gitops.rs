@@ -314,7 +314,11 @@ pub fn rebase(cwd: &Path, options: &[String], onto: &str, upstream: &str, tip: &
         out = merge_step(cwd, options, &["rebase", "--continue"])?;
     }
     if !out.status.success() {
-        let error = failure("rebase", &out);
+        let mut error = failure("rebase", &out);
+        let files = unmerged(cwd);
+        if !files.is_empty() {
+            error = format!("conflicts in: {}; {error}", files.join(", "));
+        }
         let _ = git(cwd, &["rebase", "--abort"]);
         bail!(error);
     }
@@ -434,6 +438,14 @@ pub fn delete_remote_branch(root: &Path, remote: &str, branch: &str) -> Result<b
         return Ok(false);
     }
     bail!("git push {remote} --delete {branch} failed: {}", err.trim())
+}
+
+/// Delete `branch` on `remote`, unless it no longer points at `expected`.
+pub fn delete_remote_branch_at(root: &Path, remote: &str, branch: &str, expected: &str) -> Result<()> {
+    let full = format!("refs/heads/{branch}");
+    let lease = format!("--force-with-lease={full}:{expected}");
+    git(root, &["push", "--quiet", &lease, remote, &format!(":{full}")])?;
+    Ok(())
 }
 
 /// Ensure `pattern` is listed in the repository-local exclude file (not committed).

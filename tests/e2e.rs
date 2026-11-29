@@ -2396,3 +2396,226 @@ fn land_pr_waits_until_the_pull_request_is_merged_or_closed() {
     assert_eq!(merges.lines().count(), 2, "auto-merge is requested once per pull request: {merges}");
     assert!(merges.lines().all(|l| l.contains("--auto --merge")), "{merges}");
 }
+
+/// Status, attempts and branch tip: what a refused re-integration must leave alone.
+fn work_of(root: &Path, id: &str) -> (String, u64, String) {
+    let tip = git(root, &["rev-parse", &format!("forgetrain/task-{id}")]);
+    (status_of(root, id), field(root, id, "attempts").as_u64().unwrap(), tip)
+}
+
+#[test]
+fn reintegrate_rebases_a_rejected_task_without_an_agent() {
+    // FLAG-A and FLAG-B only fail together: the train rejects the second one.
+    let r = setup(1, "");
+    let a = add(&r.root, "FLAG-A change");
+    let b = add(&r.root, "FLAG-B change");
+    ft_ok(&r.root, &["run", "--limit", "2"]);
+    ft_ok(&r.root, &["train"]);
+    assert_eq!(status_of(&r.root, &a), "integrable");
+    let (_, attempts, before) = work_of(&r.root, &b);
+    assert_eq!(status_of(&r.root, &b), "failed");
+
+    let out = ft_ok(&r.root, &["task", "reintegrate", &b]);
+    assert!(out.contains("completed"), "{out}");
+    let (status, runs, after) = work_of(&r.root, &b);
+    assert_eq!((status.as_str(), runs), ("completed", attempts), "no agent ran");
+    assert_ne!(after, before);
+    let files = git(&r.root, &["ls-tree", "--name-only", &after]);
+    assert!(files.contains("a.flag") && files.contains("b.flag"), "rebased on the candidate: {files}");
+    assert_eq!(events_of(&r.root, &b, "reintegrated").len(), 1);
+
+    // The next train checks it again, and still rejects it. A check failure keeps the branch.
+    ft_ok(&r.root, &["train"]);
+    assert_eq!(status_of(&r.root, &b), "failed");
+    let out = ft_ok(&r.root, &["task", "retry", &b, "--smart"]);
+    assert!(out.contains("keeping the branch"), "{out}");
+    assert_eq!(status_of(&r.root, &b), "ready");
+    assert!(forgetrain_branches(&r.root).contains(&format!("forgetrain/task-{b}")));
+
+    // Work that never passed its task checks cannot be re-integrated.
+    let c = add(&r.root, "FAIL on purpose");
+    ft(&r.root, &["run", "--limit", "5"]);
+    let out = ft(&r.root, &["task", "reintegrate", &c]);
+    assert!(!out.status.success() && text(&out).contains("passed the task checks"), "{}", text(&out));
+    assert_eq!(status_of(&r.root, &c), "failed");
+}
+
+#[test]
+fn reintegrate_reports_conflicts_and_succeeds_once_they_are_gone() {
+    let r = setup(2, "[integration]\nconflict_repair = false\nconflict_retries = 0\n");
+    let a = add(&r.root, "CONFLICT one");
+    let b = add(&r.root, "CONFLICT two");
+    ft_ok(&r.root, &["run", "--limit", "5"]);
+    let out = ft_ok(&r.root, &["train"]);
+    let train1 = out.split_whitespace().nth(1).unwrap().to_string();
+    let (_, loser) = if status_of(&r.root, &a) == "integrable" { (a, b) } else { (b, a) };
+    ft_ok(&r.root, &["train"]);
+    let before = work_of(&r.root, &loser);
+    assert_eq!(before.0, "failed");
+
+    for args in [vec!["task", "reintegrate", loser.as_str()], vec!["task", "retry", "--all-failed"]] {
+        let out = ft(&r.root, &args);
+        assert!(!out.status.success() && text(&out).contains("conflicts in: shared.txt"), "{}", text(&out));
+        assert_eq!(work_of(&r.root, &loser), before, "nothing changes");
+    }
+    assert_eq!(events_of(&r.root, &loser, "reintegrate_failed").len(), 2);
+    assert!(git(&r.root, &["worktree", "list"]).lines().all(|l| !l.contains("rebase-")));
+
+    // Without the candidate it conflicted with, the branch is fine.
+    ft_ok(&r.root, &["train", "--drop", &train1]);
+    assert_eq!(status_of(&r.root, &loser), "failed");
+    let out = ft_ok(&r.root, &["task", "reintegrate", "--all-conflicts"]);
+    assert!(out.contains(&loser) && out.contains("completed again"), "{out}");
+    assert_eq!(status_of(&r.root, &loser), "completed");
+}
+
+#[test]
+fn smart_retry_starts_over_without_the_work_of_dependencies() {
+    let r = setup(1, "");
+    let b = add(&r.root, "FAIL on purpose");
+    ft(&r.root, &["run"]);
+    let a = add(&r.root, "Needed first");
+    ft_ok(&r.root, &["run"]);
+    ft_ok(&r.root, &["train"]);
+    ft_ok(&r.root, &["task", "edit", &b, "--depends-on", &a]);
+    let out = ft_ok(&r.root, &["task", "retry", &b, "--smart"]);
+    assert!(out.contains("from scratch") && out.contains(&a), "{out}");
+    assert_eq!(status_of(&r.root, &b), "ready");
+    assert!(!forgetrain_branches(&r.root).contains(&format!("forgetrain/task-{b}")));
+}
+
+#[test]
+fn train_land_fast_forwards_the_target_by_hand() {
+    let r = setup(1, "");
+    let mut ids = vec![];
+    let mut trains = vec![];
+    for title in ["First change", "Second change"] {
+        ids.push(add(&r.root, title));
+        ft_ok(&r.root, &["run"]);
+        let out = ft_ok(&r.root, &["train"]);
+        trains.push(out.split_whitespace().nth(1).unwrap().to_string());
+    }
+    // The target moved meanwhile: the candidates are rebuilt on it, never forced over it.
+    std::fs::write(r.root.join("other.txt"), "someone else\n").unwrap();
+    git(&r.root, &["add", "other.txt"]);
+    git(&r.root, &["commit", "-q", "-m", "other change"]);
+    let moved = git(&r.root, &["rev-parse", "main"]);
+
+    // Landing the stacked train lands the one below it first.
+    let out = ft_ok(&r.root, &["train", "land", &trains[1]]);
+    assert!(out.contains("landed"), "{out}");
+    for (id, train) in ids.iter().zip(&trains) {
+        assert_eq!(status_of(&r.root, id), "merged");
+        assert!(train_line(&r.root, train).contains("landed"));
+        assert!(r.root.join(format!("task-{id}.txt")).exists(), "the checkout of main moved along");
+    }
+    git(&r.root, &["merge-base", "--is-ancestor", &moved, "main"]);
+    let out = ft(&r.root, &["train", "land", &trains[1]]);
+    assert!(!out.status.success() && text(&out).contains("landed"), "{}", text(&out));
+
+    append_config(&r.root, "[integration]\nland = \"push\"\n");
+    let out = ft(&r.root, &["train", "land", &trains[0]]);
+    assert!(!out.status.success() && text(&out).contains("landing is automatic"), "{}", text(&out));
+}
+
+/// A repository whose candidates are pushed to a bare remote: one landed task, one failed, one
+/// waiting to land. Returns (repo, remote, landed, failed, waiting, landed train).
+fn repo_to_clean() -> (Repo, PathBuf, [String; 4]) {
+    let r = setup(1, "[integration]\npush = true\n");
+    let outside = r.root.parent().unwrap();
+    let remote = outside.join("remote.git");
+    let rs = remote.to_string_lossy().replace('\\', "/");
+    git(outside, &["init", "-q", "--bare", "-b", "main", &rs]);
+    git(&r.root, &["remote", "add", "origin", &rs]);
+    let landed = add(&r.root, "Landed change");
+    ft_ok(&r.root, &["run"]);
+    let out = ft_ok(&r.root, &["train"]);
+    let train = out.split_whitespace().nth(1).unwrap().to_string();
+    let failed = add(&r.root, "FAIL on purpose");
+    ft(&r.root, &["run"]);
+    for id in [&landed, &failed] {
+        git(&r.root, &["push", "-q", "origin", &format!("forgetrain/task-{id}")]);
+    }
+    git(&r.root, &["merge", "-q", "--no-ff", "--no-edit", &format!("forgetrain/train-{train}")]);
+    let waiting = add(&r.root, "Waiting change");
+    ft_ok(&r.root, &["run"]);
+    // Branches ForgeTrain knows nothing about are not its to delete.
+    git(&r.root, &["branch", "forgetrain/task-unknown", "main"]);
+    (r, remote, [landed, failed, waiting, train])
+}
+
+#[test]
+fn clean_removes_only_merged_branches_locally_and_on_the_remote() {
+    let (r, remote, [landed, failed, waiting, train]) = repo_to_clean();
+    let local = forgetrain_branches(&r.root);
+    let published = forgetrain_branches(&remote);
+    let out = ft_ok(&r.root, &["clean", "--merged-branches", "--dry-run"]);
+    assert!(out.contains("To remove: 2 local branch(es), 2 remote branch(es)"), "{out}");
+    assert_eq!((forgetrain_branches(&r.root), forgetrain_branches(&remote)), (local, published));
+
+    let out = ft_ok(&r.root, &["clean", "--merged-branches"]);
+    assert!(out.contains("Removed: 2 local branch(es), 2 remote branch(es)"), "{out}");
+    let kept = [
+        format!("forgetrain/task-{failed}"),
+        format!("forgetrain/task-{waiting}"),
+        "forgetrain/task-unknown".to_string(),
+    ];
+    let left = forgetrain_branches(&r.root);
+    assert!(kept.iter().all(|b| left.contains(b)), "{left:?}");
+    for gone in [format!("forgetrain/task-{landed}"), format!("forgetrain/train-{train}")] {
+        assert!(!left.contains(&gone), "{left:?}");
+        assert!(!forgetrain_branches(&remote).contains(&gone));
+    }
+    assert!(forgetrain_branches(&remote).contains(&kept[0]), "failed tasks keep their branch");
+    assert_eq!(status_of(&r.root, &landed), "merged");
+    assert!(!r.root.join(".forgetrain/worktrees").join(&landed).exists());
+    assert!(r.root.join(".forgetrain/worktrees").join(&failed).exists());
+    let out = ft_ok(&r.root, &["clean", "--merged-branches"]);
+    assert!(out.contains("To remove: 0 local branch(es), 0 remote branch(es), 0 worktree(s)"), "{out}");
+}
+
+#[test]
+fn dashboard_api_offers_retry_land_and_clean() {
+    let (r, remote, [landed, failed, waiting, _]) = repo_to_clean();
+    let out = ft_ok(&r.root, &["serve", "--detach", "--no-scheduler", "--bind", "127.0.0.1:0"]);
+    struct Guard(PathBuf);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            ft(&self.0, &["stop", "--all"]);
+        }
+    }
+    let _guard = Guard(r.root.clone());
+    let url = server_url(&r.root);
+    let call = |method: &str, path: &str, body: Option<&str>| {
+        let (code, resp) = http(&url, method, path, None, body);
+        (code, serde_json::from_str::<Value>(&resp).unwrap_or(Value::Null))
+    };
+    let (code, list) = call("GET", "/api/tasks?status=failed", None);
+    assert_eq!(code, 200, "{out}");
+    assert_eq!(list[0]["retry"]["action"], "retry", "{list}");
+
+    let (code, found) = call("GET", "/api/clean/merged-branches", None);
+    assert!(code == 200 && found["total"].as_u64() >= Some(4), "{found}");
+    let (code, done) = call("POST", "/api/clean/merged-branches", Some("{}"));
+    assert!(code == 200 && done["total"] == found["total"], "{found} {done}");
+    assert!(!forgetrain_branches(&remote).contains(&format!("forgetrain/task-{landed}")));
+
+    let (code, err) = call("POST", &format!("/api/tasks/{failed}/reintegrate"), Some("{}"));
+    assert!(code == 400 && err["error"].as_str().unwrap().contains("cannot be re-integrated"), "{err}");
+    let body = format!("{{\"action\":\"retry-smart\",\"ids\":[\"{failed}\",\"{waiting}\"]}}");
+    let (code, bulk) = call("POST", "/api/tasks/bulk", Some(&body));
+    assert_eq!(code, 200, "{bulk}");
+    assert_eq!((&bulk["results"][0]["ok"], &bulk["results"][1]["ok"]), (&Value::Bool(true), &Value::Bool(false)));
+    assert_eq!(status_of(&r.root, &failed), "ready");
+
+    let (code, started) = call("POST", "/api/trains", Some("{}"));
+    assert_eq!(code, 200, "{started}");
+    wait_for("the train", Duration::from_secs(60), || status_of(&r.root, &waiting) == "integrable");
+    wait_for("the train to finish", Duration::from_secs(60), || {
+        call("GET", "/api/status", None).1["train_running"] == false
+    });
+    let train = field(&r.root, &waiting, "train_id").as_str().unwrap().to_string();
+    let (code, started) = call("POST", &format!("/api/trains/{train}/land"), Some("{}"));
+    assert_eq!(code, 200, "{started}");
+    wait_for("the train to land", Duration::from_secs(60), || status_of(&r.root, &waiting) == "merged");
+}

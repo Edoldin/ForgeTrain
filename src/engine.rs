@@ -20,6 +20,10 @@ use std::time::{Duration, Instant};
 /// Set on Ctrl+C / SIGTERM / API shutdown. Running agents are stopped and re-queued.
 pub static SHUTDOWN: AtomicBool = AtomicBool::new(false);
 
+mod ops;
+pub use ops::CleanReport;
+use ops::MERGE_CONFLICT;
+
 pub fn shutting_down() -> bool {
     SHUTDOWN.load(Ordering::SeqCst)
 }
@@ -2177,7 +2181,7 @@ impl Engine {
                         }
                         Err(c) => {
                             procs::log_line(log, &format!("--- reject {}: merge conflict ({})", t.id, c.error));
-                            let mut why = "merge conflict with the base".to_string();
+                            let mut why = MERGE_CONFLICT.to_string();
                             if !c.files.is_empty() {
                                 why.push_str(&format!(" in: {}", c.files.join(", ")));
                             }
