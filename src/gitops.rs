@@ -378,6 +378,46 @@ pub fn is_checked_out(root: &Path, branch: &str) -> bool {
     git(root, &["worktree", "list", "--porcelain"]).map(|out| out.lines().any(|l| l == line)).unwrap_or(true)
 }
 
+/// Path of the worktree (including the main checkout) that has `branch` checked out.
+pub fn worktree_of(root: &Path, branch: &str) -> Result<Option<PathBuf>> {
+    let wanted = format!("branch refs/heads/{branch}");
+    let list = git(root, &["worktree", "list", "--porcelain"])?;
+    let mut path = None;
+    for line in list.lines() {
+        if let Some(p) = line.strip_prefix("worktree ") {
+            path = Some(PathBuf::from(p));
+        } else if line == wanted {
+            return Ok(path);
+        }
+    }
+    Ok(None)
+}
+
+/// Fast-forward the target branch `base` from `old` to `new`, never forcing: with a push when it is
+/// a remote-tracking ref, otherwise by moving the local branch (and the worktree that has it).
+pub fn fast_forward(root: &Path, base: &str, old: &str, new: &str) -> Result<()> {
+    if let Some((remote, branch)) = remote_of(root, base) {
+        git(root, &["push", "--quiet", &remote, &format!("{new}:refs/heads/{branch}")]).map_err(|e| {
+            let url = git(root, &["remote", "get-url", "--push", &remote]).unwrap_or_default();
+            crate::github::push_error(&url, e)
+        })?;
+        return Ok(());
+    }
+    let branch = base.strip_prefix("refs/heads/").unwrap_or(base);
+    if !branch_exists(root, branch) {
+        bail!("base '{base}' is neither a local branch nor a remote-tracking ref; it cannot be fast-forwarded");
+    }
+    if !is_ancestor(root, old, new) {
+        bail!("{new} is not a fast-forward of {branch}");
+    }
+    match worktree_of(root, branch)? {
+        // Git refuses to overwrite uncommitted changes of that checkout.
+        Some(checkout) => git(&checkout, &["merge", "--ff-only", "--quiet", new])?,
+        None => git(root, &["update-ref", &format!("refs/heads/{branch}"), new, old])?,
+    };
+    Ok(())
+}
+
 /// Delete `branch` on `remote`. Ok(false) if the remote does not have it.
 pub fn delete_remote_branch(root: &Path, remote: &str, branch: &str) -> Result<bool> {
     let full = format!("refs/heads/{branch}");

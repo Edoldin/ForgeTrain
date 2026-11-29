@@ -458,6 +458,7 @@ const HELP = {
   "train:passed": "Passed: no task was rejected. The candidate branch passed the train checks and has not landed yet.",
   "train:partial": "Partial: some tasks were accepted into the candidate and others rejected. Not landed yet.",
   "train:failed": "Failed: tasks were rejected and none accepted, so there is no candidate to land.",
+  "train:landing": "Landing: ForgeTrain is moving the candidate into the target branch: pushing it, or waiting for its pull request to be merged or closed. The event feed says why if it takes long.",
   "train:landed": "Landed: its accepted tasks are in the base branch.",
   "train:empty": "Empty: nothing was accepted or rejected, e.g. the changes were already in the base or the tasks were deferred.",
   "train:error": "Error: the train itself broke before finishing; see its details and log.",
@@ -522,7 +523,7 @@ function money(v) { return "$" + (v < 0.01 && v > 0 ? v.toFixed(4) : v.toFixed(2
 function statusChip(s, running, id, more) {
   return `<span class="status"${tip(`task:${s}`, id, more)}><span class="dot ${running ? "pulse" : ""}" style="background:var(--s-${s})"></span>${esc(label(s))}</span>`;
 }
-const TRAIN_COLORS = { passed: "integrable", partial: "completed", landed: "merged", running: "running", dropped: "cancelled", empty: "backlog", interrupted: "cancelled" };
+const TRAIN_COLORS = { passed: "integrable", partial: "completed", landing: "integrable", landed: "merged", running: "running", dropped: "cancelled", empty: "backlog", interrupted: "cancelled" };
 function trainChip(s, id) {
   return `<span class="status"${tip(`train:${s}`, `train-${id}-status`)}><span class="dot ${s === "running" ? "pulse" : ""}" style="background:var(--s-${TRAIN_COLORS[s] || "failed"})"></span>${esc(s)}</span>`;
 }
@@ -856,7 +857,7 @@ async function refresh() {
         ${t.parent ? `<div class="small">stacked on <span class="mono">${esc(t.parent)}</span></div>` : ""}
         ${t.pr_url ? `<div><a href="${esc(t.pr_url)}" target="_blank" rel="noopener">Pull request</a></div>` : ""}
         <div class="sub"><button class="link" data-trainlog="${t.id}">View log</button>
-        ${["passed","partial"].includes(t.status) ? `<button class="link" data-droptrain="${t.id}" title="Discard this candidate; its tasks are integrated again later">Drop</button>` : ""}</div></div>`).join("")
+        ${["passed","partial","landing"].includes(t.status) ? `<button class="link" data-droptrain="${t.id}" title="Discard this candidate; its tasks are integrated again later">Drop</button>` : ""}</div></div>`).join("")
         : `<div class="empty">Completed tasks are integrated here.</div>`);
       render("events", events.length ? events.map(e => `<div class="item"><span class="small">${ago(e.created_at)}</span>
         <span class="mono">${e.task_id || (e.train_id ? "train " + e.train_id : "")}</span> <span class="kind">${esc(e.kind)}</span>
@@ -1216,6 +1217,8 @@ const SETTING_GROUPS = [
   ["Integration", [
     ["integration.batch_size", "Tasks per train", 1],
     ["integration.chain", "Chain trains"],
+    ["integration.land", "Landing in the target branch"],
+    ["integration.auto_merge", "Auto-merge pull requests"],
     ["integration.isolation", "Finding the culprit"],
     ["integration.union_files", "Append-only files"],
     ["integration.conflict_repair", "Repair conflicts"],

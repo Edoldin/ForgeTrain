@@ -1249,6 +1249,41 @@ impl Store {
         Ok(())
     }
 
+    /// Replace the candidate of a train rebuilt on a newer base; it is no longer stacked on another.
+    pub fn rebuild_train(
+        &self,
+        id: &str,
+        base: &str,
+        head: &str,
+        accepted: &[String],
+        rejected: &[String],
+        details: &str,
+    ) -> Result<()> {
+        self.conn()?.execute(
+            "UPDATE trains SET base_commit=?2, head_commit=?3, accepted=?4, rejected=?5, details=?6, parent=NULL WHERE id=?1",
+            params![id, base, head, serde_json::to_string(accepted)?, serde_json::to_string(rejected)?, details],
+        )?;
+        self.event(None, Some(id), "train_rebuilt", details)?;
+        Ok(())
+    }
+
+    pub fn set_train_pr(&self, id: &str, url: &str) -> Result<()> {
+        self.conn()?.execute("UPDATE trains SET pr_url=?2 WHERE id=?1", params![id, url])?;
+        Ok(())
+    }
+
+    /// Details of the newest event of this kind recorded for a train.
+    pub fn last_train_event(&self, id: &str, kind: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn()?
+            .query_row(
+                "SELECT details FROM events WHERE train_id=?1 AND event=?2 ORDER BY id DESC LIMIT 1",
+                params![id, kind],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
     /// Mark trains left running by a crashed process as interrupted.
     pub fn recover_trains(&self) -> Result<usize> {
         Ok(self

@@ -2252,3 +2252,147 @@ fn execution_placement_routes_between_this_machine_and_the_cloud() {
     assert_eq!(status_of(root, &diffed), "completed", "{}", ft_ok(root, &["task", "show", &diffed]));
     assert_eq!(git(root, &["show", &format!("forgetrain/task-{diffed}:codex.txt")]), "done in codex cloud");
 }
+
+/// A clone of a bare `remote.git` whose tasks start from `origin/main`.
+fn remote_repo(extra: &str) -> (Repo, PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let remote = dir.path().join("remote.git");
+    let root = dir.path().join("project");
+    let rs = remote.to_string_lossy().replace('\\', "/");
+    init_repo(&root, 2, "");
+    git(dir.path(), &["init", "-q", "--bare", "-b", "main", &rs]);
+    git(&root, &["remote", "add", "origin", &rs]);
+    git(&root, &["push", "-q", "-u", "origin", "main"]);
+    write_config(&root, 2, "commands = []", extra);
+    set_remote_base(&root);
+    (Repo { _dir: dir, root }, remote)
+}
+
+fn set_remote_base(root: &Path) {
+    let cfg = std::fs::read_to_string(root.join("ForgeTrain.toml")).unwrap();
+    let cfg = cfg.replace("target_branch = \"main\"", "target_branch = \"main\"\nbase = \"origin/main\"");
+    std::fs::write(root.join("ForgeTrain.toml"), cfg).unwrap();
+}
+
+fn train_line(root: &Path, id: &str) -> String {
+    ft_ok(root, &["trains"]).lines().find(|l| l.starts_with(id)).unwrap().to_string()
+}
+
+#[test]
+fn land_push_fast_forwards_the_remote_target_and_deletes_branches() {
+    let (r, remote) = remote_repo("[integration]\nland = \"push\"\npush = true\n");
+    let a = add(&r.root, "First change");
+    let b = add(&r.root, "Second change");
+    ft_ok(&r.root, &["run", "--limit", "2"]);
+    let out = ft_ok(&r.root, &["train"]);
+    assert!(out.contains("landed"), "{out}");
+    let files = git(&remote, &["ls-tree", "--name-only", "main"]);
+    for id in [&a, &b] {
+        assert!(files.contains(&format!("task-{id}.txt")), "{files}");
+        assert_eq!(status_of(&r.root, id), "merged");
+        assert!(!r.root.join(format!(".forgetrain/worktrees/{id}")).exists());
+    }
+    assert_eq!(forgetrain_branches(&r.root), Vec::<String>::new());
+    assert_eq!(forgetrain_branches(&remote), Vec::<String>::new());
+}
+
+#[test]
+fn land_push_rebuilds_and_rechecks_when_the_target_moved() {
+    let (r, remote) = remote_repo("[integration]\nland = \"push\"\n");
+    // The first train check pushes someone else's commit, so the target moves under the train.
+    let other = r.root.parent().unwrap().join("other");
+    let os = other.to_string_lossy().replace('\\', "/");
+    git(r.root.parent().unwrap(), &["clone", "-q", &remote.to_string_lossy().replace('\\', "/"), &os]);
+    git(&other, &["config", "user.name", "Test"]);
+    git(&other, &["config", "user.email", "test@example.com"]);
+    std::fs::write(other.join("remote.txt"), "from someone else\n").unwrap();
+    git(&other, &["add", "."]);
+    git(&other, &["commit", "-q", "-m", "remote change"]);
+    let moves = format!("git --git-dir \"{os}/.git\" push -q origin main");
+    write_config(&r.root, 2, &format!("task = []\ntrain = {}", cmds(&[moves])), "[integration]\nland = \"push\"\n");
+    set_remote_base(&r.root);
+
+    let a = add(&r.root, "My change");
+    ft_ok(&r.root, &["run"]);
+    let out = ft_ok(&r.root, &["train"]);
+    assert!(out.contains("landed") && out.contains("rebuilt on"), "{out}");
+    let log = train_log(&r.root, &out);
+    assert!(log.contains("the target moved, rebuilding"), "{log}");
+    let files = git(&remote, &["ls-tree", "--name-only", "main"]);
+    assert!(files.contains("remote.txt") && files.contains(&format!("task-{a}.txt")), "{files}");
+    assert_eq!(status_of(&r.root, &a), "merged");
+    assert_eq!(forgetrain_branches(&r.root), Vec::<String>::new());
+}
+
+#[test]
+fn switching_to_land_push_lands_stacked_trains_in_order() {
+    let r = setup(1, "");
+    let mut trains = vec![];
+    let mut ids = vec![];
+    for title in ["First change", "Second change"] {
+        ids.push(add(&r.root, title));
+        ft_ok(&r.root, &["run"]);
+        let out = ft_ok(&r.root, &["train"]);
+        assert!(out.contains("passed"), "{out}");
+        trains.push(out.split_whitespace().nth(1).unwrap().to_string());
+    }
+    let doctor = ft_ok(&r.root, &["doctor"]);
+    assert!(!doctor.contains("never merged"), "{doctor}");
+    append_config(&r.root, "[integration]\npush = true\n");
+    let doctor = text(&ft(&r.root, &["doctor"]));
+    assert!(doctor.contains("trains are pushed but never merged"), "{doctor}");
+
+    write_config(&r.root, 1, "commands = []", "[integration]\nland = \"push\"\n");
+    let out = ft_ok(&r.root, &["sync"]);
+    assert!(out.starts_with("2 task(s) marked merged"), "{out}");
+    for (train, id) in trains.iter().zip(&ids) {
+        assert!(train_line(&r.root, train).contains("landed"));
+        assert_eq!(status_of(&r.root, id), "merged");
+        // The checked-out local target was fast-forwarded, worktree included.
+        assert!(r.root.join(format!("task-{id}.txt")).is_file());
+    }
+    assert_eq!(forgetrain_branches(&r.root), Vec::<String>::new());
+}
+
+// The pull request body has several lines, which a batch file cannot receive as an argument.
+#[cfg(unix)]
+#[test]
+fn land_pr_waits_until_the_pull_request_is_merged_or_closed() {
+    let (r, remote) = remote_repo("[integration]\nland = \"pr\"\nauto_merge = true\n");
+    let state = r.root.parent().unwrap().join("gh-state");
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::write(state.join("logged-in"), "").unwrap();
+    let gh = |args: &[&str]| {
+        let out = ft_gh(&r.root, &state, args);
+        assert!(out.status.success(), "{args:?}: {}", text(&out));
+        text(&out)
+    };
+    for (pr_state, title) in [("MERGED", "Accepted change"), ("CLOSED", "Refused change")] {
+        let _ = std::fs::remove_file(state.join("pr-state"));
+        let id = add(&r.root, title);
+        gh(&["run"]);
+        let out = gh(&["train"]);
+        assert!(out.contains("landing") && out.contains("/pull/"), "{out}");
+        let train = out.split_whitespace().nth(1).unwrap().to_string();
+        gh(&["sync"]);
+        assert_eq!(status_of(&r.root, &id), "integrable", "an open pull request lands nothing");
+        assert!(train_line(&r.root, &train).contains("landing"));
+
+        std::fs::write(state.join("pr-state"), pr_state).unwrap();
+        gh(&["sync"]);
+        let branches = forgetrain_branches(&remote);
+        if pr_state == "MERGED" {
+            assert_eq!(status_of(&r.root, &id), "merged");
+            assert!(train_line(&r.root, &train).contains("landed"));
+            assert_eq!(forgetrain_branches(&r.root), Vec::<String>::new());
+            assert_eq!(branches, Vec::<String>::new());
+        } else {
+            assert_eq!(status_of(&r.root, &id), "completed");
+            assert!(train_line(&r.root, &train).contains("dropped"));
+            assert_eq!(events_of(&r.root, &id, "merged"), Vec::<String>::new());
+        }
+    }
+    let merges = std::fs::read_to_string(state.join("pr-merge")).unwrap();
+    assert_eq!(merges.lines().count(), 2, "auto-merge is requested once per pull request: {merges}");
+    assert!(merges.lines().all(|l| l.contains("--auto --merge")), "{merges}");
+}

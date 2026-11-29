@@ -117,6 +117,25 @@ pub fn program() -> Option<PathBuf> {
     })
 }
 
+/// Run `gh` in `repo` with the linked account and return its trimmed output.
+pub fn run(repo: &Path, args: &[&str]) -> Result<String> {
+    let gh = program().ok_or_else(|| {
+        anyhow!("GitHub is not linked: the GitHub CLI 'gh' is not installed ({}); {LINK_HINT}", install_hint())
+    })?;
+    let mut cmd = Command::new(gh);
+    cmd.current_dir(repo).args(args).stdin(Stdio::null()).envs(child_env());
+    let out = cmd.output().context("running gh")?;
+    if !out.status.success() {
+        let what = args.first().unwrap_or(&"");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if is_auth_error(out.status.code(), &stderr) {
+            bail!("GitHub is not linked: {LINK_HINT} (gh {what} needs a valid login)");
+        }
+        bail!("gh {what} failed: {}", stderr.trim());
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
 fn capture(gh: &Path, args: &[&str], env: &[(String, String)], input: &str) -> Result<crate::procs::Captured> {
     let args: Vec<OsString> = args.iter().map(OsString::from).collect();
     let mut env = env.to_vec();

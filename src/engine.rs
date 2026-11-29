@@ -32,6 +32,35 @@ pub fn state_dir(root: &Path) -> PathBuf {
 const FETCH_INTERVAL: Duration = Duration::from_secs(30);
 /// How often the server checks whether integrated tasks landed in the base.
 const SYNC_INTERVAL: Duration = Duration::from_secs(60);
+/// Rounds of rebuilding and pushing before a target that keeps moving is left for later.
+const LAND_ATTEMPTS: usize = 3;
+
+/// An accepted candidate that has not landed yet.
+fn is_pending(train_status: &str) -> bool {
+    matches!(train_status, "passed" | "partial" | "landing")
+}
+
+/// The single slot for assembling or landing trains, released when dropped.
+struct Busy<'a>(&'a AtomicBool);
+
+impl<'a> Busy<'a> {
+    fn claim(flag: &'a AtomicBool) -> Option<Self> {
+        (!flag.swap(true, Ordering::SeqCst)).then(|| Busy(flag))
+    }
+}
+
+impl Drop for Busy<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+/// State of a train's pull request.
+enum PullRequest {
+    Open,
+    Merged,
+    Closed,
+}
 /// A report that failed this many times is given up (visible in `forgetrain connector status`).
 pub const REPORT_ATTEMPTS: i64 = 8;
 
@@ -350,21 +379,13 @@ impl Engine {
                     if status == "integrable" { "landed in the base" } else { "changes already present in the base" };
                 self.store.transition(&t.id, "merged", None)?;
                 self.store.event(Some(&t.id), None, "merged", note)?;
-                if self.cfg.integration.delete_merged_branches {
-                    // The worktree goes too, whatever `keep_worktrees` says: it holds the branch.
-                    self.remove_task_worktree(&t.id);
-                    if let Some(branch) = &t.branch {
-                        self.delete_merged_branch((Some(&t.id), None), branch, head, &base);
-                    }
-                } else {
-                    self.retire_worktree(&t.id, "merged");
-                }
+                self.retire_merged(&t, &base);
                 n += 1;
             }
         }
         let mut landed = HashSet::new();
         for train in self.store.trains(200)? {
-            if !matches!(train.status.as_str(), "passed" | "partial") || train.accepted.is_empty() {
+            if !is_pending(&train.status) || train.accepted.is_empty() {
                 continue;
             }
             let all_merged =
@@ -375,14 +396,322 @@ impl Engine {
                 landed.insert(train.id);
             }
         }
-        if self.cfg.integration.delete_merged_branches {
-            self.delete_landed_train_branches(&landed, &base)?;
-        }
-        if !landed.is_empty() {
-            self.rebase_completed(&base)?;
-        }
+        self.after_landing(&landed, &base)?;
         *self.last_sync.lock().unwrap() = Some(Instant::now());
         Ok(n)
+    }
+
+    /// The worktree and branch of a task that just became `merged`.
+    fn retire_merged(&self, t: &Task, base: &str) {
+        if !self.cfg.integration.deletes_merged_branches() {
+            self.retire_worktree(&t.id, "merged");
+            return;
+        }
+        // The worktree goes too, whatever `keep_worktrees` says: it holds the branch.
+        self.remove_task_worktree(&t.id);
+        if let (Some(branch), Some(head)) = (&t.branch, &t.head_commit) {
+            self.delete_merged_branch((Some(&t.id), None), branch, head, base);
+        }
+    }
+
+    fn after_landing(&self, landed: &HashSet<String>, base: &str) -> Result<()> {
+        if self.cfg.integration.deletes_merged_branches() {
+            self.delete_landed_train_branches(landed, base)?;
+        }
+        if !landed.is_empty() {
+            self.rebase_completed(base)?;
+        }
+        Ok(())
+    }
+
+    // ---------------------------------------------------------------- landing
+
+    /// Land accepted trains as `integration.land` says. Does nothing while a train is running.
+    pub fn land(&self) -> Result<()> {
+        if !self.cfg.integration.lands() {
+            return Ok(());
+        }
+        let Some(_busy) = Busy::claim(&self.train_busy) else { return Ok(()) };
+        self.sync_landed(true)?;
+        self.land_pending()
+    }
+
+    /// A candidate that has not landed and still has work waiting for that.
+    fn awaits_landing(&self, t: &Train) -> bool {
+        is_pending(&t.status) && t.accepted.iter().any(|id| self.store.task(id).is_ok_and(|x| x.status == "integrable"))
+    }
+
+    fn parent_awaits_landing(&self, t: &Train) -> bool {
+        t.parent.as_deref().is_some_and(|p| self.store.train(p).is_ok_and(|p| self.awaits_landing(&p)))
+    }
+
+    /// Move every waiting train towards the target branch, parents first. Requires the train slot.
+    /// A train that cannot land now stays `landing` and is tried again later.
+    fn land_pending(&self) -> Result<()> {
+        if !self.cfg.integration.lands() {
+            return Ok(());
+        }
+        let mut waiting: Vec<Train> = self.store.trains(200)?.into_iter().filter(|t| self.awaits_landing(t)).collect();
+        waiting.reverse();
+        for t in &waiting {
+            if t.status != "landing" {
+                let how = format!("{} (integration.land = {})", t.details, self.cfg.integration.land);
+                self.store.set_train_status(&t.id, "landing", &how)?;
+            }
+        }
+        if self.cfg.integration.land == "pr" {
+            return self.land_pull_requests(&waiting);
+        }
+        for t in &waiting {
+            if self.stopping() {
+                break;
+            }
+            // Reloaded: landing or rebuilding an earlier train may have changed this one.
+            let t = self.store.train(&t.id)?;
+            if !self.awaits_landing(&t) || self.parent_awaits_landing(&t) {
+                continue;
+            }
+            if let Err(e) = self.land_push(&t.id) {
+                self.land_failed(&t.id, "land_failed", &e);
+            }
+        }
+        Ok(())
+    }
+
+    /// Record why a train could not land, once per distinct reason.
+    fn land_failed(&self, train: &str, kind: &str, error: &anyhow::Error) {
+        let why = format!("{error:#}");
+        if self.store.last_train_event(train, kind).ok().flatten().as_deref() != Some(why.as_str()) {
+            eprintln!("[forgetrain] train {train} {kind}, trying again later: {why}");
+            let _ = self.store.event(None, Some(train), kind, &why);
+        }
+    }
+
+    /// Fast-forward the target to the candidate, rebuilding it first whenever the target moved.
+    fn land_push(&self, id: &str) -> Result<()> {
+        let base_ref = self.cfg.project.base_ref();
+        let mut refused = None;
+        for _ in 0..LAND_ATTEMPTS {
+            // Fetched even with `project.fetch = false`: a push needs the current target.
+            if let Err(e) = gitops::fetch_ref(&self.root, base_ref) {
+                refused = Some(e);
+                break;
+            }
+            let t = self.store.train(id)?;
+            if !self.awaits_landing(&t) || self.stopping() {
+                return Ok(());
+            }
+            let base = self.base_commit(false)?;
+            let head = t.head_commit.clone().context("the train has no candidate commit")?;
+            if !gitops::is_ancestor(&self.root, &head, &base) {
+                if !gitops::is_ancestor(&self.root, &base, &head) {
+                    self.rebuild(&t, &base)?;
+                    continue;
+                }
+                let pushed = {
+                    let _g = self.git_lock.lock().unwrap();
+                    gitops::fast_forward(&self.root, base_ref, &base, &head)
+                };
+                if let Err(e) = pushed {
+                    // Worth another round only if the target moved in the meantime.
+                    gitops::fetch_ref(&self.root, base_ref)?;
+                    if self.base_commit(false)? == base {
+                        return Err(e);
+                    }
+                    refused = Some(e);
+                    continue;
+                }
+                self.store.event(
+                    None,
+                    Some(id),
+                    "pushed",
+                    &format!("{base_ref} fast-forwarded to {}", short(&head)),
+                )?;
+            }
+            self.sync_landed(false)?;
+            return Ok(());
+        }
+        Err(refused.unwrap_or_else(|| anyhow!("{base_ref} keeps moving")))
+    }
+
+    /// The target moved: assemble the train's tasks again on `base` and run the train checks, so that
+    /// nothing lands unchecked. Conflicts are deferred or repaired as in any train.
+    fn rebuild(&self, train: &Train, base: &str) -> Result<()> {
+        let tid = &train.id;
+        let mut tasks = vec![];
+        let mut kept = vec![];
+        for id in &train.accepted {
+            let t = self.store.task(id)?;
+            match t.status.as_str() {
+                "integrable" => tasks.push(t),
+                _ => kept.push(t.id),
+            }
+        }
+        let ws = self.cfg.work_root(&self.root).join(format!("train-{tid}"));
+        let log = self.log_path(&format!("train-{tid}"));
+        procs::log_line(&log, &format!("=== train {tid}: the target moved, rebuilding on {} ===", short(base)));
+        self.write_union_attributes()?;
+        {
+            let _g = self.git_lock.lock().unwrap();
+            gitops::add_detached_worktree(&self.root, &ws, base)?;
+        }
+        let outcome = self.assemble(&ws, &tasks, &log);
+        let head = gitops::rev(&ws, "HEAD");
+        {
+            let _g = self.git_lock.lock().unwrap();
+            let _ = gitops::remove_worktree(&self.root, &ws);
+        }
+        let Some(out) = outcome? else { return Ok(()) };
+        let head = head?;
+
+        // Candidates stacked on this one carry the work it no longer accepts.
+        let lost: Vec<&Task> = out.rejected.iter().map(|(t, _)| t).chain(out.deferred.iter().map(|(t, _)| t)).collect();
+        if !lost.is_empty() {
+            let stacked: Vec<String> = self
+                .store
+                .trains(500)?
+                .into_iter()
+                .filter(|t| is_pending(&t.status) && t.parent.as_deref() == Some(tid.as_str()))
+                .map(|t| t.id)
+                .collect();
+            let note = format!("train {tid} was rebuilt without some of its tasks");
+            self.drop_candidates(stacked, &lost, &note)?;
+        }
+        // Back to `completed` first: rejected tasks fail from there, deferred ones wait there.
+        let reason = format!("rebuilding train {tid}");
+        for (t, _) in &out.rejected {
+            self.store.transition_requeuing(&t.id, "completed", Some(&reason))?;
+        }
+        for (t, _) in &out.deferred {
+            self.store.transition(&t.id, "completed", Some(&reason))?;
+        }
+
+        let accepted: Vec<String> = kept.into_iter().chain(out.accepted.iter().map(|t| t.id.clone())).collect();
+        let mut rejected = train.rejected.clone();
+        rejected.extend(out.rejected.iter().map(|(t, _)| t.id.clone()));
+        let details = format!(
+            "rebuilt on {}: {} accepted, {} rejected, {} deferred, {} already in base",
+            short(base),
+            out.accepted.len(),
+            out.rejected.len(),
+            out.deferred.len(),
+            out.redundant.len()
+        );
+        procs::log_line(&log, &format!("=== train {tid} {details} ==="));
+        {
+            let _g = self.git_lock.lock().unwrap();
+            gitops::git(&self.root, &["update-ref", &format!("refs/heads/{}", train.branch), &head])?;
+        }
+        self.store.rebuild_train(tid, base, &head, &accepted, &rejected, &details)?;
+        let nothing_left = out.accepted.is_empty();
+        self.settle(tid, &out)?;
+        if nothing_left {
+            let status = match (out.rejected.is_empty(), out.redundant.is_empty()) {
+                (false, _) => "failed",
+                (true, false) => "landed",
+                (true, true) => "empty",
+            };
+            self.store.set_train_status(tid, status, &details)?;
+            let _g = self.git_lock.lock().unwrap();
+            let _ = gitops::delete_branch(&self.root, &train.branch);
+        }
+        Ok(())
+    }
+
+    /// Open the pull requests still missing and act on the ones that were merged or closed.
+    fn land_pull_requests(&self, waiting: &[Train]) -> Result<()> {
+        let (mut merged, mut closed) = (vec![], vec![]);
+        for t in waiting {
+            if self.stopping() {
+                return Ok(());
+            }
+            match self.poll_pull_request(&t.id) {
+                Ok(PullRequest::Merged) => merged.push(t.id.clone()),
+                Ok(PullRequest::Closed) => closed.push(t.id.clone()),
+                Ok(PullRequest::Open) => {}
+                Err(e) => self.land_failed(&t.id, "land_failed", &e),
+            }
+        }
+        // Merged ones first: merging a stacked candidate also merges the ones below it.
+        if !merged.is_empty() {
+            let base = self.base_commit(true)?;
+            let mut landed = HashSet::new();
+            for id in &merged {
+                self.mark_landed(id, &base, &mut landed)?;
+            }
+            self.after_landing(&landed, &base)?;
+        }
+        for id in &closed {
+            let t = self.store.train(id)?;
+            if !is_pending(&t.status) {
+                continue;
+            }
+            let note = format!("the pull request of train {id} was closed without merging");
+            match self.drop_candidates(vec![t.id.clone()], &[], &note) {
+                Ok(_) => self.store.event(None, Some(id), "pr_closed", &note)?,
+                Err(e) => self.land_failed(id, "land_failed", &e),
+            }
+        }
+        Ok(())
+    }
+
+    fn poll_pull_request(&self, id: &str) -> Result<PullRequest> {
+        let mut t = self.store.train(id)?;
+        if t.pr_url.is_none() {
+            // Already requested from a connector that returns no URL: only the base can tell.
+            if self.store.last_train_event(id, "pr_requested")?.is_some() {
+                return Ok(PullRequest::Open);
+            }
+            let tasks = t.accepted.iter().map(|id| self.store.task(id)).collect::<Result<Vec<_>>>()?;
+            let parent = t.parent.as_deref().and_then(|p| self.store.train(p).ok());
+            let parent = parent.filter(|p| self.awaits_landing(p));
+            if let Some(url) = self.publish(&t.branch, id, &tasks, parent.as_ref())? {
+                self.store.set_train_pr(id, &url)?;
+            }
+            t = self.store.train(id)?;
+        }
+        let Some(url) = &t.pr_url else { return Ok(PullRequest::Open) };
+        let view = crate::github::run(&self.root, &["pr", "view", url, "--json", "state"])?;
+        let view: Value = serde_json::from_str(&view).context("parsing gh pr view output")?;
+        match view["state"].as_str() {
+            Some("MERGED") => return Ok(PullRequest::Merged),
+            Some("CLOSED") => return Ok(PullRequest::Closed),
+            Some("OPEN") => {}
+            other => bail!("gh pr view reported an unknown state {other:?}"),
+        }
+        // A stacked pull request is only merged automatically after the one below it.
+        if self.cfg.integration.auto_merge
+            && !self.parent_awaits_landing(&t)
+            && self.store.last_train_event(id, "auto_merge")?.is_none()
+        {
+            match crate::github::run(&self.root, &["pr", "merge", url, "--auto", "--merge"]) {
+                Ok(_) => self.store.event(None, Some(id), "auto_merge", url)?,
+                Err(e) => self.land_failed(id, "auto_merge_failed", &e),
+            }
+        }
+        Ok(PullRequest::Open)
+    }
+
+    /// A merged candidate: its parents first, then its tasks become `merged` and it is `landed`.
+    fn mark_landed(&self, id: &str, base: &str, landed: &mut HashSet<String>) -> Result<()> {
+        let t = self.store.train(id)?;
+        if !is_pending(&t.status) {
+            return Ok(());
+        }
+        if let Some(p) = &t.parent {
+            self.mark_landed(p, base, landed)?;
+        }
+        for task in &t.accepted {
+            let task = self.store.task(task)?;
+            if task.status == "integrable" {
+                self.store.transition(&task.id, "merged", None)?;
+                self.store.event(Some(&task.id), Some(&t.id), "merged", "its pull request was merged")?;
+                self.retire_merged(&task, base);
+            }
+        }
+        self.store.set_train_status(&t.id, "landed", "the pull request was merged")?;
+        landed.insert(t.id);
+        Ok(())
     }
 
     /// After a train landed: move the branches of completed tasks onto the new base, so that
@@ -456,7 +785,7 @@ impl Engine {
         let trains = self.store.trains(200)?;
         let stacked_on: HashSet<&str> = trains
             .iter()
-            .filter(|t| matches!(t.status.as_str(), "running" | "passed" | "partial"))
+            .filter(|t| t.status == "running" || is_pending(&t.status))
             .filter_map(|t| t.parent.as_deref())
             .collect();
         for t in trains.iter().filter(|t| t.status == "landed" && !stacked_on.contains(t.id.as_str())) {
@@ -492,8 +821,11 @@ impl Engine {
                 record("branch_deleted", branch.to_string());
             }
         }
-        if self.cfg.integration.push || self.delivery_connector().is_some() {
-            let remote = &self.cfg.integration.remote;
+        let remote = &self.cfg.integration.remote;
+        let published = self.cfg.integration.push
+            || self.delivery_connector().is_some()
+            || (self.cfg.integration.lands() && gitops::git_ok(&self.root, &["remote", "get-url", remote]));
+        if published {
             match gitops::delete_remote_branch(&self.root, remote, branch) {
                 Ok(true) => record("branch_deleted", format!("{branch} on {remote}")),
                 Ok(false) => {}
@@ -1540,7 +1872,7 @@ impl Engine {
     /// Accepted candidate that has not landed in the base yet; the next train stacks on it.
     fn chain_parent(&self, base: &str) -> Result<Option<Train>> {
         for t in self.store.trains(50)? {
-            if !matches!(t.status.as_str(), "passed" | "partial") {
+            if !is_pending(&t.status) {
                 continue;
             }
             let Some(head) = t.head_commit.as_deref() else { continue };
@@ -1629,19 +1961,16 @@ impl Engine {
     /// Integrate a batch of completed tasks in a candidate branch on top of the base (or of the
     /// previous accepted candidate, when chaining). Failing tasks are isolated and rejected.
     pub fn train(&self, batch: Option<usize>, no_chain: bool) -> Result<Option<Train>> {
-        if self.train_busy.swap(true, Ordering::SeqCst) {
+        let Some(_busy) = Busy::claim(&self.train_busy) else {
             bail!("an integration train is already running");
-        }
-        struct Reset<'a>(&'a AtomicBool);
-        impl Drop for Reset<'_> {
-            fn drop(&mut self) {
-                self.0.store(false, Ordering::SeqCst);
-            }
-        }
-        let _reset = Reset(&self.train_busy);
+        };
 
         // Refresh the base and retire work that already landed, so it is neither re-integrated nor chained on.
         self.sync_landed(true)?;
+        // Waiting trains go first, so the new one builds on what they landed.
+        if let Err(e) = self.land_pending() {
+            eprintln!("[forgetrain] landing: {e:#}");
+        }
         let base = self.base_commit(false)?;
         self.write_union_attributes()?;
         let (parent, chain_note) = self.train_parent(&base, no_chain)?;
@@ -1689,7 +2018,7 @@ impl Engine {
             let _ = gitops::remove_worktree(&self.root, &ws);
         }
 
-        let Assembly { accepted, rejected, redundant, conflicted, deferred } = match outcome {
+        let assembly = match outcome {
             Ok(Some(r)) => r,
             Ok(None) => {
                 self.store.finish_train(&tid, "interrupted", head.as_deref(), &[], &[], None, "stopped by shutdown")?;
@@ -1703,12 +2032,63 @@ impl Engine {
             }
         };
 
+        let requeued = self.settle(&tid, &assembly)?;
+        let Assembly { accepted, rejected, redundant, deferred, .. } = assembly;
+        for t in &accepted {
+            self.store.set_train(&t.id, &tid)?;
+            self.store.transition(&t.id, "integrable", None)?;
+        }
+        let status = match (accepted.is_empty(), rejected.is_empty()) {
+            (false, true) => "passed",
+            (false, false) => "partial",
+            (true, false) => "failed",
+            (true, true) => "empty",
+        };
+        let mut details = format!("{} accepted, {} rejected", accepted.len(), rejected.len());
+        if !redundant.is_empty() {
+            details.push_str(&format!(", {} already in base", redundant.len()));
+        }
+        if !deferred.is_empty() {
+            details.push_str(&format!(", {} deferred", deferred.len()));
+        }
+        if requeued > 0 {
+            details.push_str(&format!(", {requeued} requeued after a merge conflict"));
+        }
+        if let Some(p) = &parent {
+            details.push_str(&format!("; stacked on train {}", p.id));
+        }
+        details.push_str(&chain_note);
+        let mut pr_url = None;
+        if accepted.is_empty() {
+            let _ = gitops::delete_branch(&self.root, &branch);
+        } else if self.cfg.integration.push || self.delivery_connector().is_some() {
+            // With land = "pr", a failed publication is tried again while the train is landing.
+            match self.publish(&branch, &tid, &accepted, parent.as_ref()) {
+                Ok(url) => pr_url = url,
+                Err(e) => details.push_str(&format!("; publish failed: {e:#}")),
+            }
+        }
+        procs::log_line(&log, &format!("=== train {tid} {status}: {details} ==="));
+        let acc: Vec<String> = accepted.iter().map(|t| t.id.clone()).collect();
+        let rej: Vec<String> = rejected.iter().map(|(t, _)| t.id.clone()).collect();
+        self.store.finish_train(&tid, status, head.as_deref(), &acc, &rej, pr_url.as_deref(), &details)?;
+        if !acc.is_empty()
+            && let Err(e) = self.land_pending()
+        {
+            eprintln!("[forgetrain] landing: {e:#}");
+        }
+        Ok(Some(self.store.train(&tid)?))
+    }
+
+    /// Apply what an assembly decided about the tasks it did not accept: reject (and maybe requeue),
+    /// defer, or mark as already merged. Returns how many were requeued.
+    fn settle(&self, tid: &str, out: &Assembly) -> Result<usize> {
         let mut requeued = 0;
-        for (t, why) in &rejected {
+        for (t, why) in &out.rejected {
             let mut why = format!("rejected by train {tid}: {why}");
             // A conflict is not the agent's fault: repair it, or redo the task on top of the code it
             // conflicted with.
-            let conflict = conflicted.contains(&t.id);
+            let conflict = out.conflicted.contains(&t.id);
             let retries = self.cfg.integration.conflict_retries as i64;
             let mut repair = conflict && self.cfg.integration.conflict_repair && t.repairs <= retries;
             let mut requeue = repair || (conflict && t.attempts - t.repairs <= retries);
@@ -1739,59 +2119,27 @@ impl Engine {
                     self.retry(&t.id, true)?;
                     "merge conflict; retrying from the current code"
                 };
-                self.store.event(Some(&t.id), Some(&tid), "requeued", note)?;
+                self.store.event(Some(&t.id), Some(tid), "requeued", note)?;
                 requeued += 1;
             } else {
                 self.store.transition(&t.id, "failed", Some(&why))?;
             }
         }
-        for (t, others) in &deferred {
+        for (t, others) in &out.deferred {
             self.store.set_deferred_on(&t.id, others)?;
             let why = format!("conflicts with {} in this batch", others.join(", "));
-            self.store.event(Some(&t.id), Some(&tid), "deferred", &why)?;
+            self.store.event(Some(&t.id), Some(tid), "deferred", &why)?;
         }
-        for t in &redundant {
+        let base = self.base_commit(false)?;
+        for t in &out.redundant {
             self.store.transition(&t.id, "merged", None)?;
-            self.store.event(Some(&t.id), Some(&tid), "merged", "changes already present in the base")?;
-        }
-        for t in &accepted {
-            self.store.set_train(&t.id, &tid)?;
-            self.store.transition(&t.id, "integrable", None)?;
-        }
-        let status = match (accepted.is_empty(), rejected.is_empty()) {
-            (false, true) => "passed",
-            (false, false) => "partial",
-            (true, false) => "failed",
-            (true, true) => "empty",
-        };
-        let mut details = format!("{} accepted, {} rejected", accepted.len(), rejected.len());
-        if !redundant.is_empty() {
-            details.push_str(&format!(", {} already in base", redundant.len()));
-        }
-        if !deferred.is_empty() {
-            details.push_str(&format!(", {} deferred", deferred.len()));
-        }
-        if requeued > 0 {
-            details.push_str(&format!(", {requeued} requeued after a merge conflict"));
-        }
-        if let Some(p) = &parent {
-            details.push_str(&format!("; stacked on train {}", p.id));
-        }
-        details.push_str(&chain_note);
-        let mut pr_url = None;
-        if accepted.is_empty() {
-            let _ = gitops::delete_branch(&self.root, &branch);
-        } else if self.cfg.integration.push || self.delivery_connector().is_some() {
-            match self.publish(&branch, &tid, &accepted, parent.as_ref()) {
-                Ok(url) => pr_url = url,
-                Err(e) => details.push_str(&format!("; publish failed: {e:#}")),
+            self.store.event(Some(&t.id), Some(tid), "merged", "changes already present in the base")?;
+            // Redundant with an earlier task of the batch only: its branch stays until that one lands.
+            if t.head_commit.as_deref().is_some_and(|h| gitops::already_contains(&self.root, &base, h)) {
+                self.retire_merged(t, &base);
             }
         }
-        procs::log_line(&log, &format!("=== train {tid} {status}: {details} ==="));
-        let acc: Vec<String> = accepted.iter().map(|t| t.id.clone()).collect();
-        let rej: Vec<String> = rejected.iter().map(|(t, _)| t.id.clone()).collect();
-        self.store.finish_train(&tid, status, head.as_deref(), &acc, &rej, pr_url.as_deref(), &details)?;
-        Ok(Some(self.store.train(&tid)?))
+        Ok(requeued)
     }
 
     /// Returns None when interrupted by shutdown.
@@ -2181,16 +2529,22 @@ impl Engine {
             bail!("an integration train is running; try again when it finishes");
         }
         let target = self.store.train(id)?;
-        if !matches!(target.status.as_str(), "passed" | "partial") {
-            bail!("train {} is '{}'; only passed or partial trains can be dropped", target.id, target.status);
+        if !is_pending(&target.status) {
+            bail!("train {} is '{}'; only passed, partial or landing trains can be dropped", target.id, target.status);
         }
-        let mut dropped = vec![target.id.clone()];
+        let note = format!("dropped (requested on train {})", target.id);
+        self.drop_candidates(vec![target.id], &[], &note)
+    }
+
+    /// Drop these candidates and every train stacked on them. `lost` are tasks leaving a rebuilt
+    /// candidate: work started on top of them is redone too. Nothing changes if that cannot be done.
+    fn drop_candidates(&self, mut dropped: Vec<String>, lost: &[&Task], note: &str) -> Result<Vec<String>> {
         loop {
             let more: Vec<Train> = self
                 .store
                 .trains(500)?
                 .into_iter()
-                .filter(|t| matches!(t.status.as_str(), "passed" | "partial"))
+                .filter(|t| is_pending(&t.status))
                 .filter(|t| !dropped.contains(&t.id) && t.parent.as_ref().is_some_and(|p| dropped.contains(p)))
                 .collect();
             if more.is_empty() {
@@ -2202,18 +2556,39 @@ impl Engine {
         let heads: Vec<String> =
             dropped.iter().filter_map(|id| self.store.train(id).ok().and_then(|t| t.head_commit)).collect();
         let base = self.base_commit(false)?;
+        let lost_heads: Vec<&str> = lost.iter().filter_map(|t| t.head_commit.as_deref()).collect();
+        // Whether `commit` includes work of a lost task that is not in the base.
+        let carries_lost = |commit: &str| {
+            lost_heads
+                .iter()
+                .any(|h| !gitops::is_ancestor(&self.root, h, &base) && gitops::is_ancestor(&self.root, h, commit))
+        };
+        // Candidates that stay: what they share with a dropped one is not tainted, nor are their tasks.
+        let staying: Vec<Train> =
+            self.store.trains(500)?.into_iter().filter(|t| is_pending(&t.status) && !dropped.contains(&t.id)).collect();
+        let dropped_only = |commit: &str| {
+            !gitops::is_ancestor(&self.root, commit, &base)
+                && !staying
+                    .iter()
+                    .filter_map(|t| t.head_commit.as_deref())
+                    .any(|h| gitops::is_ancestor(&self.root, commit, h))
+        };
         let tainted = |t: &Task| {
-            t.start_commit.as_deref().is_some_and(|s| {
-                !gitops::is_ancestor(&self.root, s, &base)
-                    && heads.iter().any(|h| gitops::is_ancestor(&self.root, s, h))
-            })
-            // Work waiting for a repair has no start commit: look at what it shares with the candidates.
-            || t.repair.as_deref().is_some_and(|work| {
-                heads.iter().any(|h| {
-                    gitops::git(&self.root, &["merge-base", work, h])
-                        .is_ok_and(|shared| !gitops::is_ancestor(&self.root, &shared, &base))
+            // Includes the lost tasks themselves, which the rebuild settles.
+            if staying.iter().any(|s| s.accepted.contains(&t.id)) {
+                return false;
+            }
+            t.start_commit.as_deref().is_some_and(carries_lost)
+                || t.repair.as_deref().is_some_and(carries_lost)
+                || t.start_commit.as_deref().is_some_and(|s| {
+                    dropped_only(s) && heads.iter().any(|h| gitops::is_ancestor(&self.root, s, h))
                 })
-            })
+                // Work waiting for a repair has no start commit: look at what it shares with the candidates.
+                || t.repair.as_deref().is_some_and(|work| {
+                    heads.iter().any(|h| {
+                        gitops::git(&self.root, &["merge-base", work, h]).is_ok_and(|shared| dropped_only(&shared))
+                    })
+                })
         };
         let all = self.store.tasks(None)?;
         if let Some(t) = all.iter().find(|t| t.status == "running" && tainted(t)) {
@@ -2226,7 +2601,7 @@ impl Engine {
                     self.store.transition(task, "completed", Some(&format!("train {tid} dropped")))?;
                 }
             }
-            self.store.set_train_status(tid, "dropped", &format!("dropped (requested on train {})", target.id))?;
+            self.store.set_train_status(tid, "dropped", note)?;
         }
         for t in all.iter().filter(|t| tainted(t)) {
             let reason = "started on top of a dropped candidate; redone from scratch";
@@ -2263,7 +2638,7 @@ impl Engine {
         if !name.is_empty() {
             return self.cfg.connectors.iter().find(|c| c.name == name).cloned();
         }
-        self.cfg.integration.create_pr.then(|| ConnectorConfig {
+        (self.cfg.integration.create_pr || self.cfg.integration.land == "pr").then(|| ConnectorConfig {
             name: "github".into(),
             builtin: "github".into(),
             import: false,
@@ -2304,7 +2679,9 @@ impl Engine {
             "tasks": tasks.iter().map(task_json).collect::<Vec<_>>(),
             "dry_run": false,
         });
-        Connector::new(&cfg, &self.root).deliver(request)
+        let url = Connector::new(&cfg, &self.root).deliver(request)?;
+        self.store.event(None, Some(tid), "pr_requested", url.as_deref().unwrap_or("no URL returned"))?;
+        Ok(url)
     }
 
     // ---------------------------------------------------------------- tickets
@@ -2666,6 +3043,18 @@ impl Engine {
         }
         if !self.train_running() {
             let due = self.last_sync.lock().unwrap().is_none_or(|t| t.elapsed() >= SYNC_INTERVAL);
+            if due && self.cfg.integration.lands() {
+                // Landing talks to the remote and may re-run checks: never on the scheduler thread.
+                *self.last_sync.lock().unwrap() = Some(Instant::now());
+                let me = Arc::clone(self);
+                std::thread::spawn(move || {
+                    if let Err(e) = me.land() {
+                        eprintln!("[forgetrain] landing: {e:#}");
+                    }
+                });
+                // A train starting now would find the slot taken; the next tick looks again.
+                return Ok(());
+            }
             if due && let Err(e) = self.sync_landed(false) {
                 eprintln!("[forgetrain] sync: {e:#}");
             }

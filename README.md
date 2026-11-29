@@ -5,7 +5,8 @@
 ForgeTrain is a local server that runs AI coding agents (Claude Code, Codex, or any CLI) on a queue of
 tasks. Each task gets its own git worktree, the result is validated with your project's own test
 commands, and passing work is combined into a validated **candidate branch** by an *integration train*.
-Tasks that break the build are isolated and rejected one by one. Your target branch is never touched.
+Tasks that break the build are isolated and rejected one by one. By default your target branch is never
+touched; with [`integration.land`](#landing) ForgeTrain also lands the validated candidates in it.
 
 Agents write the code. ForgeTrain runs the engineering process.
 
@@ -65,7 +66,8 @@ forgetrain task add "Add a --json flag to the export command" \
 
 The server picks up ready tasks, runs up to `max_parallel` agents, validates each result, and when
 work is available starts an integration train. Review the resulting `forgetrain/train-*` branch (or the PR,
-if `create_pr = true`) and merge it like any other contribution.
+if `create_pr = true`) and merge it like any other contribution, or set `integration.land` to have
+ForgeTrain [do that](#landing).
 
 To start the server automatically when you log in: `forgetrain service install`.
 
@@ -223,12 +225,30 @@ backlog ─► ready ─► running ─► completed ─► integrable ─► me
    of it** (`chain = true`), so consecutive trains never conflict with each other. Merging the newest
    candidate merges the whole stack. `forgetrain train --drop <id>` discards a candidate (and the ones
    stacked on it): its tasks go back to `completed`, and tasks that were started on top of it are redone.
-6. **Land.** ForgeTrain fetches the base periodically and marks tasks `merged` once their changes are in it.
+6. **Land.** A train is finished once its work is in the target branch: you merge the candidate, or
+   ForgeTrain does ([`integration.land`](#landing)). ForgeTrain fetches the base periodically and marks tasks `merged` once their changes are in it.
    This works for merge, squash, rebase or cherry-pick. Completed tasks whose changes are already in the
    base are marked `merged` instead of being integrated again.
 
-With `push`/`create_pr` the candidate is pushed and a pull request opened with the GitHub CLI. Nothing is
-ever merged into the target branch automatically.
+### Landing
+
+`integration.land` says how accepted candidates reach the target branch. A train goes from `passed` or
+`partial` to `landing` and then `landed`; its tasks become `merged` (and tickets are told so) only then.
+
+| `land` | What ForgeTrain does |
+|---|---|
+| `"manual"` (default) | Nothing: you merge the candidate. |
+| `"push"` | Fast-forwards the target: `git push <remote> <candidate>:<target>` when `project.base` is a remote-tracking ref such as `origin/main`, otherwise the local branch (and its checkout, unless uncommitted changes are in the way). It never forces. If the target moved, the train is rebuilt on it, conflicts are deferred or repaired as usual and the train checks run again: nothing lands unchecked. |
+| `"pr"` | Opens a pull request (`integration.delivery`, or GitHub through `gh`) and polls it with `gh` until it is merged (train `landed`, tasks `merged`) or closed (the train is `dropped` and its tasks go back to `completed`, so a later train integrates them again and opens a new pull request; turn `auto_train` off first if that should wait). `auto_merge = true` asks GitHub to merge it once its checks pass (`gh pr merge --auto --merge`). Set `project.base` to the remote branch. |
+
+Stacked trains land parent first. A train that cannot land yet (protected branch, no network, `gh` not
+linked) stays `landing`, records why in an event and is tried again by the server, `forgetrain sync` and
+the next train. Trains accepted before you switched from `manual` are landed too.
+
+`push` and `create_pr` are not landing: **`push = true` only pushes the candidate branches**
+(`forgetrain/train-*`) and never updates the target branch; `create_pr = true` also opens a pull request,
+which ForgeTrain waits for only with `land = "pr"`. `doctor` warns about `push = true` with
+`land = "manual"`.
 
 Restarting is safe. If the server dies, tasks left `running` are requeued on the next start. On
 `forgetrain stop`, Ctrl+C or a service stop, running agents are stopped and their tasks go back to `ready`.
@@ -408,7 +428,7 @@ environment, push or session start), the task runs local with a `cloud_fallback`
 | `forgetrain train [--batch N] [--no-chain]` | Run an integration train |
 | `forgetrain train --drop TRAIN_ID` | Discard an accepted candidate and the trains stacked on it |
 | `forgetrain trains` | List integration trains |
-| `forgetrain sync` | Fetch the base and mark landed tasks as merged |
+| `forgetrain sync` | Fetch the base, mark landed tasks as merged and land waiting trains (without a server) |
 | `forgetrain import [--connector NAME]` | Import new tickets as tasks |
 | `forgetrain connector list\|status` | Connectors and their capabilities / pending and failed reports |
 | `forgetrain connector test NAME` or `-- CMD...` | Check a connector against the protocol (dry runs) |
@@ -482,11 +502,13 @@ repair_model = ""                    # empty = the cheapest model of the agent p
 repair_budget_usd = 0.5              # spending limit of one repair, 0 = none
 union_files = []                     # append-only files merged keeping both sides, e.g.
                                      # ["CHANGELOG.md", "docs/*backlog*.md"]
-push = false
+land = "manual"                      # manual | push (fast-forward the target) | pr (wait for the merge)
+auto_merge = false                   # land = "pr": merge each pull request once its checks pass
+push = false                         # push candidate branches only; never updates the target
 remote = "origin"
 delivery = ""                        # [[connectors]] name that opens PRs/MRs (implies push)
 create_pr = false                    # shorthand for delivery through the built-in github connector
-delete_merged_branches = false       # delete task and train branches once they landed in the base
+# delete_merged_branches = true      # delete landed branches; default: true when land = push | pr
 
 [scheduler]
 avoid_overlap = true                 # run other tasks before one touching the same files as unlanded work
@@ -503,11 +525,12 @@ checks on the accepted set. Every command gets `FORGETRAIN_STAGE=task|train|isol
 lists the task checks and tells the agent *not* to run the full train suite itself. That instruction takes
 precedence over repository guidance such as a CLAUDE.md that says "run all tests before finishing".
 
-**Merged branches.** By default `forgetrain/task-<id>` and `forgetrain/train-<id>` branches are kept.
-With `delete_merged_branches = true`, the sync that detects landed work (`forgetrain sync`, also run by
+**Merged branches.** With `land = "manual"` the `forgetrain/task-<id>` and `forgetrain/train-<id>`
+branches are kept by default; with `"push"` or `"pr"` they are deleted once landed
+(`delete_merged_branches = false` keeps them). When they are deleted, the sync that detects landed work (`forgetrain sync`, also run by
 the server and before every train) deletes the branch and worktree of each task it marks merged, and the
-branches of landed trains. When ForgeTrain pushes (`push`, `delivery` or `create_pr`), they are deleted on
-`remote` too. A branch is kept while it is checked out or has further changes that are not in the base,
+branches of landed trains. When ForgeTrain pushes (`push`, `delivery` or `create_pr`) or lands,
+they are deleted on `remote` too. A branch is kept while it is checked out or has further changes that are not in the base,
 and a train branch while a later candidate that has not landed is stacked on it. Each deletion is recorded
 as an event; a failed one is recorded too and does not fail the sync.
 
@@ -558,7 +581,7 @@ All endpoints are JSON. Send `Authorization: Bearer <token>` when a token is con
 | | |
 |---|---|
 | `GET /api/status` | Counts, running tasks, config summary |
-| `GET /api/settings` | Editable settings of the project (`values`, keyed `table.key`: `project.max_parallel`, `project.keep_worktrees`, `agent.provider`, `agent.model`, `agent.permissions`, `agent.timeout_minutes`, `agent.max_budget_usd`, `agent.daily_budget_usd`, `agent.default_execution`, `agent.cloud_environment`, `integration.batch_size`, `integration.auto_train`, `integration.isolation`, `integration.chain`, `integration.union_files` (a list), `integration.conflict_repair`, `integration.repair_model`, `integration.repair_budget_usd`, `validation.flaky_retries`, `scheduler.avoid_overlap`, `server.poll_seconds`) and the allowed `options` of enumerations |
+| `GET /api/settings` | Editable settings of the project (`values`, keyed `table.key`: `project.max_parallel`, `project.keep_worktrees`, `agent.provider`, `agent.model`, `agent.permissions`, `agent.timeout_minutes`, `agent.max_budget_usd`, `agent.daily_budget_usd`, `agent.default_execution`, `agent.cloud_environment`, `integration.batch_size`, `integration.auto_train`, `integration.isolation`, `integration.chain`, `integration.land`, `integration.auto_merge`, `integration.union_files` (a list), `integration.conflict_repair`, `integration.repair_model`, `integration.repair_budget_usd`, `validation.flaky_retries`, `scheduler.avoid_overlap`, `server.poll_seconds`) and the allowed `options` of enumerations |
 | `POST /api/settings` `{"project.max_parallel": 3, ...}` | Change any of those settings: validated (400 if invalid), written to `ForgeTrain.toml` keeping comments, and applied by reloading the project; its running tasks are requeued |
 | `GET /api/tasks[?status=S]`, `POST /api/tasks` `{title, description, ready, parent_id?, depends_on?, execution?}` | List (with `parent_id`, `depends_on`, `execution`, `execution_reason`, `ran_on`, `ran_reason`; epics add `derived_status`, `progress`) / add |
 | `GET /api/tasks/{id}`, `GET /api/tasks/{id}/log` | Details + events / log text |

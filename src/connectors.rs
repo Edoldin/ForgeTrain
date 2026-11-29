@@ -251,7 +251,6 @@ mod github {
     use super::*;
     use crate::github as account;
     use std::collections::{HashMap, HashSet};
-    use std::process::{Command, Stdio};
 
     /// A task list line pointing at an issue (`- [ ] #12 ...`): the number, whether it is ticked and
     /// the byte offset of the mark between the brackets.
@@ -402,7 +401,7 @@ mod github {
         }
         let argv: Vec<&str> = args.iter().map(String::as_str).collect();
         // `gh api` takes no -R: the repository is part of the variables.
-        let out = run_gh(repo, &argv)?;
+        let out = account::run(repo, &argv)?;
         let mut response: Value = serde_json::from_str(&out).context("parsing gh output")?;
         Ok(response["data"].take())
     }
@@ -536,29 +535,7 @@ mod github {
         if let Some(r) = opt_str(opts, "repo") {
             args.extend(["-R", r]);
         }
-        run_gh(repo, &args)
-    }
-
-    fn run_gh(repo: &Path, args: &[&str]) -> Result<String> {
-        let gh = account::program().ok_or_else(|| {
-            anyhow!(
-                "GitHub is not linked: the GitHub CLI 'gh' is not installed ({}); {}",
-                account::install_hint(),
-                account::LINK_HINT
-            )
-        })?;
-        let mut cmd = Command::new(gh);
-        cmd.current_dir(repo).args(args).stdin(Stdio::null()).envs(account::child_env());
-        let out = cmd.output().context("running gh")?;
-        if !out.status.success() {
-            let what = args.first().unwrap_or(&"");
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            if account::is_auth_error(out.status.code(), &stderr) {
-                bail!("GitHub is not linked: {} (gh {what} needs a valid login)", account::LINK_HINT);
-            }
-            bail!("gh {what} failed: {}", stderr.trim());
-        }
-        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+        account::run(repo, &args)
     }
 
     pub fn handle(op: &str, req: &Value, opts: &Value, repo: &Path) -> Result<Value> {

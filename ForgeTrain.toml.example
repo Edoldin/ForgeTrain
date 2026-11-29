@@ -88,14 +88,23 @@ repair_budget_usd = 0.5
 union_files = []
 #   append-only files whose conflicts trains solve by keeping both sides (merge=union),
 #   e.g. ["CHANGELOG.md", "docs/*backlog*.md"]
+land = "manual"
+#   how accepted trains reach the target branch: manual (you merge them)
+#   | push (fast-forward it; a train is rebuilt and re-checked if it moved; never forced)
+#   | pr (open a pull request and wait until it is merged or closed)
+auto_merge = false
+#   land = "pr": ask GitHub to merge each pull request once its checks pass
 push = false
+#   only pushes the candidate branches (forgetrain/train-*); it never updates the target branch
 remote = "origin"
 create_pr = false
-#   open a PR with the GitHub CLI (implies push); same as delivery = a github connector
+#   open a PR with the GitHub CLI (implies push); same as delivery = a github connector.
+#   ForgeTrain only waits for it to be merged with land = "pr"
 delivery = ""
 #   name of a [[connectors]] entry that opens pull/merge requests (implies push)
-delete_merged_branches = false
-#   delete task and train branches once they landed in `base` (also on `remote` when pushing)
+# delete_merged_branches = true
+#   delete task and train branches once they landed in `base`, also on `remote`
+#   (default: true when land = "push" or "pr", false when "manual")
 
 [scheduler]
 avoid_overlap = true

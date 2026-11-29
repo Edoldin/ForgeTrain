@@ -8,6 +8,12 @@ configuration keys but existing `ForgeTrain.toml` files keep working.
 Makes the pipeline work for large projects (slow test suites, remote-first workflows) without workarounds.
 
 ### Added
+- **Automatic landing**: `integration.land = "push"` fast-forwards the target branch with each accepted
+  train (never forced; a train whose target moved is rebuilt and checked again), `"pr"` opens a pull
+  request and waits until it is merged or closed (`integration.auto_merge` merges it once checks pass).
+  Trains go `passed`/`partial` → `landing` → `landed`, tasks become `merged` only then, and landed branches
+  are deleted by default. The default, `"manual"`, behaves as before; `push = true` only ever pushes the
+  candidate branches, and `doctor` says so.
 - **Ticket connectors** (`[[connectors]]`): import tickets as tasks, report progress back, and deliver
   candidates as pull/merge requests (`integration.delivery`). There is one small language-agnostic protocol
   (JSON over stdin/stdout, [docs/connectors.md](docs/connectors.md)) and several connectors can be active

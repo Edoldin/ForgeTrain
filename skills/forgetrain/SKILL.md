@@ -7,7 +7,8 @@ description: Queue coding tasks for autonomous agents with ForgeTrain, which run
 
 ForgeTrain is a local server that executes coding tasks with an agent CLI (Claude Code, Codex, Gemini
 CLI, Grok Build, OpenCode or a custom one), one git worktree per task, validates each result with the project's test commands and merges
-passing tasks into a candidate branch (`forgetrain/train-*`). It never modifies the target branch.
+passing tasks into a candidate branch (`forgetrain/train-*`). It modifies the target branch only when
+`integration.land` is `push` or `pr` (see Results); the default is `manual`.
 
 ## 1. Make sure it is installed
 
@@ -57,7 +58,7 @@ forgetrain task retry <id> [--fresh]
 forgetrain task resolve <id> --reason "..."   # close a task that needs no change
 forgetrain trains              # integration results and candidate branches
 forgetrain train --drop <id>   # discard a candidate the user will not merge
-forgetrain sync                # mark tasks whose changes landed in the base as merged
+forgetrain sync                # mark landed tasks as merged and land waiting trains
 forgetrain stop                # stop serving this repository; --all stops the server
 forgetrain projects            # repositories served by the running server
 forgetrain account list        # agent accounts and how much weekly usage each has left
@@ -115,6 +116,9 @@ only stops waiting: neither CLI can cancel the session, and neither reports its 
 
 - `integrable`: merged into a passing candidate branch. Review/merge that branch (or the PR, when `create_pr = true`).
   Later trains stack on an unmerged candidate, so merging the newest candidate merges the whole stack.
+  With `[integration] land = "push"` (fast-forward the target, never forced) or `"pr"` (pull request,
+  optionally `auto_merge = true`) ForgeTrain lands it itself: the train shows `landing`, then `landed`.
+  `push = true` alone only pushes the candidate branches; it never updates the target branch.
 - `merged`: its changes are in the base.
 - `no_change`: the agent found nothing to do (e.g. already solved on the base); `last_error` holds its reason.
   Not retried. Tasks that ask to "check first whether it is already solved" end this way instead of failing.

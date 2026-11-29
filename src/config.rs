@@ -8,6 +8,7 @@ pub const CONFIG_FILE: &str = "ForgeTrain.toml";
 
 pub const PERMISSIONS: &[&str] = &["edit", "auto", "full"];
 pub const ISOLATION: &[&str] = &["bisect", "linear", "parallel", "none"];
+const LAND: &[&str] = &["manual", "push", "pr"];
 pub const KEEP_WORKTREES: &[&str] = &["failed", "all", "none"];
 pub const BUILTIN_CONNECTORS: &[&str] = &["github", "files"];
 /// Task events reported to ticket connectors.
@@ -65,6 +66,8 @@ pub const SETTINGS: &[(&str, SettingKind)] = &[
     ("integration.auto_train", SettingKind::Flag),
     ("integration.isolation", SettingKind::Text),
     ("integration.chain", SettingKind::Flag),
+    ("integration.land", SettingKind::Text),
+    ("integration.auto_merge", SettingKind::Flag),
     ("integration.union_files", SettingKind::List),
     ("integration.conflict_repair", SettingKind::Flag),
     ("integration.repair_model", SettingKind::Text),
@@ -243,16 +246,25 @@ pub struct IntegrationConfig {
     /// Glob patterns (gitattributes syntax) of append-only files: trains merge them with `merge=union`,
     /// keeping the lines of both sides.
     pub union_files: Vec<String>,
-    /// Push successful candidate branches to `remote`.
+    /// How accepted trains reach the target branch: manual (you merge them) | push (fast-forward the
+    /// base, rebuilding and re-checking the train if the base moved; never forced) | pr (open a pull
+    /// request and wait until it is merged or closed).
+    pub land: String,
+    /// land = "pr": ask GitHub to merge each pull request once its checks pass (gh pr merge --auto).
+    pub auto_merge: bool,
+    /// Push successful candidate branches (forgetrain/train-*) to `remote`. This never updates the
+    /// target branch; use `land` for that.
     pub push: bool,
     pub remote: String,
     /// Open a pull request with the GitHub CLI (`gh`) for successful candidates. Implies push.
-    /// Shorthand for `delivery` with the built-in github connector.
+    /// Shorthand for `delivery` with the built-in github connector. ForgeTrain does not wait for the
+    /// pull request to be merged unless `land = "pr"`.
     pub create_pr: bool,
     /// Connector (by name) that opens a pull/merge request for passing candidates. Implies push.
     pub delivery: String,
-    /// Delete task and train branches (locally, and on `remote` when pushing) once they landed in the base.
-    pub delete_merged_branches: bool,
+    /// Delete task and train branches (locally and on `remote`) once they landed in the base.
+    /// Default: true when `land` is push or pr, false when it is manual.
+    pub delete_merged_branches: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -329,11 +341,13 @@ impl Default for IntegrationConfig {
             repair_model: String::new(),
             repair_budget_usd: 0.5,
             union_files: vec![],
+            land: "manual".into(),
+            auto_merge: false,
             push: false,
             remote: "origin".into(),
             create_pr: false,
             delivery: String::new(),
-            delete_merged_branches: false,
+            delete_merged_branches: None,
         }
     }
 }
@@ -352,6 +366,18 @@ impl ProjectConfig {
     /// The ref tasks and trains start from.
     pub fn base_ref(&self) -> &str {
         if self.base.trim().is_empty() { &self.target_branch } else { self.base.trim() }
+    }
+}
+
+impl IntegrationConfig {
+    /// ForgeTrain lands accepted trains by itself.
+    pub fn lands(&self) -> bool {
+        self.land != "manual"
+    }
+
+    /// The effective value of `delete_merged_branches`.
+    pub fn deletes_merged_branches(&self) -> bool {
+        self.delete_merged_branches.unwrap_or_else(|| self.lands())
     }
 }
 
@@ -403,6 +429,9 @@ impl Config {
                 "unknown integration.isolation '{}' (expected bisect, linear, parallel or none)",
                 self.integration.isolation
             );
+        }
+        if !LAND.contains(&self.integration.land.as_str()) {
+            bail!("unknown integration.land '{}' (expected manual, push or pr)", self.integration.land);
         }
         if self.integration.isolation_workers == 0 {
             bail!("integration.isolation_workers must be at least 1");
@@ -480,6 +509,7 @@ impl Config {
             "agent.permissions": PERMISSIONS,
             "agent.default_execution": ["local", "cloud"],
             "integration.isolation": ISOLATION,
+            "integration.land": LAND,
         })
     }
 
@@ -656,14 +686,23 @@ repair_budget_usd = 0.5
 union_files = []
 #   append-only files whose conflicts trains solve by keeping both sides (merge=union),
 #   e.g. ["CHANGELOG.md", "docs/*backlog*.md"]
+land = "manual"
+#   how accepted trains reach the target branch: manual (you merge them)
+#   | push (fast-forward it; a train is rebuilt and re-checked if it moved; never forced)
+#   | pr (open a pull request and wait until it is merged or closed)
+auto_merge = false
+#   land = "pr": ask GitHub to merge each pull request once its checks pass
 push = false
+#   only pushes the candidate branches (forgetrain/train-*); it never updates the target branch
 remote = "origin"
 create_pr = false
-#   open a PR with the GitHub CLI (implies push); same as delivery = a github connector
+#   open a PR with the GitHub CLI (implies push); same as delivery = a github connector.
+#   ForgeTrain only waits for it to be merged with land = "pr"
 delivery = ""
 #   name of a [[connectors]] entry that opens pull/merge requests (implies push)
-delete_merged_branches = false
-#   delete task and train branches once they landed in `base` (also on `remote` when pushing)
+# delete_merged_branches = true
+#   delete task and train branches once they landed in `base`, also on `remote`
+#   (default: true when land = "push" or "pr", false when "manual")
 
 [scheduler]
 avoid_overlap = true
@@ -733,7 +772,8 @@ mod tests {
         assert_eq!(cfg.agent.provider, "claude");
         assert_eq!(cfg.integration.isolation, "bisect");
         assert!(cfg.integration.auto_train && cfg.integration.chain);
-        assert!(!cfg.integration.delete_merged_branches);
+        assert_eq!(cfg.integration.land, "manual");
+        assert!(!cfg.integration.deletes_merged_branches());
     }
 
     #[test]

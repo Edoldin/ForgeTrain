@@ -437,6 +437,16 @@ pub fn main(cli: Cli) -> Result<()> {
         Commands::Sync => {
             let e = Engine::open(&root)?;
             let n = e.sync_landed(true)?;
+            // With a server running, landing is its job.
+            let landed = match e.lock_runner() {
+                Ok(_lock) => {
+                    let before = e.store.count("merged")?;
+                    e.land()?;
+                    e.store.count("merged")?.saturating_sub(before)
+                }
+                Err(_) => 0,
+            };
+            let n = n + landed as usize;
             flush_reports(&e, &root);
             println!("{n} task(s) marked merged (base: {}).", e.cfg.project.base_ref());
             Ok(())
@@ -532,13 +542,17 @@ fn print_train(t: Option<crate::store::Train>) {
         None => println!("No completed tasks to integrate."),
         Some(t) => {
             println!("Train {} {}: {}", t.id, t.status, t.details);
-            if !t.accepted.is_empty() {
+            if !t.accepted.is_empty() && t.status == "landed" {
+                println!("Landed in the target branch: {}", t.accepted.join(", "));
+            } else if !t.accepted.is_empty() {
                 println!("Candidate branch: {} (contains {})", t.branch, t.accepted.join(", "));
             }
             if !t.rejected.is_empty() {
                 println!("Rejected (marked failed): {}", t.rejected.join(", "));
             }
-            if let Some(p) = &t.parent {
+            if let Some(p) = &t.parent
+                && t.status != "landed"
+            {
                 println!("Stacked on train {p}: merging this candidate also merges that one.");
             }
             if let Some(u) = t.pr_url {
@@ -1480,7 +1494,17 @@ fn doctor(root: &Path) -> Result<()> {
             cfg.project.work_dir, cfg.project.keep_worktrees
         ),
     );
-    let delete = cfg.integration.delete_merged_branches;
+    let land = cfg.integration.land.as_str();
+    if cfg.integration.push && land == "manual" {
+        let hint = "trains are pushed but never merged (set integration.land = \"push\" or \"pr\")";
+        line(None, "landing", format!("push = true and land = manual: {hint}"));
+    } else if land == "pr" && gitops::remote_of(root, cfg.project.base_ref()).is_none() {
+        let hint = "merged pull requests do not update it; set project.base to the remote branch";
+        line(None, "landing", format!("land = pr with the local base '{}': {hint}", cfg.project.base_ref()));
+    } else {
+        line(Some(true), "landing", format!("land = {land}"));
+    }
+    let delete = cfg.integration.deletes_merged_branches();
     let effect = if delete { "task and train branches are deleted once merged" } else { "branches are kept" };
     line(Some(true), "merged branches", format!("delete_merged_branches = {delete} ({effect})"));
     let v = &cfg.validation;
@@ -1516,7 +1540,7 @@ fn doctor(root: &Path) -> Result<()> {
     if !cfg.agent.prompt_file.trim().is_empty() && !root.join(cfg.agent.prompt_file.trim()).is_file() {
         line(Some(false), "prompt_file", format!("{} not found", cfg.agent.prompt_file));
     }
-    if cfg.integration.push || cfg.integration.create_pr {
+    if cfg.integration.push || cfg.integration.create_pr || land == "pr" {
         let remote = &cfg.integration.remote;
         match gitops::git(root, &["remote", "get-url", remote]) {
             Ok(u) => line(Some(true), "remote", format!("{remote} -> {u}")),
@@ -1524,7 +1548,8 @@ fn doctor(root: &Path) -> Result<()> {
         }
     }
     // Pull requests and the github connector need the link; anything else only benefits from it.
-    let needs_github = cfg.integration.create_pr || cfg.connectors.iter().any(|c| c.builtin == "github");
+    let needs_github =
+        cfg.integration.create_pr || land == "pr" || cfg.connectors.iter().any(|c| c.builtin == "github");
     let github = crate::github::status();
     let problem = needs_github.then_some(false);
     if !github.gh_installed {

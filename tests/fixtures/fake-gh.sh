@@ -1,6 +1,7 @@
 #!/bin/sh
 # Fake GitHub CLI for ForgeTrain end-to-end tests. State lives in $FAKE_GH_STATE:
 # "logged-in" = gh has its own login, "approve" = the pending browser login is approved.
+# "pr-state" = what `pr view` reports (default OPEN); `pr merge` calls are logged to "pr-merge".
 # Tokens: ghp_good (all scopes), ghp_noscope (lacks required scopes); any other is rejected.
 state=$FAKE_GH_STATE
 not_logged_in() {
@@ -31,5 +32,8 @@ case "$1 $2" in
     done
     : > "$state/logged-in" ;;
   "auth logout") rm -f "$state/logged-in" ;;
+  "pr create") echo x >> "$state/pr-create"; echo "https://github.com/o/r/pull/$(grep -c x "$state/pr-create")" ;;
+  "pr view") printf '{"state":"%s"}\n' "$(cat "$state/pr-state" 2>/dev/null || echo OPEN)" ;;
+  "pr merge") echo "$*" >> "$state/pr-merge" ;;
   *) [ -n "$GH_TOKEN" ] || [ -f "$state/logged-in" ] || not_logged_in; echo "[]" ;;
 esac
