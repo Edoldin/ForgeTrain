@@ -2,11 +2,17 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
 <title>ForgeTrain</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' rx='3' fill='%23c2410c'/%3E%3Cpath d='M4 11h8M4 8h5M4 5h8' stroke='white' stroke-width='1.6' stroke-linecap='round'/%3E%3C/svg%3E">
 <style>
+/* Layout breakpoints, used by the media queries at the end of this style sheet (CSS cannot read custom
+   properties there, so the numbers are repeated): phone <= 600px, tablet 601-1024px, desktop >= 1025px,
+   wide >= 1600px. */
 :root {
+  --bp-phone: 600px; --bp-tablet: 1024px; --bp-wide: 1600px;
+  --gap: clamp(10px, 4px + 1vw, 18px); --pad: clamp(10px, 6px + .8vw, 16px); --edge: clamp(8px, 2px + 1.6vw, 20px);
+  --safe-t: env(safe-area-inset-top, 0px); --safe-r: env(safe-area-inset-right, 0px); --safe-b: env(safe-area-inset-bottom, 0px); --safe-l: env(safe-area-inset-left, 0px);
   color-scheme: light dark;
   --bg: #f6f6f4; --panel: #ffffff; --ink: #1b1d1f; --muted: #5f646a; --line: #e3e3df; --field: #f6f6f4;
   /* Borders of controls: at least 3:1 against every surface they sit on. */
@@ -27,18 +33,22 @@
 }
 * { box-sizing: border-box; }
 html { -webkit-text-size-adjust: 100%; }
-body { margin: 0; background: var(--bg); color: var(--ink); font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
+body { margin: 0; background: var(--bg); color: var(--ink); font: clamp(14px, 13.6px + .1vw, 15px)/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
 ::selection { background: color-mix(in srgb, var(--accent) 28%, transparent); }
 :focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
 a { color: var(--accent); text-underline-offset: 2px; }
 
-header { position: sticky; top: 0; z-index: 5; display: flex; flex-wrap: wrap; gap: 10px 24px; align-items: center; padding: 12px 20px; border-bottom: 1px solid var(--line); background: var(--panel); }
-header h1 { font-size: 20px; margin: 0; letter-spacing: .02em; }
+header { position: sticky; top: 0; z-index: 5; display: flex; flex-wrap: wrap; gap: 10px clamp(8px, 2vw, 24px); align-items: center; padding: calc(12px + var(--safe-t)) calc(var(--edge) + var(--safe-r)) 12px calc(var(--edge) + var(--safe-l)); border-bottom: 1px solid var(--line); background: var(--panel); }
+header h1 { font-size: clamp(17px, 14px + .8vw, 20px); margin: 0; letter-spacing: .02em; }
 header h1 span { color: var(--accent); }
 header select { width: auto; max-width: min(280px, 100%); }
 .meta { color: var(--muted); font-size: 13px; display: flex; flex-wrap: wrap; gap: 4px 16px; }
 .meta b { color: var(--ink); font-weight: 600; }
 .spacer { flex: 1; }
+/* Wide screens lay these out in the header itself; phones collect them behind the menu button. */
+.head-more { display: contents; }
+#menuBtn { display: none; }
+header .spacer { order: 1; } header .live { order: 2; } header #usageBtn { order: 3; } header #importBtn { order: 4; } header #trainBtn { order: 5; }
 button.update { border-color: var(--s-integrable); color: var(--s-integrable); font-weight: 600; }
 button.update:hover:not(:disabled) { border-color: var(--s-integrable); background: color-mix(in srgb, var(--s-integrable) 10%, transparent); }
 .live { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); white-space: nowrap; font-variant-numeric: tabular-nums; }
@@ -46,8 +56,8 @@ button.update:hover:not(:disabled) { border-color: var(--s-integrable); backgrou
 .live.stale { color: var(--s-failed); font-weight: 600; }
 .live.stale .dot { background: var(--s-failed); }
 
-.tabbar { display: flex; padding: 0 20px; background: var(--panel); border-bottom: 1px solid var(--line); position: sticky; top: var(--head-h, 56px); z-index: 4; }
-.tabbar { overflow-x: auto; }
+.tabbar { display: flex; padding: 0 calc(var(--edge) + var(--safe-r)) 0 calc(var(--edge) + var(--safe-l)); background: var(--panel); border-bottom: 1px solid var(--line); position: sticky; top: var(--head-h, 56px); z-index: 4; }
+.tabbar { overflow-x: auto; scrollbar-width: none; }
 .views { display: flex; flex: none; gap: 4px; }
 .tabbar button { border: 0; border-bottom: 2px solid transparent; border-radius: 0; background: none; padding: 9px 12px 8px; font-size: 13px; color: var(--muted); white-space: nowrap; display: inline-flex; gap: 8px; align-items: center; }
 .tabbar button:focus-visible { outline-offset: -2px; }
@@ -55,16 +65,14 @@ button.update:hover:not(:disabled) { border-color: var(--s-integrable); backgrou
 .tabbar button[aria-current="true"], .tabbar button[aria-selected="true"] { color: var(--ink); font-weight: 600; border-bottom-color: var(--accent); }
 .tabbar .badge { font-size: 11px; font-weight: 600; font-variant-numeric: tabular-nums; padding: 0 6px; border-radius: 9px; line-height: 17px; }
 .tabbar .badge.new { background: color-mix(in srgb, var(--s-integrable) 16%, transparent); color: var(--s-integrable); }
-main { max-width: 1240px; margin: 0 auto; padding: 18px 16px 60px; display: grid; gap: 18px; grid-template-columns: minmax(0, 1fr); }
-.view { display: grid; gap: 18px; grid-template-columns: minmax(0, 1fr) 340px; align-items: start; }
-.view.options { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-@media (max-width: 960px) { .view, .view.options, .view.projects { grid-template-columns: minmax(0, 1fr); } }
-.column { display: grid; gap: 18px; align-content: start; min-width: 0; }
-@media (min-width: 961px) { .view.projects { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+main { max-width: 1240px; margin: 0 auto; padding: var(--gap) calc(var(--edge) + var(--safe-r)) calc(60px + var(--safe-b)) calc(var(--edge) + var(--safe-l)); display: grid; gap: var(--gap); grid-template-columns: minmax(0, 1fr); }
+.view { display: grid; gap: var(--gap); grid-template-columns: minmax(0, 1fr) clamp(260px, 25vw, 340px); align-items: start; }
+:is(.view.options, .view.projects) { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.column { display: grid; gap: var(--gap); align-content: start; min-width: 0; }
 .projects .item { display: grid; gap: 4px; }
-section { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; min-width: 0; }
-h2 { font-size: 16px; margin: 0; font-weight: 650; }
-.section-head { display: flex; align-items: baseline; gap: 10px; margin-bottom: 10px; }
+section { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: var(--pad); min-width: 0; }
+h2 { font-size: clamp(15px, 14px + .25vw, 17px); margin: 0; font-weight: 650; }
+.section-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 10px; margin-bottom: 10px; }
 .section-head .small { margin-left: auto; }
 
 .dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; flex: none; }
@@ -76,7 +84,7 @@ details.new > summary::before { content: ""; width: 7px; height: 7px; border-rig
 details.new[open] > summary::before { transform: rotate(45deg); }
 details.new > summary .small { font-weight: 400; }
 form.new { display: grid; gap: 8px; padding: 0 12px 12px; }
-label.field { display: grid; gap: 3px; font-size: 12px; color: var(--muted); min-width: 0; }
+label.field, div.field { display: grid; gap: 3px; font-size: 12px; color: var(--muted); min-width: 0; }
 input[type=text], input[type=password], input[type=search], input[type=number], textarea { width: 100%; font: inherit; color: var(--ink); background: var(--field); border: 1px solid var(--control); border-radius: 7px; padding: 8px 10px; }
 input[type=text]:hover, input[type=password]:hover, input[type=search]:hover, input[type=number]:hover, textarea:hover { border-color: var(--muted); }
 input::placeholder, textarea::placeholder { color: var(--muted); opacity: .85; }
@@ -105,6 +113,8 @@ tbody tr:last-child td { border-bottom: 0; }
 td.id { font-family: var(--mono); font-size: 12px; color: var(--muted); white-space: nowrap; }
 td.num { font-variant-numeric: tabular-nums; white-space: nowrap; }
 .title { font-weight: 600; overflow-wrap: anywhere; }
+/* The task id beside the title, where the table has no ID column. */
+.tid { display: none; margin-right: 6px; font-weight: 400; color: var(--muted); }
 .desc { font-size: 12px; color: var(--muted); margin-top: 2px; overflow-wrap: anywhere; }
 .err { color: var(--s-failed); font-size: 12px; margin-top: 4px; overflow-wrap: anywhere; }
 .note { color: var(--s-no_change); font-size: 12px; margin-top: 4px; overflow-wrap: anywhere; }
@@ -157,7 +167,9 @@ button.disclose[aria-expanded="true"]::before { transform: rotate(45deg); }
 #npConfig { display: grid; gap: 12px; margin-top: 8px; }
 #npText { max-height: 260px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; }
 .acct.off .meter { opacity: .55; }
-.acct .top { display: flex; align-items: center; gap: 8px; }
+#accounts { grid-template-columns: repeat(auto-fit, minmax(min(100%, 300px), 1fr)); align-items: start; }
+#providers { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr)); column-gap: 18px; }
+.acct .top { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; }
 .acct .name { font-weight: 600; overflow-wrap: anywhere; }
 .chip { font-size: 11px; padding: 0 7px; border-radius: 9px; line-height: 18px; border: 1px solid var(--line); color: var(--muted); white-space: nowrap; }
 .chip.auto { display: inline-block; white-space: normal; text-align: left; max-width: 22ch; }
@@ -168,7 +180,7 @@ button.disclose[aria-expanded="true"]::before { transform: rotate(45deg); }
 .acct .meter { grid-template-columns: minmax(0, 104px) 1fr 38px minmax(0, 94px); }
 .acct .meter > span:first-child, .acct .meter em { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .acct .meter em { font-style: normal; font-variant-numeric: tabular-nums; }
-#usage { scroll-margin-top: 90px; }
+#usage { scroll-margin-top: calc(var(--head-h, 56px) + 56px); }
 #usage h3 { font-size: 13px; margin: 14px 0 6px; }
 #usageBtn { font-variant-numeric: tabular-nums; }
 #usageBtn b { font-weight: 600; margin-left: 4px; }
@@ -199,14 +211,16 @@ select { font: inherit; color: var(--ink); background: var(--field); border: 1px
 .seg { display: flex; flex-wrap: wrap; gap: 4px 12px; font-size: 12px; color: var(--muted); }
 .remote { display: flex; flex-direction: column; gap: 8px; font-size: 13px; }
 .remote .url { display: flex; flex-wrap: wrap; gap: 4px 10px; align-items: baseline; overflow-wrap: anywhere; }
-.remote .qr { flex-basis: 100%; } .remote .qr svg { display: block; width: 180px; height: 180px; border-radius: 6px; }
+.remote .qr { flex-basis: 100%; } .remote .qr svg { display: block; width: min(220px, 100%); height: auto; aspect-ratio: 1; border-radius: 6px; }
 .prov { display: grid; grid-template-columns: 1fr auto; gap: 2px 8px; align-items: center; padding: 7px 0; border-bottom: 1px solid var(--line); font-size: 13px; }
 .prov:last-child { border-bottom: 0; }
 .prov .small { grid-column: 1 / -1; }
 .prov pre, #githubInstallLog { grid-column: 1 / -1; margin: 4px 0 0; max-height: 140px; overflow: auto; font-family: var(--mono); font-size: 11px; background: var(--bg); border-radius: 6px; padding: 6px 8px; white-space: pre-wrap; overflow-wrap: anywhere; }
 
 /* Server resources */
-.sys { display: grid; gap: 6px; }
+.sys { display: grid; gap: 10px 18px; grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr)); align-items: start; }
+.sys > :is(.empty, .wide) { grid-column: 1 / -1; }
+.res { display: grid; gap: 4px; min-width: 0; }
 .sys .group { display: grid; gap: 5px; border-top: 1px solid var(--line); padding-top: 8px; margin-top: 2px; }
 .sys .small { overflow-wrap: anywhere; }
 .sys b.name { font-size: 13px; overflow-wrap: anywhere; }
@@ -216,33 +230,6 @@ select { font: inherit; color: var(--ink); background: var(--field); border: 1px
 .subnav button + button { border-left: 1px solid var(--control); }
 .subnav button[aria-pressed="true"] { background: color-mix(in srgb, var(--accent) 12%, var(--panel)); color: var(--ink); font-weight: 600; }
 
-/* Narrow screens: each task becomes a card instead of a wide table row. */
-@media (max-width: 700px) {
-  thead { display: none; }
-  table, tbody { display: block; }
-  tbody tr { display: grid; grid-template-columns: 1fr auto; gap: 4px 10px; padding: 10px 0; border-bottom: 1px solid var(--line); }
-  tbody tr:last-child { border-bottom: 0; }
-  td { padding: 0; border: 0; }
-  td.id { grid-column: 1; grid-row: 1; }
-  td.st { grid-column: 2; grid-row: 1; text-align: right; }
-  td.main { grid-column: 1 / -1; }
-  td.num { grid-column: 1; }
-  td.act { grid-column: 2; }
-  td.st .small { display: inline; margin-left: 6px; }
-  td.num div { display: inline; margin-right: 8px; }
-  td.empty { grid-column: 1 / -1; }
-  .statuses button { padding: 7px 12px; }
-  .actions button, .menu > summary { padding: 8px 12px; font-size: 13px; }
-  tbody tr.nested { margin-left: calc(var(--depth) * 14px); padding-left: 10px; border-left: 2px solid var(--line); }
-  tr.nested .tree { margin: 0; padding: 0; border: 0; }
-  button.disclose { padding: 8px 12px; }
-  details.new > summary .small { display: none; }
-  /* The header scrolls away; the tabs and one section of Work at a time stay. */
-  header { position: static; padding: 10px 12px; }
-  .tabbar { top: 0; padding: 0 12px; }
-  .subnav { display: flex; }
-  .pane-tasks .column, .pane-trains .p-tasks, .pane-trains .p-activity, .pane-activity .p-tasks, .pane-activity .p-trains { display: none; }
-}
 .list { display: grid; gap: 8px; }
 .item { border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; font-size: 13px; }
 .item .top { display: flex; justify-content: space-between; gap: 8px; }
@@ -257,6 +244,7 @@ dialog { width: min(1000px, 94vw); height: min(80vh, 900px); border: 1px solid v
 dialog::backdrop { background: rgba(0,0,0,.45); }
 dialog .head { display: flex; align-items: center; gap: 10px; padding: 10px 14px; border-bottom: 1px solid var(--line); }
 dialog pre { margin: 0; padding: 12px 14px; font-family: var(--mono); font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; overflow: auto; height: calc(100% - 50px); }
+.dlg-actions { display: flex; gap: 10px; }
 #editDlg[open] { display: flex; flex-direction: column; }
 #editForm { display: flex; flex: 1; flex-direction: column; gap: 8px; min-height: 0; padding: 12px 14px; overflow: auto; }
 #editForm > * { flex-shrink: 0; }
@@ -288,7 +276,6 @@ button.help { flex: none; width: 18px; height: 18px; padding: 0; border-radius: 
 #legendBody h3 { font-size: 13px; margin: 12px 0 4px; }
 #legendBody dl { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 7px 12px; margin: 0; align-items: baseline; }
 #legendBody dd { margin: 0; font-size: 13px; }
-@media (max-width: 480px) { #legendBody dl { grid-template-columns: minmax(0, 1fr); gap: 2px; } #legendBody dd { margin-bottom: 8px; } }
 
 .banner { border: 1px solid var(--s-failed); color: var(--s-failed); background: var(--panel); border-radius: 10px; padding: 10px 14px; }
 .banner.warn { border-color: var(--s-running); color: var(--ink); background: var(--warn-bg); }
@@ -318,7 +305,7 @@ button.help { flex: none; width: 18px; height: 18px; padding: 0; border-radius: 
 /* Chat: the conversation list, the messages and the composer fill the window. */
 body.on-chat main { padding-bottom: 12px; }
 body.on-chat #savers:empty { display: none; }
-.view.chat { grid-template-columns: 280px minmax(0, 1fr); gap: 12px; height: var(--chat-h, 70vh); align-items: stretch; grid-template-rows: minmax(0, 1fr); }
+.view.chat { grid-template-columns: clamp(220px, 20vw, 320px) minmax(0, 1fr); gap: 12px; height: var(--chat-h, 70dvh); align-items: stretch; grid-template-rows: minmax(0, 1fr); }
 .view.chat.side-closed { grid-template-columns: minmax(0, 1fr); }
 .view.chat.side-closed .chat-side, .chat-scrim { display: none; }
 .chat-side, .chat-main { display: flex; flex-direction: column; gap: 8px; min-height: 0; min-width: 0; }
@@ -415,7 +402,7 @@ body.on-chat #savers:empty { display: none; }
 .view.chat.art-open.side-closed { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
 .chat-art { display: flex; flex-direction: column; gap: 8px; min-height: 0; min-width: 0; }
 .chat-art[hidden] { display: none; }
-.chat-art-head { display: flex; gap: 8px; }
+.chat-art-head { display: flex; flex-wrap: wrap; gap: 8px; }
 .chat-art-head select { min-width: 0; width: auto; }
 .chat-art-head #chatArtSelect { flex: 1; }
 .chat-art-body { flex: 1; min-height: 0; overflow: auto; }
@@ -432,66 +419,180 @@ body.on-chat #savers:empty { display: none; }
 .chat-card .add { color: var(--s-integrable); }
 .chat-card .del { color: var(--s-failed); }
 
-/* Narrower windows: the artifact takes the place of the conversation list. */
-@media (min-width: 701px) and (max-width: 1100px) {
-  .view.chat.art-open { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
-  .view.chat.art-open .chat-side { display: none; }
-}
+/* ---------------------------------------------------------------- responsive layout */
 
-/* Phones: the conversation list is a drawer. */
-@media (max-width: 700px) {
+/* Phone and tablet: one column; the chat's conversation list is a drawer. */
+@media (max-width: 1024px) {
+  .view, .view.options, .view.projects { grid-template-columns: minmax(0, 1fr); }
   .view.chat, .view.chat.side-closed { grid-template-columns: minmax(0, 1fr); }
-  .view.chat .chat-side, .view.chat.side-closed .chat-side { display: flex; position: fixed; z-index: 15; top: 0; bottom: 0; left: 0; width: min(320px, 86vw); border-radius: 0; transform: translateX(-105%); visibility: hidden; transition: transform .18s ease-out, visibility .18s; }
+  .view.chat .chat-side, .view.chat.side-closed .chat-side { display: flex; position: fixed; z-index: 15; top: 0; bottom: 0; left: 0; width: min(320px, 86vw); border-radius: 0; padding-top: calc(var(--pad) + var(--safe-t)); padding-bottom: calc(var(--pad) + var(--safe-b)); padding-left: calc(var(--pad) + var(--safe-l)); transform: translateX(-105%); visibility: hidden; transition: transform .18s ease-out, visibility .18s; }
   .view.chat.drawer-open .chat-side { transform: none; visibility: visible; transition: transform .18s ease-out; }
   .view.chat.drawer-open .chat-scrim { display: block; position: fixed; inset: 0; z-index: 14; background: rgba(0,0,0,.45); }
-  body.on-chat header :is(.meta, .spacer, #usageBtn, #importBtn, #trainBtn) { display: none; }
-  body.on-chat main { padding: 8px 8px 8px; gap: 8px; }
+  body.on-chat main { padding-bottom: calc(8px + var(--safe-b)); }
+}
+
+/* Tablet: the task table loses its ID column; trains and activity share a row. */
+@media (min-width: 601px) and (max-width: 1024px) {
+  header { column-gap: 12px; }
+  header select { flex: 0 1 220px; min-width: 0; }
+  header .meta { order: 6; flex-basis: 100%; }
+  #work > .column { grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; }
+  .tasks-table :is(th:first-child, td.id) { display: none; }
+  .tid { display: inline; }
+  .actions { flex-wrap: wrap; min-width: 150px; }
+  .view.chat.art-open, .view.chat.art-open.side-closed { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+}
+
+/* Short windows (a phone held sideways): the header scrolls away and the tabs stay. */
+@media (min-width: 601px) and (max-width: 1024px) and (max-height: 500px) {
+  header { position: static; }
+  .tabbar { top: 0; }
+}
+
+/* Phone: a compact header with a menu, task cards and one section of Work at a time. */
+@media (max-width: 600px) {
+  header { flex-wrap: nowrap; gap: 6px; padding: calc(8px + var(--safe-t)) calc(10px + var(--safe-r)) 8px calc(10px + var(--safe-l)); }
+  header h1 { flex: none; }
+  header:has(#projectSelect:not([hidden])) h1 { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  header select { flex: 0 1 auto; min-width: 0; max-width: none; text-overflow: ellipsis; }
+  header .spacer { min-width: 0; }
+  /* The dot stands for the status; its words show only when the data is stale. */
+  .live { justify-content: center; flex: none; }
+  .live:not(.stale) #liveText { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  .live.stale { white-space: normal; flex: 0 1 auto; min-width: 0; font-size: 11px; line-height: 1.2; }
+  header #usageBtn { flex: none; white-space: nowrap; }
+  #menuBtn { display: inline-flex; order: 4; flex: none; align-items: center; justify-content: center; align-self: stretch; padding-inline: 12px; }
+  #menuBtn::before { content: ""; width: 16px; height: 12px; border-block: 2px solid currentColor; background: linear-gradient(currentColor, currentColor) center / 100% 2px no-repeat; }
+  .head-more { display: none; position: absolute; top: 100%; left: 0; right: 0; flex-direction: column; gap: 10px; max-height: calc(100dvh - var(--head-h, 56px)); overflow: auto; padding: 12px calc(12px + var(--safe-r)) 14px calc(12px + var(--safe-l)); background: var(--panel); border-bottom: 1px solid var(--line); box-shadow: 0 12px 24px rgba(0,0,0,.18); }
+  header.menu-open .head-more { display: flex; }
+  .head-more .meta { flex-direction: column; }
+  /* Why a train cannot run is a hover title elsewhere. */
+  #trainBtn[title]:not([title=""], [aria-busy="true"])::after { content: attr(title); display: block; font-size: 12px; font-weight: 400; }
+
+  .tabbar { padding: 0 var(--safe-r) 0 var(--safe-l); }
+  .views { flex: 1 0 auto; gap: 0; }
+  .tabbar button { flex: 1 0 auto; justify-content: center; gap: 6px; padding-inline: 10px; }
+  main { gap: 10px; }
+  .subnav { display: flex; }
+  .pane-tasks .column, .pane-trains .p-tasks, .pane-trains .p-activity, .pane-activity .p-tasks, .pane-activity .p-trains { display: none; }
+
+  thead { display: none; }
+  table, tbody { display: block; }
+  tbody tr { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 6px 10px; padding: 12px 0; border-bottom: 1px solid var(--line); }
+  tbody tr:last-child { border-bottom: 0; }
+  td { padding: 0; border: 0; }
+  td.main { grid-column: 1 / -1; grid-row: 1; }
+  td.id { grid-column: 1; grid-row: 2; }
+  td.st { grid-column: 2; grid-row: 2; justify-self: end; text-align: right; }
+  td.st .small { display: inline; margin-left: 6px; }
+  td.num { grid-column: 1 / -1; display: flex; flex-wrap: wrap; gap: 2px 12px; align-items: center; white-space: normal; }
+  td.act { grid-column: 1 / -1; }
+  td.empty { grid-column: 1 / -1; }
+  .actions { flex-wrap: wrap; justify-content: flex-start; }
+  .actions button, .menu > summary { padding: 8px 12px; font-size: 13px; }
+  tbody tr.nested { margin-left: calc(var(--depth) * 8px); padding-left: 8px; border-left: 2px solid var(--line); }
+  tr.nested .tree { margin: 0; padding: 0; border: 0; }
+  .statuses button { padding: 7px 12px; }
+  button.disclose { padding: 8px 12px; }
+  details.new > summary .small { display: none; }
+  .filters .row > .sort { flex: 1 1 150px; }
+  /* A row's menu is a sheet at the bottom of the screen, never off its side. */
+  .menu .pop { position: fixed; z-index: 20; top: auto; left: calc(8px + var(--safe-l)); right: calc(8px + var(--safe-r)); bottom: calc(8px + var(--safe-b)); max-height: 70dvh; overflow: auto; box-shadow: 0 8px 32px rgba(0,0,0,.35); }
+
+  /* Forms: one column, and the main action stays in reach. */
+  .row > .field, .row > .field.wide { flex-basis: 100%; }
+  form.new > .row:last-child, .acct-form > .row:last-child, #npConfig > .row:last-child { position: sticky; bottom: 0; z-index: 2; background: var(--panel); padding: 8px 0 calc(8px + var(--safe-b)); }
+  .form-foot { padding-bottom: calc(10px + var(--safe-b)); }
+  .acct.login .row > button { flex: 1 1 100%; }
+  .acct .meter { grid-template-columns: minmax(0, 84px) 1fr 38px minmax(0, 72px); gap: 6px; }
+  #legendBody dl { grid-template-columns: minmax(0, 1fr); gap: 2px; }
+  #legendBody dd { margin-bottom: 8px; }
+
+  body.on-chat main { padding: 8px calc(8px + var(--safe-r)) calc(8px + var(--safe-b)) calc(8px + var(--safe-l)); gap: 8px; }
   .chat-scroll { padding: 10px; }
   .view.chat.art-open, .view.chat.art-open.side-closed { grid-template-columns: minmax(0, 1fr); }
-  .view.chat .chat-art { position: fixed; z-index: 16; inset: 0; border-radius: 0; }
+  .view.chat .chat-art { position: fixed; z-index: 16; inset: 0; border-radius: 0; padding-top: calc(var(--pad) + var(--safe-t)); padding-bottom: calc(var(--pad) + var(--safe-b)); }
   .chat-head, .composer { padding: 8px 10px; }
-  .composer textarea { min-height: 44px; }
+  .chat-head { gap: 6px; }
+  .composer textarea { min-height: 44px; max-height: 30dvh; }
   .chat-controls { gap: 4px 8px; }
   .chat-controls select { max-width: 100%; flex: 1 1 0; min-width: 0; }
   .chat-mode { order: -1; flex-basis: 100%; }
-  .chat-controls .spacer { display: none; }
+  .chat-controls .spacer, #chatHint { display: none; }
   .msg-user { max-width: 95%; }
   .msg-edit { min-width: 0; }
 }
-@media (pointer: coarse) {
-  .composer textarea, .msg-edit textarea, #chatFile { font-size: 16px; }
-  #chatHint { display: none; }
-  .chat-item a, .tool summary, .tool > a, #chatFileList [role="option"] { min-height: 44px; align-content: center; }
-  .msg-foot button.link, .md-code-head button.link { min-height: 44px; }
+
+/* Typing with the keyboard up: the chat takes the whole screen so the composer stays above it. */
+body.typing :is(header, .tabbar, #savers) { display: none; }
+
+/* Dialogs on phones: full-screen sheets, their actions in a footer. */
+@media (max-width: 600px), (max-height: 500px) {
+  dialog:is(#tokenDlg, #legendDlg, #logDlg, #editDlg) { width: 100%; max-width: 100%; height: 100%; height: 100dvh; max-height: 100dvh; margin: 0; border: 0; border-radius: 0; padding: var(--safe-t) var(--safe-r) 0 var(--safe-l); }
+  dialog .head { flex-wrap: wrap; }
+  .dlg-actions { position: fixed; z-index: 2; left: 0; right: 0; bottom: 0; padding: 10px calc(14px + var(--safe-r)) calc(10px + var(--safe-b)) calc(14px + var(--safe-l)); background: var(--panel); border-top: 1px solid var(--line); }
+  .dlg-actions > button { flex: 1; min-height: 44px; }
+  #editForm, #legendBody { padding-bottom: calc(76px + var(--safe-b)); }
+  #tokenForm { display: flex; flex-direction: column; min-height: 100%; }
+  #tokenSave { position: sticky; bottom: 0; margin-top: auto; margin-bottom: var(--safe-b); min-height: 44px; }
+  #logBody { padding-bottom: calc(12px + var(--safe-b)); }
 }
-@media (prefers-reduced-motion: reduce) { .view.chat .chat-side, .view.chat.drawer-open .chat-side { transition: none; } }
+
+/* Wide screens: more room, with settings in two columns and text kept to readable lines. */
+@media (min-width: 1600px) {
+  main { max-width: 1600px; }
+  .view { grid-template-columns: minmax(0, 1fr) 420px; }
+  .desc, .err, .note, .waiting { max-width: 90ch; }
+  #settingsFields > fieldset { grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; }
+  #settingsFields > fieldset > * { grid-column: 1 / -1; }
+  #settingsFields > fieldset > .setting:not(:has(textarea, .routes, .row)) { grid-column: auto; }
+}
+
+/* iOS zooms into a field whose text is smaller than 16px. */
+@media (max-width: 600px), (pointer: coarse) {
+  :is(input, select, textarea):not(#_) { font-size: 16px; }
+}
 
 /* Fingers: every control is at least 44px; the round help buttons grow their hit area only. */
 @media (pointer: coarse) {
   button, select, .menu > summary, input[type=text], input[type=password], input[type=search], input[type=number] { min-height: 44px; min-width: 44px; }
   .menu > summary { display: flex; align-items: center; justify-content: center; }
   details.new > summary, details.panel > summary { min-height: 44px; }
+  .chat-card summary, .tool summary { min-height: 44px; align-content: center; }
   .seg label, label.small, :is(#settingsFields, #npFields) label.check, .picker label { display: flex; align-items: center; gap: 8px; min-height: 44px; }
+  input[type=checkbox], input[type=radio] { width: 20px; height: 20px; flex: none; }
+  .sub a, .remote .url a, .list .item > div > a, #loginInfo a, #githubLogin a { display: inline-flex; align-items: center; min-height: 44px; }
   .status[tabindex], .live { min-height: 44px; min-width: 44px; }
-  [data-tip], [data-tip-more] { cursor: pointer; }
+  .chat-item a, .tool > a, #chatFileList [role="option"] { min-height: 44px; align-content: center; }
+  #chatHint { display: none; }
+  /* Only the info icon opens a tooltip: this one follows any text that has one. */
+  :is([data-tip], [data-tip-more]):not(button, select, input, textarea, summary, a, label, .live) { cursor: pointer; }
+  :is([data-tip], [data-tip-more]):not(button, select, input, textarea, summary, a, label, .live)::after { content: "i"; display: inline-flex; flex: none; align-items: center; justify-content: center; width: 18px; height: 18px; margin-left: 6px; vertical-align: middle; border: 1px solid var(--control); border-radius: 50%; font: italic 600 12px/1 Georgia, serif; color: var(--muted); }
+  .chip:is([data-tip], [data-tip-more])::after { width: 14px; height: 14px; margin-left: 4px; font-size: 10px; }
+  .meter:is([data-tip], [data-tip-more]) { position: relative; padding-right: 26px; min-height: 28px; }
+  .meter:is([data-tip], [data-tip-more])::after { position: absolute; right: 0; top: 50%; transform: translateY(-50%); }
+  button[data-tip], button[data-tip-more] { cursor: pointer; }
   button.help { position: relative; width: 28px; height: 28px; min-width: 0; min-height: 0; font-size: 13px; }
   button.help::after { content: ""; position: absolute; inset: -8px; }
 }
 .pulse { animation: pulse 1.4s ease-in-out infinite; }
 @keyframes pulse { 50% { opacity: .35; } }
-@media (prefers-reduced-motion: reduce) { .pulse, button[aria-busy="true"]::after, summary[aria-busy="true"]::after { animation: none; } details.new > summary::before, button.disclose::before { transition: none; } }
+@media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition: none !important; scroll-behavior: auto !important; } }
 </style>
 </head>
 <body>
 <header>
   <h1>Forge<span>Train</span></h1>
   <select id="projectSelect" aria-label="Repository served by this server" hidden></select>
-  <div class="meta" id="meta">Connecting…</div>
   <div class="spacer"></div>
   <span class="live" id="live" tabindex="0" data-tip="live" data-tip-id="live"><span class="dot"></span><span id="liveText">connecting</span></span>
   <button type="button" id="usageBtn" data-tip="usageButton" data-tip-id="usage-button">Usage<b id="usageTop"></b></button>
-  <button id="importBtn" hidden title="Import new tickets from the configured connectors">Import tickets</button>
-  <button id="trainBtn" class="primary">Run train</button>
+  <button type="button" id="menuBtn" aria-label="Menu" aria-controls="headMore" aria-expanded="false"></button>
+  <div class="head-more" id="headMore">
+    <div class="meta" id="meta">Connecting…</div>
+    <button id="importBtn" hidden title="Import new tickets from the configured connectors">Import tickets</button>
+    <button id="trainBtn" class="primary">Run train</button>
+  </div>
 </header>
 <div class="tabbar">
   <div class="views" id="views" role="tablist" aria-label="View">
@@ -553,7 +654,7 @@ body.on-chat #savers:empty { display: none; }
     </div>
     <div class="bulk" id="bulk" role="group" aria-label="Actions on the tasks listed"></div>
     <div class="section-error" id="err-tasks" role="alert" hidden></div>
-    <table>
+    <table class="tasks-table">
       <thead><tr><th>ID</th><th>Task</th><th>Status</th><th>Cost</th><th><span hidden>Actions</span></th></tr></thead>
       <tbody id="tasks"><tr><td colspan="5" class="empty loading">Loading…</td></tr></tbody>
     </table>
@@ -786,7 +887,7 @@ body.on-chat #savers:empty { display: none; }
   </form>
 </dialog>
 <dialog id="legendDlg" aria-labelledby="legendTitle">
-  <div class="head"><b id="legendTitle">Status legend</b><div class="spacer"></div><button type="button" id="legendClose">Close</button></div>
+  <div class="head"><b id="legendTitle">Status legend</b><div class="spacer"></div><div class="dlg-actions"><button type="button" id="legendClose">Close</button></div></div>
   <div id="legendBody"></div>
 </dialog>
 <div id="tooltip" role="tooltip" hidden></div>
@@ -796,7 +897,7 @@ body.on-chat #savers:empty { display: none; }
   <pre id="logBody" tabindex="0"></pre>
 </dialog>
 <dialog id="editDlg" aria-labelledby="editHeading">
-  <div class="head"><b id="editHeading">Edit task</b><div class="spacer"></div><button type="button" id="editClose">Cancel</button><button type="submit" form="editForm" class="primary" id="editSave">Save</button></div>
+  <div class="head"><b id="editHeading">Edit task</b><div class="spacer"></div><div class="dlg-actions"><button type="button" id="editClose">Cancel</button><button type="submit" form="editForm" class="primary" id="editSave">Save</button></div></div>
   <form id="editForm" novalidate>
     <div class="small" id="editNote" hidden>This task is running: the change applies to its next attempt.</div>
     <div class="err" id="editError" role="alert" hidden></div>
@@ -808,7 +909,7 @@ body.on-chat #savers:empty { display: none; }
       <label class="field">Priority <input type="number" id="editPriority" min="0" step="1" placeholder="none (0 first)"></label>
       <label class="field">Model <input type="text" id="editModel" placeholder="default" autocomplete="off" spellcheck="false"></label>
       <label class="field">Budget (USD) <input type="text" id="editBudget" placeholder="no limit" inputmode="decimal" autocomplete="off"></label>
-      <label class="field">Complexity <select id="editComplexity" data-tip="complexity" data-tip-id="editComplexity"><option value="">estimate automatically</option><option>simple</option><option>standard</option><option>hard</option></select></label>
+      <div class="field"><span class="field-head"><label for="editComplexity">Complexity</label><button type="button" class="help" aria-label="About Complexity" data-tip="complexity" data-tip-id="editComplexity-about">?</button></span> <select id="editComplexity" data-tip="complexity" data-tip-id="editComplexity"><option value="">estimate automatically</option><option>simple</option><option>standard</option><option>hard</option></select></div>
     </div>
     <div class="row">
       <label class="field wide">Labels <input type="text" id="editLabels" placeholder="comma separated" autocomplete="off"></label>
@@ -1543,7 +1644,7 @@ function taskRow(t, tree) {
   const state = t.waiting_kind === "blocked" ? "blocked" : stateOf(t);
   return `<tr${tree.depth ? ` class="nested" style="--depth:${Math.min(tree.depth, 4)}"` : ""}>
     <td class="id">${t.id}</td>
-    <td class="main"><div class="tree"><div class="title">${esc(t.title)}</div>${desc}${why}${held}${waits}${sub ? `<div class="sub">${sub}</div>` : ""}${epic}</div></td>
+    <td class="main"><div class="tree"><div class="title"><span class="tid mono">${t.id}</span>${esc(t.title)}</div>${desc}${why}${held}${waits}${sub ? `<div class="sub">${sub}</div>` : ""}${epic}</div></td>
     <td class="st">${statusChip(state, state === "running", `task-${t.id}-status`, state === "failed" && t.last_error ? `Last error: ${t.last_error.slice(0, 400)}${t.last_error.length > 400 ? "…" : ""}` : "")}${t.priority != null ? ` <span class="chip"${tip("priority", `task-${t.id}-priority`)}>P${t.priority}</span>` : ""}${t.repair && ["ready","running"].includes(state) ? ` <span class="chip"${tip("repair", `task-${t.id}-repair`)}>repair</span>` : ""}${fix && ["ready","running"].includes(state) ? ` <span class="chip"${tip("fix", `task-${t.id}-fix`, fix.check ? `Failing combined: ${fix.check}` : fix.instruction)}>fix</span>` : ""}${executionChip(t)}${t.cancel_requested ? `<div class="small"${tip("cancelling", `task-${t.id}-cancelling`)}>cancelling…</div>` : ""}<div class="small">${ago(t.updated_at)}</div></td>
     <td class="num small">${t.progress && !t.attempts ? "" : `<div${tip("attempts", `task-${t.id}-attempts`)}>${t.attempts} ${t.attempts === 1 ? "attempt" : "attempts"}</div>`}${cost}${recovery}${modelCell(t)}${t.account ? `<div${tip("account", `task-${t.id}-account`)}>${esc(t.account)}</div>` : ""}</td>
     <td class="act"><div class="actions">${actionsFor(t, tree.waits)}</div></td></tr>`;
@@ -1738,7 +1839,6 @@ function renderProjects(list) {
   activeAgents = list.reduce((n, p) => n + p.active, 0);
 }
 function renderStatus(st) {
-  document.documentElement.style.setProperty("--head-h", document.querySelector("header").offsetHeight + "px");
   const repoName = st.repo.split(/[\\/]/).pop();
   render("configMeta", `<span><b>${esc(repoName)}</b></span><span${tip("base", "meta-base")}>target branch <b>${esc(st.base)}</b></span>` +
     `<span${tip("agent", "meta-agent")}>agent <b>${esc(st.provider)}</b> (${esc(st.permissions)}) × ${st.max_parallel}</span>` +
@@ -2311,17 +2411,17 @@ function renderSystem(s) {
   const ram = `${fmtBytes(m.used)} of ${fmtBytes(m.total)} used, ${fmtBytes(m.available)} available`;
   snapHost = s.hostname || "";
   render("system",
-    meter("CPU", { used_pct: s.cpu.usage_percent }, "cpu", "sys-cpu", `${s.cpu.count} CPUs`) +
-    `<div class="small">${s.cpu.count} CPUs${load ? ` · load ${load.map(l => l.toFixed(2)).join(" ")}` : ""}</div>` +
-    meter("RAM", pct(m.used, m.total), "ram", "sys-ram", ram) + `<div class="small">${ram}</div>` +
-    (w.total ? meter("Swap", pct(w.used, w.total), "swap", "sys-swap", `${fmtBytes(w.used)} of ${fmtBytes(w.total)}`) : "") +
+    `<div class="res">` + meter("CPU", { used_pct: s.cpu.usage_percent }, "cpu", "sys-cpu", `${s.cpu.count} CPUs`) +
+    `<div class="small">${s.cpu.count} CPUs${load ? ` · load ${load.map(l => l.toFixed(2)).join(" ")}` : ""}</div></div>` +
+    `<div class="res">` + meter("RAM", pct(m.used, m.total), "ram", "sys-ram", ram) + `<div class="small">${ram}</div></div>` +
+    (w.total ? `<div class="res">${meter("Swap", pct(w.used, w.total), "swap", "sys-swap", `${fmtBytes(w.used)} of ${fmtBytes(w.total)}`)}</div>` : "") +
     s.projects.map(p => `<div class="group"><b class="name" title="${esc(p.repo)}">${esc(p.name)}</b>` +
       (p.disk ? meter("Disk", pct(p.disk.total - p.disk.free, p.disk.total), "disk", `sys-disk-${p.name}`, p.disk.mount) +
         `<div class="small">${fmtBytes(p.disk.free)} free of ${fmtBytes(p.disk.total)}</div>` : `<div class="small">disk space unknown</div>`) +
       `<div class="small"${tip("worktrees", `sys-worktrees-${p.name}`)}>worktrees ${p.worktrees_bytes == null ? "measuring…" : fmtBytes(p.worktrees_bytes)}</div></div>`).join("") +
     (s.agents.length ? `<div class="group"><b class="name">Running tasks</b>` + s.agents.map(a =>
       `<div class="small"${tip("agentUse", `sys-agent-${a.project}-${a.task}`, `${a.processes} process(es)`)}><span class="mono">${esc(a.task)}</span> ${esc(a.project)} · CPU ${a.cpu_percent.toFixed(0)}% · ${fmtBytes(a.memory)}</div>`).join("") + `</div>` : "") +
-    `<div class="group small"><div${tip("server", "sys-server")}>ForgeTrain v${esc(s.server.version)} · up ${duration(s.server.uptime_seconds)}${s.server.memory != null ? ` · uses ${fmtBytes(s.server.memory)}` : ""}</div>` +
+    `<div class="group small wide"><div${tip("server", "sys-server")}>ForgeTrain v${esc(s.server.version)} · up ${duration(s.server.uptime_seconds)}${s.server.memory != null ? ` · uses ${fmtBytes(s.server.memory)}` : ""}</div>` +
     (s.os ? `<div>${esc(s.os)}</div>` : "") + `</div>`);
 }
 async function loadSystem() {
@@ -3065,9 +3165,9 @@ function mdList(lines, i, depth) {
 // Conversations with an agent about the project. The open one is in the URL (#chat/<id>), its list
 // and messages come with the polling, and the answer being written from its event stream.
 const CHAT_ATTACHED = "Attached files (paths in the project):";
-const CHAT_SEND_TIMEOUT_MS = 30000, STREAM_IDLE_MS = 45000, SPEAK_MS = 1200, CHAT_MIN_HEIGHT = 320;
+const CHAT_SEND_TIMEOUT_MS = 30000, STREAM_IDLE_MS = 45000, SPEAK_MS = 1200, CHAT_MIN_HEIGHT = 220, CHAT_TYPING_HEIGHT = 500;
 const CHAT_GROUPS = ["Pinned", "Today", "Yesterday", "Last 7 days", "Older"];
-const chatNarrow = matchMedia("(max-width: 700px)"), chatTouch = matchMedia("(pointer: coarse)");
+const chatNarrow = matchMedia("(max-width: 1024px)"), chatTouch = matchMedia("(pointer: coarse)");
 const chat = {
   id: null, // the conversation shown; null is a new one, created with its first message
   data: null, // { conversation, messages }, as the server last answered; never changed in place
@@ -3479,8 +3579,9 @@ function chatScrolled() {
 }
 // The chat fills what is left of the window (less when a phone shows its keyboard).
 function chatSize() {
-  if (tab !== "chat") return;
+  if (tab !== "chat") { document.body.classList.remove("typing"); return; }
   const el = $("chat"), height = window.visualViewport?.height || window.innerHeight;
+  document.body.classList.toggle("typing", chatTouch.matches && height < CHAT_TYPING_HEIGHT && el.contains(document.activeElement) && document.activeElement.matches("textarea, input:not([type=radio], [type=checkbox])"));
   const top = el.getBoundingClientRect().top + window.scrollY;
   el.style.setProperty("--chat-h", `${Math.max(CHAT_MIN_HEIGHT, Math.floor(height - top - 12))}px`);
 }
@@ -3775,7 +3876,7 @@ function chatAsk(path, body) {
     chatGen++;
     if (chat.id !== id || tab !== "chat") { chatNavigate(id); return; }
     chat.stick = true;
-    if (chatNarrow.matches) chat.art = null; // the panel covers the messages
+    if (matchMedia("(max-width: 600px)").matches) chat.art = null; // the panel covers the messages
     await loadChat();
   }).finally(chatRender);
 }
@@ -3892,7 +3993,7 @@ function fileKey(ev) {
   else if (ev.key === "Escape") { ev.preventDefault(); showAttach(false); $("chatAttachBtn").focus(); }
 }
 
-// ----- the conversation list: a column that can be hidden, a drawer on phones
+// ----- the conversation list: a column that can be hidden, a drawer on phones and tablets
 function chatDrawer(open) {
   const view = $("chat"), was = view.classList.contains("drawer-open");
   open = open && chatNarrow.matches;
@@ -3973,6 +4074,7 @@ function setupChat() {
   new ResizeObserver(() => { if (chat.stick && !chat.restore) chatScrollSync(); }).observe($("chatScroll"));
   window.addEventListener("resize", chatSize);
   window.visualViewport?.addEventListener("resize", chatSize);
+  for (const type of ["focusin", "focusout"]) $("chat").addEventListener(type, () => setTimeout(chatSize));
   document.addEventListener("keydown", (ev) => { if (ev.key === "Escape" && $("chat").classList.contains("drawer-open")) chatDrawer(false); });
 }
 
@@ -4094,7 +4196,18 @@ function leaveTip() {
   clearTimeout(tipShowTimer); clearTimeout(tipHideTimer);
   tipHideTimer = setTimeout(() => { if (!tipAnchor?.matches(":focus-visible")) hideTip(); }, TIP_DELAY_MS);
 }
-document.addEventListener("pointerdown", (ev) => { tipPointer = ev.pointerType; }, true);
+document.addEventListener("pointerdown", (ev) => {
+  tipPointer = ev.pointerType;
+  // A tap outside closes the tooltip, also where the page gets no click (plain text on iOS).
+  if (tipPointer === "touch" && tipAnchor && !tipAnchor.contains(ev.target) && !ev.target.closest("#tooltip")) hideTip();
+}, true);
+// On touch only the info icon opens a tooltip: a "?" button, the status dot, or the "i" drawn at the end
+// of other text.
+function onTipIcon(el, ev) {
+  if (el.matches("button.help, .live")) return true;
+  const box = [...el.getClientRects()].pop();
+  return !!box && ev.clientX >= box.right - 44 && ev.clientY >= box.top - 12 && ev.clientY <= box.bottom + 12;
+}
 document.addEventListener("pointerover", (ev) => {
   if (ev.pointerType === "touch") return;
   if (ev.target.closest("#tooltip")) { clearTimeout(tipHideTimer); return; }
@@ -4120,6 +4233,7 @@ document.addEventListener("click", (ev) => {
   // A tap on a control does what it says; it does not open its tooltip too.
   const control = ev.target.closest("button,a,summary,input,select,textarea,label");
   if (tipPointer === "touch" && control && !control.classList.contains("help")) { hideTip(); return; }
+  if (tipPointer === "touch" && !onTipIcon(el, ev)) { hideTip(); return; }
   if (tipPointer === "touch" || el.classList.contains("help")) { tipDismissed = null; showTip(el); }
 });
 document.addEventListener("keydown", (ev) => {
@@ -4259,6 +4373,22 @@ $("projectSelect").addEventListener("change", () => {
   selectProject(name); refresh();
 });
 $("tokenForm").addEventListener("submit", submitToken);
+// The header's height places the sticky tabs under it.
+new ResizeObserver(() => document.documentElement.style.setProperty("--head-h", document.querySelector("header").offsetHeight + "px"))
+  .observe(document.querySelector("header"));
+// The phone menu closes after its actions, on a tap outside it and with Escape.
+function headMenu(open) {
+  document.querySelector("header").classList.toggle("menu-open", open);
+  $("menuBtn").setAttribute("aria-expanded", open);
+}
+$("menuBtn").onclick = () => headMenu($("menuBtn").getAttribute("aria-expanded") !== "true");
+document.addEventListener("click", (ev) => {
+  if (ev.target.closest("#headMore button") || !ev.target.closest("#headMore, #menuBtn, #tooltip")) headMenu(false);
+});
+document.addEventListener("keydown", (ev) => {
+  if (ev.key !== "Escape" || $("menuBtn").getAttribute("aria-expanded") !== "true") return;
+  headMenu(false); $("menuBtn").focus();
+});
 // Nothing works without the token, so the dialog stays until one is accepted.
 $("tokenDlg").addEventListener("cancel", (ev) => ev.preventDefault());
 $("tokenDlg").addEventListener("keydown", (ev) => { if (ev.key === "Escape") ev.preventDefault(); });
