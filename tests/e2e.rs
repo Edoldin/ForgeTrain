@@ -1271,6 +1271,23 @@ fn models_routes_and_costs() {
     assert!(out.contains("model=haiku-cheap") && out.contains("labels=[mechanical]"), "{out}");
 }
 
+/// An agent that exits without reading a prompt larger than the pipe buffer must not take
+/// ForgeTrain down with SIGPIPE.
+#[cfg(unix)]
+#[test]
+fn agent_that_ignores_its_prompt_does_not_kill_forgetrain() {
+    let r = setup(1, "");
+    let path = r.root.join("ForgeTrain.toml");
+    let cfg = std::fs::read_to_string(&path).unwrap().replace(&toml_str(&fixture_agent()), "\"true\"");
+    std::fs::write(path, cfg).unwrap();
+    let body = "x".repeat(100_000);
+    let out = ft_ok(&r.root, &["task", "add", "Unread prompt", "--ready", "--description", &body]);
+    let id = out.split_whitespace().nth(2).unwrap().to_string();
+    let out = ft(&r.root, &["run"]);
+    assert!(out.status.code().is_some(), "killed by a signal: {:?}", out.status);
+    assert_ne!(field(&r.root, &id, "status"), "running");
+}
+
 #[test]
 fn task_budget_caps_all_attempts() {
     let r = setup(1, "");

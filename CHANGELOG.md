@@ -177,6 +177,7 @@ Makes the pipeline work for large projects (slow test suites, remote-first workf
 - Dashboard: auto-refresh can no longer stall (requests time out after 8 s, never pile up, and API
   responses are `no-store`), and it recovers on its own.
 - Dashboard: a refresh only re-renders what changed, so focus and open menus survive it.
+- ForgeTrain is no longer killed (`SIGPIPE`) when an agent or `gh` exits without reading its input.
 
 ### Upgrading from 0.1
 No change is required. To replace common 0.1 workarounds:
