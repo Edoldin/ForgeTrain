@@ -8,6 +8,14 @@ configuration keys but existing `ForgeTrain.toml` files keep working.
 Makes the pipeline work for large projects (slow test suites, remote-first workflows) without workarounds.
 
 ### Added
+- **Dashboard buttons for maintenance**: *Retry* picks the way that fits the failure (with a menu for
+  keeping the branch, from scratch or re-integrating), *Retry all failed* and *Re-integrate all conflicts*
+  act on the listed tasks, trains get a *Land* button with manual landing, and Options can *Clean merged
+  branches* after saying how many. A task with unmet dependencies shows what it is waiting for instead of a
+  *Queue* button. New: `forgetrain task reintegrate` (no agent: rebases a branch that failed for an
+  external reason, such as a merge conflict), `task retry --smart|--all-failed`,
+  `forgetrain train land <id>`, `forgetrain clean --merged-branches [--dry-run]` and the matching API
+  endpoints.
 - **Automatic landing**: `integration.land = "push"` fast-forwards the target branch with each accepted
   train (never forced; a train whose target moved is rebuilt and checked again), `"pr"` opens a pull
   request and waits until it is merged or closed (`integration.auto_merge` merges it once checks pass).

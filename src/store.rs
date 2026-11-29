@@ -172,6 +172,7 @@ pub fn transition_allowed(from: &str, to: &str) -> bool {
             | ("completed", "failed") // rejected by an integration train
             | ("failed", "ready")
             | ("failed", "cancelled") // closed by the user without retrying
+            | ("failed" | "cancelled", "completed") // re-integrated: its work is fine
             | ("cancelled", "ready")
             // nothing to do: the agent found the task already solved, or the user resolved it
             | ("running", "no_change")

@@ -237,7 +237,7 @@ backlog ─► ready ─► running ─► completed ─► integrable ─► me
 
 | `land` | What ForgeTrain does |
 |---|---|
-| `"manual"` (default) | Nothing: you merge the candidate. |
+| `"manual"` (default) | Nothing by itself: you merge the candidate, or [land it on request](#landing-by-hand). |
 | `"push"` | Fast-forwards the target: `git push <remote> <candidate>:<target>` when `project.base` is a remote-tracking ref such as `origin/main`, otherwise the local branch (and its checkout, unless uncommitted changes are in the way). It never forces. If the target moved, the train is rebuilt on it, conflicts are deferred or repaired as usual and the train checks run again: nothing lands unchecked. |
 | `"pr"` | Opens a pull request (`integration.delivery`, or GitHub through `gh`) and polls it with `gh` until it is merged (train `landed`, tasks `merged`) or closed (the train is `dropped` and its tasks go back to `completed`, so a later train integrates them again and opens a new pull request; turn `auto_train` off first if that should wait). `auto_merge = true` asks GitHub to merge it once its checks pass (`gh pr merge --auto --merge`). Set `project.base` to the remote branch. |
 
@@ -250,8 +250,38 @@ the next train. Trains accepted before you switched from `manual` are landed too
 which ForgeTrain waits for only with `land = "pr"`. `doctor` warns about `push = true` with
 `land = "manual"`.
 
+#### Landing by hand
+
+With `land = "manual"`, `forgetrain train land <id>` (the **Land** button of a train in the dashboard)
+lands one accepted train with the rules of `"push"`: the trains it is stacked on land first, the target is
+only ever fast-forwarded, and if it moved, the train is rebuilt on it and checked again. A train that
+cannot land stays `passed` or `partial` and records why. Landed branches are deleted only with
+`delete_merged_branches = true`; otherwise [clean them up](#retrying-re-integrating-and-cleaning-up) later.
+
 Restarting is safe. If the server dies, tasks left `running` are requeued on the next start. On
 `forgetrain stop`, Ctrl+C or a service stop, running agents are stopped and their tasks go back to `ready`.
+
+### Retrying, re-integrating and cleaning up
+
+A failed or cancelled task can be tried again in three ways:
+
+| | |
+|---|---|
+| `forgetrain task reintegrate ID` | **No agent.** For work that is fine but failed for an external reason (a merge conflict, a combined-test failure): the branch is rebased on the current integration tip (a branch containing merge commits gets the tip merged into it) and, if that is clean, the task is `completed` again for the next train, which checks it as usual. Otherwise nothing changes and the reason is reported. It needs work that passed the task checks. |
+| `forgetrain task retry ID` | The agent continues on its branch (cheaper than starting over). |
+| `forgetrain task retry ID --fresh` | The branch and worktree are discarded and the task starts from scratch. |
+
+`forgetrain task retry ID --smart` (the **Retry** button) chooses: from scratch when the task's start
+commit lacks work of its dependencies, otherwise re-integration for merge-conflict rejections, otherwise
+keeping the branch. `task retry --all-failed` does that for every failed task and
+`task reintegrate --all-conflicts` re-integrates those rejected for a conflict; the dashboard offers both
+for the failed tasks currently listed.
+
+`forgetrain clean --merged-branches` (**Clean merged branches** in the dashboard's Options) deletes the
+task and train branches, and their worktrees, whose work is already in the base, locally and on
+`integration.remote`. It first says how many (`--dry-run` stops there). It keeps the branches of failed,
+cancelled and unfinished tasks and of candidates that have not landed, branches this repository's
+ForgeTrain does not know, and anything checked out elsewhere or with uncommitted changes.
 
 ### Epics and dependencies
 
@@ -423,10 +453,12 @@ environment, push or session start), the task runs local with a `cloud_fallback`
 | `forgetrain task show ID` / `task log ID` | Details, dependencies, subtasks with progress, history / full log |
 | `forgetrain task ready\|backlog\|cancel ID` | Queue, unqueue, cancel (also stops a running agent, or closes a failed task) |
 | `forgetrain task resolve ID [--reason TEXT]` | Close a task that needs no change (already solved, obsolete) |
-| `forgetrain task retry ID [--fresh]` | Requeue a failed, cancelled or no_change task (`--fresh` discards its branch) |
+| `forgetrain task retry ID [--fresh\|--smart]` / `task retry --all-failed` | Requeue a failed, cancelled or no_change task (`--fresh` discards its branch; `--smart` [chooses](#retrying-re-integrating-and-cleaning-up) by the failure) |
+| `forgetrain task reintegrate ID` / `task reintegrate --all-conflicts` | Without an agent, rebase a failed task's branch and mark it completed again |
 | `forgetrain run [--limit N] [--train]` | Run ready tasks once without a server |
 | `forgetrain train [--batch N] [--no-chain]` | Run an integration train |
 | `forgetrain train --drop TRAIN_ID` | Discard an accepted candidate and the trains stacked on it |
+| `forgetrain train land TRAIN_ID` | With `land = "manual"`, fast-forward the target with a candidate |
 | `forgetrain trains` | List integration trains |
 | `forgetrain sync` | Fetch the base, mark landed tasks as merged and land waiting trains (without a server) |
 | `forgetrain import [--connector NAME]` | Import new tickets as tasks |
@@ -434,6 +466,7 @@ environment, push or session start), the task runs local with a `cloud_fallback`
 | `forgetrain connector test NAME` or `-- CMD...` | Check a connector against the protocol (dry runs) |
 | `forgetrain status [--json]` | Queue summary |
 | `forgetrain clean [--failed]` | Remove worktrees of finished tasks (branches are not touched) |
+| `forgetrain clean --merged-branches [--dry-run]` | Delete merged task and train branches and their worktrees, locally and on the remote |
 | `forgetrain service install\|uninstall\|status` | Autostart at login |
 | `forgetrain mcp` | MCP server on stdio |
 | `forgetrain account list\|add\|login\|enable\|disable\|limit\|remove` | Agent accounts and their usage |
@@ -585,10 +618,13 @@ All endpoints are JSON. Send `Authorization: Bearer <token>` when a token is con
 | `POST /api/settings` `{"project.max_parallel": 3, ...}` | Change any of those settings: validated (400 if invalid), written to `ForgeTrain.toml` keeping comments, and applied by reloading the project; its running tasks are requeued |
 | `GET /api/tasks[?status=S]`, `POST /api/tasks` `{title, description, ready, parent_id?, depends_on?, execution?}` | List (with `parent_id`, `depends_on`, `execution`, `execution_reason`, `ran_on`, `ran_reason`; epics add `derived_status`, `progress`) / add |
 | `GET /api/tasks/{id}`, `GET /api/tasks/{id}/log` | Details + events / log text |
-| `POST /api/tasks/{id}/{ready\|backlog\|retry\|retry-fresh\|cancel\|resolve\|execution-local\|execution-cloud\|execution-auto}` | Actions |
+| `POST /api/tasks/{id}/{ready\|backlog\|retry\|retry-fresh\|retry-smart\|reintegrate\|cancel\|resolve\|execution-local\|execution-cloud\|execution-auto}` | Actions. Failed, cancelled and no_change tasks listed by `GET /api/tasks` carry `retry`: `{action, reason, conflict, can_reintegrate}`, the suggested way to retry them |
+| `POST /api/tasks/bulk` `{action, ids}` | `retry-smart` or `reintegrate` for several tasks; `results` has `{id, ok, action, message}` for each |
 | `POST /api/tasks/{id}/split` `{ready?}` | Split into subtasks in the background; the result is in the task's history and log |
 | `GET /api/trains`, `POST /api/trains` `{batch?}`, `GET /api/trains/{id}/log` | Trains |
 | `POST /api/trains/{id}/drop`, `POST /api/sync` | Drop a candidate / detect landed tasks |
+| `POST /api/trains/{id}/land` `{}` | With `land = "manual"`, land a candidate in the background; failures show in the events |
+| `GET /api/clean/merged-branches`, `POST /api/clean/merged-branches` `{}` | List / delete merged branches and worktrees (`local_branches`, `remote_branches`, `worktrees`, `warnings`, `total`) |
 | `POST /api/import` | Import new tickets from the connectors |
 | `GET /api/events?limit=N`, `GET /api/health`, `POST /api/shutdown` | Misc |
 | `GET /api/projects`, `POST /api/projects` `{path}`, `POST /api/hub/shutdown` | Repositories served by the server |

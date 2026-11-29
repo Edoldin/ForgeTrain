@@ -138,6 +138,9 @@ button.disclose[aria-expanded="true"]::before { transform: rotate(45deg); }
 .progress .bar { display: flex; flex: 0 1 180px; min-width: 100px; height: 6px; border-radius: 3px; background: var(--line); overflow: hidden; }
 .progress .bar span { height: 100%; }
 .waits { margin-top: 4px; overflow-wrap: anywhere; }
+.waiting { align-self: center; overflow-wrap: anywhere; }
+.bulk { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 8px; }
+.bulk:empty { display: none; }
 
 /* Task filter bar */
 .filters { display: grid; gap: 8px; margin-bottom: 10px; }
@@ -238,7 +241,7 @@ dialog pre { margin: 0; padding: 12px 14px; font-family: var(--mono); font-size:
 
 /* Contextual help */
 [data-tip], [data-tip-more] { cursor: help; }
-button[data-tip] { cursor: pointer; }
+button[data-tip], button[data-tip-more] { cursor: pointer; }
 #tooltip { position: fixed; z-index: 20; top: 0; left: 0; width: max-content; max-width: min(320px, calc(100vw - 16px)); max-height: calc(100vh - 16px); overflow: auto; padding: 7px 10px; background: var(--ink); color: var(--panel); border-radius: 7px; box-shadow: 0 8px 24px rgba(0,0,0,.2); font-size: 12px; font-weight: 400; line-height: 1.45; text-align: left; white-space: pre-line; overflow-wrap: anywhere; }
 .field-head { display: flex; align-items: center; gap: 6px; }
 button.help { flex: none; width: 18px; height: 18px; padding: 0; border-radius: 50%; font-size: 11px; line-height: 1; color: var(--muted); cursor: help; }
@@ -320,6 +323,7 @@ button.help { flex: none; width: 18px; height: 18px; padding: 0; border-radius: 
         <button type="button" id="resetFilters" title="Backlog, ready, running and failed tasks, by priority">Reset</button>
       </div>
     </div>
+    <div class="bulk" id="bulk" role="group" aria-label="Actions on the tasks listed"></div>
     <table>
       <thead><tr><th>ID</th><th>Task</th><th>Status</th><th>Cost</th><th><span hidden>Actions</span></th></tr></thead>
       <tbody id="tasks"><tr><td colspan="5" class="empty">Loading…</td></tr></tbody>
@@ -385,6 +389,11 @@ button.help { flex: none; width: 18px; height: 18px; padding: 0; border-radius: 
       <div class="row" style="align-items:center; margin-top:10px"><span class="small" id="version"></span><div class="spacer"></div><button type="button" id="updateBtn" class="update" hidden></button></div>
     </section>
   </div>
+  <div class="column">
+  <section aria-labelledby="maintHead">
+    <div class="section-head"><h2 id="maintHead">Maintenance</h2><span class="small" id="cleanNote" role="status"></span></div>
+    <div class="row" style="align-items:center"><span class="small">Task and train branches and worktrees whose work is already in the base, here and on the remote. Failed and cancelled tasks keep theirs.</span><div class="spacer"></div><button type="button" id="cleanBtn" data-tip-id="clean-merged" data-tip-more="Counts what would be removed and asks before deleting anything.">Clean merged branches…</button></div>
+  </section>
   <section aria-labelledby="settingsTitle">
     <div class="section-head"><h2 id="settingsTitle">Settings</h2></div>
     <div class="meta" id="configMeta"></div>
@@ -396,6 +405,7 @@ button.help { flex: none; width: 18px; height: 18px; padding: 0; border-radius: 
       </div>
     </form>
   </section>
+  </div>
   </div>
 </main>
 <dialog id="legendDlg" aria-labelledby="legendTitle">
@@ -410,7 +420,7 @@ button.help { flex: none; width: 18px; height: 18px; padding: 0; border-radius: 
 <script>
 const STATUSES = ["backlog","ready","running","completed","integrable","merged","no_change","failed","cancelled"];
 const LABELS = { no_change: "no change" };
-const POLL_MS = 2500, TIMEOUT_MS = 8000, STALE_MS = 10000;
+const POLL_MS = 2500, TIMEOUT_MS = 8000, LONG_TIMEOUT_MS = 120000, STALE_MS = 10000;
 const $ = (id) => document.getElementById(id);
 let project = new URLSearchParams(location.search).get("project");
 let logTarget = null, lastOk = 0, lastError = "", inFlight = null, again = false, timer = null, firstLoad = true;
@@ -458,7 +468,7 @@ const HELP = {
   "train:passed": "Passed: no task was rejected. The candidate branch passed the train checks and has not landed yet.",
   "train:partial": "Partial: some tasks were accepted into the candidate and others rejected. Not landed yet.",
   "train:failed": "Failed: tasks were rejected and none accepted, so there is no candidate to land.",
-  "train:landing": "Landing: ForgeTrain is moving the candidate into the target branch: pushing it, or waiting for its pull request to be merged or closed. The event feed says why if it takes long.",
+  "train:landing": "Landing: ForgeTrain is moving the candidate into the target branch: pushing it (after Land, or automatically), or waiting for its pull request to be merged or closed. The event feed says why if it takes long.",
   "train:landed": "Landed: its accepted tasks are in the base branch.",
   "train:empty": "Empty: nothing was accepted or rejected, e.g. the changes were already in the base or the tasks were deferred.",
   "train:error": "Error: the train itself broke before finishing; see its details and log.",
@@ -542,11 +552,18 @@ function render(id, html) {
 }
 
 async function act(id, action, body = {}) {
-  try { await api(`/api/tasks/${id}/${action}`, { method: "POST", body: JSON.stringify(body) }); refresh(); } catch (e) { showError(e); }
+  // Re-integrating runs git (and fetches the base), which can take a while.
+  const timeout = action === "reintegrate" ? LONG_TIMEOUT_MS : TIMEOUT_MS;
+  try { await api(`/api/tasks/${id}/${action}`, { method: "POST", body: JSON.stringify(body) }, timeout); }
+  catch (e) { showError(e); }
+  refresh();
 }
 
 const MENU = {
+  ready: ["Queue anyway", "It starts once the tasks it waits for are done"],
+  retry: ["Retry keeping the branch", "The agent continues from its previous work; cheaper"],
   "retry-fresh": ["Retry from scratch", "Discard its branch and start again"],
+  reintegrate: ["Re-integrate", "No agent: rebase the branch on the integration tip, for the next train"],
   cancel: ["Close", "Keep it in the history; it is not retried"],
   resolve: ["Mark as no change", "Already solved or not needed"],
   split: ["Split", "An agent breaks it into subtasks"],
@@ -554,13 +571,21 @@ const MENU = {
   "execution-cloud": ["Run in the cloud", "Use the provider's cloud agent"],
   "execution-auto": ["Run where the project says", "Follow the default execution"],
 };
-function actionsFor(t) {
-  const b = (a, text) => `<button data-id="${t.id}" data-act="${a}">${text}</button>`;
+function actionsFor(t, waits) {
+  const b = (a, text, why) => `<button data-id="${t.id}" data-act="${a}"${why ? tip("", `task-${t.id}-do-${a}`, why) : ""}>${text}</button>`;
   const main = [], more = [];
-  if (t.status === "backlog") main.push(b("ready", "Queue"));
-  if (t.status === "ready") main.push(b("backlog", "Unqueue"));
-  if (["backlog","ready","running"].includes(t.status)) main.push(b("cancel", "Cancel"));
-  if (["failed","cancelled","no_change"].includes(t.status)) { main.push(b("retry", "Retry")); more.push("retry-fresh"); }
+  const blocked = waits.length && ["backlog","ready"].includes(t.status);
+  if (blocked) main.push(`<span class="waiting small"${tip("waits", `task-${t.id}-waiting`)}>waiting for ${esc(waits.join(", "))}</span>`);
+  if (t.status === "backlog") { if (blocked) more.push("ready"); else main.push(b("ready", "Queue", "Queue it: an agent starts when a slot is free.")); }
+  if (t.status === "ready") main.push(b("backlog", "Unqueue", "Move it back to the backlog."));
+  if (["backlog","ready","running"].includes(t.status)) main.push(b("cancel", "Cancel", "Stop or dequeue it."));
+  if (["failed","cancelled","no_change"].includes(t.status)) {
+    // The main button does what the server advises for this failure; the menu has every choice.
+    const advice = t.retry || { action: "retry", reason: "run it again" };
+    main.push(b(advice.action, "Retry", `Retry, ${advice.reason.replace(/^re-integrate: /, "by re-integrating: ")}`));
+    more.push("retry", "retry-fresh");
+    if (t.retry?.can_reintegrate) more.push("reintegrate");
+  }
   if (t.status === "failed") more.push("cancel");
   if (["failed","cancelled","backlog","ready"].includes(t.status)) more.push("resolve");
   if (["backlog","ready","failed"].includes(t.status) && !t.progress) more.push("split");
@@ -680,7 +705,7 @@ function taskRow(t, tree) {
     <td class="main"><div class="tree"><div class="title">${esc(t.title)}</div>${desc}${why}${waits}${sub ? `<div class="sub">${sub}</div>` : ""}${epic}</div></td>
     <td class="st">${statusChip(state, state === "running", `task-${t.id}-status`, state === "failed" && t.last_error ? `Last error: ${t.last_error.slice(0, 400)}${t.last_error.length > 400 ? "…" : ""}` : "")}${t.priority != null ? ` <span class="chip"${tip("priority", `task-${t.id}-priority`)}>P${t.priority}</span>` : ""}${t.repair && ["ready","running"].includes(state) ? ` <span class="chip"${tip("repair", `task-${t.id}-repair`)}>repair</span>` : ""}${executionChip(t)}${t.cancel_requested ? `<div class="small"${tip("cancelling", `task-${t.id}-cancelling`)}>cancelling…</div>` : ""}<div class="small">${ago(t.updated_at)}</div></td>
     <td class="num small">${t.progress && !t.attempts ? "" : `<div${tip("tries", `task-${t.id}-tries`)}>${t.attempts} ${t.attempts === 1 ? "try" : "tries"}</div>`}${cost}${t.model ? `<div class="mono"${tip("model", `task-${t.id}-model`)}>${esc(t.model)}</div>` : ""}${t.account ? `<div${tip("account", `task-${t.id}-account`)}>${esc(t.account)}</div>` : ""}</td>
-    <td class="act"><div class="actions">${actionsFor(t)}</div></td></tr>`;
+    <td class="act"><div class="actions">${actionsFor(t, tree.waits)}</div></td></tr>`;
 }
 
 // ---------------------------------------------------------------- task filters
@@ -776,6 +801,7 @@ function renderTasks() {
   const total = allTasks.length;
   render("tasksNote", total ? `${rows.length} of ${total} ${total === 1 ? "task" : "tasks"}` +
     (rows.length && rows.length < total ? ` · <button class="link" data-showall>show all</button>` : "") : "");
+  renderBulk(rows);
   const openMenu = document.querySelector("#tasks details.menu[open]")?.dataset.menu;
   const focusedEpic = document.activeElement?.dataset.epic;
   render("tasks", rows.length ? treeRows(rows, new Map(allTasks.map(t => [t.id, t])))
@@ -783,6 +809,52 @@ function renderTasks() {
       : "No tasks yet. Add one above, import tickets, or ask your coding agent through the MCP server."}</td></tr>`);
   if (openMenu) { const m = document.querySelector(`details.menu[data-menu="${openMenu}"]`); if (m) m.open = true; }
   if (focusedEpic) document.querySelector(`#tasks [data-epic="${focusedEpic}"]`)?.focus({ preventScroll: true });
+}
+// Actions over the failed tasks the filters list.
+let bulkTargets = { "retry-smart": [], reintegrate: [] }, bulkBusy = false;
+function renderBulk(rows) {
+  const failed = rows.filter(t => t.status === "failed" && !t.progress);
+  bulkTargets = { "retry-smart": failed, reintegrate: failed.filter(t => t.retry?.action === "reintegrate") };
+  const button = (action, text, why) => bulkTargets[action].length
+    ? `<button type="button" data-bulk="${action}"${bulkBusy ? " disabled" : ""}${tip("", `bulk-${action}`, why)}>${text} (${bulkTargets[action].length})</button>` : "";
+  render("bulk", button("retry-smart", "Retry all failed", "Retry each failed task listed the way that fits its failure: re-integrate, keep the branch, or from scratch.") +
+    button("reintegrate", "Re-integrate all conflicts", "No agent: rebase the branches rejected for a merge conflict onto the integration tip. Those that still conflict stay failed."));
+}
+async function runBulk(action) {
+  const tasks = bulkTargets[action];
+  const count = (a) => tasks.filter(t => t.retry?.action === a).length;
+  const plan = action === "reintegrate" ? `Re-integrate ${tasks.length} task(s) rejected for a merge conflict? No agent runs.`
+    : `Retry ${tasks.length} failed task(s)?\n\n${count("reintegrate")} re-integrated (no agent)\n${count("retry")} retried keeping the branch\n${count("retry-fresh")} retried from scratch (their branches are discarded)`;
+  if (!tasks.length || !confirm(plan)) return;
+  bulkBusy = true; renderTasks();
+  try {
+    const r = await api("/api/tasks/bulk", { method: "POST", body: JSON.stringify({ action, ids: tasks.map(t => t.id) }) }, LONG_TIMEOUT_MS);
+    const failed = r.results.filter(x => !x.ok);
+    if (failed.length) showError(new Error(`${failed.length} of ${r.results.length} not done. ${failed.map(x => x.message).join(" · ")}`));
+  } catch (e) { showError(e); }
+  finally { bulkBusy = false; renderTasks(); refresh(); }
+}
+async function cleanMerged() {
+  const btn = $("cleanBtn"), path = "/api/clean/merged-branches";
+  const summary = (r) => `${r.local_branches.length} local branch(es), ${r.remote_branches.length} remote branch(es), ${r.worktrees.length} worktree(s)`;
+  const warnings = (r) => r.warnings.length ? showError(new Error(r.warnings.join(" · "))) : null;
+  btn.disabled = true; render("cleanNote", "Looking…");
+  try {
+    const found = await api(path, {}, LONG_TIMEOUT_MS);
+    warnings(found);
+    const names = [...found.local_branches, ...found.remote_branches.map(b => `${b} (remote)`)];
+    const list = names.slice(0, 15).join("\n") + (names.length > 15 ? `\n… and ${names.length - 15} more` : "");
+    if (!found.total) render("cleanNote", "Nothing to remove.");
+    else if (!confirm(`Remove ${summary(found)}? Their work is already in the base.\n\n${list}`)) render("cleanNote", "");
+    else {
+      render("cleanNote", "Removing…");
+      const done = await api(path, { method: "POST", body: "{}" }, LONG_TIMEOUT_MS);
+      warnings(done);
+      render("cleanNote", `Removed ${esc(summary(done))}.`);
+      refresh();
+    }
+  } catch (e) { render("cleanNote", ""); showError(e); }
+  finally { btn.disabled = false; }
 }
 // Tasks that can take subtasks. The chosen one stays listed, so a late change is reported by the
 // server instead of silently dropping the parent.
@@ -856,8 +928,9 @@ async function refresh() {
         <div class="small">${t.details ? esc(t.details) + " · " : ""}${ago(t.created_at)}</div>
         ${t.parent ? `<div class="small">stacked on <span class="mono">${esc(t.parent)}</span></div>` : ""}
         ${t.pr_url ? `<div><a href="${esc(t.pr_url)}" target="_blank" rel="noopener">Pull request</a></div>` : ""}
-        <div class="sub"><button class="link" data-trainlog="${t.id}">View log</button>
-        ${["passed","partial","landing"].includes(t.status) ? `<button class="link" data-droptrain="${t.id}" title="Discard this candidate; its tasks are integrated again later">Drop</button>` : ""}</div></div>`).join("")
+        <div class="sub"><button class="link" data-trainlog="${t.id}"${tip("", `train-${t.id}-log`, "Show what the train merged and checked.")}>View log</button>
+        ${st.land === "manual" && ["passed","partial","landing"].includes(t.status) ? `<button class="link" data-landtrain="${t.id}" data-base="${esc(st.base)}"${st.train_running ? " disabled" : ""}${tip("", `train-${t.id}-land`, `Fast-forward ${st.base} with this candidate (and those it is stacked on). Never forced; if the target moved, it is rebuilt and checked again first.`)}>Land</button>` : ""}
+        ${["passed","partial","landing"].includes(t.status) ? `<button class="link" data-droptrain="${t.id}"${tip("", `train-${t.id}-drop`, "Discard this candidate; its tasks are integrated again later.")}>Drop</button>` : ""}</div></div>`).join("")
         : `<div class="empty">Completed tasks are integrated here.</div>`);
       render("events", events.length ? events.map(e => `<div class="item"><span class="small">${ago(e.created_at)}</span>
         <span class="mono">${e.task_id || (e.train_id ? "train " + e.train_id : "")}</span> <span class="kind">${esc(e.kind)}</span>
@@ -1526,6 +1599,13 @@ document.addEventListener("click", (ev) => {
     }
     return;
   }
+  if (el.dataset.bulk) { runBulk(el.dataset.bulk); return; }
+  if (el.dataset.landtrain) {
+    const id = el.dataset.landtrain;
+    if (confirm(`Land train ${id}? ${el.dataset.base} is fast-forwarded to it (and the trains it is stacked on land first).`))
+      api(`/api/trains/${id}/land`, { method: "POST", body: "{}" }, LONG_TIMEOUT_MS).then(refresh).catch(showError);
+    return;
+  }
   if (el.dataset.act) {
     el.closest("details.menu")?.removeAttribute("open");
     if (el.dataset.act === "resolve") {
@@ -1533,6 +1613,8 @@ document.addEventListener("click", (ev) => {
       if (reason !== null) act(el.dataset.id, "resolve", { reason });
     } else if (el.dataset.act === "cancel" && el.closest(".pop")) {
       if (confirm(`Close task ${el.dataset.id}? It stays in the history and is not retried.`)) act(el.dataset.id, "cancel");
+    } else if (el.dataset.act === "retry-fresh") {
+      if (confirm(`Retry task ${el.dataset.id} from scratch? Its branch and worktree are discarded.`)) act(el.dataset.id, "retry-fresh");
     } else if (el.dataset.act === "split") {
       const id = el.dataset.id;
       if (confirm(`Split task ${id}? An agent reads the code (without changing it) and creates subtasks in the backlog.`))
@@ -1572,6 +1654,7 @@ $("views").addEventListener("keydown", (ev) => {
 });
 window.addEventListener("hashchange", () => openTab(tabFromHash()));
 $("updateBtn").onclick = runUpdate;
+$("cleanBtn").onclick = cleanMerged;
 document.addEventListener("click", (ev) => { if (ev.target.id === "checkUpdate") loadUpdate(true); });
 document.querySelectorAll('input[name="aMode"]').forEach(r => r.addEventListener("change", () => {
   const mode = document.querySelector('input[name="aMode"]:checked').value;

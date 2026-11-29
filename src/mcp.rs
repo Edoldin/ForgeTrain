@@ -49,12 +49,12 @@ fn tools() -> Value {
         },
         {
             "name": "forgetrain_task_action",
-            "description": "Change a task: ready (queue it), backlog, retry (keep previous work), retry-fresh (discard branch), cancel (also closes a failed task), resolve (close it as needing no change, e.g. already solved; optional reason), execution-local / execution-cloud / execution-auto (where it runs).",
+            "description": "Change a task: ready (queue it), backlog, retry (keep previous work), retry-fresh (discard branch), retry-smart (whichever of retry, retry-fresh or reintegrate fits the failure), reintegrate (no agent: rebase a branch that failed for an external reason, such as a merge conflict, and mark it completed), cancel (also closes a failed task), resolve (close it as needing no change, e.g. already solved; optional reason), execution-local / execution-cloud / execution-auto (where it runs).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "id": { "type": "string" },
-                    "action": { "type": "string", "enum": ["ready", "backlog", "retry", "retry-fresh", "cancel", "resolve", "execution-local", "execution-cloud", "execution-auto"] },
+                    "action": { "type": "string", "enum": ["ready", "backlog", "retry", "retry-fresh", "retry-smart", "reintegrate", "cancel", "resolve", "execution-local", "execution-cloud", "execution-auto"] },
                     "reason": { "type": "string", "description": "For resolve: why no change is needed" }
                 },
                 "required": ["id", "action"]

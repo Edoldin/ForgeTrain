@@ -72,7 +72,10 @@ pub enum Commands {
         train: bool,
     },
     /// Integrate completed tasks into a validated candidate branch
+    #[command(args_conflicts_with_subcommands = true)]
     Train {
+        #[command(subcommand)]
+        command: Option<TrainCommands>,
         #[arg(long)]
         batch: Option<usize>,
         /// Build on the base even if a previous accepted candidate has not landed yet
@@ -96,6 +99,13 @@ pub enum Commands {
         /// Also remove worktrees of failed tasks
         #[arg(long)]
         failed: bool,
+        /// Instead, delete the task and train branches (and worktrees) whose work is in the base,
+        /// locally and on the remote; failed tasks keep theirs
+        #[arg(long, conflicts_with = "failed")]
+        merged_branches: bool,
+        /// With --merged-branches: only list what would be removed
+        #[arg(long, requires = "merged_branches")]
+        dry_run: bool,
     },
     /// Check that everything needed is installed and configured
     Doctor,
@@ -213,10 +223,26 @@ pub enum TaskCommands {
     Backlog { id: String },
     /// Requeue a failed or cancelled task
     Retry {
-        id: String,
+        #[arg(required_unless_present = "all_failed")]
+        id: Option<String>,
         /// Discard the previous branch and worktree
         #[arg(long)]
         fresh: bool,
+        /// Choose by the failure: re-integrate, keep the branch, or start from scratch
+        #[arg(long, conflicts_with = "fresh")]
+        smart: bool,
+        /// Retry every failed task, each as --smart would
+        #[arg(long, conflicts_with_all = ["id", "fresh"])]
+        all_failed: bool,
+    },
+    /// Without an agent: rebase the branch of a failed or cancelled task onto the integration tip and
+    /// mark it completed again (for failures that are not its fault, such as a merge conflict)
+    Reintegrate {
+        #[arg(required_unless_present = "all_conflicts")]
+        id: Option<String>,
+        /// Every failed task rejected for a merge conflict
+        #[arg(long, conflicts_with = "id")]
+        all_conflicts: bool,
     },
     /// Cancel a queued or running task, or close a failed one so it is not retried
     Cancel { id: String },
@@ -227,6 +253,13 @@ pub enum TaskCommands {
         #[arg(long)]
         reason: Option<String>,
     },
+}
+
+#[derive(Subcommand)]
+pub enum TrainCommands {
+    /// Fast-forward the target branch with an accepted train, and those it is stacked on
+    /// (integration.land = "manual")
+    Land { id: String },
 }
 
 #[derive(Subcommand)]
@@ -422,9 +455,19 @@ pub fn main(cli: Cli) -> Result<()> {
             }
             Ok(())
         }
-        Commands::Train { batch, no_chain, drop } => {
+        Commands::Train { command, batch, no_chain, drop } => {
             let e = Engine::open(&root)?;
             let _lock = e.lock_runner()?;
+            if let Some(TrainCommands::Land { id }) = command {
+                let t = e.land_train(&id)?;
+                flush_reports(&e, &root);
+                println!("Train {} {}: {}", t.id, t.status, t.details);
+                if t.status != "landed" {
+                    bail!("train {} did not land (see 'forgetrain trains' and its log)", t.id);
+                }
+                println!("Landed in {}.", e.cfg.project.base_ref());
+                return Ok(());
+            }
             if let Some(id) = drop {
                 let dropped = e.drop_train(&id)?;
                 println!("Dropped train(s) {}; their tasks are completed again.", dropped.join(", "));
@@ -503,8 +546,17 @@ pub fn main(cli: Cli) -> Result<()> {
             }
             Ok(())
         }
-        Commands::Clean { failed } => {
+        Commands::Clean { failed, merged_branches, dry_run } => {
             let e = Engine::open(&root)?;
+            if merged_branches {
+                let found = e.merged_branches()?;
+                print_clean(&found, "To remove");
+                if !dry_run && found.total > 0 {
+                    print_clean(&e.clean_merged_branches()?, "Removed");
+                    flush_reports(&e, &root);
+                }
+                return Ok(());
+            }
             let n = e.clean(failed)?;
             println!("Removed {n} worktree(s).");
             Ok(())
@@ -535,6 +587,41 @@ pub fn main(cli: Cli) -> Result<()> {
         Commands::Doctor => doctor(&root),
         Commands::Service { command } => service(&root, command),
     }
+}
+
+fn print_clean(r: &engine::CleanReport, verb: &str) {
+    println!(
+        "{verb}: {} local branch(es), {} remote branch(es), {} worktree(s).",
+        r.local_branches.len(),
+        r.remote_branches.len(),
+        r.worktrees.len()
+    );
+    for (kind, list) in [("branch", &r.local_branches), ("remote", &r.remote_branches), ("worktree", &r.worktrees)] {
+        for item in list {
+            println!("  {kind:<8} {item}");
+        }
+    }
+    for w in &r.warnings {
+        eprintln!("warning: {w}");
+    }
+}
+
+/// Run a bulk action and print each outcome; an error if any task failed.
+fn bulk(e: &Engine, action: &str, ids: &[String]) -> Result<()> {
+    if ids.is_empty() {
+        println!("No matching tasks.");
+        return Ok(());
+    }
+    let results = e.bulk(action, ids)?;
+    for r in &results {
+        println!("{}  {}  {}", r.id, if r.ok { r.action.as_str() } else { "not done" }, r.message);
+    }
+    flush_reports(e, &e.root);
+    let failed = results.iter().filter(|r| !r.ok).count();
+    if failed > 0 {
+        bail!("{failed} of {} task(s) could not be handled", results.len());
+    }
+    Ok(())
 }
 
 fn print_train(t: Option<crate::store::Train>) {
@@ -805,7 +892,32 @@ fn task(root: &Path, command: TaskCommands) -> Result<()> {
         }
         TaskCommands::Ready { id } => report(server::task_action(&e, &id, "ready", None)?),
         TaskCommands::Backlog { id } => report(server::task_action(&e, &id, "backlog", None)?),
-        TaskCommands::Retry { id, fresh } => report(e.retry(&id, fresh)?),
+        TaskCommands::Retry { id, fresh, smart, all_failed } => {
+            if all_failed {
+                let failed = e.store.tasks(Some("failed"))?;
+                let ids: Vec<String> = failed.into_iter().filter(|t| t.progress.is_none()).map(|t| t.id).collect();
+                return bulk(&e, "retry-smart", &ids);
+            }
+            let id = id.context("a task id is required")?;
+            if smart {
+                let (t, advice) = e.retry_smart(&id)?;
+                println!("Chosen: {}", advice.reason);
+                report(t);
+            } else {
+                report(e.retry(&id, fresh)?);
+            }
+        }
+        TaskCommands::Reintegrate { id, all_conflicts } => {
+            if all_conflicts {
+                let all = e.store.tasks(None)?;
+                let conflict = |t: &&Task| {
+                    t.status == "failed" && e.retry_advice(t, &all).is_some_and(|a| a.action == "reintegrate")
+                };
+                let ids: Vec<String> = all.iter().filter(conflict).map(|t| t.id.clone()).collect();
+                return bulk(&e, "reintegrate", &ids);
+            }
+            report(e.reintegrate(&id.context("a task id is required")?)?);
+        }
         TaskCommands::Split { id, ready } => {
             let t = e.store.task(&id)?;
             println!("Splitting task {}; follow it with 'forgetrain task log {}'...", t.id, t.id);

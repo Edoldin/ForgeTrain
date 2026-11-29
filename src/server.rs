@@ -227,7 +227,33 @@ struct ListQuery {
 
 async fn list_tasks(Extension(st): Extension<Arc<Project>>, Query(q): Query<ListQuery>) -> ApiResult {
     let e = Arc::clone(&st.engine);
-    blocking(move || Ok(Json(json!(e.store.tasks(q.status.as_deref())?)))).await
+    blocking(move || {
+        let tasks = e.store.tasks(q.status.as_deref())?;
+        // Retry advice looks at dependencies, which the status filter may leave out.
+        let all = if q.status.is_some() { e.store.tasks(None)? } else { tasks.clone() };
+        let list = tasks.iter().map(|t| {
+            let mut v = json!(t);
+            if let Some(advice) = e.retry_advice(t, &all) {
+                v["retry"] = json!(advice);
+            }
+            v
+        });
+        Ok(Json(Value::Array(list.collect())))
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+struct BulkReq {
+    action: String,
+    ids: Vec<String>,
+}
+
+async fn bulk_tasks(Extension(st): Extension<Arc<Project>>, Json(body): Json<BulkReq>) -> ApiResult {
+    let e = Arc::clone(&st.engine);
+    let results = blocking(move || e.bulk(&body.action, &body.ids)).await?;
+    let _ = st.wake.send(());
+    Ok(Json(json!({ "results": results })))
 }
 
 #[derive(Deserialize)]
@@ -306,14 +332,16 @@ pub fn task_action(e: &Engine, id: &str, action: &str, reason: Option<&str>) -> 
         "backlog" => e.store.transition(id, "backlog", None),
         "retry" => e.retry(id, false),
         "retry-fresh" => e.retry(id, true),
+        "retry-smart" => e.retry_smart(id).map(|(t, _)| t),
+        "reintegrate" => e.reintegrate(id),
         "cancel" => e.store.request_cancel(id),
         "resolve" => e.resolve(id, reason),
         "execution-local" | "execution-cloud" | "execution-auto" => {
             crate::cli::set_execution(&e.store, id, action.trim_start_matches("execution-"))
         }
         other => bail!(
-            "unknown action '{other}' (ready, backlog, retry, retry-fresh, cancel, resolve, execution-local, \
-             execution-cloud, execution-auto)"
+            "unknown action '{other}' (ready, backlog, retry, retry-fresh, retry-smart, reintegrate, cancel, \
+             resolve, execution-local, execution-cloud, execution-auto)"
         ),
     }
 }
@@ -386,6 +414,42 @@ async fn drop_train(Extension(st): Extension<Arc<Project>>, UrlPath(id): UrlPath
     let dropped = blocking(move || e.drop_train(&id)).await?;
     let _ = st.wake.send(());
     Ok(Json(json!({ "dropped": dropped })))
+}
+
+/// Land an accepted train by hand. Rebuilding it may run the checks, so it goes on in the background;
+/// the outcome shows in the train's status and the activity feed.
+async fn land_train(Extension(st): Extension<Arc<Project>>, UrlPath(id): UrlPath<String>) -> ApiResult {
+    let e = Arc::clone(&st.engine);
+    if e.train_running() {
+        return Err(ApiError(StatusCode::CONFLICT, "an integration train is running".into()));
+    }
+    let chain = {
+        let e = Arc::clone(&e);
+        blocking(move || e.landing_chain(&id)).await?
+    };
+    let id = chain.last().cloned().unwrap_or_default();
+    let wake = st.wake.clone();
+    std::thread::spawn(move || {
+        if let Err(err) = e.land_train(&id) {
+            eprintln!("[forgetrain] landing: {err:#}");
+        }
+        let _ = e.flush_reports();
+        let _ = wake.send(());
+    });
+    Ok(Json(json!({ "started": true, "trains": chain })))
+}
+
+async fn merged_branches(Extension(st): Extension<Arc<Project>>) -> ApiResult {
+    let e = Arc::clone(&st.engine);
+    blocking(move || Ok(Json(json!(e.merged_branches()?)))).await
+}
+
+async fn clean_merged_branches(Extension(st): Extension<Arc<Project>>) -> ApiResult {
+    let e = Arc::clone(&st.engine);
+    if e.train_running() {
+        return Err(ApiError(StatusCode::CONFLICT, "an integration train is running".into()));
+    }
+    blocking(move || Ok(Json(json!(e.clean_merged_branches()?)))).await
 }
 
 async fn import(Extension(st): Extension<Arc<Project>>) -> ApiResult {
@@ -785,6 +849,7 @@ fn router(hub: Arc<Hub>) -> Router {
         .route("/api/status", get(status))
         .route("/api/settings", get(get_settings).post(save_settings))
         .route("/api/tasks", get(list_tasks).post(add_task))
+        .route("/api/tasks/bulk", post(bulk_tasks))
         .route("/api/tasks/{id}", get(show_task))
         .route("/api/tasks/{id}/log", get(task_log))
         .route("/api/tasks/{id}/split", post(split_task))
@@ -795,6 +860,8 @@ fn router(hub: Arc<Hub>) -> Router {
             get(|st, UrlPath(id): UrlPath<String>| task_log(st, UrlPath(format!("train-{id}")))),
         )
         .route("/api/trains/{id}/drop", post(drop_train))
+        .route("/api/trains/{id}/land", post(land_train))
+        .route("/api/clean/merged-branches", get(merged_branches).post(clean_merged_branches))
         .route("/api/sync", post(sync))
         .route("/api/import", post(import))
         .route("/api/events", get(events))
@@ -1257,7 +1324,7 @@ mod tests {
         let between = |from: &str, to: &str| DASHBOARD.split_once(from).unwrap().1.split_once(to).unwrap().0;
         let work = between(r#"id="work""#, r#"id="options""#);
         let options = between(r#"id="options""#, "</main>");
-        for id in ["tasks", "filters", "trains", "events"] {
+        for id in ["tasks", "filters", "bulk", "trains", "events"] {
             assert!(work.contains(&format!("id=\"{id}\"")), "the work view lacks {id}");
         }
         for id in [
@@ -1269,6 +1336,7 @@ mod tests {
             "system",
             "version",
             "updateBtn",
+            "cleanBtn",
             "settingsForm",
         ] {
             let attr = format!("id=\"{id}\"");
