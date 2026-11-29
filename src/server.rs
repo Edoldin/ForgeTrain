@@ -2323,6 +2323,103 @@ mod tests {
         }
     }
 
+    /// The style sheet without comments and without the contents of its `@media` blocks.
+    fn styles_outside_media_queries() -> String {
+        let css = DASHBOARD.split_once("<style>").unwrap().1.split_once("</style>").unwrap().0;
+        let mut rest = css;
+        let mut plain = String::new();
+        while let Some((before, comment)) = rest.split_once("/*") {
+            plain.push_str(before);
+            rest = comment.split_once("*/").unwrap().1;
+        }
+        plain.push_str(rest);
+        let mut rest = plain.as_str();
+        let mut outside = String::new();
+        while let Some(at) = rest.find("@media") {
+            outside.push_str(&rest[..at]);
+            let mut depth = 0;
+            let end = rest[at..]
+                .find(|c: char| {
+                    depth += match c {
+                        '{' => 1,
+                        '}' => -1,
+                        _ => 0,
+                    };
+                    c == '}' && depth == 0
+                })
+                .expect("an unclosed @media block");
+            rest = &rest[at + end + 1..];
+        }
+        outside + rest
+    }
+
+    #[test]
+    fn dashboard_layout_is_responsive() {
+        let meta = DASHBOARD.split_once(r#"<meta name="viewport" content=""#).expect("no viewport meta").1;
+        let meta = meta.split_once('"').unwrap().0;
+        for part in ["width=device-width", "initial-scale=1", "viewport-fit=cover"] {
+            assert!(meta.contains(part), "{meta}");
+        }
+        // Zooming stays possible.
+        assert!(!meta.contains("user-scalable") && !meta.contains("maximum-scale"), "{meta}");
+        assert!(DASHBOARD.contains("--bp-phone: 600px; --bp-tablet: 1024px; --bp-wide: 1600px;"));
+        for query in [
+            "@media (max-width: 600px) {",
+            "@media (min-width: 601px) and (max-width: 1024px) {",
+            "@media (max-width: 1024px) {",
+            "@media (min-width: 1600px) {",
+            "@media (pointer: coarse) {",
+            "@media (prefers-reduced-motion: reduce) {",
+            "@media (prefers-color-scheme: dark) {",
+        ] {
+            assert!(DASHBOARD.contains(query), "no {query}");
+        }
+        // Every width query uses one of those breakpoints.
+        for (at, _) in DASHBOARD.match_indices("-width: ").filter(|(at, _)| {
+            let line = DASHBOARD[..*at].rsplit('\n').next().unwrap();
+            line.starts_with("@media")
+        }) {
+            let value = DASHBOARD[at + "-width: ".len()..].split_once(')').unwrap().0;
+            assert!(["600px", "601px", "1024px", "1600px"].contains(&value), "breakpoint {value}");
+        }
+        assert!(DASHBOARD.contains(r#"matchMedia("(max-width: 1024px)")"#), "the chat drawer follows the style sheet");
+
+        // Outside media queries, no top-level layout container is fixed wider than a phone.
+        const CONTAINERS: &[&str] =
+            &["html", "body", "header", ".tabbar", "main", ".view", ".column", "section", "dialog", ".notices"];
+        let css = styles_outside_media_queries();
+        let mut checked = 0;
+        for rule in css.split('}') {
+            let Some((selector, declarations)) = rule.split_once('{') else { continue };
+            let top_level = selector.split(',').any(|s| {
+                let first = s.trim();
+                CONTAINERS
+                    .iter()
+                    .any(|c| first.strip_prefix(c).is_some_and(|r| r.is_empty() || r.starts_with(['.', ':', '['])))
+                    || (first.starts_with('#') && first.ends_with("Dlg"))
+            });
+            if !top_level {
+                continue;
+            }
+            checked += 1;
+            for declaration in declarations.split(';') {
+                let Some((property, value)) = declaration.split_once(':') else { continue };
+                let (property, value) = (property.trim(), value.trim());
+                // `min(..)` and `clamp(..)` shrink with the window; `max-width` only limits.
+                if !["width", "min-width", "flex-basis", "flex", "grid-template-columns"].contains(&property)
+                    || value.starts_with("min(")
+                    || value.starts_with("clamp(")
+                {
+                    continue;
+                }
+                for number in value.split("px").filter_map(|v| v.rsplit([' ', '(', ',']).next()?.parse::<f64>().ok()) {
+                    assert!(number <= 600.0, "{}: {property}: {value}", selector.trim());
+                }
+            }
+        }
+        assert!(checked >= 10, "only {checked} layout rules found");
+    }
+
     #[test]
     fn loopback_hosts() {
         assert!(is_loopback_host("127.0.0.1:7878"));

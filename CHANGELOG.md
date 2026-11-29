@@ -3,6 +3,19 @@
 ForgeTrain follows [semantic versioning](https://semver.org). Within 0.x, minor versions may add
 configuration keys but existing `ForgeTrain.toml` files keep working.
 
+## 0.3.0 (unreleased)
+
+### Dashboard on any screen
+- **Responsive layouts** for phones (600px and narrower, e.g. over Tailscale), tablets (601-1024px), desktops
+  and wide screens (1600px and up), without horizontal page scrolling on any tab.
+- Phones get a compact header with a menu, task cards with wrapped actions, row menus as bottom sheets,
+  full-screen dialogs and primary buttons that stay in reach; the chat's conversation list is a drawer on
+  phones and tablets, and the composer stays above the keyboard.
+- Usage, accounts, agent CLIs and server resources flow into columns; wide screens show project settings in
+  two columns; tablets show the task id beside its title.
+- Touch: 44px targets, no zoom when typing on iOS, and tooltips open only from their info icon and close with
+  a tap outside; reduced motion is respected and notched screens keep their safe areas.
+
 ## 0.2.0 - 2026-11-28
 
 Makes the pipeline work for large projects (slow test suites, remote-first workflows) without workarounds.
