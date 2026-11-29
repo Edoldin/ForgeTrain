@@ -51,6 +51,10 @@ pub struct Recovery {
     /// Part of the task's cost spent on reviews and on targeted fixes (USD).
     pub review_cost_usd: f64,
     pub fix_cost_usd: f64,
+    /// The latest run was put off (deferred or interrupted): `last_error` only says why.
+    pub put_off: bool,
+    /// While `put_off`: how the last run that counted ended, if one did.
+    pub failure_before: Option<String>,
 }
 
 /// A targeted fix a review asked for.
@@ -134,6 +138,15 @@ impl Task {
     /// Runs that were a full attempt at the task: neither conflict repairs nor targeted fixes.
     pub fn full_runs(&self) -> i64 {
         self.attempts - self.repairs - self.recovery.fix_runs
+    }
+
+    /// How the last run that counted ended: what the next attempt is told. Why a run was deferred
+    /// or interrupted is not part of it.
+    pub fn previous_failure(&self) -> Option<&str> {
+        match self.recovery.put_off {
+            true => self.recovery.failure_before.as_deref(),
+            false => self.last_error.as_deref(),
+        }
     }
 
     /// Commit holding work that the next run builds on (a conflict repair or a targeted fix).
@@ -784,6 +797,18 @@ impl Store {
     /// [`Store::transition`] without updating epics: for a failure that is requeued right away, so
     /// that its epic is not reported as blocked in between.
     pub fn transition_requeuing(&self, id: &str, to: &str, error: Option<&str>) -> Result<Task> {
+        self.change_status(id, to, error, false)
+    }
+
+    /// Send a running task back to the queue without counting the run, which was deferred or
+    /// interrupted: the attempt is given back, and `why` is shown on the task but not to the agent.
+    pub fn put_off(&self, id: &str, why: &str) -> Result<Task> {
+        let t = self.change_status(id, "ready", Some(why), true)?;
+        self.refresh_epics(&t.id)?;
+        self.task(&t.id)
+    }
+
+    fn change_status(&self, id: &str, to: &str, error: Option<&str>, put_off: bool) -> Result<Task> {
         let t = self.task(id)?;
         if !transition_allowed(&t.status, to) {
             bail!("task {} cannot go from '{}' to '{}'", t.id, t.status, to);
@@ -794,9 +819,14 @@ impl Store {
             "UPDATE tasks SET status=?2, updated_at=?3,
                 last_error = CASE WHEN ?2 IN ('failed','cancelled','no_change') THEN ?4 WHEN ?2='ready' THEN COALESCE(?4, last_error) ELSE NULL END,
                 cancel_requested = 0, deferred_on = NULL,
+                attempts = CASE WHEN ?6 THEN MAX(attempts - 1, 0) ELSE attempts END,
+                recovery = CASE
+                    WHEN ?6 THEN json_set(COALESCE(recovery, '{}'), '$.put_off', json('true'), '$.failure_before', ?7)
+                    WHEN ?2='ready' AND ?4 IS NULL THEN recovery
+                    ELSE json_remove(recovery, '$.put_off', '$.failure_before') END,
                 finished_at = CASE WHEN ?2 IN ('completed','failed','cancelled','integrable','merged','no_change') THEN ?3 ELSE finished_at END
              WHERE id=?1 AND status=?5",
-            params![t.id, to, stamp, error, t.status],
+            params![t.id, to, stamp, error, t.status, put_off, t.previous_failure()],
         )?;
         if changed == 0 {
             bail!("task {} changed state concurrently; try again", t.id);
@@ -1415,6 +1445,31 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let s = Store::open(&d.path().join("s.sqlite3")).unwrap();
         (d, s)
+    }
+
+    #[test]
+    fn runs_that_are_put_off_do_not_count() {
+        let (_d, s) = store();
+        let id = s.add_task("t", "", true).unwrap().id;
+        let run = || {
+            assert!(s.claim(&id).unwrap());
+            s.task(&id).unwrap()
+        };
+        run();
+        let t = s.put_off(&id, "no account has usage left").unwrap();
+        assert_eq!((t.status.as_str(), t.attempts, t.previous_failure()), ("ready", 0, None));
+        assert_eq!(t.last_error.as_deref(), Some("no account has usage left"));
+        run();
+        s.transition(&id, "ready", Some("the check failed")).unwrap();
+        // Put off twice: the agent is still told how the run that counted ended.
+        for why in ["usage limit", "interrupted"] {
+            assert_eq!(run().attempts, 2);
+            let t = s.put_off(&id, why).unwrap();
+            assert_eq!((t.attempts, t.previous_failure()), (1, Some("the check failed")));
+        }
+        assert_eq!(run().previous_failure(), Some("the check failed"));
+        let t = s.transition(&id, "failed", Some("another failure")).unwrap();
+        assert_eq!((t.attempts, t.previous_failure()), (2, Some("another failure")));
     }
 
     #[test]

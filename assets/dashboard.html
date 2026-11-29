@@ -1907,7 +1907,7 @@ $("legendClose").onclick = () => $("legendDlg").close();
 document.addEventListener("click", (ev) => {
   // Close an open action menu when clicking elsewhere.
   document.querySelectorAll("details.menu[open]").forEach(m => { if (!m.contains(ev.target)) m.open = false; });
-  const el = ev.target.closest("[data-act],[data-log],[data-trainlog],[data-droptrain],[data-filter],[data-chip],[data-showall],[data-project],[data-acct],[data-install],[data-github],[data-copy],[data-epic],[data-edit],[data-remote]");
+  const el = ev.target.closest("[data-act],[data-log],[data-trainlog],[data-droptrain],[data-filter],[data-chip],[data-showall],[data-project],[data-acct],[data-install],[data-github],[data-copy],[data-epic],[data-edit],[data-remote],[data-landtrain],[data-bulk]");
   if (!el) return;
   if (el.dataset.epic) { toggleEpic(el.dataset.epic); return; }
   if (el.dataset.copy) { copyText(el.dataset.copy).then(() => { el.textContent = "copied"; setTimeout(() => el.textContent = "copy", 1500); }).catch(() => {}); return; }

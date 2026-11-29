@@ -1632,6 +1632,49 @@ mod tests {
     }
 
     #[test]
+    fn dashboard_click_handler_matches_every_action_attribute() {
+        // Attributes that only parameterize an action or a widget. Any other `data-*` attribute in
+        // the page is an action and must be matched by the click handler (or have its own).
+        const PARAMETERS: &[&str] = &[
+            "data-id",
+            "data-acct-act",
+            "data-base",
+            "data-limit",
+            "data-name",
+            "data-cmd",
+            "data-source",
+            "data-menu",
+            "data-key",
+            "data-list",
+            "data-tip",
+            "data-tip-id",
+            "data-tip-more",
+            // Tabs get their handlers by element id.
+            "data-tab",
+        ];
+        let rendered: std::collections::BTreeSet<&str> = DASHBOARD
+            .match_indices("data-")
+            .filter(|(at, _)| DASHBOARD[..*at].ends_with(' '))
+            .map(|(at, _)| {
+                let rest = &DASHBOARD[at..];
+                let end = rest.find(|c: char| !(c.is_ascii_lowercase() || c == '-')).unwrap_or(rest.len());
+                (&rest[..end], &rest[end..])
+            })
+            // An attribute in markup: with a value, or a bare one before the end of its tag.
+            .filter(|(_, after)| after.starts_with("=\"") || after.starts_with('>'))
+            .map(|(name, _)| name)
+            .collect();
+        let selector = DASHBOARD.split_once("const el = ev.target.closest(\"[data-act]").unwrap().1;
+        let selector = format!("[data-act]{}", selector.split_once('"').unwrap().0);
+        for name in ["data-act", "data-landtrain", "data-bulk", "data-showall"] {
+            assert!(rendered.contains(name), "{name} not found in the page");
+        }
+        for name in rendered.iter().filter(|n| !PARAMETERS.contains(n)) {
+            assert!(selector.contains(&format!("[{name}]")), "no click handler matches {name}: {selector}");
+        }
+    }
+
+    #[test]
     fn loopback_hosts() {
         assert!(is_loopback_host("127.0.0.1:7878"));
         assert!(is_loopback_host("localhost:7878"));

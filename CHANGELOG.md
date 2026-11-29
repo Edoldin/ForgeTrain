@@ -218,6 +218,20 @@ Makes the pipeline work for large projects (slow test suites, remote-first workf
   reachable.
 
 ### Fixed
+- Dashboard: the *Land*, *Retry all failed* and *Re-integrate all conflicts* buttons work.
+- Usage limits are recognized only in the agent CLI's own errors, with each provider's wording: a failing
+  test that prints "429", "quota" or "rate limit" no longer parks the account and requeues the task.
+- Deferred and interrupted runs (no account available, usage limit, shutdown, restart) no longer count as
+  attempts or conflict repairs, and their reason is no longer given to the next attempt as how the previous
+  one ended.
+- Claude runs that are killed or time out are charged an estimated cost, so task and daily budgets count
+  them. Claude now runs with `--output-format stream-json --verbose`, which also streams its progress to the
+  task log.
+- What a failed, timed-out or out-of-budget run left uncommitted is committed (as work in progress) also
+  with reviews off, so the next attempt can continue from it.
+- A retry or targeted fix that changes nothing no longer completes on the earlier commits and goes back to
+  the train to be rejected again: the attempt must change something or answer `FORGETRAIN: NO_CHANGE`.
+- Conflict repairs are no longer held back by `scheduler.avoid_overlap`.
 - Dashboard: auto-refresh can no longer stall (requests time out after 8 s, never pile up, and API
   responses are `no-store`), and it recovers on its own.
 - Dashboard: a refresh only re-renders what changed, so focus and open menus survive it.
