@@ -353,7 +353,7 @@ impl Engine {
             if t.cancel_requested {
                 self.store.transition(&t.id, "cancelled", Some("cancelled while runner was down"))?;
             } else {
-                self.store.transition(&t.id, "ready", Some("interrupted; requeued on restart"))?;
+                self.store.put_off(&t.id, "interrupted; requeued on restart")?;
                 self.store.event(Some(&t.id), None, "recovered", "requeued after interrupted run")?;
             }
             n += 1;
@@ -893,7 +893,7 @@ impl Engine {
                 "no_change"
             }
             Ok(End::Deferred(why)) => {
-                self.store.transition(id, "ready", Some(&why))?;
+                self.store.put_off(id, &why)?;
                 self.store.event(Some(id), None, "deferred", &why)?;
                 procs::log_line(&log, &format!("=== forgetrain: not run now: {why} ==="));
                 "ready"
@@ -911,7 +911,7 @@ impl Engine {
                 "cancelled"
             }
             Ok(End::Interrupted) => {
-                self.store.transition(id, "ready", Some("interrupted by shutdown; requeued"))?;
+                self.store.put_off(id, "interrupted by shutdown; requeued")?;
                 procs::log_line(&log, "=== forgetrain: interrupted by shutdown, task requeued ===");
                 "ready"
             }
@@ -1102,7 +1102,13 @@ impl Engine {
                 log,
                 &format!(
                     "--- agent result{}: {}",
-                    r.cost_usd.map(|c| format!(" (cost ${c:.4})")).unwrap_or_default(),
+                    r.cost_usd
+                        .map(|c| {
+                            let estimated =
+                                if r.subtype.as_deref() == Some(agent::INCOMPLETE) { "estimated " } else { "" };
+                            format!(" ({estimated}cost ${c:.4})")
+                        })
+                        .unwrap_or_default(),
                     r.text.as_deref().unwrap_or("").trim()
                 ),
             );
@@ -1122,8 +1128,8 @@ impl Engine {
             && !matches!(outcome, procs::Outcome::Exited(Some(0)) if reported_error.is_none())
             && !matches!(outcome, procs::Outcome::Cancelled)
         {
-            let said = reported_error.clone().or_else(|| last_output_line(log)).unwrap_or_default();
-            if agent::is_usage_limit(&said) {
+            let exited = matches!(outcome, procs::Outcome::Exited(_));
+            if let Some(said) = agent::usage_limit_error(&cfg.provider, &output, result.as_ref(), exited) {
                 let until = [u.five_hour.as_ref(), u.weekly.as_ref()]
                     .into_iter()
                     .flatten()
@@ -1195,7 +1201,7 @@ impl Engine {
         };
         self.store.set_ran(id, place, &why)?;
         let task = self.store.task(id)?;
-        let prompt = agent::prompt(
+        let mut prompt = agent::prompt(
             &task,
             &agent::PromptContext {
                 target: &self.cfg.project.target_branch,
@@ -1207,6 +1213,14 @@ impl Engine {
                 retriage: self.cfg.agent.retriage && task.parent_id.is_some(),
             },
         );
+        if gitops::commits_ahead(&ws, &start, "HEAD")? > 0 {
+            prompt.push_str(&format!(
+                "\nThis branch already has commits of an earlier attempt, and an attempt that changes nothing \
+                 fails. If that work is complete and correct as it is, say so with one line \
+                 `{} <reason>`.\n",
+                agent::NO_CHANGE_MARKER
+            ));
+        }
         let prompt_file = state_dir(&self.root).join("logs").join(format!("{}.prompt.md", task.id));
         std::fs::write(&prompt_file, &prompt)?;
         let (limits, total_budget) = self.limits_for(&task);
@@ -1222,6 +1236,8 @@ impl Engine {
                 task.id
             );
         }
+        // The work of earlier attempts: this one has to add to it.
+        let before = gitops::tree(&ws, "HEAD")?;
         let mut in_cloud = None;
         if place == cloud::CLOUD {
             let offset = log_len(&log);
@@ -1269,7 +1285,26 @@ impl Engine {
                 bail!("agent left uncommitted changes (auto_commit = false)");
             }
         }
-        if gitops::commits_ahead(&ws, &start, "HEAD")? == 0 {
+        let ahead = gitops::commits_ahead(&ws, &start, "HEAD")?;
+        if ahead > 0 && gitops::tree(&ws, "HEAD")? == before {
+            let answer = said.clone().unwrap_or_else(|| read_from(&log, offset));
+            let Some(reason) = agent::no_change_reason(&answer) else {
+                let mut why = "agent finished without changing the work of the previous attempt".to_string();
+                if let Some(text) = said.as_deref().map(excerpt).filter(|t| !t.is_empty()) {
+                    why.push_str(&format!("; the agent said: {text}"));
+                }
+                return Ok(End::Failed(Box::new(Failure {
+                    why,
+                    output: review::tail(&answer),
+                    work: Some(gitops::rev(&ws, "HEAD")?),
+                    ..Default::default()
+                })));
+            };
+            let note = format!("the agent kept the previous work as it is: {reason}");
+            procs::log_line(&log, &format!("--- {note}"));
+            self.store.event(Some(id), None, "kept_work", &note)?;
+        }
+        if ahead == 0 {
             let answer = said.clone().unwrap_or_else(|| read_from(&log, offset));
             if let Some(reason) = agent::no_change_reason(&answer) {
                 return Ok(End::NoChange(reason));
@@ -1504,14 +1539,13 @@ impl Engine {
 
     // ---------------------------------------------------------------- repair
 
-    /// The agent of a full attempt failed or ran out of time. With reviews on, what it left in the
-    /// worktree is committed, so that a targeted fix can build on it.
+    /// The agent of a full attempt failed, or ran out of time or budget. What it left in the
+    /// worktree is committed, so that the next attempt (or a targeted fix) can build on it.
     fn agent_failed(&self, ws: &Path, start: &str, log: &Path, offset: u64, error: anyhow::Error) -> End {
         let output = review::tail(&read_from(log, offset));
-        if self.cfg.integration.review
-            && self.cfg.agent.auto_commit
+        if self.cfg.agent.auto_commit
             && gitops::is_dirty(ws).unwrap_or(false)
-            && let Err(e) = gitops::commit_all(ws, "Unfinished work of a failed ForgeTrain attempt")
+            && let Err(e) = gitops::commit_all(ws, "WIP: unfinished work of a failed ForgeTrain attempt")
         {
             procs::log_line(log, &format!("--- forgetrain: could not commit the unfinished work: {e:#}"));
         }
@@ -1534,13 +1568,16 @@ impl Engine {
         log: &Path,
         fix: Option<&FixStep>,
     ) -> Result<End> {
-        match fix {
-            None => self.store.count_repair(id)?,
-            Some(_) => self.store.update_recovery(id, |r| r.fix_runs += 1)?,
-        }
         let task = self.store.task(id)?;
         let offset = log_len(log);
         let result = self.merge_in(&task, work, branch, ws, log, fix);
+        // A deferred or interrupted run does not count, just as it is no attempt.
+        if !matches!(result, Ok(End::Deferred(_) | End::Interrupted)) {
+            match fix {
+                None => self.store.count_repair(id)?,
+                Some(_) => self.store.update_recovery(id, |r| r.fix_runs += 1)?,
+            }
+        }
         let spent = self.store.task(id)?.cost_usd - task.cost_usd;
         if fix.is_some() && spent > 0.0 {
             self.store.update_recovery(id, |r| r.fix_cost_usd += spent)?;
@@ -1572,7 +1609,7 @@ impl Engine {
         };
         let error = &failure.why;
         record(failed, format!("{what} failed{cost}: {error}"))?;
-        let why = match &task.last_error {
+        let why = match task.previous_failure() {
             Some(before) => format!("{before}; {what} failed: {error}"),
             None => format!("{what} failed: {error}"),
         };
@@ -1637,6 +1674,13 @@ impl Engine {
         if let Some(f) = files.iter().find(|f| !gitops::has_conflict_markers(ws, f, &parents)) {
             bail!("{f} conflicts without markers (a binary, deleted or renamed file)");
         }
+        // A fix of a clean merge has to change it (or say why not): the same work would only be
+        // rejected again.
+        let unfixed = match fix {
+            Some(f) if files.is_empty() && !f.conflict => Some(gitops::snapshot(ws)?),
+            _ => None,
+        };
+        let mut said = None;
         // A merge without conflicts needs no repair agent.
         if fix.is_some() || !files.is_empty() {
             let extra = self.prompt_extra();
@@ -1679,6 +1723,8 @@ impl Engine {
             if !left.is_empty() {
                 bail!("conflict markers left in: {}", left.join(", "));
             }
+            let answer = run.result.and_then(|r| r.text);
+            said = Some(answer.unwrap_or_else(|| read_from(log, run.offset)));
         }
         if gitops::merging(ws) || gitops::is_dirty(ws)? {
             if !self.cfg.agent.auto_commit {
@@ -1692,6 +1738,12 @@ impl Engine {
         }
         if fix.is_some() && gitops::tree(ws, "HEAD")? == gitops::tree(ws, &tip)? {
             bail!("nothing is left of the task's change");
+        }
+        if let Some(before) = unfixed
+            && gitops::tree(ws, "HEAD")? == before
+            && said.as_deref().and_then(agent::no_change_reason).is_none()
+        {
+            bail!("the agent changed nothing");
         }
         match self.validate(ws, log, &stop, self.cfg.validation.task_checks(), Stage::Task)? {
             Check::Pass => {}
@@ -3531,7 +3583,7 @@ impl Engine {
 
     /// Up to `free` runnable tasks to start now, in queue order. With `scheduler.avoid_overlap`, a
     /// task expected to touch the same files as a running or unlanded one lets the others go first;
-    /// it still starts when slots are left that nothing else can use.
+    /// it still starts when slots are left that nothing else can use. Conflict repairs never wait.
     fn pick_tasks(&self, free: usize) -> Result<Vec<String>> {
         let active = self.active_tasks();
         let ready: Vec<Task> = self.store.runnable()?.into_iter().filter(|t| !active.contains(&t.id)).collect();
@@ -3552,7 +3604,10 @@ impl Engine {
                 break;
             }
             let files = predicted_files(&t, &tasks);
-            let found = blockers.iter().find_map(|(id, other)| {
+            // A conflict repair finishes work already paid for: holding it back only lets it fall
+            // further behind.
+            let repairs = t.repair.is_some() || t.recovery.fix.as_ref().is_some_and(|f| f.conflict);
+            let found = blockers.iter().filter(|_| !repairs).find_map(|(id, other)| {
                 overlap::first_overlap(&files, other).map(|file| (id.clone(), file.to_string()))
             });
             match found {
@@ -3786,5 +3841,32 @@ fn fmt_code(code: Option<i32>) -> String {
     match code {
         Some(c) => format!("exit code {c}"),
         None => "a signal".to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn conflict_repairs_do_not_wait_for_overlapping_tasks() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        gitops::git(root, &["init", "-q", "-b", "main"]).unwrap();
+        gitops::git(root, &["config", "user.name", "t"]).unwrap();
+        gitops::git(root, &["config", "user.email", "t@example.com"]).unwrap();
+        gitops::git(root, &["commit", "-q", "--allow-empty", "-m", "init"]).unwrap();
+        let engine = Engine::with_config(root, Config::default()).unwrap();
+        let add = |title: &str| engine.store.add_task(title, "", true).unwrap().id;
+        let done = add("done");
+        assert!(engine.store.claim(&done).unwrap());
+        engine.store.set_files(&done, &["shared.txt".to_string()]).unwrap();
+        engine.store.transition(&done, "completed", None).unwrap();
+
+        let repair = add("repair `shared.txt`");
+        let other = add("unrelated");
+        assert_eq!(engine.pick_tasks(1).unwrap(), [other], "a full attempt waits");
+        engine.store.set_repair(&repair, Some("HEAD")).unwrap();
+        assert_eq!(engine.pick_tasks(1).unwrap(), [repair]);
     }
 }

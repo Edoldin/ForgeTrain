@@ -42,6 +42,23 @@ case "$FORGETRAIN_TASK_TITLE" in
      printf '%s\n' '{"type":"result","total_cost_usd":0.25,"is_error":false,"result":"```json\n[{\"title\":\"Part one\",\"description\":\"Context: x\",\"priority\":1},{\"title\":\"Old part\",\"done_in\":\"abc1234\"},{\"title\":\"Part two\",\"description\":\"Context: y\",\"depends_on\":[0,1]}]\n```"}'
      exit 0 ;;
   *SLEEP*) sleep 120 ;;
+  # Test output naming rate limits, then the agent giving up.
+  *QUOTA-TESTS*) rm -f prompt-received.txt
+     echo "assertion failed: expected 429 Too Many Requests (quota, rate limit)"
+     result true "the quota and rate limit tests still fail with 429"; exit 1 ;;
+  # First run: leaves half the work and dies without a result. Later runs change nothing.
+  *PARTIAL*)
+     if [ -f partial.txt ]; then
+       rm -f prompt-received.txt
+       case "$FORGETRAIN_TASK_TITLE" in
+         *KEEP*) result false 'FORGETRAIN: NO_CHANGE the earlier work is complete' ;;
+         *) result false "nothing to add" ;;
+       esac
+       exit 0
+     fi
+     echo half > partial.txt; rm -f prompt-received.txt
+     printf '%s\n' '{"type":"assistant","message":{"id":"m1","model":"claude-sonnet-x","content":[],"usage":{"input_tokens":1000,"output_tokens":2000}}}'
+     exit 1 ;;
   *FAIL*) echo "fake agent failing on purpose"; rm -f prompt-received.txt; result true "fake agent failing on purpose"; exit 4 ;;
   *NOOP*) rm -f prompt-received.txt; exit 0 ;;
   *LIMIT*) rm -f prompt-received.txt; result true "Claude AI usage limit reached"; exit 1 ;;

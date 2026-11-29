@@ -8,6 +8,8 @@ findstr /c:"You are fixing a failed ForgeTrain task" prompt-received.txt >NUL &&
 findstr /c:"You are resolving a merge conflict" prompt-received.txt >NUL && goto repair
 if not "%T:SPLIT-BAD=%"=="%T%" goto splitbad
 if not "%T:SPLIT=%"=="%T%" goto split
+if not "%T:QUOTA-TESTS=%"=="%T%" goto quotatests
+if not "%T:PARTIAL=%"=="%T%" goto partial
 if not "%T:SLEEP=%"=="%T%" (ping -n 121 127.0.0.1 >NUL & goto done)
 if not "%T:FAIL=%"=="%T%" goto fail
 if not "%T:NOOP=%"=="%T%" (del prompt-received.txt & exit /b 0)
@@ -24,6 +26,21 @@ echo model=%FORGETRAIN_MODEL% budget=%FORGETRAIN_BUDGET_USD% account=%FORGETRAIN
 if exist prompt-received.txt del prompt-received.txt
 echo fake agent done: %T%
 echo {"type":"result","total_cost_usd":0.25,"is_error":false,"result":"fake done","usage":{"input_tokens":100,"output_tokens":20}}
+exit /b 0
+:quotatests
+del prompt-received.txt
+echo assertion failed: expected 429 Too Many Requests (quota, rate limit)
+echo {"type":"result","total_cost_usd":0.25,"is_error":true,"result":"the quota and rate limit tests still fail with 429"}
+exit /b 1
+:partial
+rem First run: leaves half the work and dies without a result. Later runs change nothing.
+del prompt-received.txt
+if exist partial.txt goto partialagain
+echo half> partial.txt
+echo {"type":"assistant","message":{"id":"m1","model":"claude-sonnet-x","content":[],"usage":{"input_tokens":1000,"output_tokens":2000}}}
+exit /b 1
+:partialagain
+if not "%T:KEEP=%"=="%T%" (echo {"type":"result","total_cost_usd":0.25,"is_error":false,"result":"FORGETRAIN: NO_CHANGE the earlier work is complete"}) else (echo {"type":"result","total_cost_usd":0.25,"is_error":false,"result":"nothing to add"})
 exit /b 0
 :append
 if not exist docs mkdir docs

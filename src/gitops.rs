@@ -475,6 +475,12 @@ pub fn is_ancestor(cwd: &Path, ancestor: &str, descendant: &str) -> bool {
     git_ok(cwd, &["merge-base", "--is-ancestor", ancestor, descendant])
 }
 
+/// The tree of everything in the worktree, staging it all: what committing it now would record.
+pub fn snapshot(ws: &Path) -> Result<String> {
+    git(ws, &["add", "-A"])?;
+    git(ws, &["write-tree"])
+}
+
 pub fn tree(cwd: &Path, rev: &str) -> Result<String> {
     git(cwd, &["rev-parse", &format!("{rev}^{{tree}}")])
 }

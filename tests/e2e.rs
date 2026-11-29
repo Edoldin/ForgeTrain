@@ -893,6 +893,7 @@ fn server_schedules_trains_cancels_and_recovers() {
     assert!(out.contains("Stopped"), "{out}");
     assert!(started.elapsed() < Duration::from_secs(30), "shutdown must kill the agent promptly");
     assert_eq!(status_of(&r.root, &sleeper2), "ready");
+    assert_eq!(field(&r.root, &sleeper2, "attempts"), 0, "an interrupted run is no attempt");
     assert!(!r.root.join(".forgetrain/server.json").exists());
 }
 
@@ -1462,6 +1463,31 @@ fn task_budget_caps_all_attempts() {
 }
 
 #[test]
+fn a_dead_run_keeps_its_work_and_cost_and_a_retry_must_add_to_it() {
+    let r = setup(1, "[integration]\nreview = false\n");
+    let id = add(&r.root, "PARTIAL work");
+    let kept = add(&r.root, "PARTIAL KEEP work");
+    ft(&r.root, &["run", "--limit", "5"]);
+    for t in [&id, &kept] {
+        assert_eq!(status_of(&r.root, t), "failed");
+        let branch = format!("forgetrain/task-{t}");
+        assert_eq!(git(&r.root, &["show", &format!("{branch}:partial.txt")]), "half", "committed as WIP");
+        let cost = field(&r.root, t, "cost_usd").as_f64().unwrap();
+        assert!((cost - 0.033).abs() < 1e-9, "estimated from the stream: {cost}");
+        ft_ok(&r.root, &["task", "retry", t]);
+    }
+    ft(&r.root, &["run", "--limit", "5"]);
+    // The old commits alone do not complete a retry...
+    assert_eq!(status_of(&r.root, &id), "failed");
+    let err = field(&r.root, &id, "last_error");
+    assert!(err.as_str().unwrap().contains("without changing the work of the previous attempt"), "{err}");
+    assert!(prompt_of(&r.root, &id).contains("commits of an earlier attempt"));
+    // ...unless the agent says they are all it takes.
+    assert_eq!(status_of(&r.root, &kept), "completed");
+    assert!(events_of(&r.root, &kept, "kept_work")[0].contains("the earlier work is complete"));
+}
+
+#[test]
 fn daily_budget_pauses_new_attempts() {
     let r = setup(1, "");
     let cfg = std::fs::read_to_string(r.root.join("ForgeTrain.toml"))
@@ -1687,11 +1713,18 @@ fn runs_use_the_account_with_most_usage_left() {
 
     // An account that hits its limit is parked and the task goes back to the queue.
     ft_ok(&r.root, &["account", "disable", "busy"]);
+    // Test output (or an agent's words) about quotas and 429s is not the account's limit.
+    let q = add(&r.root, "QUOTA-TESTS broken");
+    ft(&r.root, &["run"]);
+    assert_eq!(status_of(&r.root, &q), "failed");
+    let out = ft_ok(&r.root, &["account", "list"]);
+    assert!(!out.contains("limit reached until"), "{out}");
     let l = add(&r.root, "LIMIT reached");
     ft_ok(&r.root, &["run"]);
     let task = task_of(&r.root, &l);
     assert_eq!(task["status"], "ready", "{task}");
     assert!(task["last_error"].as_str().unwrap().contains("hit its usage limit"), "{task}");
+    assert_eq!(task["attempts"], 0, "a run cut short by a usage limit is no attempt: {task}");
     let out = ft_ok(&r.root, &["account", "list"]);
     assert!(out.contains("limit reached until"), "{out}");
 

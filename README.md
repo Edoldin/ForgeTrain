@@ -185,8 +185,9 @@ forgetrain account list                            # 5-hour / weekly usage of ea
 ```
 
 When a provider does not report usage, set a weekly token allowance; ForgeTrain counts the tokens of every
-run against it, and shows them by model. When an agent hits a usage limit, its account is
-paused until the window resets and the task is requeued on another account. When every account is out of
+run against it, and shows them by model. When an agent hits a usage limit (as its own CLI reports it, never
+words printed by tests), its account is paused until the window resets and the task is requeued on another
+account. Deferred and interrupted runs do not count as attempts. When every account is out of
 usage, tasks wait in `ready`. Accounts belong to the user, so every repository served by the server
 shares them. When no account of a provider is enabled, its CLI runs as it would on its own. The dashboard
 shows them under *AI providers & usage* in its *Options* tab, where you can also add, pause, remove and log
@@ -466,7 +467,8 @@ Tasks that change the same files in parallel tend to conflict in the train, so t
 - If one of those is also touched by a running task, or by a finished one whose changes new work would not
   start from, the next ready task without such an overlap starts first. The delayed task gets one `waiting`
   event, e.g. "overlaps 1a2b3c4d on src/engine.rs". Nothing starves: slots that no other task can use go to
-  the overlapping ones. Files merged with `merge=union` (see `union_files`) do not count.
+  the overlapping ones. Files merged with `merge=union` (see `union_files`) do not count. Conflict repairs
+  never wait.
 - When a train lands, the branches of `completed` tasks are rebased onto the new base, without an agent. A
   branch is left as it is if the rebase conflicts (the train handles that, see below), if it contains merge
   commits, or if it builds on a candidate that has not landed.
@@ -742,8 +744,11 @@ first `[[agent.route]]` whose labels match (labels come from `--label` or from i
 `agent.model`. A model chosen this way replaces any `--model` in `extra_args`. The budget follows the same
 precedence (`--budget`, route, `agent.max_budget_usd`) and covers all attempts of the task: each attempt
 gets what is left, and no attempt starts once it is spent. Claude Code reports its cost
-(`--output-format json`) and stops itself at `--max-budget-usd`, checking after each step, so a run can
-exceed the limit by the cost of one step. Other agents can report cost by printing a JSON line with
+(`--output-format stream-json`) and stops itself at `--max-budget-usd`, checking after each step, so a run can
+exceed the limit by the cost of one step. A run that is killed or dies before reporting it (timeout, cancel,
+shutdown) is charged an estimate from the tokens it streamed. What a failed, timed-out or out-of-budget
+run left in the worktree is committed as work in progress; a later attempt has to add to it, or declare it
+complete with `FORGETRAIN: NO_CHANGE <reason>`. Other agents can report cost by printing a JSON line with
 `total_cost_usd`; ForgeTrain passes `FORGETRAIN_MODEL` and `FORGETRAIN_BUDGET_USD` to every agent.
 `forgetrain status`, `task list` and the dashboard show the spend.
 

@@ -32,10 +32,16 @@ pub fn default_args(provider: &str, permissions: &str) -> Vec<String> {
     let v: Vec<&str> = match (provider, permissions) {
         // Print mode. edit: may change files only; auto: Claude decides which commands are safe to run;
         // full: no permission checks at all.
-        // JSON output carries the result text and the cost of the run (total_cost_usd).
-        ("claude", "auto") => vec!["-p", "--permission-mode", "auto", "--output-format", "json"],
-        ("claude", "full") => vec!["-p", "--permission-mode", "bypassPermissions", "--output-format", "json"],
-        ("claude", _) => vec!["-p", "--permission-mode", "acceptEdits", "--output-format", "json"],
+        // The stream ends with the result text and the cost of the run (total_cost_usd); the usage of
+        // each message before that gives the cost of a run that is killed. -p needs --verbose for it.
+        ("claude", p) => {
+            let mode = match p {
+                "auto" => "auto",
+                "full" => "bypassPermissions",
+                _ => "acceptEdits",
+            };
+            vec!["-p", "--permission-mode", mode, "--output-format", "stream-json", "--verbose"]
+        }
         // Codex has no edit-only mode: edit/auto run commands inside its workspace sandbox.
         ("codex", "full") => vec!["exec", "--dangerously-bypass-approvals-and-sandbox", "-"],
         ("codex", _) => vec!["exec", "--full-auto", "-"],
@@ -282,22 +288,149 @@ pub fn parse_tokens(output: &str) -> Option<u64> {
     }
     // The last line (or whole output) that parses as JSON and carries usage wins.
     let whole = serde_json::from_str::<Value>(output.trim()).ok().and_then(|v| usage(&v));
-    whole.or_else(|| {
-        output
-            .lines()
-            .rev()
-            .map(str::trim)
-            .filter(|l| l.starts_with('{'))
-            .find_map(|l| serde_json::from_str::<Value>(l).ok().and_then(|v| usage(&v)))
-    })
+    whole
+        .or_else(|| {
+            output
+                .lines()
+                .rev()
+                .map(str::trim)
+                .filter(|l| l.starts_with('{'))
+                .find_map(|l| serde_json::from_str::<Value>(l).ok().and_then(|v| usage(&v)))
+        })
+        .or_else(|| {
+            // A Claude stream that was cut short: add up its messages.
+            let n: u64 = claude_messages(output)
+                .iter()
+                .map(|(m, chars)| {
+                    num(&m["usage"], &["input_tokens", "cache_creation_input_tokens"])
+                        + streamed_output_tokens(m, *chars)
+                })
+                .sum();
+            (n > 0).then_some(n)
+        })
 }
 
-/// Whether an agent's error says the account ran out of usage (rate or subscription limit).
-pub fn is_usage_limit(text: &str) -> bool {
-    let t = text.to_ascii_lowercase();
-    ["usage limit", "rate limit", "quota", "limit reached", "you've hit your", "resource_exhausted", "429"]
-        .iter()
-        .any(|k| t.contains(k))
+/// Whether an error message of `provider`'s CLI says the account ran out of usage (rate or
+/// subscription limit). Only the specific wording of the providers counts: words such as "quota" or
+/// "429" alone also appear in the errors of the code being worked on.
+pub fn is_usage_limit(provider: &str, message: &str) -> bool {
+    let t = message.to_ascii_lowercase().replace('\u{2019}', "'");
+    if t.contains("usage limit reached") || (t.contains("you've hit your") && t.contains("limit")) {
+        return true;
+    }
+    let phrases: &[&str] = match provider {
+        "claude" => &[
+            "api error: 429",
+            "rate_limit_error",
+            "5-hour limit reached",
+            "weekly limit reached",
+            "session limit reached",
+        ],
+        "codex" => &[
+            "usage_limit_reached",
+            "usage_limit_exceeded",
+            "rate_limit_exceeded",
+            "insufficient_quota",
+            "exceeded your current quota",
+            "429 too many requests",
+        ],
+        "gemini" | "antigravity" => &[
+            "resource_exhausted",
+            "quota exceeded for",
+            "exhausted your daily quota",
+            "exhausted your capacity",
+            "quota reached",
+            "reached the quota limit",
+            "429 too many requests",
+        ],
+        "grok" => &[
+            "429 too many requests",
+            "rate_limit_exceeded",
+            "rate limit exceeded",
+            "resource_exhausted",
+            "run out of credits",
+        ],
+        "opencode" => &["429 too many requests", "rate_limit_exceeded", "rate_limit_error", "insufficient_quota"],
+        "copilot" => &["exceeded your premium request allowance", "you have no quota", "402 quota exceeded"],
+        _ => &[],
+    };
+    phrases.iter().any(|p| t.contains(p))
+}
+
+/// The usage-limit error of a failed run, taken only from what the agent CLI itself reports: its
+/// rate-limit and error events, its error result and, if the process `exited` by itself, the error
+/// it ended its output with. The rest of the output (such as that of tests) is never searched.
+pub fn usage_limit_error(provider: &str, output: &str, result: Option<&AgentResult>, exited: bool) -> Option<String> {
+    use serde_json::Value;
+    let events = output
+        .lines()
+        .rev()
+        .map(str::trim)
+        .filter(|l| l.starts_with('{'))
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok());
+    for e in events {
+        match provider {
+            "claude" if e["type"] == "rate_limit_event" && e["rate_limit_info"]["status"] == "rejected" => {
+                return Some("Claude usage limit reached (rate limit rejected)".into());
+            }
+            "codex" => {
+                // `exec --json` events, also in the older {"msg":{..}} and session {"payload":{..}} shapes.
+                let m = [&e["msg"], &e["payload"]].into_iter().find(|m| m.is_object()).unwrap_or(&e);
+                if let Some(kind) = m["rate_limits"]["rate_limit_reached_type"].as_str() {
+                    return Some(format!("Codex usage limit reached ({kind})"));
+                }
+                let message = match m["type"].as_str() {
+                    Some("error" | "stream_error") => m["message"].as_str(),
+                    Some("turn.failed") => m["error"]["message"].as_str(),
+                    _ => None,
+                };
+                if let Some(message) = message.filter(|s| is_usage_limit(provider, s)) {
+                    return Some(message.to_string());
+                }
+            }
+            "opencode" if e["type"] == "error" => {
+                let error = &e["error"];
+                if [&error["data"]["statusCode"], &error["statusCode"]].iter().any(|c| c.as_i64() == Some(429)) {
+                    let message = error["data"]["message"].as_str().unwrap_or("status 429");
+                    return Some(format!("OpenCode usage limit reached: {message}"));
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(r) = result.filter(|r| r.is_error) {
+        return [&r.text, &r.subtype].into_iter().flatten().find(|s| is_usage_limit(provider, s)).cloned();
+    }
+    if !exited {
+        return None;
+    }
+    // Gemini-style `{"error":{"code":429,"message":..}}` ending the output, possibly on several lines.
+    let starts = std::iter::once(0).chain(output.match_indices('\n').map(|(i, _)| i + 1));
+    let last = starts
+        .filter(|&i| output[i..].starts_with('{'))
+        .find_map(|i| serde_json::from_str::<Value>(output[i..].trim()).ok());
+    if let Some(error) = last.as_ref().map(|v| &v["error"]).filter(|e| e.is_object()) {
+        let message = error["message"].as_str().unwrap_or_default();
+        if error["code"].as_i64() == Some(429) || is_usage_limit(provider, message) {
+            return Some(format!("usage limit reached: {message}"));
+        }
+    }
+    // Plain text: a fatal error is among the last lines and says that it is one.
+    const ERRORS: &[&str] = &["error", "stream error", "[api error", "api error", "claude ai usage", "claude usage"];
+    output
+        .lines()
+        .rev()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with("---") && !l.starts_with("==="))
+        .take(5)
+        .find(|l| {
+            // Some versions put a timestamp first: "[2026-01-01T00:00:00] ERROR: ..".
+            let said = l.strip_prefix("[2").and_then(|r| r.split_once("] ")).map_or(*l, |(_, r)| r);
+            let low = said.to_ascii_lowercase().replace('\u{2019}', "'");
+            (ERRORS.iter().any(|p| low.starts_with(p)) || low.starts_with("you've hit your"))
+                && is_usage_limit(provider, said)
+        })
+        .map(|l| l.chars().take(300).collect())
 }
 
 pub fn parse_result(output: &str) -> Option<AgentResult> {
@@ -306,7 +439,71 @@ pub fn parse_result(output: &str) -> Option<AgentResult> {
     parse_antigravity(output)
         .or_else(|| parse_copilot(output))
         .or_else(|| parse_claude_style(output))
+        .or_else(|| parse_unfinished_stream(output))
         .or_else(|| parse_events(output))
+}
+
+/// Subtype of the result made up for a Claude stream that ended without one.
+pub const INCOMPLETE: &str = "incomplete";
+
+/// The `message` of each assistant event of Claude Code `--output-format stream-json`, once per
+/// message id (one message spans several events), with the characters of content it carried.
+fn claude_messages(output: &str) -> Vec<(serde_json::Value, usize)> {
+    let mut messages: Vec<(serde_json::Value, usize)> = vec![];
+    let events = output
+        .lines()
+        .map(str::trim)
+        .filter(|l| l.starts_with('{') && l.contains("\"assistant\""))
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .filter(|v| v["type"] == "assistant" && v["message"]["usage"].is_object());
+    for mut e in events {
+        let message = e["message"].take();
+        let chars = message["content"].as_array().map_or(0, |c| c.iter().map(|b| b.to_string().len()).sum());
+        match messages.iter_mut().find(|(m, _)| m["id"].is_string() && m["id"] == message["id"]) {
+            Some((m, n)) => (*m, *n) = (message, *n + chars),
+            None => messages.push((message, chars)),
+        }
+    }
+    messages
+}
+
+/// Output tokens of a streamed message: its usage is taken as it starts, so the content it carried
+/// (about 4 characters per token) usually says more.
+fn streamed_output_tokens(message: &serde_json::Value, chars: usize) -> u64 {
+    message["usage"]["output_tokens"].as_u64().unwrap_or(0).max(chars as u64 / 4)
+}
+
+/// USD per million input and output tokens of a Claude model (an estimate by family).
+fn claude_price(model: &str) -> (f64, f64) {
+    if model.contains("haiku") {
+        (1.0, 5.0)
+    } else if model.contains("opus") {
+        (5.0, 25.0)
+    } else if model.contains("fable") {
+        (10.0, 50.0)
+    } else {
+        (3.0, 15.0)
+    }
+}
+
+/// A Claude run that was killed (timeout, cancel, shutdown) prints no result: its cost is estimated
+/// from the usage of the messages it streamed, so that budgets still count it.
+fn parse_unfinished_stream(output: &str) -> Option<AgentResult> {
+    let messages = claude_messages(output);
+    if messages.is_empty() {
+        return None;
+    }
+    let cost: f64 = messages
+        .iter()
+        .map(|(m, chars)| {
+            let (input, out) = claude_price(m["model"].as_str().unwrap_or_default());
+            let n = |k: &str| m["usage"][k].as_u64().unwrap_or(0) as f64;
+            // Cache writes cost 1.25 times the input price, cache reads a tenth of it.
+            let read = n("input_tokens") + 1.25 * n("cache_creation_input_tokens") + 0.1 * n("cache_read_input_tokens");
+            (read * input + streamed_output_tokens(m, *chars) as f64 * out) / 1e6
+        })
+        .sum();
+    Some(AgentResult { cost_usd: Some(cost), text: None, is_error: false, subtype: Some(INCOMPLETE.into()) })
 }
 
 /// USD value of one GitHub AI credit.
@@ -488,6 +685,7 @@ fn parse_events(output: &str) -> Option<AgentResult> {
 fn parse_claude_style(output: &str) -> Option<AgentResult> {
     output.lines().rev().map(str::trim).filter(|l| l.starts_with('{') && l.contains("total_cost_usd")).find_map(|l| {
         let v: serde_json::Value = serde_json::from_str(l).ok()?;
+        v.get("total_cost_usd")?;
         Some(AgentResult {
             cost_usd: v.get("total_cost_usd").and_then(serde_json::Value::as_f64),
             text: v.get("result").and_then(serde_json::Value::as_str).map(str::to_string),
@@ -629,7 +827,7 @@ pub fn prompt(task: &Task, ctx: &PromptContext) -> String {
     if !ctx.extra.trim().is_empty() {
         p.push_str(&format!("\nProject instructions:\n{}\n", ctx.extra.trim()));
     }
-    if let Some(err) = task.last_error.as_deref().filter(|_| task.attempts > 1) {
+    if let Some(err) = task.previous_failure().filter(|_| task.attempts > 1) {
         let state = if ctx.fresh {
             "The previous attempt was discarded: start again from the current code, which may now include \
              changes from other tasks. Keep your change compatible with them."
@@ -747,8 +945,8 @@ mod tests {
         assert_eq!(r.text.as_deref(), Some("done FORGETRAIN: NO_CHANGE x"));
         assert_eq!(r.cost_usd, Some(0.01));
         assert!(!r.is_error);
-        assert!(is_usage_limit("Claude AI usage limit reached|1700000000"));
-        assert!(!is_usage_limit("tests failed"));
+        assert!(is_usage_limit("claude", "Claude AI usage limit reached|1700000000"));
+        assert!(!is_usage_limit("claude", "tests failed"));
     }
 
     #[test]
@@ -803,7 +1001,7 @@ mod tests {
                 format!("{{\"errorType\":\"{kind}\",\"message\":\"You have no quota\",\"statusCode\":{status}}}");
             let r = parse_result(&(event("session.error", &data) + &end(1))).unwrap();
             let said = r.text.unwrap();
-            assert!(r.is_error && r.cost_usd.is_none() && is_usage_limit(&said), "{said}");
+            assert!(r.is_error && r.cost_usd.is_none() && is_usage_limit("copilot", &said), "{said}");
         }
         // An error the session recovered from.
         let recovered = event("session.error", r#"{"errorType":"query","message":"x"}"#) + &end(0);
@@ -811,7 +1009,8 @@ mod tests {
         // No login: plain text, then the result line.
         let r = parse_result(&format!("Error: No authentication information found.\n\n{}", end(1))).unwrap();
         let said = r.text.unwrap();
-        assert!(r.is_error && said.starts_with("Error: No authentication") && !is_usage_limit(&said), "{said}");
+        assert!(r.is_error && said.starts_with("Error: No authentication"), "{said}");
+        assert!(!is_usage_limit("copilot", &said), "{said}");
 
         let report = r#"{"totalPremiumRequestCost":1,"modelMetrics":{"a":{"usage":{"inputTokens":900,"outputTokens":40,"cacheReadTokens":800}},"b":{"usage":{"inputTokens":5,"outputTokens":5}}}}"#;
         assert_eq!(parse_tokens(report), Some(150));
@@ -856,7 +1055,7 @@ mod tests {
 
         let limit = r#"{"conversation_id":"c","status":"ERROR","response":"","error":"RESOURCE_EXHAUSTED (code 429): Individual quota reached."}"#;
         let r = parse_result(limit).unwrap();
-        assert!(r.is_error && is_usage_limit(r.text.as_deref().unwrap()), "{r:?}");
+        assert!(r.is_error && is_usage_limit("antigravity", r.text.as_deref().unwrap()), "{r:?}");
     }
 
     #[test]
@@ -870,7 +1069,7 @@ mod tests {
             ..Default::default()
         };
         let claude = read_only(&cfg("claude", "full", &["--dangerously-skip-permissions", "--permission-mode=auto"]));
-        assert_eq!(claude.args, ["-p", "--output-format", "json", "--permission-mode", "plan"]);
+        assert_eq!(claude.args, ["-p", "--output-format", "stream-json", "--verbose", "--permission-mode", "plan"]);
         assert!(claude.extra_args.is_empty());
         for permissions in ["edit", "full"] {
             let codex = read_only(&cfg("codex", permissions, &["-s", "workspace-write"]));
@@ -978,6 +1177,90 @@ mod tests {
         assert_eq!(ok.text.as_deref(), Some("done"));
     }
 
+    fn limit(provider: &str, output: &str, exited: bool) -> Option<String> {
+        usage_limit_error(provider, output, parse_result(output).as_ref(), exited)
+    }
+
+    #[test]
+    fn usage_limits_are_read_from_the_agents_own_errors() {
+        for (provider, output) in [
+            (
+                "claude",
+                r#"{"type":"result","total_cost_usd":0,"is_error":true,"result":"Claude AI usage limit reached|1700000000"}"#,
+            ),
+            (
+                "claude",
+                r#"{"type":"result","total_cost_usd":0,"is_error":true,"result":"You\u2019ve hit your limit · resets 3pm"}"#,
+            ),
+            (
+                "claude",
+                r#"{"type":"result","total_cost_usd":0,"is_error":true,"result":"API Error: 429 {\"type\":\"error\",\"error\":{\"type\":\"rate_limit_error\"}}"}"#,
+            ),
+            ("claude", r#"{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":1700000000}}"#),
+            ("claude", "Claude AI usage limit reached|1700000000"),
+            ("codex", "working\nERROR: You've hit your usage limit. Upgrade to Pro or try again later."),
+            ("codex", "[2026-01-01T00:00:00] stream error: exceeded retry limit, last status: 429 Too Many Requests"),
+            ("codex", r#"{"type":"turn.failed","error":{"message":"You've hit your usage limit."}}"#),
+            ("codex", r#"{"payload":{"type":"token_count","rate_limits":{"rate_limit_reached_type":"primary"}}}"#),
+            (
+                "gemini",
+                "{\n  \"error\": {\n    \"type\": \"ApiError\",\n    \"message\": \"slow down\",\n    \"code\": 429\n  }\n}",
+            ),
+            ("gemini", "[API Error: got status: RESOURCE_EXHAUSTED. Quota exceeded for quota metric]"),
+            (
+                "opencode",
+                r#"{"type":"error","sessionID":"s","error":{"data":{"message":"slow down","statusCode":429}}}"#,
+            ),
+        ] {
+            assert!(limit(provider, output, true).is_some(), "{provider}: {output}");
+        }
+    }
+
+    #[test]
+    fn test_output_is_not_taken_for_a_usage_limit() {
+        // What the code being worked on may print, with every word that used to count.
+        let tests = "test api::returns_429 ... FAILED\n\
+             assertion failed: expected 429 Too Many Requests, got 200\n\
+             thread 'main' panicked at 'quota check: rate limit not applied, limit reached'\n\
+             error: test failed, 429 quota rate limit";
+        let failed = r#"{"type":"result","total_cost_usd":0.1,"is_error":true,"result":"the test returns_429 fails: the rate limit and quota are not applied"}"#;
+        for provider in PROVIDERS {
+            assert_eq!(limit(provider, tests, true), None, "{provider}");
+            assert_eq!(limit(provider, &format!("{tests}\n{failed}"), true), None, "{provider}");
+        }
+        // The agent's successful answer may talk about limits.
+        let ok = r#"{"type":"result","total_cost_usd":0.1,"is_error":false,"result":"Added the usage limit reached message"}"#;
+        assert_eq!(limit("claude", ok, true), None);
+        // An exact message that scrolled by earlier, and a run that was killed while printing it.
+        let quoted = "ERROR: You've hit your usage limit.\na\nb\nc\nd\ne\ntest failed";
+        assert_eq!(limit("codex", quoted, true), None);
+        assert_eq!(limit("codex", "ERROR: You've hit your usage limit.", false), None);
+        let warning = r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed_warning"}}"#;
+        assert_eq!(limit("claude", warning, true), None);
+    }
+
+    #[test]
+    fn cost_of_a_killed_claude_run_is_estimated_from_its_stream() {
+        let message = |id: &str, text: &str| {
+            format!(
+                "{{\"type\":\"assistant\",\"message\":{{\"id\":\"{id}\",\"model\":\"claude-sonnet-x\",\
+                 \"content\":[{{\"type\":\"text\",\"text\":\"{text}\"}}],\"usage\":{{\"input_tokens\":1000,\
+                 \"output_tokens\":2000,\"cache_creation_input_tokens\":4000,\"cache_read_input_tokens\":10000}}}}}}\n"
+            )
+        };
+        // The same message twice counts once; text mentioning the result's field is not a result.
+        let stream = message("a", "reading total_cost_usd") + &message("a", "more") + &message("b", "x");
+        let r = parse_result(&stream).unwrap();
+        assert_eq!(r.subtype.as_deref(), Some(INCOMPLETE));
+        assert!(!r.is_error && r.text.is_none());
+        // Per message: (1000 + 5000 + 1000) input tokens at $3 and 2000 output tokens at $15.
+        assert!((r.cost_usd.unwrap() - 2.0 * 0.051).abs() < 1e-9, "{r:?}");
+        assert_eq!(parse_tokens(&stream), Some(14000));
+        // A finished run reports its own cost.
+        let done = stream + "{\"type\":\"result\",\"total_cost_usd\":0.5,\"result\":\"done\"}\n";
+        assert_eq!(parse_result(&done).unwrap().cost_usd, Some(0.5));
+    }
+
     #[test]
     fn permission_presets() {
         let a = |prov: &str, perm: &str| default_args(prov, perm).join(" ");
@@ -985,7 +1268,7 @@ mod tests {
         assert!(a("claude", "auto").contains("--permission-mode auto"));
         assert!(a("claude", "full").contains("bypassPermissions"));
         assert_eq!(a("codex", "auto"), "exec --full-auto -");
-        assert!(a("claude", "edit").contains("--output-format json"));
+        assert!(a("claude", "edit").contains("--output-format stream-json --verbose"));
         assert!(a("codex", "full").contains("--dangerously-bypass-approvals-and-sandbox"));
         let mut cfg = AgentConfig {
             permissions: "auto".into(),
@@ -994,7 +1277,9 @@ mod tests {
         };
         let none = RunLimits::default();
         assert!(
-            effective_args(&cfg, &none).join(" ").ends_with("--permission-mode auto --output-format json --model x")
+            effective_args(&cfg, &none)
+                .join(" ")
+                .ends_with("--permission-mode auto --output-format stream-json --verbose --model x")
         );
         cfg.args = vec!["-p".into()];
         assert_eq!(effective_args(&cfg, &none), ["-p", "--model", "x"], "explicit args override the preset");
