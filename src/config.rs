@@ -157,8 +157,8 @@ pub struct ProjectConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AgentConfig {
-    /// Coding agent CLI that runs the tasks: claude | codex | gemini | antigravity | grok | opencode | custom (which needs
-    /// agent.executable).
+    /// Coding agent CLI that runs the tasks: claude | codex | gemini | antigravity | grok | opencode |
+    /// copilot | custom (which needs agent.executable).
     pub provider: String,
     /// Executable to run. Empty = provider default ("claude" / "codex").
     pub executable: String,
@@ -433,7 +433,7 @@ impl Config {
             }
             other => {
                 bail!(
-                    "unknown agent.provider '{other}' (expected claude, codex, gemini, antigravity, grok, opencode or custom)"
+                    "unknown agent.provider '{other}' (expected claude, codex, gemini, antigravity, grok, opencode, copilot or custom)"
                 )
             }
         }
@@ -633,7 +633,8 @@ keep_worktrees = "failed"
 
 [agent]
 provider = "claude"
-#   claude | codex | gemini | antigravity | grok | opencode | custom   (opencode has free models, no account needed)
+#   claude | codex | gemini | antigravity | grok | opencode | copilot | custom
+#   (opencode has free models, no account needed; copilot needs a GitHub Copilot plan)
 executable = ""
 #   empty = the provider's CLI from PATH
 permissions = "edit"
@@ -652,6 +653,7 @@ prompt_file = ""
 #   file with more prompt text, relative to the repository root
 model = ""
 #   default model, e.g. "opus"; empty = the agent's default
+#   copilot: its model ids, e.g. "claude-sonnet-5.5", "gpt-5.3-codex" or "auto" (see `copilot help config`)
 max_budget_usd = 0
 #   spending limit per task over all its attempts (Claude Code only), 0 = none
 daily_budget_usd = 0

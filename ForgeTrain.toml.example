@@ -18,7 +18,8 @@ keep_worktrees = "failed"
 
 [agent]
 provider = "claude"
-#   claude | codex | gemini | antigravity | grok | opencode | custom   (opencode has free models, no account needed)
+#   claude | codex | gemini | antigravity | grok | opencode | copilot | custom
+#   (opencode has free models, no account needed; copilot needs a GitHub Copilot plan)
 executable = ""
 #   empty = the provider's CLI from PATH
 permissions = "edit"
@@ -37,6 +38,7 @@ prompt_file = ""
 #   file with more prompt text, relative to the repository root
 model = ""
 #   default model, e.g. "opus"; empty = the agent's default
+#   copilot: its model ids, e.g. "claude-sonnet-5.5", "gpt-5.3-codex" or "auto" (see `copilot help config`)
 max_budget_usd = 0
 #   spending limit per task over all its attempts (Claude Code only), 0 = none
 daily_budget_usd = 0

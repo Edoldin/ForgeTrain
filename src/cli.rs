@@ -294,7 +294,7 @@ pub enum AccountCommands {
     /// Add an account. By default it gets its own login (then run 'forgetrain account login NAME')
     Add {
         name: String,
-        /// claude | codex | gemini | antigravity | grok
+        /// claude | codex | gemini | antigravity | grok | copilot
         #[arg(long)]
         provider: String,
         /// Use the CLI's current login instead of a new one
@@ -1310,11 +1310,12 @@ fn account_cmd(command: AccountCommands) -> Result<()> {
                 "Logging in {} account '{}'. Follow the instructions of {prog}; quit it when you are done.",
                 a.provider, a.name
             );
-            let st = std::process::Command::new(exe)
-                .args(&args)
-                .envs(crate::accounts::env_for(&a))
-                .status()
-                .with_context(|| format!("running {prog}"))?;
+            let mut command = std::process::Command::new(exe);
+            command.args(&args);
+            for var in crate::accounts::env_remove_for(&a) {
+                command.env_remove(var);
+            }
+            let st = command.envs(crate::accounts::env_for(&a)).status().with_context(|| format!("running {prog}"))?;
             let ready = crate::accounts::login_ready(&s.get(&name)?);
             println!("{}", if ready { "Logged in." } else { "No login found yet for this account." });
             if !st.success() && !ready {
@@ -1425,7 +1426,7 @@ fn provider_cmd(command: ProviderCommands) -> Result<()> {
                 println!(
                     "{:<10} {:<10} {:<13} {}",
                     p.id,
-                    if p.installed.is_some() { "yes" } else { "no" },
+                    p.version.as_deref().unwrap_or(if p.installed.is_some() { "yes" } else { "no" }),
                     access,
                     p.access_note
                 );
@@ -1577,7 +1578,23 @@ fn doctor(root: &Path) -> Result<()> {
         );
     }
     match crate::agent::resolve(&cfg.agent, root) {
-        Ok(p) => line(Some(true), "agent", format!("{} -> {}", cfg.agent.provider, p.display())),
+        Ok(p) => {
+            line(Some(true), "agent", format!("{} -> {}", cfg.agent.provider, p.display()));
+            if cfg.agent.provider == "copilot" {
+                match crate::accounts::copilot_version(&p) {
+                    Some(v) => line(Some(true), "copilot", format!("GitHub Copilot CLI {v}")),
+                    None => line(
+                        Some(false),
+                        "copilot",
+                        format!(
+                            "'{} --version' does not report a GitHub Copilot CLI (forgetrain provider install copilot, \
+                             or set agent.executable)",
+                            p.display()
+                        ),
+                    ),
+                }
+            }
+        }
         Err(e) => line(Some(false), "agent", format!("{e:#}")),
     }
     let default_limits = crate::agent::RunLimits {

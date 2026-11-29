@@ -8,6 +8,11 @@ configuration keys but existing `ForgeTrain.toml` files keep working.
 Makes the pipeline work for large projects (slow test suites, remote-first workflows) without workarounds.
 
 ### Added
+- **GitHub Copilot CLI provider** (`provider = "copilot"`): install button, version in `doctor`, headless
+  runs with tool permissions from `agent.permissions`, model selection, AI credits as cost, token counts,
+  premium requests in the task log, requeue on another account when the quota runs out, several accounts
+  (own `COPILOT_HOME` or a GitHub token), reuse of the GitHub login, device-code login from the dashboard
+  and the monthly quota read without spending tokens.
 - **Remote access from the Options tab**: listen on this computer only, all interfaces, the detected
   Tailscale address or a custom one, and generate or rotate the API token, with the access addresses, QR
   codes drawn locally and a *Copy token* button. The token is stored in the per-user ForgeTrain directory

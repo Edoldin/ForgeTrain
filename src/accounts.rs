@@ -5,7 +5,8 @@
 //! (`server::hub_dir()`), so every project served by the same server shares them.
 //!
 //! Each account is a separate configuration directory for its CLI (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`,
-//! `GEMINI_CLI_HOME`, `GROK_HOME`, Antigravity's `--gemini_dir`) or an API key (`XAI_API_KEY`...).
+//! `GEMINI_CLI_HOME`, `GROK_HOME`, `COPILOT_HOME`, Antigravity's `--gemini_dir`) or an API key
+//! (`XAI_API_KEY`...; a GitHub token for Copilot).
 //! The login a CLI already has on this computer is an account too (`current-<provider>`), without
 //! registering it.
 //!
@@ -24,13 +25,16 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 /// Providers that support several accounts.
-pub const ACCOUNT_PROVIDERS: &[&str] = &["claude", "codex", "gemini", "antigravity", "grok"];
+pub const ACCOUNT_PROVIDERS: &[&str] = &["claude", "codex", "gemini", "antigravity", "grok", "copilot"];
 
 /// Providers whose API keys are kept in their own owner-only files instead of the account database.
-const FILE_KEY_PROVIDERS: &[&str] = &["antigravity", "grok"];
+const FILE_KEY_PROVIDERS: &[&str] = &["antigravity", "grok", "copilot"];
 
 /// How often live usage is fetched again for an account.
 const LIVE_TTL_SECS: i64 = 120;
+
+/// How long a CLI may take to print its version.
+const VERSION_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Live data kept when a later check fails, for at most this long.
 const KEEP_LIVE_SECS: i64 = 6 * 3600;
@@ -356,7 +360,14 @@ impl Accounts {
             "default" | "login" => None,
             "api_key" => {
                 let k = new.api_key.as_deref().map(str::trim).filter(|k| !k.is_empty());
-                Some(k.context("an API key is required")?.to_string())
+                let k = k.context("an API key is required")?;
+                if new.provider == "copilot" && is_classic_token(k) {
+                    bail!(
+                        "Copilot does not accept classic tokens (ghp_): use a fine-grained token with the \
+                         \"Copilot Requests\" permission"
+                    );
+                }
+                Some(k.to_string())
             }
             other => bail!("unknown account mode '{other}' (login, default or api_key)"),
         };
@@ -364,8 +375,9 @@ impl Accounts {
         if c.query_row("SELECT 1 FROM accounts WHERE name=?1", [name], |_| Ok(())).optional()?.is_some() {
             bail!("an account named '{name}' already exists");
         }
-        // Grok prefers a stored login over the key, and Antigravity reads the key only when its settings
-        // say so: their key accounts need a configuration directory of their own too.
+        // Grok prefers a stored login over the key, Antigravity reads the key only when its settings say
+        // so, and Copilot would mix the token's sessions with the current login: their key accounts need
+        // a configuration directory of their own too.
         let own_dir = mode == "login" || (key.is_some() && FILE_KEY_PROVIDERS.contains(&new.provider.as_str()));
         let home = if own_dir {
             let dir = match new.home.as_deref().map(str::trim).filter(|h| !h.is_empty()) {
@@ -703,6 +715,7 @@ pub fn config_dir(a: &Account) -> PathBuf {
         "gemini" => env("GEMINI_CLI_HOME").unwrap_or_else(|| user_home().join(".gemini")),
         // The Antigravity CLI shares ~/.gemini and keeps its own files in antigravity-cli/ inside it.
         "antigravity" => user_home().join(".gemini"),
+        "copilot" => env("COPILOT_HOME").unwrap_or_else(|| user_home().join(".copilot")),
         _ => env("GROK_HOME").unwrap_or_else(|| user_home().join(".grok")),
     }
 }
@@ -791,6 +804,7 @@ pub fn env_for(a: &Account) -> Vec<(String, String)> {
             "codex" => "CODEX_HOME",
             "gemini" => "GEMINI_CLI_HOME",
             "grok" => "GROK_HOME",
+            "copilot" => "COPILOT_HOME",
             _ => "",
         };
         if !var.is_empty() {
@@ -806,12 +820,94 @@ pub fn env_for(a: &Account) -> Vec<(String, String)> {
             "claude" => &["ANTHROPIC_API_KEY"],
             "codex" => &["OPENAI_API_KEY", "CODEX_API_KEY"],
             "gemini" | "antigravity" => &["GEMINI_API_KEY"],
+            // The variable Copilot CLI prefers over every other login.
+            "copilot" => &["COPILOT_GITHUB_TOKEN"],
             _ => &["XAI_API_KEY", "GROK_CODE_XAI_API_KEY"],
         };
         env.extend(vars.iter().map(|v| (v.to_string(), k.to_string())));
     }
     env.push(("FORGETRAIN_ACCOUNT".into(), a.name.clone()));
     env
+}
+
+/// The environment variables Copilot CLI takes a GitHub token from, in its order of precedence.
+/// Any of them wins over a login stored in its configuration directory.
+const COPILOT_TOKEN_VARS: [&str; 3] = ["COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"];
+
+/// Variables to remove from the environment of a run on this account, which would make the CLI use
+/// another login.
+pub fn env_remove_for(a: &Account) -> Vec<String> {
+    if a.provider != "copilot" || a.has_api_key {
+        return vec![];
+    }
+    let linked = crate::github::stored_token();
+    let vars: &[&str] = if a.home.is_some() {
+        &COPILOT_TOKEN_VARS
+    } else if linked.is_some_and(|t| is_classic_token(&t) || copilot_login(&config_dir(a)).is_some()) {
+        // Every child gets the GitHub token linked in ForgeTrain as GH_TOKEN: it must not replace the
+        // CLI's own login, and Copilot rejects a classic one.
+        &["GH_TOKEN"]
+    } else {
+        &[]
+    };
+    vars.iter().map(|v| v.to_string()).collect()
+}
+
+/// `env_remove_for` a run on no account: the CLI's own login.
+pub fn env_remove_default(provider: &str) -> Vec<String> {
+    env_remove_for(&current_login(provider))
+}
+
+/// Classic personal access tokens, which Copilot CLI does not support.
+fn is_classic_token(token: &str) -> bool {
+    token.starts_with("ghp_")
+}
+
+fn read_jsonc(file: &Path) -> Option<Value> {
+    let text = std::fs::read_to_string(file).ok()?;
+    let json: Vec<&str> = text.lines().filter(|l| !l.trim_start().starts_with("//")).collect();
+    serde_json::from_str(&json.join("\n")).ok()
+}
+
+/// The `(host, user)` Copilot CLI is logged in as, from `config.json` of its directory (the token
+/// itself is in the system keychain, or in that file without one).
+pub fn copilot_login(dir: &Path) -> Option<(String, String)> {
+    let config = read_jsonc(&dir.join("config.json"))?;
+    let field = |names: [&str; 2]| names.into_iter().find_map(|n| config.get(n));
+    let user = field(["lastLoggedInUser", "last_logged_in_user"])
+        .filter(|u| u.is_object())
+        .or_else(|| field(["loggedInUsers", "logged_in_users"])?.get(0))?;
+    Some((user["host"].as_str()?.to_string(), user["login"].as_str()?.to_string()))
+}
+
+/// The token Copilot CLI keeps in its configuration file when there is no system keychain.
+pub fn copilot_file_token(dir: &Path, host: &str, user: &str) -> Option<String> {
+    let config = read_jsonc(&dir.join("config.json"))?;
+    ["copilotTokens", "copilot_tokens"]
+        .into_iter()
+        .find_map(|n| config[n][format!("{host}:{user}")].as_str().map(str::to_string))
+}
+
+/// The GitHub token Copilot CLI falls back to without a login of its own: the one linked in
+/// ForgeTrain, else one from the environment.
+pub fn copilot_fallback_token() -> Option<String> {
+    let env = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty() && !is_classic_token(v));
+    match crate::github::stored_token() {
+        // It replaces GH_TOKEN in children, unless it is a classic one (see `env_remove_for`).
+        Some(t) if !is_classic_token(&t) => Some(t),
+        Some(_) => env("COPILOT_GITHUB_TOKEN").or_else(|| env("GITHUB_TOKEN")),
+        None => COPILOT_TOKEN_VARS.into_iter().find_map(env),
+    }
+}
+
+/// Whether the GitHub CLI is logged in to github.com, which Copilot CLI can use too.
+fn gh_logged_in() -> bool {
+    let env = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
+    let dir = env("GH_CONFIG_DIR")
+        .or_else(|| env("XDG_CONFIG_HOME").map(|d| d.join("gh")))
+        .or_else(|| env("APPDATA").filter(|_| cfg!(windows)).map(|d| d.join("GitHub CLI")))
+        .unwrap_or_else(|| user_home().join(".config").join("gh"));
+    std::fs::read_to_string(dir.join("hosts.yml")).is_ok_and(|t| t.lines().any(|l| l.starts_with("github.com:")))
 }
 
 /// The file holding the account's login, where the provider uses one.
@@ -845,6 +941,10 @@ pub fn login_ready(a: &Account) -> bool {
             default && antigravity_keyring() && config_dir(a).join("antigravity-cli").join("installation_id").exists()
         }
         "grok" => default && set("XAI_API_KEY"),
+        "copilot" => {
+            copilot_login(&config_dir(a)).is_some()
+                || (default && (copilot_fallback_token().is_some() || gh_logged_in()))
+        }
         _ => false,
     }
 }
@@ -859,6 +959,7 @@ pub fn login_command(a: &Account) -> Option<String> {
         "codex" => "codex login",
         "gemini" => "gemini",
         "antigravity" => "agy",
+        "copilot" => "copilot login",
         _ => "grok login",
     };
     Some(match &a.home {
@@ -874,6 +975,7 @@ pub fn login_program(a: &Account) -> (String, Vec<String>) {
         "codex" => ("codex".into(), vec!["login".into()]),
         "gemini" => ("gemini".into(), vec![]),
         "antigravity" => ("agy".into(), args_for(a)),
+        "copilot" => ("copilot".into(), vec!["login".into()]),
         _ => ("grok".into(), vec!["login".into()]),
     }
 }
@@ -886,6 +988,8 @@ pub struct ProviderInfo {
     pub name: &'static str,
     pub executable: &'static str,
     pub installed: Option<String>,
+    /// Version of the installed CLI, where ForgeTrain asks for it (Copilot).
+    pub version: Option<String>,
     /// "free" (no account needed), "free_account" (free tier with a free account) or "paid".
     pub access: &'static str,
     pub access_note: &'static str,
@@ -894,7 +998,48 @@ pub struct ProviderInfo {
     pub live_usage: bool,
 }
 
+/// Copilot CLI through the system's package manager, else npm, else GitHub's install script.
+fn copilot_install_command() -> &'static str {
+    let has = |program: &str| which::which(program).is_ok();
+    if cfg!(windows) && has("winget") {
+        "winget install --id GitHub.Copilot --exact --accept-source-agreements --accept-package-agreements"
+    } else if cfg!(target_os = "macos") && has("brew") {
+        "brew install copilot-cli"
+    } else if cfg!(windows) || has("npm") {
+        "npm install -g @github/copilot"
+    } else {
+        "curl -fsSL https://gh.io/copilot-install | bash"
+    }
+}
+
+/// The version `copilot --version` reports ("GitHub Copilot CLI 1.0.117."), cached for a while. None
+/// when the program found is not a working Copilot CLI.
+pub fn copilot_version(exe: &Path) -> Option<String> {
+    type Cache = Option<(std::time::Instant, PathBuf, Option<String>)>;
+    static CACHE: Mutex<Cache> = Mutex::new(None);
+    let mut c = CACHE.lock().unwrap();
+    if let Some((t, path, version)) = c.as_ref()
+        && path == exe
+        && t.elapsed() < Duration::from_secs(300)
+    {
+        return version.clone();
+    }
+    let env = [("COPILOT_AUTO_UPDATE".to_string(), "false".to_string())];
+    let out = crate::procs::capture(exe, &["--version".into()], &std::env::temp_dir(), &env, "", VERSION_TIMEOUT);
+    let version = out.ok().filter(|o| o.code == Some(0)).and_then(|o| parse_copilot_version(&o.stdout));
+    *c = Some((std::time::Instant::now(), exe.to_path_buf(), version.clone()));
+    version
+}
+
+fn parse_copilot_version(output: &str) -> Option<String> {
+    let after = output.split_once("Copilot CLI ")?.1.split_whitespace().next()?.trim_end_matches('.');
+    after.starts_with(|c: char| c.is_ascii_digit()).then(|| after.to_string())
+}
+
 fn install_command(id: &str) -> Option<&'static str> {
+    if id == "copilot" {
+        return Some(copilot_install_command());
+    }
     if cfg!(windows) {
         match id {
             "claude" => Some("npm install -g @anthropic-ai/claude-code"),
@@ -923,7 +1068,7 @@ fn install_command(id: &str) -> Option<&'static str> {
 }
 
 pub fn providers() -> Vec<ProviderInfo> {
-    let entries: [(&str, &str, &str, &str, &str); 6] = [
+    let entries: [(&str, &str, &str, &str, &str); 7] = [
         ("claude", "Claude Code", "claude", "paid", "Claude Pro/Max subscription or an Anthropic API key"),
         ("codex", "Codex", "codex", "paid", "ChatGPT plan or an OpenAI API key"),
         (
@@ -948,14 +1093,24 @@ pub fn providers() -> Vec<ProviderInfo> {
             "Free tier with an xAI account (limits not published); API key for headless use",
         ),
         ("opencode", "OpenCode", "opencode", "free", "Free models (opencode/*-free) work without any account"),
+        (
+            "copilot",
+            "GitHub Copilot CLI",
+            "copilot",
+            "paid",
+            "GitHub Copilot subscription; the Free plan has only a small monthly allowance of AI credits and \
+             automatic model selection",
+        ),
     ];
     entries
         .into_iter()
-        .map(|(id, name, exe, access, note)| ProviderInfo {
+        .map(|(id, name, exe, access, note)| (id, name, exe, access, note, which::which(exe).ok()))
+        .map(|(id, name, exe, access, note, path)| ProviderInfo {
             id,
             name,
             executable: exe,
-            installed: which::which(exe).ok().map(|p| p.to_string_lossy().into_owned()),
+            version: path.as_deref().filter(|_| id == "copilot").and_then(copilot_version),
+            installed: path.map(|p| p.to_string_lossy().into_owned()),
             access,
             access_note: note,
             install_command: install_command(id).map(str::to_string),
@@ -1173,6 +1328,61 @@ mod tests {
         }
         let g = add("x", "grok", "login", None);
         assert!(env_for(&g).iter().any(|(k, v)| k == "GROK_HOME" && Some(v) == g.home.as_ref()));
+    }
+
+    #[test]
+    fn copilot_accounts_and_logins() {
+        let (_d, s) = store();
+        let add = |name: &str, mode: &str, key: Option<&str>| {
+            s.add(&NewAccount {
+                name: name.into(),
+                provider: "copilot".into(),
+                mode: mode.into(),
+                api_key: key.map(str::to_string),
+                ..Default::default()
+            })
+        };
+        let a = add("gh", "login", None).unwrap();
+        let home = a.home.clone().unwrap();
+        assert!(env_for(&a).iter().any(|(k, v)| k == "COPILOT_HOME" && *v == home));
+        assert_eq!(env_remove_for(&a), COPILOT_TOKEN_VARS, "an environment token would replace its login");
+        let config = Path::new(&home).join("config.json");
+        // The file exists from the first start of the CLI: only a user in it counts.
+        std::fs::write(&config, "// managed automatically.\n{\"firstLaunchAt\": \"x\"}").unwrap();
+        assert!(!login_ready(&a) && credential_file(&a).is_none());
+        std::fs::write(
+            &config,
+            "// managed automatically.\n{\"lastLoggedInUser\": {\"host\": \"https://github.com\", \"login\": \"me\"},\n\
+             \"copilotTokens\": {\"https://github.com:me\": \"gho_x\"}}",
+        )
+        .unwrap();
+        assert!(login_ready(&a));
+        let (host, user) = copilot_login(Path::new(&home)).unwrap();
+        assert_eq!((host.as_str(), user.as_str()), ("https://github.com", "me"));
+        assert_eq!(copilot_file_token(Path::new(&home), &host, &user).as_deref(), Some("gho_x"));
+
+        assert!(add("old", "api_key", Some("ghp_classic")).unwrap_err().to_string().contains("classic"));
+        let k = add("pat", "api_key", Some("github_pat_x")).unwrap();
+        assert!(env_for(&k).contains(&("COPILOT_GITHUB_TOKEN".into(), "github_pat_x".into())));
+        assert!(env_remove_for(&k).is_empty() && k.home.is_some() && login_ready(&k));
+    }
+
+    #[test]
+    fn copilot_is_in_the_catalog() {
+        let list = providers();
+        let c = list.iter().find(|p| p.id == "copilot").unwrap();
+        let install = c.install_command.as_deref().unwrap();
+        assert!(
+            ["@github/copilot", "GitHub.Copilot", "copilot-cli", "gh.io/copilot-install"]
+                .iter()
+                .any(|s| install.contains(s))
+        );
+        assert!(c.access == "paid" && c.accounts && c.live_usage && c.access_note.contains("Free plan"));
+        assert_eq!(
+            parse_copilot_version("GitHub Copilot CLI 1.0.117.\nRun 'copilot update'").as_deref(),
+            Some("1.0.117")
+        );
+        assert_eq!(parse_copilot_version("The copilot command runs GitHub Copilot CLI through VS Code"), None);
     }
 
     #[test]

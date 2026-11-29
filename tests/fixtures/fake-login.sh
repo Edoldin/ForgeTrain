@@ -1,5 +1,5 @@
 #!/bin/sh
-# Fake logins of the agent CLIs, installed in tests as "claude", "codex" and "grok".
+# Fake logins of the agent CLIs, installed in tests as "claude", "codex", "grok" and "copilot".
 # $FAKE_LOGIN_STATE/approve plays the user approving a device code in the browser.
 
 wait_for_approval() {
@@ -35,6 +35,17 @@ case "$(basename "$0") $*" in
     echo 'To sign in, open this URL in your browser:'
     echo '  https://accounts.example/oauth2/device?user_code=WXYZ-9876'
     wait_for_approval
+    ;;
+"copilot login --device-code")
+    # As on a computer without a system keychain.
+    echo 'To authenticate, visit https://github.com/login/device and enter code 4DB9-2745'
+    echo 'Waiting for authorization...'
+    wait_for_approval
+    printf 'System keychain unavailable. Store token in plaintext config file? (y/N) '
+    read -r answer
+    [ "$answer" = y ] || exit 1
+    echo '{"lastLoggedInUser":{"host":"https://github.com","login":"octo"}}' > "$COPILOT_HOME/config.json"
+    echo 'Signed in successfully as octo.'
     ;;
 *)
     echo "unexpected arguments: $*" >&2

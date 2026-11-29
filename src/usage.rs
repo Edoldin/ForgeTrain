@@ -5,13 +5,14 @@
 //! - Codex: the `account/rateLimits/read` method of `codex app-server` (what `/status` shows),
 //!   falling back to the rate limits recorded in its session files.
 //! - Grok: `grok usage --json`.
+//! - GitHub Copilot CLI: the account endpoint of api.github.com the CLI itself reads its quota from.
 //! - Gemini CLI and Antigravity CLI expose nothing outside their interactive screens.
 //!
 //! The result is JSON, cached by `accounts`:
 //! `{source: "live"|"session", five_hour, weekly, models: [{model, used_pct, ...}], plan, data_at}`,
 //! `null` when there is nothing to ask.
 
-use crate::accounts::{Account, config_dir, env_for};
+use crate::accounts::{self, Account, config_dir, env_for};
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
@@ -29,7 +30,7 @@ const TIMEOUT: Duration = Duration::from_secs(20);
 const LONG_WINDOW_MINS: i64 = 24 * 60;
 
 pub fn supports_live(provider: &str) -> bool {
-    matches!(provider, "claude" | "codex" | "grok")
+    matches!(provider, "claude" | "codex" | "grok" | "copilot")
 }
 
 /// The CLI of a provider, when installed. `FORGETRAIN_CODEX` overrides the Codex one.
@@ -43,6 +44,10 @@ pub fn cli_path(provider: &str) -> Option<PathBuf> {
 }
 
 pub fn fetch(a: &Account) -> Result<Value> {
+    // A Copilot "API key" is a GitHub token: the same subscription as a login.
+    if a.provider == "copilot" {
+        return copilot(a);
+    }
     // API keys are pay-as-you-go: no subscription windows.
     if a.has_api_key {
         return Ok(Value::Null);
@@ -141,6 +146,106 @@ fn parse_claude(body: &Value, plan: &Value) -> Value {
         "weekly": w(&body["seven_day"], 7 * 24 * 60),
         "models": models,
         "plan": plan,
+        "data_at": now(),
+    })
+}
+
+// ---------------------------------------------------------------- GitHub Copilot
+
+/// The token whose quota a run on this account uses. None when only the CLI can read it (a login kept
+/// in the system keychain).
+fn copilot_token(a: &Account) -> Option<String> {
+    if a.has_api_key {
+        return a.api_key.clone();
+    }
+    let current = a.home.is_none();
+    let set = |k: &str| std::env::var(k).ok().filter(|v| current && !v.is_empty());
+    if let Some(t) = set("COPILOT_GITHUB_TOKEN") {
+        return Some(t);
+    }
+    let dir = config_dir(a);
+    if let Some((host, user)) = accounts::copilot_login(&dir) {
+        // Never send a token of another GitHub instance to github.com.
+        if host.trim_end_matches('/') != "https://github.com" {
+            return None;
+        }
+        let from_env = crate::github::stored_token().is_none().then(|| set("GH_TOKEN").or_else(|| set("GITHUB_TOKEN")));
+        return from_env.flatten().or_else(|| accounts::copilot_file_token(&dir, &host, &user));
+    }
+    if !current {
+        return None;
+    }
+    accounts::copilot_fallback_token().or_else(|| {
+        let gh = crate::github::program()?;
+        let args: Vec<OsString> = ["auth", "token", "--hostname", "github.com"].map(OsString::from).to_vec();
+        let out = crate::procs::capture(&gh, &args, &std::env::temp_dir(), &[], "", TIMEOUT).ok()?;
+        Some(out.stdout.trim().to_string()).filter(|t| out.code == Some(0) && !t.is_empty())
+    })
+}
+
+/// Monthly Copilot quota (premium requests or AI credits). No model is called.
+/// `FORGETRAIN_COPILOT_API` overrides the API address.
+fn copilot(a: &Account) -> Result<Value> {
+    let Some(token) = copilot_token(a) else { return Ok(Value::Null) };
+    let api = std::env::var("FORGETRAIN_COPILOT_API").unwrap_or_else(|_| "https://api.github.com".into());
+    let mut resp = ureq::get(format!("{api}/copilot_internal/user"))
+        .header("Authorization", &format!("Bearer {token}"))
+        .header("Accept", "application/json")
+        .header("User-Agent", concat!("forgetrain/", env!("CARGO_PKG_VERSION")))
+        .config()
+        .timeout_global(Some(TIMEOUT))
+        .http_status_as_error(false)
+        .build()
+        .call()
+        .context("contacting the Copilot usage endpoint")?;
+    let status = resp.status().as_u16();
+    if status != 200 {
+        bail!("Copilot usage endpoint answered HTTP {status}");
+    }
+    let body: Value = resp.body_mut().read_json().context("reading the Copilot usage")?;
+    Ok(parse_copilot(&body))
+}
+
+/// The answer of `copilot_internal/user`: `quota_snapshots` by quota (`premium_interactions`, `chat`)
+/// and, on the Free plan, `limited_user_quotas` (left) of `monthly_quotas` (total).
+fn parse_copilot(body: &Value) -> Value {
+    const MONTH_MINS: i64 = 30 * 24 * 60;
+    let resets = ["quota_reset_date_utc", "quota_reset_date", "limited_user_reset_date"]
+        .into_iter()
+        .find_map(|k| body[k].as_str())
+        .map(|d| if d.len() == 10 { format!("{d}T00:00:00Z") } else { d.to_string() });
+    let quota = |name: &str| {
+        let q = &body["quota_snapshots"][name];
+        if q.is_object() {
+            // Unlimited quotas, and ones the plan does not have, are no limit to show.
+            if q["unlimited"].as_bool() == Some(true) || q["entitlement"].as_f64() == Some(0.0) {
+                return None;
+            }
+            let mut used = (100.0 - q["percent_remaining"].as_f64()?).clamp(0.0, 100.0);
+            // With paid extra usage allowed the account keeps working: never "exhausted".
+            if q["overage_permitted"].as_bool() == Some(true) {
+                used = used.min(99.0);
+            }
+            return Some(window(used, resets.clone(), Some(MONTH_MINS)));
+        }
+        let total = body["monthly_quotas"][name].as_f64().filter(|t| *t > 0.0)?;
+        let left = body["limited_user_quotas"][name].as_f64()?;
+        let used = (100.0 - left * 100.0 / total).clamp(0.0, 100.0);
+        Some(window(used, resets.clone(), Some(MONTH_MINS)))
+    };
+    let premium = quota("premium_interactions");
+    let chat = quota("chat");
+    // Premium requests (or credits) are what agent runs take; without such a quota, chat is the limit.
+    let (monthly, models) = match premium {
+        Some(p) => (Some(p), chat.map(|c| model_window("chat", c)).into_iter().collect::<Vec<_>>()),
+        None => (chat, vec![]),
+    };
+    json!({
+        "source": "live",
+        "five_hour": Value::Null,
+        "weekly": monthly,
+        "models": models,
+        "plan": body["copilot_plan"],
         "data_at": now(),
     })
 }
@@ -367,6 +472,36 @@ fn parse_grok(v: &Value) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn copilot_quotas() {
+        let paid = json!({
+            "copilot_plan": "individual",
+            "quota_reset_date": "2099-01-01",
+            "quota_snapshots": {
+                "chat": { "unlimited": true, "percent_remaining": 100.0, "entitlement": 0 },
+                "premium_interactions": { "entitlement": 300, "percent_remaining": 40.0, "unlimited": false },
+            },
+        });
+        let u = parse_copilot(&paid);
+        assert_eq!((u["weekly"]["used_pct"].as_f64(), u["plan"].as_str()), (Some(60.0), Some("individual")));
+        assert_eq!(u["weekly"]["resets_at"], "2099-01-01T00:00:00Z");
+        assert_eq!((u["weekly"]["minutes"].as_i64(), u["models"].as_array().unwrap().len()), (Some(43200), 0));
+
+        let mut overage = paid.clone();
+        overage["quota_snapshots"]["premium_interactions"] =
+            json!({ "entitlement": 300, "percent_remaining": 0.0, "overage_permitted": true });
+        assert_eq!(parse_copilot(&overage)["weekly"]["used_pct"].as_f64(), Some(99.0));
+
+        let free = json!({
+            "monthly_quotas": { "chat": 50, "completions": 2000 },
+            "limited_user_quotas": { "chat": 10, "completions": 2000 },
+            "limited_user_reset_date": "2099-02-01",
+        });
+        let u = parse_copilot(&free);
+        assert_eq!(u["weekly"]["used_pct"].as_f64(), Some(80.0));
+        assert_eq!(u["weekly"]["resets_at"], "2099-02-01T00:00:00Z");
+    }
 
     #[test]
     fn claude_reports_windows_per_model() {

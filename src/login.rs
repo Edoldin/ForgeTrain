@@ -23,6 +23,8 @@ pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 const BUFFER: usize = 128 * 1024;
 /// Characters of output shown in the dashboard.
 const SHOWN: usize = 3000;
+/// What Copilot CLI asks on a computer without a system keychain; declining cancels the login.
+const PLAINTEXT_PROMPT: &str = "Store token in plaintext config file?";
 /// Time a CLI gets to finish once its login has appeared.
 const SETTLE: Duration = Duration::from_secs(3);
 
@@ -30,7 +32,7 @@ const SETTLE: Duration = Duration::from_secs(3);
 pub fn supported(a: &Account) -> bool {
     !a.has_api_key
         && match a.provider.as_str() {
-            "claude" | "codex" | "grok" => true,
+            "claude" | "codex" | "grok" | "copilot" => true,
             // Needs a pseudo-terminal.
             "antigravity" => cfg!(unix),
             _ => false,
@@ -65,6 +67,7 @@ pub fn flow(a: &Account) -> Result<Flow> {
         }
         "codex" => ("codex", vec!["login", "--device-auth"]),
         "grok" => ("grok", vec!["login", "--device-auth"]),
+        "copilot" => ("copilot", vec!["login", "--device-code"]),
         // The interactive CLI: its headless mode gives up on a login after a minute. As over SSH, it
         // then prints the URL instead of opening a browser and keeps the login in a file.
         _ => {
@@ -76,7 +79,9 @@ pub fn flow(a: &Account) -> Result<Flow> {
     let program = which::which(program).with_context(|| {
         format!("'{program}' is not installed on the server (install it under Agent CLIs in Options)")
     })?;
-    Ok(Flow { program, args, env, terminal: a.provider == "antigravity" })
+    // Copilot may ask a yes/no question after the authorization, which needs a terminal where there is one.
+    let terminal = a.provider == "antigravity" || (a.provider == "copilot" && cfg!(unix));
+    Ok(Flow { program, args, env, terminal })
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
@@ -305,6 +310,9 @@ fn launch(a: &Account, flow: Flow, timeout: Duration) -> Result<Arc<Session>> {
     let before = (accounts::login_ready(a), credential_stamp(a));
     let mut cmd = Command::new(&flow.program);
     cmd.args(&flow.args).current_dir(&cwd).env_remove("CLAUDECODE").env_remove("CLAUDE_CODE_ENTRYPOINT");
+    for var in accounts::env_remove_for(a) {
+        cmd.env_remove(var);
+    }
     cmd.envs(flow.env.iter().map(|(k, v)| (k, v)));
     let spawned = if flow.terminal { spawn_terminal(cmd) } else { spawn_piped(cmd) };
     let (child, input, outputs) = spawned.with_context(|| format!("starting {}", flow.program.display()))?;
@@ -352,6 +360,7 @@ fn supervise(
     let mut ready_since: Option<Instant> = None;
     let mut menu_since: Option<Instant> = None;
     let mut menu_answered = false;
+    let mut consent_given = false;
     let (status, error) = loop {
         if s.cancel.load(Ordering::SeqCst) {
             break (Status::Cancelled, None);
@@ -368,6 +377,17 @@ fn supervise(
             menu_answered = true;
             let mut input = s.input.lock().unwrap();
             let _ = input.write_all(b"\r").and_then(|()| input.flush());
+        }
+        // Without a keychain Copilot can only keep the token in a file of the account's directory (as the
+        // other CLIs do): answer yes, which the user asked for by logging in here.
+        if a.provider == "copilot"
+            && !consent_given
+            && plain(&s.progress.lock().unwrap().output).contains(PLAINTEXT_PROMPT)
+        {
+            consent_given = true;
+            let mut input = s.input.lock().unwrap();
+            let yes: &[u8] = if s.terminal { b"y\r" } else { b"y\n" };
+            let _ = input.write_all(yes).and_then(|()| input.flush());
         }
         let ready = accounts::login_ready(a);
         if ready && (!before.0 || credential_stamp(a) != before.1) {
