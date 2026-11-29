@@ -7,6 +7,22 @@ configuration keys but existing `ForgeTrain.toml` files keep working.
 
 Makes the pipeline work for large projects (slow test suites, remote-first workflows) without workarounds.
 
+### Easier to operate
+- Saved settings **apply to the running project** without stopping its agents. Only a new provider or
+  permissions (or base, target or `work_dir`) reload it, which `POST /api/settings` refuses while work runs
+  unless `?confirm=true`; the dashboard asks.
+- **`task retry` chooses by the failure** (CLI, MCP, API) and prints `chosen: ...`; the former plain retry
+  is `--keep-branch` / `retry-keep-branch` (`--smart` is still accepted).
+- Every task says **why it is not running** (dashboard, `task list`/`show`, MCP, `status` with `PAUSED:`
+  lines and resume times); tasks behind a failed dependency show as **blocked** with *Retry dependency*.
+- **Failures explained**: their kind, a one-line cause, the end of the failing check and the recommended
+  action in the task row; the Activity feed has readable labels.
+- `forgetrain init` asks **how to land** (`--land`); the dashboard keeps a "N tasks validated, not on main"
+  strip with **Land now** / **Always land**, and lists integrable tasks by default.
+- `task add` now **queues** the task, like MCP and the dashboard; `--backlog` holds it (use it for epics).
+- `forgetrain remote enable [--tailscale|--all]` and `forgetrain token show|rotate` set up headless
+  servers, printing the address and a terminal QR code.
+
 ### Token savers
 - **Warm retries**: when the task checks fail at the end of a run, the same agent session is resumed with the
   failing check's output, up to `agent.fix_rounds` (2) times per attempt within the task budget, while the

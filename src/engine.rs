@@ -1,7 +1,7 @@
 //! Orchestration core: task execution, validation, integration trains, recovery and scheduling.
 
 use crate::cloud::{self, Cloud, Poll, Work};
-use crate::config::{AgentConfig, Config, ConnectorConfig, RouteConfig};
+use crate::config::{AgentConfig, Config, ConnectorConfig, LiveConfig, RouteConfig};
 use crate::connectors::Connector;
 use crate::epics::Progress;
 use crate::gitops::Conflict;
@@ -23,8 +23,9 @@ use std::time::{Duration, Instant};
 pub static SHUTDOWN: AtomicBool = AtomicBool::new(false);
 
 mod ops;
-pub use ops::CleanReport;
+mod waiting;
 use ops::MERGE_CONFLICT;
+pub use ops::{CleanReport, RetryAdvice};
 
 pub fn shutting_down() -> bool {
     SHUTDOWN.load(Ordering::SeqCst)
@@ -308,7 +309,8 @@ impl Isolation<'_> {
 
 pub struct Engine {
     pub root: PathBuf,
-    pub cfg: Config,
+    /// Replaced in place when settings are saved (see [`LiveConfig`]).
+    pub cfg: LiveConfig,
     pub store: Store,
     git_lock: Mutex<()>,
     active: Mutex<HashSet<String>>,
@@ -358,7 +360,7 @@ impl Engine {
         let store = Store::open(&state_dir(root).join("state.sqlite3"))?;
         Ok(Self {
             root: root.to_path_buf(),
-            cfg,
+            cfg: LiveConfig::new(cfg),
             store,
             git_lock: Mutex::new(()),
             active: Mutex::new(HashSet::new()),
@@ -377,6 +379,13 @@ impl Engine {
 
     pub fn log_path(&self, name: &str) -> PathBuf {
         state_dir(&self.root).join("logs").join(format!("{name}.log"))
+    }
+
+    /// Use new settings from now on, without stopping running work.
+    pub fn apply_config(&self, cfg: Config) {
+        self.cfg.replace(cfg);
+        // Look at landing right away: it may just have been turned on.
+        *self.last_sync.lock().unwrap() = None;
     }
 
     /// True when this engine must wind down: process shutdown or detached from the server.
@@ -1002,7 +1011,8 @@ impl Engine {
     /// Remember the output of the check `failure` failed on, for the next run of task `id`.
     fn keep_output(&self, id: &str, failure: Option<&Failure>) -> Result<()> {
         let output = failure.filter(|f| f.check.is_some()).map(|f| f.output.clone()).unwrap_or_default();
-        self.store.update_recovery(id, |r| r.output = output)
+        let combined = failure.is_some_and(|f| f.combined);
+        self.store.update_recovery(id, |r| (r.output, r.combined) = (output, combined))
     }
 
     /// Store the files the task's branch changes since it was created.

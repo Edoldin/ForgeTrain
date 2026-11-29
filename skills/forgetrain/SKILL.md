@@ -25,6 +25,7 @@ From the repository root:
 
 ```sh
 forgetrain init      # writes ForgeTrain.toml, auto-detects the test command
+                     # ask the user how to land; --land manual|push|pr (default manual without a terminal)
 forgetrain doctor    # must report "Everything looks good"
 ```
 
@@ -42,26 +43,34 @@ claude mcp add forgetrain -- forgetrain mcp
 ```
 
 Tools: `forgetrain_status`, `forgetrain_add_task`, `forgetrain_list_tasks`, `forgetrain_show_task`,
-`forgetrain_task_action` (ready, backlog, retry, retry-fresh, cancel, resolve, edit with `title`/`description`, execution-local/cloud/auto), `forgetrain_split_task`,
+`forgetrain_task_action` (ready, backlog, retry, retry-keep-branch, retry-fresh, retry-dependency, reintegrate, budget with `max_budget_usd`, cancel, resolve, edit with `title`/`description`, execution-local/cloud/auto), `forgetrain_split_task`,
 `forgetrain_import_tickets`, `forgetrain_list_trains`, `forgetrain_start_server`.
+
+`retry` picks what fits the failure (re-integrate without an agent, keep the branch or start fresh) and
+answers `chosen: ...`. Tasks say why they are not running (`waiting_reason`; `blocked` ones list
+`blocked_by`) and, when failed, `failure` (kind, one-line cause, end of the failing check, recommended
+action). `forgetrain_status` lists `paused` with the time each pause ends. Added tasks are queued unless
+`ready` is false.
 
 ## 4. CLI equivalents
 
 ```sh
-forgetrain task add "Title" -d "Self-contained description with acceptance criteria" --ready
+forgetrain task add "Title" -d "Self-contained description with acceptance criteria"  # queued; --backlog holds it
 forgetrain serve --detach      # scheduler + dashboard in the background (joins the running server if any;
                                # without a terminal plain `serve` detaches too, --foreground keeps it attached)
 forgetrain open                # dashboard in the browser
 forgetrain status
 forgetrain task show <id>      # history and last error
 forgetrain task log <id>       # full agent + validation log
-forgetrain task retry <id> [--fresh]
+forgetrain task retry <id> [--keep-branch|--fresh]   # without a flag: whatever fits the failure
 forgetrain task resolve <id> --reason "..."   # close a task that needs no change
 forgetrain trains              # integration results and candidate branches
 forgetrain train --drop <id>   # discard a candidate the user will not merge
 forgetrain sync                # mark landed tasks as merged and land waiting trains
 forgetrain stop                # stop serving this repository; --all stops the server
 forgetrain projects            # repositories served by the running server
+forgetrain remote enable       # remote access from a shell: --tailscale|--all, --restart (user's decision)
+forgetrain token show          # prints the secret token and a login QR: only the user should run it
 forgetrain account list        # agent accounts and how much weekly usage each has left
 forgetrain account add NAME --provider claude   # then: forgetrain account login NAME
                                # providers: claude, codex, antigravity (agy), gemini, grok, copilot
@@ -89,7 +98,8 @@ chat. Gemini CLI no longer serves free personal Google accounts; use the `antigr
 To use ForgeTrain from a phone or another computer, the user does it in the dashboard's Options tab,
 *Remote access*: generate a token, choose where to listen (this computer, all interfaces, Tailscale or
 custom) and *Restart server* (running tasks are requeued). Nothing to put in `.bashrc` or the config: the CLI
-reads the stored token by itself. Exposing the server and rotating the token are the user's decisions; never
+reads the stored token by itself. On a headless server the user can run `forgetrain remote enable` and
+`forgetrain token show|rotate` instead. Exposing the server and rotating the token are the user's decisions; never
 read the token file or ask them to paste the token into the chat.
 
 ## Settings
@@ -110,7 +120,8 @@ with `forgetrain connector test -- python3 my_connector.py`.
 
 - One reviewable change per task. Tasks run in parallel: when one needs another's change, say so with
   `--depends-on ID` (MCP `depends_on`). Group the parts of a large piece of work under an epic with
-  `--parent ID` (`parent_id`); the epic itself is never run, and its status follows its subtasks.
+  `--parent ID` (`parent_id`); the epic itself is never run, and its status follows its subtasks. Add
+  the epic with `--backlog` (`ready: false`), so nothing runs it before it has subtasks.
 - To break a large task into subtasks automatically: `forgetrain task split <id>` (MCP
   `forgetrain_split_task`). A read-only agent creates them in the backlog (`--ready` queues them).
 - The agent only sees the title and description: include file paths, expected behaviour and how to verify it.

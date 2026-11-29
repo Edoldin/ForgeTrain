@@ -2,6 +2,7 @@
 
 use crate::config::Config;
 use crate::engine::{self, Engine, RunnerLock, SHUTDOWN};
+use crate::failure;
 use crate::procs;
 use crate::remote;
 use crate::sysmon;
@@ -207,6 +208,8 @@ pub fn status_json(e: &Engine) -> Result<Value> {
         "reports": { "pending": reports.0, "failed": reports.1 },
         "spend": { "last_24h": e.store.spend(Some(24))?, "total": e.store.spend(None)?, "daily_budget": e.cfg.agent.daily_budget_usd },
         "budget_paused": e.daily_budget_reached()?,
+        "paused": e.pauses()?,
+        "validated": e.validated()?,
         "budget_banner": e.cfg.agent.budget_banner,
         "unlanded": e.unlanded_pause()?,
         "accounts_exhausted": e.accounts_exhausted(true),
@@ -231,13 +234,21 @@ async fn get_settings(Extension(st): Extension<Arc<Project>>) -> ApiResult {
     .await
 }
 
-/// Write the changed settings to ForgeTrain.toml and reload the project to apply them.
+#[derive(Deserialize)]
+struct SaveQuery {
+    /// Reload the project even though that stops running work.
+    #[serde(default)]
+    confirm: bool,
+}
+
+/// Write the changed settings to ForgeTrain.toml and apply them to the running project.
 async fn save_settings(
     State(hub): State<Arc<Hub>>,
     Extension(st): Extension<Arc<Project>>,
+    Query(q): Query<SaveQuery>,
     Json(body): Json<Value>,
 ) -> ApiResult {
-    tokio::task::spawn_blocking(move || hub.apply_settings(&st.name, &body).map(Json))
+    tokio::task::spawn_blocking(move || hub.apply_settings(&st.name, &body, q.confirm).map(Json))
         .await
         .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
 }
@@ -251,14 +262,7 @@ async fn list_tasks(Extension(st): Extension<Arc<Project>>, Query(q): Query<List
     let e = Arc::clone(&st.engine);
     blocking(move || {
         let tasks = e.store.tasks(q.status.as_deref())?;
-        let list = tasks.iter().map(|t| {
-            let mut v = json!(t);
-            if let Some(advice) = e.retry_advice(t) {
-                v["retry"] = json!(advice);
-            }
-            v
-        });
-        Ok(Json(Value::Array(list.collect())))
+        Ok(Json(Value::Array(e.describe_tasks(&tasks)?)))
     })
     .await
 }
@@ -327,8 +331,9 @@ async fn show_task(Extension(st): Extension<Arc<Project>>, UrlPath(id): UrlPath<
     let e = Arc::clone(&st.engine);
     blocking(move || {
         let t = e.store.task(&id)?;
-        let events = e.store.events(Some(&t.id), 200)?;
-        Ok(Json(json!({ "task": t, "events": events })))
+        let events = failure::labelled(&e.store.events(Some(&t.id), 200)?);
+        let task = e.describe_tasks(std::slice::from_ref(&t))?.remove(0);
+        Ok(Json(json!({ "task": task, "events": events })))
     })
     .await
 }
@@ -347,14 +352,20 @@ async fn task_log(
 }
 
 /// Apply a user's action to a task. `args` holds what some actions take: `reason` (resolve), `title`
-/// and `description` (edit).
-pub fn task_action(e: &Engine, id: &str, action: &str, args: &Value) -> Result<crate::store::Task> {
+/// and `description` (edit), `max_budget_usd` (budget). Also returns what a retry chose to do.
+pub fn task_action(e: &Engine, id: &str, action: &str, args: &Value) -> Result<(crate::store::Task, Option<String>)> {
     let text = |key: &str| match args.get(key) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(s)) => Ok(Some(s.as_str())),
         Some(_) => Err(anyhow::anyhow!("{key} must be a string")),
     };
-    match action {
+    if matches!(action, "retry" | "retry-smart" | "retry-keep-branch" | "retry-fresh") {
+        return e.retry_as(id, action).map(|r| (r.task, Some(r.chosen)));
+    }
+    if action == "retry-dependency" {
+        return e.retry_dependency(id).map(|r| (r.task, Some(r.chosen)));
+    }
+    let task = match action {
         "edit" => {
             let (title, description) = (text("title")?, text("description")?);
             if title.is_none() && description.is_none() {
@@ -364,9 +375,11 @@ pub fn task_action(e: &Engine, id: &str, action: &str, args: &Value) -> Result<c
         }
         "ready" => e.store.transition(id, "ready", None),
         "backlog" => e.store.transition(id, "backlog", None),
-        "retry" => e.retry(id, false),
-        "retry-fresh" => e.retry(id, true),
-        "retry-smart" => e.retry_smart(id).map(|(t, _)| t),
+        "budget" => {
+            let usd = args.get("max_budget_usd").and_then(Value::as_f64).filter(|b| b.is_finite() && *b >= 0.0);
+            let Some(usd) = usd else { bail!("pass max_budget_usd: a positive amount in USD, or 0 to clear it") };
+            e.store.set_options(id, None, Some(usd), None)
+        }
         "reintegrate" => e.reintegrate(id),
         "cancel" => e.store.request_cancel(id),
         "resolve" => e.resolve(id, args.get("reason").and_then(Value::as_str)),
@@ -374,10 +387,11 @@ pub fn task_action(e: &Engine, id: &str, action: &str, args: &Value) -> Result<c
             crate::cli::set_execution(&e.store, id, action.trim_start_matches("execution-"))
         }
         other => bail!(
-            "unknown action '{other}' (ready, backlog, retry, retry-fresh, retry-smart, reintegrate, cancel, \
-             resolve, edit, execution-local, execution-cloud, execution-auto)"
+            "unknown action '{other}' (ready, backlog, retry, retry-keep-branch, retry-fresh, retry-dependency, \
+             reintegrate, cancel, resolve, edit, budget, execution-local, execution-cloud, execution-auto)"
         ),
-    }
+    };
+    Ok((task?, None))
 }
 
 /// Start splitting a task in the background; the outcome shows in its history and log.
@@ -401,9 +415,13 @@ async fn act(
     let e = Arc::clone(&st.engine);
     // Actions without arguments come with an empty body.
     let args = serde_json::from_str::<Value>(&body).unwrap_or_default();
-    let t = blocking(move || task_action(&e, &id, &action, &args)).await?;
+    let (t, chosen) = blocking(move || task_action(&e, &id, &action, &args)).await?;
     let _ = st.wake.send(());
-    Ok(Json(json!(t)))
+    let mut v = json!(t);
+    if let Some(chosen) = chosen {
+        v["chosen"] = json!(chosen);
+    }
+    Ok(Json(v))
 }
 
 async fn list_trains(Extension(st): Extension<Arc<Project>>) -> ApiResult {
@@ -525,7 +543,7 @@ async fn sync(Extension(st): Extension<Arc<Project>>) -> ApiResult {
 
 async fn events(Extension(st): Extension<Arc<Project>>, Query(q): Query<EventsQuery>) -> ApiResult {
     let e = Arc::clone(&st.engine);
-    blocking(move || Ok(Json(json!(e.store.events(None, q.limit.unwrap_or(100).min(1000))?)))).await
+    blocking(move || Ok(Json(json!(failure::labelled(&e.store.events(None, q.limit.unwrap_or(100).min(1000))?))))).await
 }
 
 /// Detach this project from the server; the server exits when no project is left.
@@ -1239,11 +1257,11 @@ impl Hub {
         let (wake, wake_rx) = mpsc::channel::<()>();
         let sched = self.scheduler.then(|| {
             let e = Arc::clone(&engine);
-            let poll = Duration::from_secs(e.cfg.server.poll_seconds.max(1));
-            let auto = e.cfg.integration.auto_train;
             std::thread::spawn(move || {
                 while !e.stopping() {
-                    if let Err(err) = e.tick(auto) {
+                    // Read each time: saved settings apply to a running project.
+                    let poll = Duration::from_secs(e.cfg.server.poll_seconds.max(1));
+                    if let Err(err) = e.tick(e.cfg.integration.auto_train) {
                         eprintln!("[forgetrain] {}: scheduler: {err:#}", e.root.display());
                     }
                     let _ = wake_rx.recv_timeout(poll);
@@ -1300,7 +1318,9 @@ impl Hub {
         self.changes.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn apply_settings(&self, name: &str, body: &Value) -> std::result::Result<Value, ApiError> {
+    /// Save settings. Most apply to the running engine at once; those that need a reload (which
+    /// stops its agents) are refused while work runs, unless `confirm`.
+    fn apply_settings(&self, name: &str, body: &Value, confirm: bool) -> std::result::Result<Value, ApiError> {
         let invalid = |msg: &str| ApiError(StatusCode::BAD_REQUEST, msg.into());
         let changes = body.as_object().ok_or_else(|| invalid("expected a JSON object of settings"))?;
         let _changes = self.lock_changes();
@@ -1313,11 +1333,32 @@ impl Hub {
         let path = Config::path(&p.engine.root);
         let text = std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
         let (new_text, cfg) = Config::edit_settings(&text, changes)?;
+        // Nothing to apply when the running project already uses these values: leave it alone.
+        let changed = changes.keys().any(|k| p.engine.cfg.settings().get(k) != cfg.settings().get(k));
+        let reload = changed && p.engine.cfg.needs_reload(&cfg);
+        let agents = p.engine.active_tasks().len();
+        let train = p.engine.train_running();
+        if reload && !confirm && (agents > 0 || train) {
+            let running =
+                [(agents > 0).then(|| format!("{agents} running agent(s)")), train.then(|| "the running train".into())]
+                    .into_iter()
+                    .flatten()
+                    .collect::<Vec<String>>()
+                    .join(" and ");
+            let msg = format!(
+                "not saved: applying this reloads the project, which stops {running} (unfinished tasks are \
+                 requeued); to do it anyway, repeat with ?confirm=true"
+            );
+            return Err(ApiError(StatusCode::CONFLICT, msg));
+        }
         if new_text != text {
             replace_file(&path, &new_text)?;
         }
-        // Nothing to apply when the running project already uses these values: leave its agents alone.
-        let reload = changes.keys().any(|k| p.engine.cfg.settings().get(k) != cfg.settings().get(k));
+        if changed && !reload {
+            p.engine.apply_config(cfg.clone());
+            // A raised limit or budget takes effect now, not at the next poll.
+            let _ = p.wake.send(());
+        }
         if reload {
             self.reload(&p).map_err(|e| {
                 ApiError(

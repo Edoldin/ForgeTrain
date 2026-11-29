@@ -236,9 +236,16 @@ fn lan_ip() -> Option<IpAddr> {
 
 // ---------------------------------------------------------------- addresses and QR codes
 
-/// The dashboard addresses of a server listening on `addr`. Those other devices can open come with a
-/// QR code; with `token`, the code also logs the dashboard in (in the URL fragment, never sent).
-pub fn urls(addr: SocketAddr, tailscale: Option<Ipv4Addr>, token: Option<&str>) -> Vec<Value> {
+/// An address of the dashboard.
+pub struct Address {
+    pub url: String,
+    pub label: &'static str,
+    /// Other devices can open it.
+    pub remote: bool,
+}
+
+/// The dashboard addresses of a server listening on `addr`.
+pub fn addresses(addr: SocketAddr, tailscale: Option<Ipv4Addr>) -> Vec<Address> {
     let ts = tailscale.map(IpAddr::V4);
     let ips: Vec<(IpAddr, &str)> = if addr.ip().is_unspecified() {
         let lan = lan_ip().filter(|ip| Some(*ip) != ts);
@@ -256,13 +263,30 @@ pub fn urls(addr: SocketAddr, tailscale: Option<Ipv4Addr>, token: Option<&str>) 
         vec![(addr.ip(), if Some(addr.ip()) == ts { "Tailscale" } else { "network" })]
     };
     ips.into_iter()
-        .map(|(ip, label)| {
-            let url = format!("http://{}/", SocketAddr::new(ip, addr.port()));
-            let qr = (!ip.is_loopback()).then(|| match token {
-                Some(t) => qr_svg(&format!("{url}#token={}", percent_encode(t))),
-                None => qr_svg(&url),
+        .map(|(ip, label)| Address {
+            url: format!("http://{}/", SocketAddr::new(ip, addr.port())),
+            label,
+            remote: !ip.is_loopback(),
+        })
+        .collect()
+}
+
+/// The address that also logs the dashboard in: the token is in the URL fragment, never sent.
+pub fn login_url(url: &str, token: &str) -> String {
+    format!("{url}#token={}", percent_encode(token))
+}
+
+/// [`addresses`] as the dashboard shows them: those other devices can open come with a QR code; with
+/// `token`, the code also logs the dashboard in.
+pub fn urls(addr: SocketAddr, tailscale: Option<Ipv4Addr>, token: Option<&str>) -> Vec<Value> {
+    addresses(addr, tailscale)
+        .into_iter()
+        .map(|a| {
+            let qr = a.remote.then(|| match token {
+                Some(t) => qr_svg(&login_url(&a.url, t)),
+                None => qr_svg(&a.url),
             });
-            json!({ "url": url, "label": label, "qr": qr.flatten() })
+            json!({ "url": a.url, "label": a.label, "qr": qr.flatten() })
         })
         .collect()
 }
@@ -274,6 +298,35 @@ fn percent_encode(s: &str) -> String {
             _ => format!("%{b:02X}"),
         })
         .collect()
+}
+
+/// `text` as a QR code for a terminal, two rows of modules per line of block characters. With
+/// `color`, ANSI colors draw it dark on white; without, the light modules are drawn, which reads
+/// right on a dark terminal.
+pub fn qr_terminal(text: &str, color: bool) -> Option<String> {
+    const BORDER: i32 = 4;
+    let qr = QrCode::encode_text(text, QrCodeEcc::Low).ok()?;
+    // Modules outside the code (the quiet zone) are light.
+    let inked = |x: i32, y: i32| qr.get_module(x, y) == color;
+    let mut out = String::new();
+    for y in (-BORDER..qr.size() + BORDER).step_by(2) {
+        if color {
+            out.push_str("\x1b[30;107m");
+        }
+        for x in -BORDER..qr.size() + BORDER {
+            out.push(match (inked(x, y), inked(x, y + 1)) {
+                (true, true) => '█',
+                (true, false) => '▀',
+                (false, true) => '▄',
+                (false, false) => ' ',
+            });
+        }
+        if color {
+            out.push_str("\x1b[0m");
+        }
+        out.push('\n');
+    }
+    Some(out)
 }
 
 /// `text` as a QR code in a standalone SVG (black on white with the required quiet zone).
@@ -336,5 +389,10 @@ mod tests {
         let all = urls("0.0.0.0:7878".parse().unwrap(), ts, None);
         assert!(all.iter().any(|u| u["label"] == "Tailscale") && all[0]["url"] == "http://127.0.0.1:7878/");
         assert_eq!(percent_encode("a b#%"), "a%20b%23%25");
+        assert_eq!(login_url("http://h:1/", "a b"), "http://h:1/#token=a%20b");
+        let plain = qr_terminal("http://h:1/", false).unwrap();
+        assert!(plain.lines().next().unwrap().chars().all(|c| c == '█'), "quiet zone: {plain}");
+        let color = qr_terminal("http://h:1/", true).unwrap();
+        assert!(color.starts_with("\x1b[30;107m ") && color.contains('█'), "{color}");
     }
 }
