@@ -1236,6 +1236,8 @@ impl Engine {
                 task.id
             );
         }
+        // The work of earlier attempts: this one has to add to it.
+        let before = gitops::tree(&ws, "HEAD")?;
         let mut in_cloud = None;
         if place == cloud::CLOUD {
             let offset = log_len(&log);
@@ -1254,8 +1256,6 @@ impl Engine {
                 }
             }
         }
-        // The work of earlier attempts: this one has to add to it.
-        let before = gitops::tree(&ws, "HEAD")?;
         // What the agent answered, and where its output starts in the log.
         let (said, offset) = match in_cloud {
             Some(said) => (Some(said), 0),
