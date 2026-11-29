@@ -362,6 +362,23 @@ fn check_text(t: &Task, title: Option<&str>) -> Result<()> {
     Ok(())
 }
 
+/// Changes to a task made by [`Store::edit`]; None keeps a value.
+#[derive(Debug, Default, PartialEq)]
+pub struct TaskEdit<'a> {
+    pub title: Option<&'a str>,
+    pub description: Option<&'a str>,
+    /// Some(None) clears the priority.
+    pub priority: Option<Option<i64>>,
+    /// Empty clears the model.
+    pub model: Option<&'a str>,
+    /// Zero clears the budget.
+    pub max_budget_usd: Option<f64>,
+    pub labels: Option<Vec<String>>,
+    /// Some(None) detaches the task from its parent.
+    pub parent: Option<Option<&'a str>>,
+    pub depends_on: Option<Vec<String>>,
+}
+
 /// Full id of the task matching `id` (a full id or unique prefix).
 fn resolve_id(c: &Connection, id: &str) -> Result<String> {
     let mut st = c.prepare("SELECT id FROM tasks WHERE id LIKE ?1 || '%' LIMIT 2")?;
@@ -1299,31 +1316,102 @@ impl Store {
     /// Change a task's title and/or description (None keeps it), recording the old title. A running
     /// attempt already has its instructions: the change applies to the next one.
     pub fn set_text(&self, id: &str, title: Option<&str>, description: Option<&str>) -> Result<Task> {
+        self.edit(id, &TaskEdit { title, description, ..TaskEdit::default() })
+    }
+
+    /// Apply several changes to a task at once: all of them, or none if one is refused.
+    pub fn edit(&self, id: &str, change: &TaskEdit) -> Result<Task> {
         let mut c = self.conn()?;
-        // The status is checked and the text written in one transaction.
+        // Everything is checked and written in one transaction.
         let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let id = resolve_id(&tx, id)?;
         let t = tx.query_row(&format!("SELECT {TASK_COLS} FROM tasks WHERE id=?1"), [&id], map_task)?;
-        check_text(&t, title)?;
-        let title = title.map(str::trim).filter(|new| *new != t.title);
-        let description = description.filter(|new| *new != t.description);
-        let what = match (title, description) {
-            (Some(_), Some(_)) => "title and description",
-            (Some(_), None) => "title",
-            (None, Some(_)) => "description",
-            (None, None) => return Ok(t),
+        if change.title.is_some() || change.description.is_some() {
+            check_text(&t, change.title)?;
+        }
+        if change.max_budget_usd.is_some_and(|b| !b.is_finite() || b < 0.0) {
+            bail!("budget must be a positive amount in USD (0 clears it)");
+        }
+        let title = change.title.map(str::trim).filter(|new| *new != t.title);
+        let description = change.description.filter(|new| *new != t.description);
+        let priority = change.priority.filter(|new| *new != t.priority);
+        let model = change.model.map(str::trim).filter(|new| *new != t.model.as_deref().unwrap_or(""));
+        let budget = change.max_budget_usd.filter(|new| *new != t.max_budget_usd.unwrap_or(0.0));
+        let labels: Option<Vec<String>> = change
+            .labels
+            .as_ref()
+            .map(|l| l.iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect())
+            .filter(|new| *new != t.labels);
+        let parent = match change.parent {
+            Some(p) => {
+                let new = match p.map(str::trim).filter(|p| !p.is_empty()) {
+                    Some(p) => Some(resolve_id(&tx, p)?),
+                    None => None,
+                };
+                (new != t.parent_id).then_some(new)
+            }
+            None => None,
         };
+        let depends_on = match &change.depends_on {
+            Some(list) => {
+                let mut new = vec![];
+                for dep in list.iter().map(|d| d.trim()).filter(|d| !d.is_empty()) {
+                    new.push(resolve_id(&tx, dep)?);
+                }
+                new.sort();
+                new.dedup();
+                let mut old = t.depends_on.clone();
+                old.sort();
+                (new != old).then_some(new)
+            }
+            None => None,
+        };
+        let changed: Vec<&str> = [
+            ("title", title.is_some()),
+            ("description", description.is_some()),
+            ("priority", priority.is_some()),
+            ("model", model.is_some()),
+            ("budget", budget.is_some()),
+            ("labels", labels.is_some()),
+            ("parent", parent.is_some()),
+            ("dependencies", depends_on.is_some()),
+        ]
+        .into_iter()
+        .filter_map(|(name, changed)| changed.then_some(name))
+        .collect();
+        let Some((last, rest)) = changed.split_last() else { return Ok(t) };
+        let what = if rest.is_empty() { last.to_string() } else { format!("{} and {last}", rest.join(", ")) };
         let stamp = now();
         tx.execute(
             "UPDATE tasks SET title=COALESCE(?2, title), description=COALESCE(?3, description), updated_at=?4
              WHERE id=?1",
             params![id, title, description, stamp],
         )?;
+        if let Some(p) = priority {
+            tx.execute("UPDATE tasks SET priority=?2 WHERE id=?1", params![id, p])?;
+        }
+        if let Some(m) = model {
+            tx.execute("UPDATE tasks SET model=?2 WHERE id=?1", params![id, (!m.is_empty()).then_some(m)])?;
+        }
+        if let Some(b) = budget {
+            tx.execute("UPDATE tasks SET max_budget_usd=?2 WHERE id=?1", params![id, (b > 0.0).then_some(b)])?;
+        }
+        if let Some(l) = &labels {
+            tx.execute("UPDATE tasks SET labels=?2 WHERE id=?1", params![id, serde_json::to_string(l)?])?;
+        }
+        let linked = parent.is_some() || depends_on.is_some();
+        if linked {
+            apply_links(&tx, &id, parent.as_ref().map(|p| p.as_deref()), depends_on.as_deref())?;
+        }
         tx.execute(
             "INSERT INTO events(task_id,event,details,created_at) VALUES(?1,'edited',?2,?3)",
             params![id, format!("{what} changed; old title: {}", t.title), stamp],
         )?;
         tx.commit()?;
+        if linked {
+            self.event(Some(&id), None, "linked", &links_note(&self.task(&id)?))?;
+            self.refresh_epics(&id)?;
+        }
         self.task(&id)
     }
 

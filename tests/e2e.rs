@@ -3870,3 +3870,88 @@ fn init_sets_how_to_land_and_remote_access_is_enabled_from_the_cli() {
     assert_ne!(first, rotated);
     assert_eq!(token_line(&ft_ok(&r.root, &["token", "show"])), rotated);
 }
+
+#[test]
+fn dashboard_api_polls_lightly_and_edits_whole_tasks() {
+    let r = setup(1, "[server]\nbind = \"127.0.0.1:0\"\n");
+    ft_ok(&r.root, &["serve", "--detach", "--no-scheduler"]);
+    struct Guard(PathBuf);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            ft(&self.0, &["stop", "--all"]);
+        }
+    }
+    let _guard = Guard(r.root.clone());
+    let url = server_url(&r.root);
+    // The whole answer, headers included, to a GET with an optional If-None-Match.
+    let get = |path: &str, known: Option<&str>| {
+        let hostport = url.trim_start_matches("http://");
+        let mut s = std::net::TcpStream::connect(hostport).unwrap();
+        let known = known.map(|t| format!("If-None-Match: {t}\r\n")).unwrap_or_default();
+        write!(s, "GET {path} HTTP/1.1\r\nHost: {hostport}\r\nConnection: close\r\n{known}\r\n").unwrap();
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).unwrap();
+        let (head, body) = resp.split_once("\r\n\r\n").unwrap();
+        (head.to_ascii_lowercase(), body.to_string())
+    };
+    let header =
+        |head: &str, name: &str| head.lines().find_map(|l| l.strip_prefix(&format!("{name}: "))).map(str::to_string);
+
+    let (first, dep, epic) = (add(&r.root, "First"), add(&r.root, "Dependency"), add(&r.root, "Epic"));
+    let (head, body) = get("/api/tasks", None);
+    let tag = header(&head, "etag").expect("an ETag");
+    assert!(body.contains("First"), "{body}");
+    let (head, body) = get("/api/tasks", Some(&tag));
+    assert!(head.starts_with("http/1.1 304") && body.is_empty(), "{head}\n{body}");
+
+    // Every field at once.
+    let path = format!("/api/tasks/{first}/edit");
+    let all = json!({ "title": "Renamed", "priority": 1, "model": "m1", "max_budget_usd": 2.5,
+        "labels": ["ui", " "], "parent_id": epic, "depends_on": [dep] });
+    let (code, body) = http(&url, "POST", &path, None, Some(&all.to_string()));
+    assert_eq!(code, 200, "{body}");
+    let t: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        (
+            &t["title"],
+            &t["priority"],
+            &t["model"],
+            &t["max_budget_usd"],
+            &t["labels"],
+            &t["parent_id"],
+            &t["depends_on"]
+        ),
+        (&json!("Renamed"), &json!(1), &json!("m1"), &json!(2.5), &json!(["ui"]), &json!(epic), &json!([dep])),
+    );
+    assert!(get("/api/tasks", Some(&tag)).0.starts_with("http/1.1 200"), "a changed list is sent again");
+
+    // A refused change (a dependency cycle) leaves the others undone.
+    let cycle = json!({ "title": "Not applied", "depends_on": [first] });
+    let (code, body) = http(&url, "POST", &format!("/api/tasks/{dep}/edit"), None, Some(&cycle.to_string()));
+    assert!(code != 200 && body.contains("cycle") || body.contains("itself"), "{code} {body}");
+    assert!(get(&format!("/api/tasks/{dep}"), None).1.contains("\"title\":\"Dependency\""));
+    for bad in [r#"{"priority":-1}"#, r#"{"labels":"ui"}"#, r#"{"max_budget_usd":"2"}"#, "{}"] {
+        assert_ne!(http(&url, "POST", &path, None, Some(bad)).0, 200, "{bad}");
+    }
+    let clear = r#"{"priority":null,"model":"","max_budget_usd":0,"labels":[],"parent_id":null,"depends_on":[]}"#;
+    let (code, body) = http(&url, "POST", &path, None, Some(clear));
+    assert_eq!(code, 200, "{body}");
+    let t: Value = serde_json::from_str(&body).unwrap();
+    for key in ["priority", "model", "max_budget_usd", "parent_id"] {
+        assert!(t[key].is_null(), "{key}: {body}");
+    }
+    assert_eq!((&t["labels"], &t["depends_on"]), (&json!([]), &json!([])));
+
+    // The log is followed from an offset.
+    let log = r.root.join(format!(".forgetrain/logs/{first}.log"));
+    std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+    std::fs::write(&log, "one\n").unwrap();
+    let from = |offset: u64| get(&format!("/api/tasks/{first}/log?offset={offset}"), None);
+    let (head, body) = from(0);
+    assert_eq!((body.as_str(), header(&head, "x-log-offset").as_deref()), ("one\n", Some("4")), "{head}");
+    std::fs::write(&log, "one\ntwo\n").unwrap();
+    let (head, body) = from(4);
+    assert_eq!((body.as_str(), header(&head, "x-log-reset").as_deref()), ("two\n", Some("0")), "{head}");
+    assert_eq!(header(&from(99).0, "x-log-reset").as_deref(), Some("1"));
+    assert_eq!(get(&format!("/api/tasks/{first}/log"), None).1, "one\ntwo\n");
+}

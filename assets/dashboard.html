@@ -9,6 +9,8 @@
 :root {
   color-scheme: light dark;
   --bg: #f6f6f4; --panel: #ffffff; --ink: #1b1d1f; --muted: #5f646a; --line: #e3e3df; --field: #f6f6f4;
+  /* Borders of controls: at least 3:1 against every surface they sit on. */
+  --control: #85888c;
   --accent: #c2410c; --accent-ink: #ffffff; --focus: #2563eb; --warn-bg: #fff4e5;
   --s-backlog: #8a8f96; --s-ready: #2563eb; --s-running: #c2410c; --s-completed: #0f766e;
   --s-integrable: #15803d; --s-merged: #7c3aed; --s-no_change: #0e7490; --s-failed: #b91c1c; --s-cancelled: #6b7280;
@@ -17,7 +19,7 @@
 }
 @media (prefers-color-scheme: dark) {
   :root {
-    --bg: #121315; --panel: #1b1d20; --ink: #e8e8e6; --muted: #a2a7ad; --line: #2c2f33; --field: #141518;
+    --bg: #121315; --panel: #1b1d20; --ink: #e8e8e6; --muted: #a2a7ad; --line: #2c2f33; --field: #141518; --control: #6f747b;
     --accent: #f97316; --accent-ink: #111; --focus: #60a5fa; --warn-bg: #2a1d10;
     --s-backlog: #9aa0a6; --s-ready: #60a5fa; --s-running: #fb923c; --s-completed: #2dd4bf;
     --s-integrable: #4ade80; --s-merged: #a78bfa; --s-no_change: #22d3ee; --s-failed: #f87171; --s-cancelled: #9ca3af;
@@ -33,6 +35,7 @@ a { color: var(--accent); text-underline-offset: 2px; }
 header { position: sticky; top: 0; z-index: 5; display: flex; flex-wrap: wrap; gap: 10px 24px; align-items: center; padding: 12px 20px; border-bottom: 1px solid var(--line); background: var(--panel); }
 header h1 { font-size: 20px; margin: 0; letter-spacing: .02em; }
 header h1 span { color: var(--accent); }
+header select { width: auto; max-width: min(280px, 100%); }
 .meta { color: var(--muted); font-size: 13px; display: flex; flex-wrap: wrap; gap: 4px 16px; }
 .meta b { color: var(--ink); font-weight: 600; }
 .spacer { flex: 1; }
@@ -44,17 +47,14 @@ button.update:hover:not(:disabled) { border-color: var(--s-integrable); backgrou
 .live.stale .dot { background: var(--s-failed); }
 
 .tabbar { display: flex; padding: 0 20px; background: var(--panel); border-bottom: 1px solid var(--line); position: sticky; top: var(--head-h, 56px); z-index: 4; }
-.projects, .views { display: flex; gap: 4px; }
-.projects { min-width: 0; overflow-x: auto; border-right: 1px solid var(--line); padding-right: 8px; margin-right: 8px; }
-.views { flex: none; }
+.tabbar { overflow-x: auto; }
+.views { display: flex; flex: none; gap: 4px; }
 .tabbar button { border: 0; border-bottom: 2px solid transparent; border-radius: 0; background: none; padding: 9px 12px 8px; font-size: 13px; color: var(--muted); white-space: nowrap; display: inline-flex; gap: 8px; align-items: center; }
 .tabbar button:focus-visible { outline-offset: -2px; }
 .tabbar button:hover:not(:disabled) { color: var(--ink); border-color: transparent; border-bottom-color: var(--line); }
 .tabbar button[aria-current="true"], .tabbar button[aria-selected="true"] { color: var(--ink); font-weight: 600; border-bottom-color: var(--accent); }
 .tabbar .badge { font-size: 11px; font-weight: 600; font-variant-numeric: tabular-nums; padding: 0 6px; border-radius: 9px; line-height: 17px; }
-.tabbar .badge.run { background: color-mix(in srgb, var(--s-running) 16%, transparent); color: var(--s-running); }
 .tabbar .badge.new { background: color-mix(in srgb, var(--s-integrable) 16%, transparent); color: var(--s-integrable); }
-.tabbar .badge.bad { background: color-mix(in srgb, var(--s-failed) 16%, transparent); color: var(--s-failed); }
 main { max-width: 1240px; margin: 0 auto; padding: 18px 16px 60px; display: grid; gap: 18px; grid-template-columns: minmax(0, 1fr); }
 .view { display: grid; gap: 18px; grid-template-columns: minmax(0, 1fr) 340px; align-items: start; }
 .view.options { grid-template-columns: repeat(2, minmax(0, 1fr)); }
@@ -65,17 +65,6 @@ h2 { font-size: 16px; margin: 0; font-weight: 650; }
 .section-head { display: flex; align-items: baseline; gap: 10px; margin-bottom: 10px; }
 .section-head .small { margin-left: auto; }
 
-.counts { grid-column: 1 / -1; display: grid; grid-template-columns: repeat(9, minmax(0, 1fr)); gap: 8px; }
-@media (max-width: 1000px) { .counts { grid-template-columns: repeat(5, minmax(0, 1fr)); } }
-@media (max-width: 560px) { .counts { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
-.count { text-align: left; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 9px 12px; cursor: pointer; color: var(--ink); min-height: 44px; }
-.count:hover { border-color: var(--muted); }
-.count[aria-pressed="true"] { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); }
-.count.zero .n { color: var(--muted); font-weight: 500; }
-.count .n { display: block; font-size: 22px; font-weight: 650; font-variant-numeric: tabular-nums; line-height: 1.2; }
-.count .l { font-size: 12px; color: var(--muted); display: flex; align-items: center; gap: 6px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.count.alert { border-color: color-mix(in srgb, var(--s-failed) 55%, var(--line)); }
-.count.alert .n { color: var(--s-failed); }
 .dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; flex: none; }
 
 details.new { margin-bottom: 16px; border: 1px solid var(--line); border-radius: 8px; }
@@ -86,7 +75,7 @@ details.new[open] > summary::before { transform: rotate(45deg); }
 details.new > summary .small { font-weight: 400; }
 form.new { display: grid; gap: 8px; padding: 0 12px 12px; }
 label.field { display: grid; gap: 3px; font-size: 12px; color: var(--muted); min-width: 0; }
-input[type=text], input[type=password], input[type=search], input[type=number], textarea { width: 100%; font: inherit; color: var(--ink); background: var(--field); border: 1px solid var(--line); border-radius: 7px; padding: 8px 10px; }
+input[type=text], input[type=password], input[type=search], input[type=number], textarea { width: 100%; font: inherit; color: var(--ink); background: var(--field); border: 1px solid var(--control); border-radius: 7px; padding: 8px 10px; }
 input[type=text]:hover, input[type=password]:hover, input[type=search]:hover, input[type=number]:hover, textarea:hover { border-color: var(--muted); }
 input::placeholder, textarea::placeholder { color: var(--muted); opacity: .85; }
 textarea { min-height: 64px; resize: vertical; }
@@ -95,11 +84,15 @@ textarea { min-height: 64px; resize: vertical; }
 .row > .field.wide { flex: 2 1 200px; }
 input[type=checkbox] { accent-color: var(--accent); }
 
-button { font: inherit; font-size: 13px; border: 1px solid var(--line); background: var(--panel); color: var(--ink); padding: 5px 11px; border-radius: 7px; cursor: pointer; }
+button { font: inherit; font-size: 13px; border: 1px solid var(--control); background: var(--panel); color: var(--ink); padding: 5px 11px; border-radius: 7px; cursor: pointer; }
 button:hover:not(:disabled) { border-color: var(--muted); }
 button.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); font-weight: 600; }
 button.primary:hover:not(:disabled) { filter: brightness(1.08); border-color: var(--accent); }
 button:disabled { opacity: .45; cursor: not-allowed; }
+/* A request under way: the button stays focusable, ignores clicks and spins. */
+button[aria-disabled="true"] { opacity: .65; cursor: progress; }
+button[aria-busy="true"]::after, summary[aria-busy="true"]::after { content: ""; display: inline-block; width: .8em; height: .8em; margin-left: 6px; vertical-align: -.1em; border: 2px solid currentColor; border-right-color: transparent; border-radius: 50%; animation: spin .7s linear infinite; }
+@keyframes spin { to { transform: rotate(1turn); } }
 button.link { border: 0; background: none; padding: 0; color: var(--muted); text-decoration: underline; text-underline-offset: 2px; font-size: 12px; }
 button.link:hover { color: var(--ink); }
 
@@ -118,7 +111,7 @@ td.num { font-variant-numeric: tabular-nums; white-space: nowrap; }
 .actions { display: flex; gap: 4px; justify-content: flex-end; align-items: start; }
 .actions button, .menu > summary { padding: 4px 9px; font-size: 12px; }
 .menu { position: relative; }
-.menu > summary { list-style: none; cursor: pointer; border: 1px solid var(--line); border-radius: 7px; background: var(--panel); }
+.menu > summary { list-style: none; cursor: pointer; border: 1px solid var(--control); border-radius: 7px; background: var(--panel); }
 .menu > summary::-webkit-details-marker { display: none; }
 .menu > summary:hover { border-color: var(--muted); }
 .menu[open] > summary { border-color: var(--muted); }
@@ -148,13 +141,17 @@ button.disclose[aria-expanded="true"]::before { transform: rotate(45deg); }
 .statuses { display: flex; flex-wrap: wrap; gap: 4px; }
 .statuses button { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; padding: 3px 10px; border-radius: 14px; color: var(--muted); }
 .statuses button[aria-pressed="false"] .dot { opacity: .35; }
+.statuses .n { font-weight: 600; font-variant-numeric: tabular-nums; }
+.statuses button.zero .n { color: var(--muted); font-weight: 400; }
+.statuses button.alert .n { color: var(--s-failed); }
 .statuses button[aria-pressed="true"] { color: var(--ink); font-weight: 600; border-color: var(--accent); background: color-mix(in srgb, var(--accent) 10%, transparent); }
 .filters .row > .sort { flex: 0 1 190px; }
 .filters .row > button { padding: 8px 12px; }
 
 /* Agent accounts */
 .acct { border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; display: grid; gap: 5px; }
-.acct.off { opacity: .6; }
+/* Only the meters of a disabled account fade: its name and actions stay readable. */
+.acct.off .meter { opacity: .55; }
 .acct .top { display: flex; align-items: center; gap: 8px; }
 .acct .name { font-weight: 600; overflow-wrap: anywhere; }
 .chip { font-size: 11px; padding: 0 7px; border-radius: 9px; line-height: 18px; border: 1px solid var(--line); color: var(--muted); white-space: nowrap; }
@@ -192,7 +189,7 @@ details.panel > summary::-webkit-details-marker { display: none; }
 details.panel > summary::before { content: ""; width: 6px; height: 6px; border-right: 2px solid currentColor; border-bottom: 2px solid currentColor; transform: rotate(-45deg); transition: transform .15s ease-out; }
 details.panel[open] > summary::before { transform: rotate(45deg); }
 form.acct-form { display: grid; gap: 8px; margin-top: 8px; }
-select { font: inherit; color: var(--ink); background: var(--field); border: 1px solid var(--line); border-radius: 7px; padding: 7px 8px; width: 100%; }
+select { font: inherit; color: var(--ink); background: var(--field); border: 1px solid var(--control); border-radius: 7px; padding: 7px 8px; width: 100%; }
 .seg { display: flex; flex-wrap: wrap; gap: 4px 12px; font-size: 12px; color: var(--muted); }
 .remote { display: flex; flex-direction: column; gap: 8px; font-size: 13px; }
 .remote .url { display: flex; flex-wrap: wrap; gap: 4px 10px; align-items: baseline; overflow-wrap: anywhere; }
@@ -207,6 +204,11 @@ select { font: inherit; color: var(--ink); background: var(--field); border: 1px
 .sys .group { display: grid; gap: 5px; border-top: 1px solid var(--line); padding-top: 8px; margin-top: 2px; }
 .sys .small { overflow-wrap: anywhere; }
 .sys b.name { font-size: 13px; overflow-wrap: anywhere; }
+
+.subnav { display: none; grid-column: 1 / -1; border: 1px solid var(--control); border-radius: 8px; overflow: hidden; }
+.subnav button { flex: 1; border: 0; border-radius: 0; padding: 9px 8px; color: var(--muted); }
+.subnav button + button { border-left: 1px solid var(--control); }
+.subnav button[aria-pressed="true"] { background: color-mix(in srgb, var(--accent) 12%, var(--panel)); color: var(--ink); font-weight: 600; }
 
 /* Narrow screens: each task becomes a card instead of a wide table row. */
 @media (max-width: 700px) {
@@ -228,10 +230,13 @@ select { font: inherit; color: var(--ink); background: var(--field); border: 1px
   tbody tr.nested { margin-left: calc(var(--depth) * 14px); padding-left: 10px; border-left: 2px solid var(--line); }
   tr.nested .tree { margin: 0; padding: 0; border: 0; }
   button.disclose { padding: 8px 12px; }
-  .count { min-height: 52px; }
   details.new > summary .small { display: none; }
+  /* The header scrolls away; the tabs and one section of Work at a time stay. */
+  header { position: static; padding: 10px 12px; }
+  .tabbar { top: 0; padding: 0 12px; }
+  .subnav { display: flex; }
+  .pane-tasks .column, .pane-trains .p-tasks, .pane-trains .p-activity, .pane-activity .p-tasks, .pane-activity .p-trains { display: none; }
 }
-
 .list { display: grid; gap: 8px; }
 .item { border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; font-size: 13px; }
 .item .top { display: flex; justify-content: space-between; gap: 8px; }
@@ -247,8 +252,9 @@ dialog::backdrop { background: rgba(0,0,0,.45); }
 dialog .head { display: flex; align-items: center; gap: 10px; padding: 10px 14px; border-bottom: 1px solid var(--line); }
 dialog pre { margin: 0; padding: 12px 14px; font-family: var(--mono); font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; overflow: auto; height: calc(100% - 50px); }
 #editDlg[open] { display: flex; flex-direction: column; }
-#editForm { display: flex; flex: 1; flex-direction: column; gap: 8px; min-height: 0; padding: 12px 14px; }
-#editForm textarea { flex: 1; font-family: var(--mono); font-size: 12px; }
+#editForm { display: flex; flex: 1; flex-direction: column; gap: 8px; min-height: 0; padding: 12px 14px; overflow: auto; }
+#editForm > * { flex-shrink: 0; }
+#editForm textarea { flex: 1 0 140px; font-family: var(--mono); font-size: 12px; }
 
 /* Settings */
 #settingsFields { margin-bottom: 12px; display: grid; gap: 12px; }
@@ -268,8 +274,7 @@ button[data-tip], button[data-tip-more] { cursor: pointer; }
 #tooltip { position: fixed; z-index: 20; top: 0; left: 0; width: max-content; max-width: min(320px, calc(100vw - 16px)); max-height: calc(100vh - 16px); overflow: auto; padding: 7px 10px; background: var(--ink); color: var(--panel); border-radius: 7px; box-shadow: 0 8px 24px rgba(0,0,0,.2); font-size: 12px; font-weight: 400; line-height: 1.45; text-align: left; white-space: pre-line; overflow-wrap: anywhere; }
 .field-head { display: flex; align-items: center; gap: 6px; }
 button.help { flex: none; width: 18px; height: 18px; padding: 0; border-radius: 50%; font-size: 11px; line-height: 1; color: var(--muted); cursor: help; }
-@media (pointer: coarse) { button.help { width: 28px; height: 28px; font-size: 13px; } }
-#legendDlg { width: min(560px, 94vw); height: auto; max-height: 85vh; }
+#legendDlg { width: min(560px, 94vw); max-height: 85vh; }
 #legendBody { padding: 4px 14px 14px; }
 #legendBody h3 { font-size: 13px; margin: 12px 0 4px; }
 #legendBody dl { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 7px 12px; margin: 0; align-items: baseline; }
@@ -277,29 +282,58 @@ button.help { flex: none; width: 18px; height: 18px; padding: 0; border-radius: 
 @media (max-width: 480px) { #legendBody dl { grid-template-columns: minmax(0, 1fr); gap: 2px; } #legendBody dd { margin-bottom: 8px; } }
 
 .banner { border: 1px solid var(--s-failed); color: var(--s-failed); background: var(--panel); border-radius: 10px; padding: 10px 14px; }
-#banner { position: sticky; top: calc(var(--head-h, 56px) + 48px); z-index: 3; }
 .banner.warn { border-color: var(--s-running); color: var(--ink); background: var(--warn-bg); }
 #savers:not(:empty) { display: grid; gap: 8px; margin-bottom: 12px; }
 #savers .banner { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 #savers .banner span { flex: 1 1 260px; }
 [hidden] { display: none !important; }
+.sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+.notices { position: fixed; right: 12px; bottom: 12px; z-index: 30; display: grid; gap: 8px; width: min(420px, calc(100vw - 24px)); max-height: 60vh; overflow-y: auto; }
+.notices:empty { display: none; }
+.notice { display: flex; gap: 10px; align-items: start; padding: 10px 12px; background: var(--panel); border: 1px solid var(--s-ready); border-radius: 8px; box-shadow: 0 8px 24px rgba(0,0,0,.18); }
+.notice span { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.notice.success { border-color: var(--s-integrable); }
+.notice.error { border-color: var(--s-failed); color: var(--s-failed); }
+.section-error { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 6px 0; font-size: 12px; color: var(--s-failed); overflow-wrap: anywhere; }
+.section-error:not([hidden]) + * .loading { display: none; }
+#tokenDlg, #legendDlg { height: auto; }
+#tokenDlg { width: min(420px, 94vw); }
+#tokenForm { display: grid; gap: 10px; padding: 16px; }
+#logDlg[open] { display: flex; flex-direction: column; }
+#logDlg pre { flex: 1; height: auto; min-height: 0; }
+#logError { margin: 0; padding: 8px 14px; }
+.deps { border: 1px solid var(--line); border-radius: 7px; margin: 0; padding: 8px 10px; display: grid; gap: 6px; min-width: 0; }
+.deps legend { font-size: 12px; color: var(--muted); }
+.picker { display: grid; max-height: 150px; overflow: auto; }
+.picker label { display: flex; gap: 8px; align-items: center; padding: 3px 0; font-size: 13px; overflow-wrap: anywhere; }
+/* Fingers: every control is at least 44px; the round help buttons grow their hit area only. */
+@media (pointer: coarse) {
+  button, select, .menu > summary, input[type=text], input[type=password], input[type=search], input[type=number] { min-height: 44px; min-width: 44px; }
+  .menu > summary { display: flex; align-items: center; justify-content: center; }
+  details.new > summary, details.panel > summary { min-height: 44px; }
+  .seg label, label.small, #settingsFields label.check, .picker label { display: flex; align-items: center; gap: 8px; min-height: 44px; }
+  .status[tabindex], .live { min-height: 44px; min-width: 44px; }
+  [data-tip], [data-tip-more] { cursor: pointer; }
+  button.help { position: relative; width: 28px; height: 28px; min-width: 0; min-height: 0; font-size: 13px; }
+  button.help::after { content: ""; position: absolute; inset: -8px; }
+}
 .pulse { animation: pulse 1.4s ease-in-out infinite; }
 @keyframes pulse { 50% { opacity: .35; } }
-@media (prefers-reduced-motion: reduce) { .pulse { animation: none; } details.new > summary::before, button.disclose::before { transition: none; } }
+@media (prefers-reduced-motion: reduce) { .pulse, button[aria-busy="true"]::after, summary[aria-busy="true"]::after { animation: none; } details.new > summary::before, button.disclose::before { transition: none; } }
 </style>
 </head>
 <body>
 <header>
   <h1>Forge<span>Train</span></h1>
+  <select id="projectSelect" aria-label="Repository served by this server" hidden></select>
   <div class="meta" id="meta">Connecting…</div>
   <div class="spacer"></div>
-  <span class="live" id="live" role="status" aria-live="polite" tabindex="0" data-tip="live" data-tip-id="live"><span class="dot"></span><span id="liveText">connecting</span></span>
+  <span class="live" id="live" tabindex="0" data-tip="live" data-tip-id="live"><span class="dot"></span><span id="liveText">connecting</span></span>
   <button type="button" id="usageBtn" data-tip="usageButton" data-tip-id="usage-button">Usage<b id="usageTop"></b></button>
   <button id="importBtn" hidden title="Import new tickets from the configured connectors">Import tickets</button>
   <button id="trainBtn" class="primary">Run train</button>
 </header>
 <div class="tabbar">
-  <nav class="projects" id="projects" aria-label="Repositories served by this server" hidden></nav>
   <div class="views" id="views" role="tablist" aria-label="View">
     <button type="button" role="tab" id="tab-work" data-tab="work" aria-controls="work" aria-selected="true">Work</button>
     <button type="button" role="tab" id="tab-options" data-tab="options" aria-controls="options" aria-selected="false" tabindex="-1">Options <span class="badge new" id="updateBadge" hidden>update</span></button>
@@ -307,11 +341,14 @@ button.help { flex: none; width: 18px; height: 18px; padding: 0; border-radius: 
 </div>
 <main>
   <div class="banner warn" id="offline" hidden></div>
-  <div class="banner" id="banner" role="alert" hidden></div>
-  <div id="savers" role="status"></div>
-  <div class="view" id="work" role="tabpanel" aria-labelledby="tab-work">
-  <div class="counts" id="counts" role="group" aria-label="Filter tasks by status"></div>
-  <section aria-labelledby="tasksHead">
+  <div id="savers"></div>
+  <div class="view pane-tasks" id="work" role="tabpanel" aria-labelledby="tab-work">
+  <div class="subnav" id="subnav" role="group" aria-label="Section shown">
+    <button type="button" id="pane-tasks" aria-pressed="true">Tasks</button>
+    <button type="button" id="pane-trains" aria-pressed="false">Trains</button>
+    <button type="button" id="pane-activity" aria-pressed="false">Activity</button>
+  </div>
+  <section class="p-tasks" aria-labelledby="tasksHead">
     <details class="new" id="newWrap">
       <summary>New task <span class="small">for an agent to run in its own worktree</span></summary>
       <form class="new" id="newTask">
@@ -322,6 +359,7 @@ button.help { flex: none; width: 18px; height: 18px; padding: 0; border-radius: 
           <textarea id="desc" placeholder="Constraints and acceptance criteria (optional, but agents do better with them)"></textarea>
         </label>
         <div class="row">
+          <label class="field">Priority <input type="number" id="priority" min="0" step="1" placeholder="none (0 first)"></label>
           <label class="field">Model <input type="text" id="model" placeholder="default"></label>
           <label class="field">Budget (USD) <input type="text" id="budget" placeholder="no limit" inputmode="decimal"></label>
           <label class="field wide">Labels <input type="text" id="labels" placeholder="comma separated"></label>
@@ -352,19 +390,22 @@ button.help { flex: none; width: 18px; height: 18px; padding: 0; border-radius: 
       </div>
     </div>
     <div class="bulk" id="bulk" role="group" aria-label="Actions on the tasks listed"></div>
+    <div class="section-error" id="err-tasks" role="alert" hidden></div>
     <table>
       <thead><tr><th>ID</th><th>Task</th><th>Status</th><th>Cost</th><th><span hidden>Actions</span></th></tr></thead>
-      <tbody id="tasks"><tr><td colspan="5" class="empty">Loading…</td></tr></tbody>
+      <tbody id="tasks"><tr><td colspan="5" class="empty loading">Loading…</td></tr></tbody>
     </table>
   </section>
   <div class="column">
-    <section aria-labelledby="trainsHead">
+    <section class="p-trains" aria-labelledby="trainsHead">
       <div class="section-head"><h2 id="trainsHead">Integration trains</h2></div>
-      <div class="list" id="trains"></div>
+      <div class="section-error" id="err-trains" role="alert" hidden></div>
+      <div class="list" id="trains"><div class="empty loading">Loading…</div></div>
     </section>
-    <section class="events" aria-labelledby="eventsHead">
+    <section class="events p-activity" aria-labelledby="eventsHead">
       <div class="section-head"><h2 id="eventsHead">Activity</h2></div>
-      <div class="list" id="events"></div>
+      <div class="section-error" id="err-events" role="alert" hidden></div>
+      <div class="list" id="events"><div class="empty loading">Loading…</div></div>
     </section>
   </div>
   </div>
@@ -374,20 +415,21 @@ button.help { flex: none; width: 18px; height: 18px; padding: 0; border-radius: 
       <div class="section-head"><h2 id="usageHead">AI providers &amp; usage</h2></div>
       <div class="section-head"><h3 id="acctHead">Agent accounts</h3><span class="small" id="acctNote"></span></div>
       <div class="acct login" id="acctLogin" hidden>
-        <div class="small" id="loginInfo" aria-live="polite"></div>
+        <div class="small" id="loginInfo"></div>
         <form class="row" id="loginForm" hidden>
           <input type="text" id="loginCode" aria-label="Code from the login page" placeholder="Paste the code from the login page" autocomplete="off" autocapitalize="off" spellcheck="false" required>
           <button class="primary" type="submit">Send code</button>
         </form>
         <details class="panel" id="loginOutPanel" hidden><summary>Output of the login command</summary><pre id="loginOut"></pre></details>
       </div>
-      <div class="list" id="accounts"></div>
+      <div class="section-error" id="err-accounts" role="alert" hidden></div>
+      <div class="list" id="accounts"><div class="empty loading">Loading…</div></div>
       <details class="panel" id="addAcct">
         <summary>Add account</summary>
         <form class="acct-form" id="acctForm">
           <div class="row">
             <label class="field">Provider
-              <select id="aProvider"><option value="claude">Claude Code</option><option value="codex">Codex</option><option value="gemini">Gemini CLI</option><option value="antigravity">Antigravity CLI</option><option value="grok">Grok Build</option><option value="copilot">GitHub Copilot CLI</option></select>
+              <select id="aProvider" required></select>
             </label>
             <label class="field">Name <input type="text" id="aName" placeholder="e.g. work" required pattern="[A-Za-z0-9._-]+"></label>
           </div>
@@ -402,11 +444,13 @@ button.help { flex: none; width: 18px; height: 18px; padding: 0; border-radius: 
         </form>
       </details>
       <h3 id="provHead">Agent CLIs</h3>
-      <div id="providers"><div class="empty">Loading…</div></div>
+      <div class="section-error" id="err-providers" role="alert" hidden></div>
+      <div id="providers"><div class="empty loading">Loading…</div></div>
     </section>
     <section aria-labelledby="ghHead">
       <div class="section-head"><h2 id="ghHead">GitHub</h2><span class="small" id="ghNote"></span></div>
-      <div id="github"><div class="empty">Loading…</div></div>
+      <div class="section-error" id="err-github" role="alert" hidden></div>
+      <div id="github"><div class="empty loading">Loading…</div></div>
       <div id="githubInstall"></div>
       <pre id="githubInstallLog" hidden></pre>
       <div id="githubLogin"></div>
@@ -420,6 +464,7 @@ button.help { flex: none; width: 18px; height: 18px; padding: 0; border-radius: 
     </section>
     <section id="remote" aria-labelledby="remoteHead">
       <div class="section-head"><h2 id="remoteHead">Remote access</h2><span class="small" id="remoteNote" role="status"></span></div>
+      <div class="section-error" id="err-remote" role="alert" hidden></div>
       <div class="remote">
         <form class="acct-form" id="remoteForm">
           <div class="seg" role="radiogroup" aria-label="Listen on">
@@ -438,7 +483,8 @@ button.help { flex: none; width: 18px; height: 18px; padding: 0; border-radius: 
     </section>
     <section aria-labelledby="sysHead">
       <div class="section-head"><h2 id="sysHead">Server</h2><span class="small" id="sysNote"></span></div>
-      <div class="sys" id="system"><div class="empty">Loading…</div></div>
+      <div class="section-error" id="err-system" role="alert" hidden></div>
+      <div class="sys" id="system"><div class="empty loading">Loading…</div></div>
       <div class="row" style="align-items:center; margin-top:10px"><span class="small" id="version"></span><div class="spacer"></div><button type="button" id="updateBtn" class="update" hidden></button></div>
     </section>
   </div>
@@ -451,7 +497,8 @@ button.help { flex: none; width: 18px; height: 18px; padding: 0; border-radius: 
     <div class="section-head"><h2 id="settingsTitle">Settings</h2></div>
     <div class="meta" id="configMeta"></div>
     <form id="settingsForm" novalidate>
-      <div id="settingsFields"><div class="empty">Loading…</div></div>
+      <div class="section-error" id="err-settings" role="alert" hidden></div>
+      <div id="settingsFields"><div class="empty loading">Loading…</div></div>
       <div class="form-foot">
         <div class="err" id="settingsError" role="alert" hidden></div>
         <div class="row" style="align-items:center"><span class="small" id="settingsNote" role="status">Saved to ForgeTrain.toml</span><div class="spacer"></div><button type="button" id="settingsReset" disabled>Discard changes</button><button class="primary" type="submit" id="settingsSave" disabled>Save</button></div>
@@ -461,6 +508,18 @@ button.help { flex: none; width: 18px; height: 18px; padding: 0; border-radius: 
   </div>
   </div>
 </main>
+<div class="notices" id="notices" role="region" aria-label="Notifications"></div>
+<div class="sr-only" id="announce" role="status"></div>
+<dialog id="tokenDlg" aria-labelledby="tokenTitle">
+  <form id="tokenForm">
+    <b id="tokenTitle">API token required</b>
+    <label class="field">This ForgeTrain server requires its API token (shown by <code class="cmd">forgetrain token show</code> on its computer).
+      <input type="password" id="tokenInput" autocomplete="current-password" required>
+    </label>
+    <div class="err" id="tokenError" role="alert" hidden></div>
+    <button class="primary" type="submit" id="tokenSave">Continue</button>
+  </form>
+</dialog>
 <dialog id="legendDlg" aria-labelledby="legendTitle">
   <div class="head"><b id="legendTitle">Status legend</b><div class="spacer"></div><button type="button" id="legendClose">Close</button></div>
   <div id="legendBody"></div>
@@ -468,6 +527,7 @@ button.help { flex: none; width: 18px; height: 18px; padding: 0; border-radius: 
 <div id="tooltip" role="tooltip" hidden></div>
 <dialog id="logDlg" aria-labelledby="logTitle">
   <div class="head"><b id="logTitle">Log</b><div class="spacer"></div><label class="small"><input type="checkbox" id="follow" checked> follow</label><button id="logClose">Close</button></div>
+  <div class="section-error" id="logError" role="alert" hidden></div>
   <pre id="logBody" tabindex="0"></pre>
 </dialog>
 <dialog id="editDlg" aria-labelledby="editHeading">
@@ -479,18 +539,35 @@ button.help { flex: none; width: 18px; height: 18px; padding: 0; border-radius: 
     <input type="text" id="editTitle" autocomplete="off">
     <label for="editDesc">Description</label>
     <textarea id="editDesc"></textarea>
+    <div class="row">
+      <label class="field">Priority <input type="number" id="editPriority" min="0" step="1" placeholder="none (0 first)"></label>
+      <label class="field">Model <input type="text" id="editModel" placeholder="default" autocomplete="off" spellcheck="false"></label>
+      <label class="field">Budget (USD) <input type="text" id="editBudget" placeholder="no limit" inputmode="decimal" autocomplete="off"></label>
+    </div>
+    <div class="row">
+      <label class="field wide">Labels <input type="text" id="editLabels" placeholder="comma separated" autocomplete="off"></label>
+      <label class="field wide">Parent <select id="editParent"></select></label>
+    </div>
+    <fieldset class="deps">
+      <legend>Depends on <span id="editDepsCount"></span></legend>
+      <input type="search" id="editDepSearch" aria-label="Find a task to depend on" placeholder="Find a task by ID or title" autocomplete="off">
+      <div class="picker" id="editDeps"></div>
+    </fieldset>
   </form>
 </dialog>
 <script>
 const STATUSES = ["backlog","ready","running","completed","integrable","merged","no_change","failed","cancelled"];
 const LABELS = { no_change: "no change" };
-const POLL_MS = 2500, TIMEOUT_MS = 8000, LONG_TIMEOUT_MS = 120000, STALE_MS = 10000;
+const POLL_MS = 2500, TIMEOUT_MS = 8000, LONG_TIMEOUT_MS = 120000, STALE_MS = 10000, SETTINGS_MS = 15000;
+const NOTICE_MS = 8000, LOG_KEEP_CHARS = 1 << 20;
 const $ = (id) => document.getElementById(id);
 let project = new URLSearchParams(location.search).get("project");
 let logTarget = null, lastOk = 0, lastError = "", inFlight = null, again = false, timer = null, firstLoad = true;
+let snap = {}; // the latest answer of each polled endpoint, for the project shown
 
-function token() { try { return localStorage.getItem("forgetrain-token") || ""; } catch { return ""; } }
-function setToken(t) { try { localStorage.setItem("forgetrain-token", t); } catch {} }
+let memoryToken = ""; // for browsers without storage
+function token() { try { return localStorage.getItem("forgetrain-token") || memoryToken; } catch { return memoryToken; } }
+function setToken(t) { memoryToken = t; try { localStorage.setItem("forgetrain-token", t); } catch {} }
 // A token generated here, which the server asks for once it has restarted.
 function nextToken() { try { return localStorage.getItem("forgetrain-next-token") || ""; } catch { return ""; } }
 function setNextToken(t) { try { t ? localStorage.setItem("forgetrain-next-token", t) : localStorage.removeItem("forgetrain-next-token"); } catch {} }
@@ -503,31 +580,118 @@ function takeUrlToken() {
 }
 takeUrlToken();
 
+// One dialog asks for the token, however many requests need it: they all wait on the same promise,
+// and polling pauses while it is open.
+let tokenAsk = null, tokenDone = null;
+function askToken() {
+  if (!tokenAsk) tokenAsk = new Promise(resolve => {
+    tokenDone = () => { tokenAsk = null; tokenDone = null; $("tokenDlg").close(); resolve(); loop(); };
+    $("tokenInput").value = "";
+    tokenError(token() ? "The stored token was not accepted." : "");
+    hideTip();
+    $("tokenDlg").showModal();
+    updateLive();
+  });
+  return tokenAsk;
+}
+function tokenError(message) {
+  $("tokenError").textContent = message;
+  $("tokenError").hidden = !message;
+  $("tokenInput").setAttribute("aria-invalid", !!message);
+}
+async function submitToken(ev) {
+  ev.preventDefault();
+  const given = $("tokenInput").value.trim(), button = $("tokenSave");
+  if (!given || button.disabled) return;
+  button.disabled = true; tokenError("");
+  try {
+    const r = await fetch("/api/projects", { headers: { Authorization: "Bearer " + given }, cache: "no-store", signal: AbortSignal.timeout(TIMEOUT_MS) });
+    if (r.status === 401) tokenError("That token was not accepted.");
+    else { setToken(given); tokenDone?.(); }
+  } catch { tokenError("Cannot reach the ForgeTrain server. Try again."); }
+  finally { button.disabled = false; }
+}
+
 // Every request has a timeout, so a stalled connection can never freeze the dashboard.
-async function api(path, opts = {}, timeout = TIMEOUT_MS) {
-  const headers = { "Content-Type": "application/json" };
+async function request(path, opts = {}, timeout = TIMEOUT_MS) {
+  const headers = { "Content-Type": "application/json", ...opts.headers };
   const sent = token();
   if (sent) headers["Authorization"] = "Bearer " + sent;
   if (project) headers["X-ForgeTrain-Project"] = project;
   const ctl = new AbortController();
   const t = setTimeout(() => ctl.abort(), timeout);
-  let r;
+  let r, text;
   try {
     r = await fetch(path, { ...opts, headers, cache: "no-store", signal: ctl.signal });
+    text = await r.text();
   } catch (e) {
     throw new Error(e.name === "AbortError" ? "the server did not answer in time" : "cannot reach the ForgeTrain server");
   } finally { clearTimeout(t); }
   if (r.status === 401) {
-    if (token() !== sent) return api(path, opts, timeout); // another request already got the new one
-    const next = nextToken();
-    if (next && next !== sent) { setToken(next); setNextToken(""); return api(path, opts, timeout); }
-    const tok = prompt("This ForgeTrain server requires an API token:");
-    if (tok) { setToken(tok); return api(path, opts, timeout); }
+    if (token() === sent) { // else another request already got the new one
+      const next = nextToken();
+      if (next && next !== sent) { setToken(next); setNextToken(""); }
+      else await askToken();
+    }
+    return request(path, opts, timeout); // a 401 means nothing was done
   }
-  const text = await r.text();
+  return { r, text };
+}
+
+// Answers of GET requests by project and path, revalidated with their ETag: unchanged ones come back
+// as an empty 304.
+const answers = new Map();
+async function api(path, opts = {}, timeout = TIMEOUT_MS) {
+  const get = !opts.method, key = `${project || ""} ${path}`;
+  const known = get ? answers.get(key) : null;
+  const { r, text } = await request(path, known ? { ...opts, headers: { "If-None-Match": known.etag } } : opts, timeout);
+  if (r.status === 304 && known) return known.data;
   let data; try { data = JSON.parse(text); } catch { data = text; }
   if (!r.ok) throw new Error((data && data.error) || text || r.statusText);
+  const etag = r.headers.get("ETag");
+  if (get && etag) answers.set(key, { etag, data });
   return data;
+}
+
+// ---------------------------------------------------------------- notices and announcements
+// Read by screen readers when it changes: for changes of state, never for running clocks.
+function announce(text) { if ($("announce").textContent !== text) $("announce").textContent = text; }
+// A stack of notices. Information and successes leave by themselves; errors stay until dismissed.
+function notify(text, kind = "info") {
+  const box = $("notices");
+  let n = [...box.children].find(x => x._kind === kind && x._text === text);
+  if (!n) {
+    n = document.createElement("div");
+    n.className = `notice ${kind}`; n._kind = kind; n._text = text;
+    n.setAttribute("role", kind === "error" ? "alert" : "status");
+    const body = document.createElement("span");
+    body.textContent = (kind === "error" ? "Error: " : "") + text;
+    const close = document.createElement("button");
+    close.type = "button"; close.className = "link"; close.textContent = "Dismiss";
+    close.onclick = () => n.remove();
+    n.append(body, close);
+    box.append(n);
+  }
+  clearTimeout(n._timer);
+  if (kind !== "error") n._timer = setTimeout(() => n.remove(), NOTICE_MS);
+}
+const showError = (e) => notify(e.message || String(e), "error");
+const showInfo = (text) => notify(text, "info");
+const showSuccess = (text) => notify(text, "success");
+
+// ---------------------------------------------------------------- pending actions
+// Requests under way, keyed "id:action": their buttons spin and a second click posts nothing.
+const pending = new Set();
+function busyAttr(key) { return pending.has(key) ? ` aria-disabled="true" aria-busy="true"` : ""; }
+function setBusy(el, on) {
+  for (const name of ["aria-disabled", "aria-busy"]) if (on) el.setAttribute(name, "true"); else el.removeAttribute(name);
+}
+async function once(key, run) {
+  if (pending.has(key)) return;
+  pending.add(key); renderData();
+  try { await run(); }
+  catch (e) { showError(e); }
+  finally { pending.delete(key); renderData(); }
 }
 
 // ---------------------------------------------------------------- contextual help
@@ -569,7 +733,6 @@ const HELP = {
   running: "Agents working in this repository right now.",
   spend: "Agent cost reported in the last 24 hours. With a daily budget, no new attempt starts once it is spent.",
   budgetPaused: "New attempts are paused until spending in the last 24 hours drops below the daily budget.",
-  accountsExhausted: "Tasks wait until an account of this provider has usage left again.",
   reports: "Progress reports that could not be sent to ticket connectors. Run: forgetrain connector status",
   base: "Git ref that tasks and trains start from.",
   agent: "Coding agent, its permission preset, and how many agents may run at the same time.",
@@ -602,7 +765,7 @@ const HELP = {
 // Attributes that give an element a tooltip: `key` in HELP and/or `more` (text of this element).
 // `id` identifies the element across re-renders, so an open tooltip and the focus stay on it.
 function tip(key, id, more) {
-  return ` tabindex="0" data-tip-id="${esc(id)}"` + (key ? ` data-tip="${key}"` : "") + (more ? ` data-tip-more="${esc(more)}"` : "");
+  return ` data-tip-id="${esc(id)}"` + (key ? ` data-tip="${key}"` : "") + (more ? ` data-tip-more="${esc(more)}"` : "");
 }
 
 function esc(s) { return String(s ?? "").replace(/[&<>"']/g, c => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[c])); }
@@ -617,25 +780,84 @@ function ago(ts) {
 }
 function money(v) { return "$" + (v < 0.01 && v > 0 ? v.toFixed(4) : v.toFixed(2)); }
 function statusChip(s, running, id, more) {
-  return `<span class="status"${tip(`task:${s}`, id, more)}><span class="dot ${running ? "pulse" : ""}" style="background:var(--s-${s})"></span>${esc(label(s))}</span>`;
+  return `<span class="status" tabindex="0"${tip(`task:${s}`, id, more)}><span class="dot ${running ? "pulse" : ""}" style="background:var(--s-${s})"></span>${esc(label(s))}</span>`;
 }
 const TRAIN_COLORS = { passed: "integrable", partial: "completed", landing: "integrable", landed: "merged", running: "running", dropped: "cancelled", empty: "backlog", interrupted: "cancelled" };
 function trainChip(s, id) {
-  return `<span class="status"${tip(`train:${s}`, `train-${id}-status`)}><span class="dot ${s === "running" ? "pulse" : ""}" style="background:var(--s-${TRAIN_COLORS[s] || "failed"})"></span>${esc(s)}</span>`;
+  return `<span class="status" tabindex="0"${tip(`train:${s}`, `train-${id}-status`)}><span class="dot ${s === "running" ? "pulse" : ""}" style="background:var(--s-${TRAIN_COLORS[s] || "failed"})"></span>${esc(s)}</span>`;
 }
-let bannerTimer = null;
-function showError(e) {
-  const b = $("banner"); b.textContent = e.message || String(e); b.hidden = false; b.classList.remove("warn");
-  clearTimeout(bannerTimer); bannerTimer = setTimeout(() => b.hidden = true, 8000);
+// A selector that finds this control again after its region is drawn anew.
+function focusKey(el) {
+  const attr = (name, value) => `[${name}="${CSS.escape(value)}"]`;
+  if (el.id) return "#" + CSS.escape(el.id);
+  if (el.dataset.tipId) return attr("data-tip-id", el.dataset.tipId);
+  if (el.tagName === "SUMMARY" && el.parentElement.dataset.menu) return `details${attr("data-menu", el.parentElement.dataset.menu)} > summary`;
+  // Not the attributes whose value follows the data.
+  const changing = ["data-tip", "data-tip-more", "data-name", "data-cmd", "data-limit", "data-base"];
+  const own = [...el.attributes].filter(a => a.name === "href" || a.name === "value" || a.name.startsWith("data-") && !changing.includes(a.name));
+  return own.length ? el.tagName.toLowerCase() + own.map(a => attr(a.name, a.value)).join("") : null;
 }
-function showNote(text) { showError(new Error(text)); $("banner").classList.add("warn"); }
+// Changes the content of `root`, keeping its open menus and the focused control.
+function keepState(root, change) {
+  const active = root.contains(document.activeElement) ? document.activeElement : null;
+  const key = active && focusKey(active), row = active?.closest("tr")?._key;
+  const menus = [...root.querySelectorAll("details.menu[open]")].map(m => m.dataset.menu);
+  change();
+  for (const id of menus) { const m = root.querySelector(`details[data-menu="${CSS.escape(id)}"]`); if (m) m.open = true; }
+  if (!key || (active.isConnected && document.activeElement === active)) return;
+  let next = root.querySelector(key);
+  // The control is gone (Queue became Unqueue): stay in its row.
+  if (!next && row) next = [...root.children].find(tr => tr._key === row)?.querySelector(".actions button, .actions summary");
+  next?.focus({ preventScroll: true });
+}
 // Replace a region only when its content changed: keeps focus, open menus and text selection.
 function render(id, html) {
   const el = $(id);
   if (el._html === html) return;
-  const focused = el.contains(document.activeElement) ? document.activeElement.dataset.tipId : null;
-  el._html = html; el.innerHTML = html;
-  if (focused) tipElement(focused)?.focus({ preventScroll: true });
+  keepState(el, () => { el._html = html; el.innerHTML = html; });
+}
+// Table rows by key: untouched rows stay as they are, and a changed row only gets its changed cells.
+function renderRows(body, rows) {
+  keepState(body, () => {
+    const shown = new Map([...body.children].filter(tr => tr._key).map(tr => [tr._key, tr]));
+    const next = rows.map(({ key, html }) => {
+      let tr = shown.get(key);
+      if (tr?._html === html) return tr;
+      const template = document.createElement("template");
+      template.innerHTML = html.trim();
+      const fresh = template.content.firstElementChild;
+      for (const cell of fresh.cells) cell._source = cell.outerHTML;
+      if (tr && tr.cells.length === fresh.cells.length) patchRow(tr, fresh); else tr = fresh;
+      tr._key = key; tr._html = html;
+      return tr;
+    });
+    const kept = new Set(next);
+    for (const tr of [...body.children]) if (!kept.has(tr)) tr.remove();
+    // Only rows that are out of place move.
+    let at = body.firstElementChild;
+    for (const tr of next) if (tr === at) at = at.nextElementSibling; else body.insertBefore(tr, at);
+  });
+}
+function patchRow(tr, fresh) {
+  for (const name of ["class", "style"]) {
+    const value = fresh.getAttribute(name);
+    if (value === null) tr.removeAttribute(name); else if (tr.getAttribute(name) !== value) tr.setAttribute(name, value);
+  }
+  [...fresh.cells].forEach((cell, i) => { if (tr.cells[i]._source !== cell._source) tr.cells[i].replaceWith(cell); });
+}
+
+// A section that could not be loaded says so, with a button to try again.
+const SECTIONS = { tasks: "the tasks", trains: "the trains", events: "the activity", accounts: "the accounts", providers: "the agent CLIs", github: "GitHub", remote: "remote access", system: "the server resources", settings: "the settings" };
+function sectionError(name, message) {
+  const id = "err-" + name;
+  render(id, message ? `<span>Could not load ${SECTIONS[name]}: ${esc(message)}</span><button type="button" data-retry="${name}">Retry</button>` : "");
+  $(id).hidden = !message;
+}
+function retrySection(el) {
+  const name = el.dataset.retry;
+  const lazy = { log: loadLog, providers: loadProviders, github: loadGithub, remote: loadRemote, system: loadSystem, settings: loadSettings }[name];
+  setBusy(el, true);
+  Promise.resolve(lazy ? lazy(true) : refresh()).finally(() => setBusy(el, false));
 }
 
 // " until <time>" when the pause of this kind is expected to end by itself.
@@ -649,18 +871,28 @@ function saverBanners(st) {
   const banners = [], u = st.unlanded, v = st.validated;
   const always = `<button type="button" data-landalways="${esc(st.base)}"${tip("", "always-land", `Set integration.land = "push": each accepted train fast-forwards ${st.base}, never forced.`)}>Always land</button>`;
   if (v && !u && st.land === "manual") {
-    const now = v.train ? `<button type="button" class="primary" data-landtrain="${esc(v.train)}" data-base="${esc(st.base)}"${st.train_running ? " disabled" : ""}${tip("", "validated-land", `Fast-forward ${st.base} with train ${v.train} (and those it is stacked on). Never forced.`)}>Land now</button>` : "";
-    banners.push(`<div class="banner warn"><span><b>${v.count} ${v.count === 1 ? "task" : "tasks"} validated, not on ${esc(st.base)}.</b></span>${now}${always}</div>`);
+    const now = v.train ? `<button type="button" class="primary" data-landtrain="${esc(v.train)}" data-base="${esc(st.base)}"${st.train_running ? " disabled" : ""}${busyAttr(`${v.train}:land`)}${tip("", "validated-land", `Fast-forward ${st.base} with train ${v.train} (and those it is stacked on). Never forced.`)}>Land now</button>` : "";
+    banners.push(`<div class="banner warn b-validated"><span><b>${v.count} ${v.count === 1 ? "task" : "tasks"} validated, not on ${esc(st.base)}.</b></span>${now}${always}</div>`);
   }
   if (u) {
-    const land = st.land === "manual" && u.train ? `<button type="button" class="primary" data-landtrain="${esc(u.train)}" data-base="${esc(st.base)}"${st.train_running ? " disabled" : ""}${tip("", "unlanded-land", `Fast-forward ${st.base} with train ${u.train} (and those it is stacked on). Never forced.`)}>Land now</button>` : "";
-    banners.push(`<div class="banner warn"><span><b>${u.count} tasks waiting to land.</b> No new agent run starts while more than ${u.max} wait${st.land === "manual" ? "" : "; automatic landing is failing (see the trains)"}.</span>${land}${st.land === "manual" ? always : ""}</div>`);
+    const land = st.land === "manual" && u.train ? `<button type="button" class="primary" data-landtrain="${esc(u.train)}" data-base="${esc(st.base)}"${st.train_running ? " disabled" : ""}${busyAttr(`${u.train}:land`)}${tip("", "unlanded-land", `Fast-forward ${st.base} with train ${u.train} (and those it is stacked on). Never forced.`)}>Land now</button>` : "";
+    banners.push(`<div class="banner warn b-unlanded"><span><b>${u.count} tasks waiting to land.</b> No new agent run starts while more than ${u.max} wait${st.land === "manual" ? "" : "; automatic landing is failing (see the trains)"}.</span>${land}${st.land === "manual" ? always : ""}</div>`);
   }
   if (st.budget_paused && st.budget_banner) {
-    banners.push(`<div class="banner warn"><span><b>Daily budget reached:</b> ${money(st.spend.last_24h)} of ${money(st.spend.daily_budget)} spent in the last 24 hours. Paused${resumes(st, "budget")}: new agent runs (${st.counts.ready || 0} ready task(s) waiting) and reviews of failures.</span>` +
+    banners.push(`<div class="banner warn b-budget"><span><b>Daily budget reached:</b> ${money(st.spend.last_24h)} of ${money(st.spend.daily_budget)} spent in the last 24 hours. Paused${resumes(st, "budget")}: new agent runs (${st.counts.ready || 0} ready task(s) waiting) and reviews of failures.</span>` +
       `<button type="button" data-budget="${st.spend.daily_budget}" data-tip-id="budget-raise">Raise the cap…</button><button type="button" data-budget="remove" data-tip-id="budget-remove">Remove the cap</button></div>`);
   }
+  if (st.accounts_exhausted) {
+    banners.push(`<div class="banner warn b-accounts"><span><b>All ${esc(st.provider)} accounts are out of usage</b>${resumes(st, "accounts")}. Tasks wait until one has usage left again. ${esc(st.accounts_exhausted)}</span></div>`);
+  }
   return banners.join("");
+}
+let shownBanners = new Set();
+function renderBanners(st) {
+  render("savers", saverBanners(st));
+  const banners = [...$("savers").children];
+  for (const b of banners) if (!shownBanners.has(b.className)) announce(b.querySelector("b").textContent);
+  shownBanners = new Set(banners.map(b => b.className));
 }
 
 async function alwaysLand(base) {
@@ -676,10 +908,10 @@ async function raiseTaskBudget(id) {
   if (v === null) return;
   const usd = Number(v);
   if (!(usd > (t?.cost_usd || 0))) { showError(new Error(`Enter an amount above what it already spent (${money(t?.cost_usd || 0)}).`)); return; }
-  try {
+  await once(`${id}:budget`, async () => {
     await api(`/api/tasks/${id}/budget`, { method: "POST", body: JSON.stringify({ max_budget_usd: usd }) });
     await act(id, "retry");
-  } catch (e) { showError(e); }
+  });
 }
 
 // Saves settings, asking first when applying them stops running work. Null if the user declines.
@@ -725,18 +957,52 @@ async function saveSetting(name, changes) {
       showSettings(name, saved);
       $("settingsNote").textContent = "Changes saved to ForgeTrain.toml";
     }
-  } finally { saving = false; updateSettingsButtons(); loadSettings(); refresh(); }
+  } finally { saving = false; updateSettingsButtons(); loadSettings(true); refresh(); }
 }
 
-async function act(id, action, body = {}) {
+function act(id, action, body = {}) {
   // Re-integrating runs git (and fetches the base), which can take a while.
   const timeout = ["reintegrate","retry","retry-dependency"].includes(action) ? LONG_TIMEOUT_MS : TIMEOUT_MS;
-  try {
-    const t = await api(`/api/tasks/${id}/${action}`, { method: "POST", body: JSON.stringify(body) }, timeout);
-    if (t.chosen) showNote(`Task ${id}, chosen: ${t.chosen}`);
-  }
-  catch (e) { showError(e); }
-  refresh();
+  return once(`${id}:${action}`, async () => {
+    try {
+      const t = await api(`/api/tasks/${id}/${action}`, { method: "POST", body: JSON.stringify(body) }, timeout);
+      if (t.chosen) showInfo(`Task ${id}, chosen: ${t.chosen}`);
+    } catch (e) { showError(e); }
+    // Still spinning until the page shows the result.
+    await refresh();
+  });
+}
+function split(id) {
+  return once(`${id}:split`, async () => {
+    await api(`/api/tasks/${id}/split`, { method: "POST", body: "{}" });
+    openLog(`/api/tasks/${id}/log`, `Task ${id} · split`);
+    await refresh();
+  });
+}
+function landTrain(id, base) {
+  if (!confirm(`Land train ${id}? ${base} is fast-forwarded to it (and the trains it is stacked on land first).`)) return;
+  once(`${id}:land`, async () => {
+    try { await api(`/api/trains/${id}/land`, { method: "POST", body: "{}" }, LONG_TIMEOUT_MS); }
+    catch (e) { showError(e); }
+    await refresh();
+  });
+}
+function dropTrain(id) {
+  if (!confirm(`Drop train ${id}? Its tasks (and those of trains stacked on it) go back to completed.`)) return;
+  once(`${id}:drop`, async () => {
+    try { await api(`/api/trains/${id}/drop`, { method: "POST", body: "{}" }); }
+    catch (e) { showError(e); }
+    await refresh();
+  });
+}
+function runTrain() {
+  return once("train:run", async () => {
+    try {
+      await api("/api/trains", { method: "POST", body: "{}" });
+      await new Promise(res => setTimeout(res, 300));
+    } catch (e) { showError(e); }
+    await refresh();
+  });
 }
 
 const MENU = {
@@ -753,7 +1019,8 @@ const MENU = {
   "execution-auto": ["Run where the project says", "Follow the default execution"],
 };
 function actionsFor(t, waits) {
-  const b = (a, text, why) => `<button data-id="${t.id}" data-act="${a}"${why ? tip("", `task-${t.id}-do-${a}`, why) : ""}>${text}</button>`;
+  const busy = (a) => busyAttr(`${t.id}:${a}`);
+  const b = (a, text, why) => `<button type="button" data-id="${t.id}" data-act="${a}"${busy(a)}${why ? tip("", `task-${t.id}-do-${a}`, why) : ""}>${text}</button>`;
   const main = [], more = [];
   const blocked = waits.length && ["backlog","ready"].includes(t.status);
   if (t.waiting_kind === "blocked") main.push(b("retry-dependency", "Retry dependency", `Retry ${(t.blocked_by || []).join(", ")}, each the way that fits its failure.`));
@@ -778,48 +1045,113 @@ function actionsFor(t, waits) {
     more.push(...["local", "cloud", "auto"].filter(x => x !== (t.execution || "auto")).map(x => `execution-${x}`));
   }
   if (more.length) {
-    main.push(`<details class="menu" data-menu="${t.id}"><summary aria-label="More actions for ${t.id}">More</summary><div class="pop">` +
-      more.map(a => `<button data-id="${t.id}" data-act="${a}">${MENU[a][0]}<span class="hint">${MENU[a][1]}</span></button>`).join("") +
+    const working = more.some(a => pending.has(`${t.id}:${a}`));
+    main.push(`<details class="menu" data-menu="${t.id}"><summary aria-label="More actions for ${t.id}"${working ? ` aria-busy="true"` : ""}>More</summary><div class="pop">` +
+      more.map(a => `<button type="button" data-id="${t.id}" data-act="${a}"${busy(a)}>${MENU[a][0]}<span class="hint">${MENU[a][1]}</span></button>`).join("") +
       `</div></details>`);
   }
   return main.join("");
 }
 
 // ---------------------------------------------------------------- editing a task
-let editing = null; // the task as it was when the dialog opened
+// The task being edited: its fields as the dialog opened, to send only what the user changes.
+let editing = null, editDeps = new Set();
 function openEdit(id) {
-  editing = allTasks?.find(t => t.id === id);
-  if (!editing) return;
+  const t = allTasks?.find(x => x.id === id);
+  if (!t) return;
   $("editHeading").textContent = `Edit task ${id}`;
-  $("editTitle").value = editing.title;
-  $("editDesc").value = editing.description;
-  // What the fields hold now (they normalize line breaks), to send only what the user changes.
-  editing = { id, title: $("editTitle").value, description: $("editDesc").value, status: editing.status };
-  $("editNote").hidden = editing.status !== "running";
+  $("editTitle").value = t.title;
+  $("editDesc").value = t.description;
+  $("editPriority").value = t.priority ?? "";
+  $("editModel").value = t.model || "";
+  $("editBudget").value = t.max_budget_usd || "";
+  $("editLabels").value = (t.labels || []).join(", ");
+  // A task cannot go under itself or its own subtasks.
+  const inside = (x) => x && (x.id === id || inside(allTasks.find(p => p.id === x.parent_id)));
+  const parents = allTasks.filter(x => x.id === t.parent_id || !inside(x) && !["running","completed","integrable","merged"].includes(x.status)).reverse();
+  $("editParent").innerHTML = `<option value="">None</option>` + parents.map(x => `<option value="${x.id}">${esc(taskName(x))}</option>`).join("");
+  $("editParent").value = t.parent_id || "";
+  editDeps = new Set(t.depends_on || []);
+  $("editDepSearch").value = "";
+  editing = { id, depends: [...editDeps] };
+  renderDepPicker();
+  // Read back from the fields, which normalize line breaks.
+  editing.start = editValues();
+  $("editNote").hidden = t.status !== "running";
   $("editError").hidden = true;
   $("editSave").disabled = false;
   $("editDlg").showModal();
 }
+const taskName = (t) => `${t.id} · ${t.title.slice(0, 60)}${t.title.length > 60 ? "…" : ""}`;
+// The chosen dependencies come first; the checkboxes keep their place while the dialog is open.
+function renderDepPicker() {
+  const q = $("editDepSearch").value.trim().toLowerCase(), first = new Set(editing.depends);
+  const others = allTasks.filter(t => t.id !== editing.id).reverse()
+    .sort((a, b) => first.has(b.id) - first.has(a.id))
+    .filter(t => !q || matchesSearch(t, q));
+  $("editDeps").innerHTML = others.length ? others.map(t =>
+    `<label><input type="checkbox" value="${t.id}"${editDeps.has(t.id) ? " checked" : ""}><span><span class="mono">${t.id}</span> ${esc(t.title.slice(0, 80))} <span class="small">${esc(label(stateOf(t)))}</span></span></label>`).join("")
+    : `<span class="small">No task matches.</span>`;
+  $("editDepsCount").textContent = editDeps.size ? `(${editDeps.size})` : "";
+}
+function editValues() {
+  return {
+    title: $("editTitle").value, description: $("editDesc").value, priority: $("editPriority").value.trim(),
+    model: $("editModel").value.trim(), budget: $("editBudget").value.trim(),
+    labels: splitList($("editLabels").value).join(","), parent: $("editParent").value, depends_on: [...editDeps].sort().join(","),
+  };
+}
+const splitList = (text) => text.split(",").map(x => x.trim()).filter(Boolean);
+function editDirty() {
+  return !!editing && (JSON.stringify(editValues()) !== JSON.stringify(editing.start) || $("editPriority").validity.badInput);
+}
+function closeEdit() {
+  if (editDirty() && !confirm("Discard your changes to this task?")) return;
+  $("editDlg").close();
+}
+// The request body for what changed, or null after showing why a field is not valid.
+function editChanges() {
+  const now = editValues(), was = editing.start, body = {};
+  const changed = (key) => now[key] !== was[key];
+  const invalid = (field, message) => { editError(message); $(field).focus(); return null; };
+  const priority = now.priority === "" ? null : Number(now.priority);
+  if ($("editPriority").validity.badInput || priority !== null && !(Number.isInteger(priority) && priority >= 0))
+    return invalid("editPriority", "Priority must be a whole number from 0, or empty.");
+  const budget = now.budget === "" ? 0 : Number(now.budget);
+  if (changed("budget") && !(Number.isFinite(budget) && budget >= 0))
+    return invalid("editBudget", "Budget must be a positive number of US dollars, or empty.");
+  if (changed("title")) body.title = now.title;
+  if (changed("description")) body.description = now.description;
+  if (changed("priority")) body.priority = priority;
+  if (changed("model")) body.model = now.model;
+  if (changed("budget")) body.max_budget_usd = budget;
+  if (changed("labels")) body.labels = splitList(now.labels);
+  if (changed("parent")) body.parent_id = now.parent || null;
+  if (changed("depends_on")) body.depends_on = splitList(now.depends_on);
+  return body;
+}
+function editError(message) { $("editError").textContent = message; $("editError").hidden = false; }
 async function saveEdit(ev) {
   ev.preventDefault();
-  const { id } = editing, body = {};
-  if ($("editTitle").value !== editing.title) body.title = $("editTitle").value;
-  if ($("editDesc").value !== editing.description) body.description = $("editDesc").value;
+  if ($("editSave").disabled) return;
+  const { id } = editing, body = editChanges();
+  if (!body) return;
   if (!Object.keys(body).length) { $("editDlg").close(); return; }
   $("editSave").disabled = true;
   try {
     await api(`/api/tasks/${id}/edit`, { method: "POST", body: JSON.stringify(body) });
     $("editDlg").close();
+    showSuccess(`Task ${id} saved.`);
     refresh();
   } catch (e) {
-    // Shown in the dialog (the page banner is behind it), which keeps what was typed.
-    $("editError").textContent = e.message; $("editError").hidden = false;
+    // Shown in the dialog (notices are behind it), which keeps what was typed.
+    editError(e.message);
   } finally { $("editSave").disabled = false; }
 }
 
 // ---------------------------------------------------------------- epics and dependencies
 const DONE = ["integrable","merged","no_change"];
-const EDITABLE = ["backlog","ready","running","failed","cancelled"]; // title and description
+const EDITABLE = ["backlog","ready","running","failed","cancelled"]; // the server refuses a new title or description otherwise
 // What a task is really doing: epics (tasks with subtasks) have a status derived from them.
 function stateOf(t) { return t.derived_status || t.status; }
 // "blocked" has no filter of its own: it counts and is filtered as failed.
@@ -877,10 +1209,10 @@ function treeRows(matches, byId) {
   const rows = (t, depth) => {
     const subtasks = children.get(t.id) || [];
     const open = !!t.progress && epicOpen(t.id);
-    return taskRow(t, { depth, open, shown: subtasks.length, waits: waitingFor(t, byId), byId }) +
-      (open ? subtasks.map(c => rows(c, depth + 1)).join("") : "");
+    const row = { key: t.id, html: taskRow(t, { depth, open, shown: subtasks.length, waits: waitingFor(t, byId), byId }) };
+    return [row, ...(open ? subtasks.flatMap(c => rows(c, depth + 1)) : [])];
   };
-  return roots.map(t => rows(t, 0)).join("");
+  return roots.flatMap(t => rows(t, 0));
 }
 function disclosure(t, { open, shown }) {
   const total = t.progress.total, hidden = total - shown;
@@ -914,7 +1246,7 @@ function taskRow(t, tree) {
   const changed = files.length ? `<span class="small"${tip("files", `task-${t.id}-files`, files.join("\n"))}>${files.length} ${files.length === 1 ? "file" : "files"} changed</span>` : "";
   const sub = [ticket, t.branch ? `<span class="mono small">${esc(t.branch)}</span>` : "", changed,
     t.attempts > 0 || t.cost_usd > 0 || t.progress ? `<button class="link" data-log="${t.id}" data-name="${esc(t.title)}">View log</button>` : "",
-    EDITABLE.includes(t.status) ? `<button class="link" data-edit="${t.id}" aria-label="Edit task ${t.id}"${tip("", `task-${t.id}-edit`, "Change its title and description.")}>Edit</button>` : ""].filter(Boolean).join("");
+    EDITABLE.includes(t.status) ? `<button class="link" data-edit="${t.id}" aria-label="Edit task ${t.id}"${tip("", `task-${t.id}-edit`, "Change its title, description, priority, dependencies and more.")}>Edit</button>` : ""].filter(Boolean).join("");
   const cost = t.cost_usd > 0 ? `<div${tip("cost", `task-${t.id}-cost`)}>${money(t.cost_usd)}${t.max_budget_usd ? ` / ${money(t.max_budget_usd)}` : ""}</div>` : "";
   const { review_cost_usd: reviews = 0, fix_cost_usd: fixes = 0, fix } = t.recovery || {};
   const recovery = reviews || fixes ? `<div${tip("recovery", `task-${t.id}-recovery`)}>review ${money(reviews)}${fixes ? ` · fix ${money(fixes)}` : ""}</div>` : "";
@@ -1016,7 +1348,6 @@ function renderTasks() {
   if (!view || !allTasks) return;
   // Pressed states are set on the existing buttons, so the focused one stays focused.
   for (const b of $("statusChips").children) b.setAttribute("aria-pressed", view.statuses.has(b.dataset.chip));
-  for (const b of $("counts").children) b.setAttribute("aria-pressed", view.statuses.size === 1 && view.statuses.has(b.dataset.filter));
   const q = view.q.trim().toLowerCase();
   const byStatus = (t) => view.statuses.has(filterState(t));
   const bySearch = (t) => !q || matchesSearch(t, q);
@@ -1026,21 +1357,32 @@ function renderTasks() {
   render("tasksNote", total ? `${rows.length} of ${total} ${total === 1 ? "task" : "tasks"}` +
     (rows.length && rows.length < total ? ` · <button class="link" data-showall>show all</button>` : "") : "");
   renderBulk(rows);
-  const openMenu = document.querySelector("#tasks details.menu[open]")?.dataset.menu;
-  const focusedEpic = document.activeElement?.dataset.epic;
-  render("tasks", rows.length ? treeRows(rows, new Map(allTasks.map(t => [t.id, t])))
-    : `<tr><td colspan="5" class="empty">${total ? `${emptyReason(byStatus, bySearch)} <button data-showall>Show all tasks</button>`
-      : "No tasks yet. Add one above, import tickets, or ask your coding agent through the MCP server."}</td></tr>`);
-  if (openMenu) { const m = document.querySelector(`details.menu[data-menu="${openMenu}"]`); if (m) m.open = true; }
-  if (focusedEpic) document.querySelector(`#tasks [data-epic="${focusedEpic}"]`)?.focus({ preventScroll: true });
+  renderRows($("tasks"), rows.length ? treeRows(rows, new Map(allTasks.map(t => [t.id, t])))
+    : [{ key: "empty", html: `<tr><td colspan="5" class="empty">${total ? `${emptyReason(byStatus, bySearch)} <button type="button" data-showall>Show all tasks</button>`
+      : "No tasks yet. Add one above, import tickets, or ask your coding agent through the MCP server."}</td></tr>` }]);
+}
+// The status chips show how many tasks each filter has.
+function renderChips(tasks) {
+  for (const b of $("statusChips").children) {
+    const s = b.dataset.chip;
+    // Counted like the filters match, so an epic counts under the status its row shows.
+    const n = tasks.filter(t => filterState(t) === s).length;
+    const count = b.querySelector(".n");
+    if (count.textContent !== String(n)) count.textContent = n;
+    b.classList.toggle("zero", !n);
+    b.classList.toggle("alert", s === "failed" && n > 0);
+  }
 }
 // Actions over the failed tasks the filters list.
-let bulkTargets = { "retry-smart": [], reintegrate: [] }, bulkBusy = false;
+let bulkTargets = { "retry-smart": [], reintegrate: [] };
 function renderBulk(rows) {
   const failed = rows.filter(t => t.status === "failed" && !t.progress);
   bulkTargets = { "retry-smart": failed, reintegrate: failed.filter(t => t.retry?.action === "reintegrate") };
+  const running = Object.keys(bulkTargets).some(a => pending.has(`bulk:${a}`));
+  // One bulk action at a time: its button spins and the other waits.
+  const state = (action) => busyAttr(`bulk:${action}`) || (running ? " disabled" : "");
   const button = (action, text, why) => bulkTargets[action].length
-    ? `<button type="button" data-bulk="${action}"${bulkBusy ? " disabled" : ""}${tip("", `bulk-${action}`, why)}>${text} (${bulkTargets[action].length})</button>` : "";
+    ? `<button type="button" data-bulk="${action}"${state(action)}${tip("", `bulk-${action}`, why)}>${text} (${bulkTargets[action].length})</button>` : "";
   render("bulk", button("retry-smart", "Retry all failed", "Retry each failed task listed the way that fits its failure: re-integrate or keep the branch.") +
     button("reintegrate", "Re-integrate all conflicts", "No agent: rebase the branches rejected for a merge conflict onto the integration tip. Those that still conflict stay failed."));
 }
@@ -1052,13 +1394,15 @@ async function runBulk(action) {
       (count("retry") ? `\n${count("retry")} run again` : "") +
       (count("retry-fresh") ? `\n${count("retry-fresh")} retried from scratch (stale branch)` : "");
   if (!tasks.length || !confirm(plan)) return;
-  bulkBusy = true; renderTasks();
-  try {
-    const r = await api("/api/tasks/bulk", { method: "POST", body: JSON.stringify({ action, ids: tasks.map(t => t.id) }) }, LONG_TIMEOUT_MS);
-    const failed = r.results.filter(x => !x.ok);
-    if (failed.length) showError(new Error(`${failed.length} of ${r.results.length} not done. ${failed.map(x => x.message).join(" · ")}`));
-  } catch (e) { showError(e); }
-  finally { bulkBusy = false; renderTasks(); refresh(); }
+  await once(`bulk:${action}`, async () => {
+    try {
+      const r = await api("/api/tasks/bulk", { method: "POST", body: JSON.stringify({ action, ids: tasks.map(t => t.id) }) }, LONG_TIMEOUT_MS);
+      const failed = r.results.filter(x => !x.ok);
+      if (failed.length) showError(new Error(`${failed.length} of ${r.results.length} not done. ${failed.map(x => x.message).join(" · ")}`));
+      else showSuccess(`${r.results.length} task(s) done.`);
+    } catch (e) { showError(e); }
+    await refresh();
+  });
 }
 async function cleanMerged() {
   const btn = $("cleanBtn"), path = "/api/clean/merged-branches";
@@ -1087,86 +1431,117 @@ async function cleanMerged() {
 function renderParents() {
   const el = $("parent"), chosen = el.value;
   const options = allTasks.filter(t => t.id === chosen || !["running","completed","integrable","merged"].includes(t.status)).reverse();
-  render("parent", `<option value="">None</option>` + options.map(t =>
-    `<option value="${t.id}">${t.id} · ${esc(t.title.slice(0, 60))}${t.title.length > 60 ? "…" : ""}</option>`).join(""));
+  render("parent", `<option value="">None</option>` + options.map(t => `<option value="${t.id}">${esc(taskName(t))}</option>`).join(""));
   el.value = chosen;
   if (el.selectedIndex < 0) el.value = "";
 }
 
+const POLLED = { projects: "/api/projects", accounts: "/api/accounts", status: "/api/status", tasks: "/api/tasks", trains: "/api/trains", events: "/api/events?limit=40" };
+// What each section of the page needs.
+const NEEDS = { tasks: ["tasks", "status"], trains: ["trains", "status"], events: ["events"], accounts: ["accounts", "status"] };
+
+// The project switcher. Options are updated in place, so an open list stays open.
+function renderProjects(list) {
+  const sel = $("projectSelect"), names = list.map(p => p.name).join("\n");
+  sel.hidden = list.length < 2;
+  if (sel._names !== names) { sel._names = names; sel.replaceChildren(...list.map(p => new Option(p.name, p.name))); }
+  list.forEach((p, i) => {
+    const text = p.name + (p.active ? ` · ${p.active} running` : "") + (p.counts.failed ? ` · ${p.counts.failed} failed` : "");
+    if (sel.options[i].textContent !== text) sel.options[i].textContent = text;
+  });
+  if (project && sel.value !== project) sel.value = project;
+  activeAgents = list.reduce((n, p) => n + p.active, 0);
+}
+function renderStatus(st) {
+  document.documentElement.style.setProperty("--head-h", document.querySelector("header").offsetHeight + "px");
+  const repoName = st.repo.split(/[\\/]/).pop();
+  render("configMeta", `<span><b>${esc(repoName)}</b></span><span${tip("base", "meta-base")}>base <b>${esc(st.base)}</b></span>` +
+    `<span${tip("agent", "meta-agent")}>agent <b>${esc(st.provider)}</b> (${esc(st.permissions)}) × ${st.max_parallel}</span>` +
+    `<span${tip("isolation", "meta-isolation")}>isolation <b>${esc(st.isolation)}</b>${st.chain ? " · chained" : ""}</span>`);
+  // A pause with its own banner is not repeated here.
+  render("meta", `<span><b>${esc(repoName)}</b></span>` +
+    `<span${tip("running", "meta-running")}>${st.active.length} running${st.train_running ? " · <b>train running</b>" : ""}</span>` +
+    `<span${tip("spend", "meta-spend")}>spent <b>$${st.spend.last_24h.toFixed(2)}</b>/24h${st.spend.daily_budget > 0 ? ` of $${st.spend.daily_budget.toFixed(2)}` : ""}</span>` +
+    (st.budget_paused && !st.budget_banner ? `<span${tip("budgetPaused", "meta-budget")}><b>${esc(st.budget_paused)}${resumes(st, "budget") && ` · paused${resumes(st, "budget")}`}</b></span>` : "") +
+    (st.reports.failed ? `<span${tip("reports", "meta-reports")}><b>${st.reports.failed} ticket report(s) failed</b></span>` : "") +
+    (st.shutting_down ? `<span><b>stopping…</b></span>` : ""));
+  renderBanners(st);
+  document.title = `ForgeTrain · ${st.project || repoName}` + (st.active.length ? ` (${st.active.length} running)` : "");
+  const tb = $("trainBtn"), starting = pending.has("train:run");
+  setBusy(tb, starting);
+  tb.disabled = !starting && (st.train_running || !st.counts.completed);
+  tb.title = st.train_running ? "A train is already running"
+    : !st.counts.completed ? "No completed tasks to integrate yet"
+    : `Integrate ${st.counts.completed} completed task(s) into a validated candidate branch`;
+  $("importBtn").hidden = !st.connectors.some(c => c.import);
+}
+function renderTrains(trains, st) {
+  render("trains", trains.length ? trains.slice(0, 8).map(t => `<div class="item">
+    <div class="top"><span class="mono">${t.id}</span>${trainChip(t.status, t.id)}</div>
+    <div class="mono small">${esc(t.branch)}</div>
+    <div class="small">${t.details ? esc(t.details) + " · " : ""}${ago(t.created_at)}</div>
+    ${t.parent ? `<div class="small">stacked on <span class="mono">${esc(t.parent)}</span></div>` : ""}
+    ${t.pr_url ? `<div><a href="${esc(t.pr_url)}" target="_blank" rel="noopener">Pull request</a></div>` : ""}
+    <div class="sub"><button type="button" class="link" data-trainlog="${t.id}"${tip("", `train-${t.id}-log`, "Show what the train merged and checked.")}>View log</button>
+    ${st.land === "manual" && ["passed","partial","landing"].includes(t.status) ? `<button type="button" class="link" data-landtrain="${t.id}" data-base="${esc(st.base)}"${st.train_running ? " disabled" : ""}${busyAttr(`${t.id}:land`)}${tip("", `train-${t.id}-land`, `Fast-forward ${st.base} with this candidate (and those it is stacked on). Never forced; if the target moved, it is rebuilt and checked again first.`)}>Land</button>` : ""}
+    ${["passed","partial","landing"].includes(t.status) ? `<button type="button" class="link" data-droptrain="${t.id}"${busyAttr(`${t.id}:drop`)}${tip("", `train-${t.id}-drop`, "Discard this candidate; its tasks are integrated again later.")}>Drop</button>` : ""}</div></div>`).join("")
+    : `<div class="empty">Completed tasks are integrated here.</div>`);
+}
+function renderEvents(events) {
+  render("events", events.length ? events.map(e => `<div class="item"><span class="small">${ago(e.created_at)}</span>
+    <span class="mono">${e.task_id || (e.train_id ? "train " + e.train_id : "")}</span> <span class="kind" title="${esc(e.kind)}">${esc(e.label || e.kind)}</span>
+    <span class="small">${esc(String(e.details).replaceAll(" -> ", " → ").slice(0, 160))}</span></div>`).join("")
+    : `<div class="empty">Nothing has happened yet.</div>`);
+}
+// Draws whatever of the page has data; also after a button starts or ends its request.
+function renderData() {
+  const { projects, accounts, status: st, tasks, trains, events } = snap;
+  if (trains) runningTrains = new Set(trains.filter(t => t.status === "running").map(t => t.id));
+  if (st) renderStatus(st);
+  if (projects) renderProjects(projects);
+  if (tasks && st) {
+    if (firstLoad) { $("newWrap").open = !tasks.length; firstLoad = false; }
+    allTasks = tasks;
+    useProjectView(st.project);
+    renderChips(tasks);
+    renderTasks();
+    renderParents();
+  }
+  if (accounts && st) renderAccounts(accounts, st);
+  if (trains && st) renderTrains(trains, st);
+  if (events) renderEvents(events);
+}
+// Takes the answers of one poll; each section that failed says so and the others are still updated.
+function applyAnswers(results) {
+  const failed = {}, names = Object.keys(POLLED);
+  results.forEach((r, i) => { if (r.status === "fulfilled") snap[names[i]] = r.value; else failed[names[i]] = r.reason.message; });
+  // It was detached. While its settings are saved, the server detaches it only to reload it.
+  if (Object.values(failed).some(m => /^unknown project/.test(m)) && !saving) { selectProject(null); again = true; return; }
+  if (!failed.status) lastOk = Date.now();
+  lastError = failed.status || "";
+  defaultExecution = snap.status?.default_execution || "local";
+  if (!project && snap.status) project = snap.status.project;
+  renderData();
+  const down = Object.keys(failed).length === names.length;
+  for (const [section, needs] of Object.entries(NEEDS)) {
+    const error = needs.map(n => failed[n]).find(Boolean), empty = needs.some(n => !snap[n]);
+    // While the server cannot be reached at all, the banner at the top says it once.
+    sectionError(section, error && (empty || !down) ? error : "");
+  }
+}
+
 async function refresh() {
+  if (tokenAsk) return;
   // Never stack requests on a slow connection; a change made meanwhile (project, action) re-runs it once.
   if (inFlight) { again = true; return inFlight; }
   inFlight = (async () => {
     try {
-      const [projects, accounts, st, tasks, trains, events] = await Promise.all([
-        api("/api/projects"), api("/api/accounts"), api("/api/status"), api("/api/tasks"), api("/api/trains"), api("/api/events?limit=40"),
-      ]);
-      lastOk = Date.now(); lastError = "";
-      defaultExecution = st.default_execution || "local";
-      if (!project) project = st.project;
-      $("projects").hidden = projects.length < 2;
-      render("projects", projects.map(p => {
-        const running = p.active, failed = p.counts.failed || 0;
-        return `<button data-project="${esc(p.name)}" aria-current="${p.name === st.project}" title="${esc(p.repo)}">${esc(p.name)}` +
-          (running ? `<span class="badge run" title="${running} running">${running}</span>` : "") +
-          (failed ? `<span class="badge bad" title="${failed} failed">${failed}</span>` : "") + `</button>`;
-      }).join(""));
-      document.documentElement.style.setProperty("--head-h", document.querySelector("header").offsetHeight + "px");
-      const repoName = st.repo.split(/[\\/]/).pop();
-      render("configMeta", `<span><b>${esc(repoName)}</b></span><span${tip("base", "meta-base")}>base <b>${esc(st.base)}</b></span>` +
-        `<span${tip("agent", "meta-agent")}>agent <b>${esc(st.provider)}</b> (${esc(st.permissions)}) × ${st.max_parallel}</span>` +
-        `<span${tip("isolation", "meta-isolation")}>isolation <b>${esc(st.isolation)}</b>${st.chain ? " · chained" : ""}</span>`);
-      render("meta", `<span><b>${esc(repoName)}</b></span>` +
-        `<span${tip("running", "meta-running")}>${st.active.length} running${st.train_running ? " · <b>train running</b>" : ""}</span>` +
-        `<span${tip("spend", "meta-spend")}>spent <b>$${st.spend.last_24h.toFixed(2)}</b>/24h${st.spend.daily_budget > 0 ? ` of $${st.spend.daily_budget.toFixed(2)}` : ""}</span>` +
-        (st.budget_paused ? `<span${tip("budgetPaused", "meta-budget")}><b>${esc(st.budget_paused)}${resumes(st, "budget") && ` · paused${resumes(st, "budget")}`}</b></span>` : "") +
-        (st.accounts_exhausted ? `<span${tip("accountsExhausted", "meta-accounts", st.accounts_exhausted)}><b>all ${esc(st.provider)} accounts are out of usage${resumes(st, "accounts")}</b></span>` : "") +
-        (st.reports.failed ? `<span${tip("reports", "meta-reports")}><b>${st.reports.failed} ticket report(s) failed</b></span>` : "") +
-        (st.shutting_down ? `<span><b>stopping…</b></span>` : ""));
-      render("savers", saverBanners(st));
-      document.title = `ForgeTrain · ${st.project || repoName}` + (st.active.length ? ` (${st.active.length} running)` : "");
-      activeAgents = projects.reduce((n, p) => n + p.active, 0);
-      const tb = $("trainBtn");
-      tb.disabled = st.train_running || !st.counts.completed;
-      tb.title = st.train_running ? "A train is already running"
-        : !st.counts.completed ? "No completed tasks to integrate yet"
-        : `Integrate ${st.counts.completed} completed task(s) into a validated candidate branch`;
-      $("importBtn").hidden = !st.connectors.some(c => c.import);
-      const total = STATUSES.reduce((n, s) => n + (st.counts[s] || 0), 0);
-      render("counts", STATUSES.map(s => {
-        // Counted like the filters match, so an epic counts under the status its row shows.
-        const n = tasks.filter(t => filterState(t) === s).length;
-        const cls = ["count", n ? "" : "zero", s === "failed" && n ? "alert" : ""].join(" ");
-        return `<button class="${cls}" data-filter="${s}"${tip(`task:${s}`, `count-${s}`, "Select to show only these tasks.")}>
-          <span class="n">${n}</span><span class="l"><span class="dot" style="background:var(--s-${s})"></span>${esc(label(s))}</span></button>`;
-      }).join(""));
-      if (firstLoad) { $("newWrap").open = total === 0; firstLoad = false; }
-      allTasks = tasks;
-      runningTrains = new Set(trains.filter(t => t.status === "running").map(t => t.id));
-      useProjectView(st.project);
-      renderTasks();
-      renderParents();
-      const openAcct = document.querySelector("#accounts details.menu[open]")?.dataset.menu;
-      renderAccounts(accounts, st);
-      if (openAcct) { const m = document.querySelector(`details.menu[data-menu="${openAcct}"]`); if (m) m.open = true; }
-      render("trains", trains.length ? trains.slice(0, 8).map(t => `<div class="item">
-        <div class="top"><span class="mono">${t.id}</span>${trainChip(t.status, t.id)}</div>
-        <div class="mono small">${esc(t.branch)}</div>
-        <div class="small">${t.details ? esc(t.details) + " · " : ""}${ago(t.created_at)}</div>
-        ${t.parent ? `<div class="small">stacked on <span class="mono">${esc(t.parent)}</span></div>` : ""}
-        ${t.pr_url ? `<div><a href="${esc(t.pr_url)}" target="_blank" rel="noopener">Pull request</a></div>` : ""}
-        <div class="sub"><button class="link" data-trainlog="${t.id}"${tip("", `train-${t.id}-log`, "Show what the train merged and checked.")}>View log</button>
-        ${st.land === "manual" && ["passed","partial","landing"].includes(t.status) ? `<button class="link" data-landtrain="${t.id}" data-base="${esc(st.base)}"${st.train_running ? " disabled" : ""}${tip("", `train-${t.id}-land`, `Fast-forward ${st.base} with this candidate (and those it is stacked on). Never forced; if the target moved, it is rebuilt and checked again first.`)}>Land</button>` : ""}
-        ${["passed","partial","landing"].includes(t.status) ? `<button class="link" data-droptrain="${t.id}"${tip("", `train-${t.id}-drop`, "Discard this candidate; its tasks are integrated again later.")}>Drop</button>` : ""}</div></div>`).join("")
-        : `<div class="empty">Completed tasks are integrated here.</div>`);
-      render("events", events.length ? events.map(e => `<div class="item"><span class="small">${ago(e.created_at)}</span>
-        <span class="mono">${e.task_id || (e.train_id ? "train " + e.train_id : "")}</span> <span class="kind" title="${esc(e.kind)}">${esc(e.label || e.kind)}</span>
-        <span class="small">${esc(String(e.details).replaceAll(" -> ", " → ").slice(0, 160))}</span></div>`).join("")
-        : `<div class="empty">Nothing has happened yet.</div>`);
+      const asked = project;
+      const results = await Promise.allSettled(Object.values(POLLED).map(path => api(path)));
+      // Answers for a project that is no longer shown are dropped.
+      if (asked !== project) again = true; else applyAnswers(results);
     } catch (e) {
-      lastError = e.message;
-      // It was detached. While its settings are saved, the server detaches it only to reload it.
-      if (/^unknown project/.test(e.message) && !saving) { selectProject(null); again = true; }
+      showError(e);
     } finally {
       inFlight = null;
       updateLive();
@@ -1175,43 +1550,47 @@ async function refresh() {
     loadProviders(false);
     loadGithub(false);
     loadRemote(false);
-    loadSettings();
+    loadSettings(false);
     loadUpdate(false);
     if (again) { again = false; await refresh(); }
   })();
   return inFlight;
 }
 
+let liveState = "connecting";
 function updateLive() {
   const age = lastOk ? Date.now() - lastOk : Infinity;
   const stale = age > STALE_MS || (!lastOk && lastError);
   const live = $("live");
   live.classList.toggle("stale", !!stale);
-  $("liveText").textContent = !lastOk ? (lastError ? "offline" : "connecting")
-    : stale ? `offline · last update ${Math.round(age / 1000)}s ago`
-    : "live";
+  const state = tokenAsk ? "token needed" : !lastOk ? (lastError ? "offline" : "connecting") : stale ? "offline" : "live";
+  // The age counts up on screen; only a change of state is announced.
+  $("liveText").textContent = state === "offline" && lastOk ? `offline · last update ${Math.round(age / 1000)}s ago` : state;
+  if (state !== liveState) { liveState = state; announce(`Dashboard ${state}`); }
   live.dataset.tipMore = lastOk ? `Updated ${new Date(lastOk).toLocaleTimeString()}; refreshes every ${POLL_MS / 1000}s.` : "";
   const off = $("offline");
   if (updating) return; // the update flow owns the banner
   off.hidden = !(stale && lastError);
-  if (!off.hidden) off.textContent = `Not updating: ${lastError}. Retrying automatically; is 'forgetrain serve' still running?`;
+  const text = `Not updating: ${lastError}. Retrying automatically; is 'forgetrain serve' still running?`;
+  if (!off.hidden && off.textContent !== text) off.textContent = text;
 }
 
 function selectProject(name) {
   project = name; firstLoad = true;
-  view = null; allTasks = null; $("filters").hidden = true;
+  view = null; allTasks = null; snap = {}; $("filters").hidden = true;
   const u = new URL(location.href);
   for (const k of VIEW_KEYS) u.searchParams.delete(k); // the next project has its own filters
   if (name) u.searchParams.set("project", name); else u.searchParams.delete("project");
   history.replaceState(null, "", u);
-  for (const id of ["counts", "tasks", "trains", "events", "meta", "configMeta", "parent", "savers"]) $(id)._html = null;
-  $("savers").innerHTML = "";
+  for (const id of ["meta", "configMeta", "parent", "savers", "tasksNote", "bulk"]) { $(id)._html = null; $(id).innerHTML = ""; }
+  $("tasks").innerHTML = `<tr><td colspan="5" class="empty loading">Loading…</td></tr>`;
+  for (const id of ["trains", "events"]) { $(id)._html = null; $(id).innerHTML = `<div class="empty loading">Loading…</div>`; }
   resetSettings();
   $("parent").innerHTML = `<option value="">None</option>`; $("dependsOn").value = ""; // ids of the previous project
 }
 
 // ---------------------------------------------------------------- accounts and providers
-const PROVIDER_NAMES = { claude: "Claude Code", codex: "Codex", gemini: "Gemini CLI", antigravity: "Antigravity CLI", grok: "Grok Build", opencode: "OpenCode", copilot: "GitHub Copilot CLI" };
+const PROVIDER_NAMES = {}; // id -> name, from /api/providers
 function until(ts) {
   if (!ts) return "";
   const s = (new Date(ts).getTime() - Date.now()) / 1000;
@@ -1322,12 +1701,25 @@ function renderAccounts(list, st) {
   if (scrollToUsage) { showUsageSection(); scrollToUsage = false; }
 }
 
-let providersAt = 0;
+let providersAt = 0, providers = null;
+// The names and the choices of the "Add account" form come from the server's catalog.
+function useProviders(list) {
+  providers = list;
+  for (const p of list) PROVIDER_NAMES[p.id] = p.name;
+  const sel = $("aProvider"), chosen = sel.value;
+  render("aProvider", list.filter(p => p.accounts).map(p => `<option value="${esc(p.id)}">${esc(p.name)}</option>`).join(""));
+  if (chosen) sel.value = chosen;
+}
+// Loaded once for the names, then kept fresh while Options is open.
 async function loadProviders(force) {
-  if (tab !== "options" || (!force && Date.now() - providersAt < 15000)) return;
+  if (providers && tab !== "options") return;
+  if (!force && Date.now() - providersAt < 15000) return;
   providersAt = Date.now();
   try {
     const list = await api("/api/providers");
+    const named = !!providers;
+    useProviders(list);
+    if (!named) renderData();
     const chip = (cls, key, id, text) => `<span class="chip ${cls}"${tip(key, `provider-${id}`)}>${text}</span>`;
     const access = { free: (id) => chip("free", "free", id, "free · no account"),
       free_account: (id) => chip("tier", "freeTier", id, "free tier"), paid: (id) => chip("", "paid", id, "paid") };
@@ -1335,11 +1727,12 @@ async function loadProviders(force) {
       <span><b>${esc(p.name)}</b> ${access[p.access]?.(p.id) || ""}</span>
       ${p.installed ? `<span class="small">installed${p.version ? " " + esc(p.version) : ""}</span>`
         : p.installing ? `<span class="small">installing…</span>`
-        : p.install_command ? `<button data-install="${p.id}" data-cmd="${esc(p.install_command)}">Install</button>` : ""}
+        : p.install_command ? `<button type="button" data-install="${p.id}" data-cmd="${esc(p.install_command)}">Install</button>` : ""}
       <span class="small">${esc(p.access_note)}${p.id === "opencode" ? " · set <code class=\"cmd\">provider = \"opencode\"</code> to use them" : ""}</span>
       <pre id="install-${p.id}" hidden></pre></div>`).join(""));
+    sectionError("providers", "");
     for (const p of list.filter(p => p.installing)) watchInstall(p.id);
-  } catch (e) { showError(e); }
+  } catch (e) { sectionError("providers", e.message); }
 }
 async function watchInstall(id) {
   const pre = $("install-" + id);
@@ -1348,7 +1741,7 @@ async function watchInstall(id) {
     try { r = await api(`/api/providers/${id}/install`); } catch (e) { showError(e); return; }
     if (pre) { pre.hidden = !r.log; pre.textContent = r.log; pre.scrollTop = pre.scrollHeight; }
     if (!r.running) {
-      if (r.installed) showError(new Error(`${PROVIDER_NAMES[id] || id} installed: ${r.installed}`));
+      if (r.installed) showSuccess(`${PROVIDER_NAMES[id] || id} installed: ${r.installed}`);
       else showError(new Error(`Installing ${PROVIDER_NAMES[id] || id} failed; see its log under Agent CLIs in Options`));
       loadProviders(true);
       return;
@@ -1361,6 +1754,8 @@ async function watchInstall(id) {
 // One login is shown at a time; its input box stays put while the rest is redrawn.
 let loginId = null, loginName = "", watchingLogin = false;
 function showLogin(s) {
+  announce(s.running ? `Logging in ${loginName}${s.input_sent ? ": code sent" : s.needs_input ? ": paste the code from the login page" : s.url ? ": the login page is ready" : ""}`
+    : `${loginName}: ${s.status === "succeeded" ? "logged in" : s.error || "login cancelled"}`);
   const name = `<b>${esc(loginName)}</b>`;
   const button = (act, text) => `<button type="button" class="link" data-acct="${esc(loginId)}" data-acct-act="${act}">${text}</button>`;
   $("acctLogin").hidden = false;
@@ -1447,8 +1842,9 @@ async function loadGithub(force) {
           : g.install_command ? `<button type="button" data-github="install" data-cmd="${esc(g.install_command)}">Install</button>` : ""}
         <span class="small">${esc(g.install_hint)}</span></div>`);
     if (g.login) { showGhLogin(g.login); watchGhLogin(); } else if (!watchingGhLogin) render("githubLogin", "");
+    sectionError("github", "");
     if (g.installing) watchGhInstall();
-  } catch (e) { showError(e); }
+  } catch (e) { sectionError("github", e.message); }
 }
 function showGhLogin(s) {
   render("githubLogin", `<div class="small">${s.code && s.url
@@ -1524,7 +1920,8 @@ async function loadRemote(force) {
     remoteSecret = r.token.required ? await api("/api/remote/token") : null;
     remote = r;
     renderRemote();
-  } catch (e) { render("remoteNote", `<span title="${esc(e.message)}">not available</span>`); }
+    sectionError("remote", "");
+  } catch (e) { sectionError("remote", e.message); }
 }
 const remoteMode = () => document.querySelector('input[name="rMode"]:checked')?.value;
 function renderRemote() {
@@ -1597,6 +1994,7 @@ async function restartServer() {
 
 // ---------------------------------------------------------------- server resources
 const SYSTEM_MS = 5000;
+let snapHost = "";
 function fmtBytes(n) {
   const units = ["B", "KB", "MB", "GB", "TB"];
   let i = 0;
@@ -1613,7 +2011,7 @@ function renderSystem(s) {
   const pct = (used, total) => ({ used_pct: total ? used / total * 100 : 0 });
   const m = s.memory, w = s.swap, load = s.cpu.load_average;
   const ram = `${fmtBytes(m.used)} of ${fmtBytes(m.total)} used, ${fmtBytes(m.available)} available`;
-  render("sysNote", esc(s.hostname || ""));
+  snapHost = s.hostname || "";
   render("system",
     meter("CPU", { used_pct: s.cpu.usage_percent }, "cpu", "sys-cpu", `${s.cpu.count} CPUs`) +
     `<div class="small">${s.cpu.count} CPUs${load ? ` · load ${load.map(l => l.toFixed(2)).join(" ")}` : ""}</div>` +
@@ -1628,12 +2026,13 @@ function renderSystem(s) {
     `<div class="group small"><div${tip("server", "sys-server")}>ForgeTrain v${esc(s.server.version)} · up ${duration(s.server.uptime_seconds)}${s.server.memory != null ? ` · uses ${fmtBytes(s.server.memory)}` : ""}</div>` +
     (s.os ? `<div>${esc(s.os)}</div>` : "") + `</div>`);
 }
+async function loadSystem() {
+  try { renderSystem(await api("/api/system")); sectionError("system", ""); render("sysNote", esc(snapHost)); }
+  catch (e) { render("sysNote", "not updating"); sectionError("system", e.message); }
+}
 // Its own, slower loop. It waits for the first refresh, which asks for the API token if one is needed.
 async function systemLoop() {
-  if (lastOk && !document.hidden) {
-    try { renderSystem(await api("/api/system")); }
-    catch (e) { render("sysNote", `<span title="${esc(e.message)}">not updating</span>`); }
-  }
+  if (lastOk && !document.hidden && !tokenAsk) await loadSystem();
   setTimeout(systemLoop, lastOk ? SYSTEM_MS : 500);
 }
 
@@ -1652,8 +2051,8 @@ async function loadUpdate(force) {
     b.title = u.release_url ? `Release notes: ${u.release_url}` : "";
     if (force) {
       if (u.error) showError(new Error("Cannot check for updates: " + u.error));
-      else if (!u.available) showError(new Error(`ForgeTrain ${u.current} is up to date.`));
-      else if (!u.supported) showError(new Error(`${u.latest} is available, but there is no prebuilt binary for this platform; update with cargo install.`));
+      else if (!u.available) showSuccess(`ForgeTrain ${u.current} is up to date.`);
+      else if (!u.supported) showInfo(`${u.latest} is available, but there is no prebuilt binary for this platform; update with cargo install.`);
     }
   } catch (e) { if (force) showError(e); }
 }
@@ -1706,7 +2105,7 @@ function openTab(name) {
   // Content above may still be loading: scroll now and again once the accounts are drawn.
   scrollToUsage = location.hash === "#" + USAGE_HASH;
   showUsageSection();
-  if (lastOk) { loadProviders(true); loadGithub(true); loadRemote(true); loadSettings(); }
+  if (lastOk) { loadProviders(true); loadGithub(true); loadRemote(true); loadSettings(true); }
 }
 
 // ---------------------------------------------------------------- settings
@@ -1839,32 +2238,37 @@ function showSettings(name, s) {
 }
 
 function resetSettings() {
-  settings = null; settingsSeq++;
+  settings = null; settingsSeq++; settingsAt = 0;
+  sectionError("settings", "");
   $("settingsFields")._html = null;
-  $("settingsFields").innerHTML = `<div class="empty">Loading…</div>`;
+  $("settingsFields").innerHTML = `<div class="empty loading">Loading…</div>`;
   $("settingsTitle").textContent = "Settings";
   $("settingsNote").textContent = "Saved to ForgeTrain.toml";
   settingsError("");
   updateSettingsButtons();
 }
 
-// Refreshed with the rest of the page, but never over edits that are not saved yet.
-async function loadSettings() {
+// Refreshed now and then, but never over edits that are not saved yet.
+let settingsAt = 0;
+async function loadSettings(force) {
   if (tab !== "options" || saving || changedFields().length) return;
+  if (!force && Date.now() - settingsAt < SETTINGS_MS) return;
+  settingsAt = Date.now();
   const name = project, seq = ++settingsSeq;
   try {
     const s = await api("/api/settings" + (name ? `?project=${encodeURIComponent(name)}` : ""));
     if (seq !== settingsSeq || changedFields().length) return;
     if (!settings) settingsError("");
     showSettings(name, s);
-  } catch (e) { if (seq === settingsSeq && !settings) settingsError(e.message); }
+    sectionError("settings", "");
+  } catch (e) { if (seq === settingsSeq) sectionError("settings", e.message); }
 }
 
 function discardSettings() {
   $("settingsFields")._html = null;
   settingsError("");
   showSettings(settings.project, settings);
-  loadSettings();
+  loadSettings(true);
 }
 
 async function saveSettings(ev) {
@@ -1894,6 +2298,7 @@ async function saveSettings(ev) {
 // Poll on a self-scheduling loop (not setInterval) so slow answers never pile up.
 async function loop() {
   clearTimeout(timer);
+  if (tokenAsk) return; // paused; the dialog starts it again
   await refresh();
   clearTimeout(timer);
   timer = setTimeout(loop, document.hidden ? POLL_MS * 4 : POLL_MS);
@@ -1903,21 +2308,41 @@ document.addEventListener("visibilitychange", () => { if (!document.hidden) loop
 window.addEventListener("focus", () => loop());
 window.addEventListener("online", () => loop());
 
+// Only what the log gained since the last answer is fetched and appended.
 async function loadLog() {
+  const target = logTarget;
+  if (!target || target.loading) return;
+  target.loading = true;
   try {
-    const headers = {};
-    if (token()) headers.Authorization = "Bearer " + token();
-    if (project) headers["X-ForgeTrain-Project"] = project;
-    const r = await fetch(logTarget.url, { cache: "no-store", headers });
+    const { r, text } = await request(`${target.url}?offset=${target.offset}`);
+    if (target !== logTarget) return;
+    if (!r.ok) {
+      let data; try { data = JSON.parse(text); } catch {}
+      throw new Error(data?.error || text || r.statusText);
+    }
     const pre = $("logBody");
     const atBottom = pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 30;
-    const text = (await r.text()) || "(no output yet)";
-    if (pre.textContent !== text) pre.textContent = text;
+    const next = r.headers.get("X-Log-Offset");
+    // Replaced on the first text, when the server says so, or by a server that sends whole logs.
+    if (!target.hasText || next === null || r.headers.get("X-Log-Reset") === "1") {
+      pre.textContent = text || "(no output yet)";
+      target.hasText = !!text;
+    } else if (text) pre.append(text);
+    if (pre.textContent.length > LOG_KEEP_CHARS) pre.textContent = pre.textContent.slice(-LOG_KEEP_CHARS / 2);
+    target.offset = Number(next) || 0;
     if ($("follow").checked && atBottom) pre.scrollTop = pre.scrollHeight;
-  } catch {}
+    logError("");
+  } catch (e) { if (target === logTarget) logError(e.message); }
+  finally { target.loading = false; }
+}
+function logError(message) {
+  render("logError", message ? `<span>Could not load the log: ${esc(message)}</span><button type="button" data-retry="log">Retry</button>` : "");
+  $("logError").hidden = !message;
+  if (message && !logTarget?.hasText) $("logBody").textContent = "";
 }
 function openLog(url, title) {
-  logTarget = { url }; $("logTitle").textContent = title; $("logBody").textContent = "Loading…";
+  logTarget = { url, offset: 0 }; $("logTitle").textContent = title; $("logBody").textContent = "Loading…";
+  logError("");
   $("logDlg").showModal(); loadLog().then(() => { const p = $("logBody"); p.scrollTop = p.scrollHeight; });
 }
 
@@ -1991,6 +2416,9 @@ document.addEventListener("click", (ev) => {
   if (ev.target.closest("#tooltip")) return;
   const el = ev.target.closest(TIP_SELECTOR);
   if (!el) { if (tipPointer === "touch") hideTip(); return; }
+  // A tap on a control does what it says; it does not open its tooltip too.
+  const control = ev.target.closest("button,a,summary,input,select,textarea,label");
+  if (tipPointer === "touch" && control && !control.classList.contains("help")) { hideTip(); return; }
   if (tipPointer === "touch" || el.classList.contains("help")) { tipDismissed = null; showTip(el); }
 });
 document.addEventListener("keydown", (ev) => {
@@ -2028,8 +2456,10 @@ $("legendClose").onclick = () => $("legendDlg").close();
 document.addEventListener("click", (ev) => {
   // Close an open action menu when clicking elsewhere.
   document.querySelectorAll("details.menu[open]").forEach(m => { if (!m.contains(ev.target)) m.open = false; });
-  const el = ev.target.closest("[data-act],[data-log],[data-trainlog],[data-droptrain],[data-filter],[data-chip],[data-showall],[data-project],[data-acct],[data-install],[data-github],[data-copy],[data-epic],[data-edit],[data-remote],[data-landtrain],[data-bulk],[data-budget],[data-union],[data-landalways]");
-  if (!el) return;
+  const el = ev.target.closest("[data-act],[data-log],[data-trainlog],[data-droptrain],[data-chip],[data-showall],[data-acct],[data-install],[data-github],[data-copy],[data-epic],[data-edit],[data-remote],[data-landtrain],[data-bulk],[data-budget],[data-union],[data-landalways],[data-retry]");
+  // A button whose request is under way ignores clicks.
+  if (!el || el.getAttribute("aria-disabled") === "true") return;
+  if (el.dataset.retry) { retrySection(el); return; }
   if (el.dataset.epic) { toggleEpic(el.dataset.epic); return; }
   if (el.dataset.copy) { copyText(el.dataset.copy).then(() => { el.textContent = "copied"; setTimeout(() => el.textContent = "copy", 1500); }).catch(() => {}); return; }
   if (el.dataset.github) { githubAction(el); return; }
@@ -2066,24 +2496,15 @@ document.addEventListener("click", (ev) => {
     req?.then(refresh).catch(showError);
     return;
   }
-  if (el.dataset.project) {
-    if (el.dataset.project !== project && (!changedFields().length || confirm("Discard the unsaved settings of this project?"))) {
-      selectProject(el.dataset.project); refresh();
-    }
-    return;
-  }
   if (el.dataset.bulk) { runBulk(el.dataset.bulk); return; }
   if (el.dataset.budget) { changeBudget(el.dataset.budget); return; }
   if (el.dataset.union) { addUnionFile(el.dataset.union); return; }
   if (el.dataset.landalways) { alwaysLand(el.dataset.landalways); return; }
-  if (el.dataset.landtrain) {
-    const id = el.dataset.landtrain;
-    if (confirm(`Land train ${id}? ${el.dataset.base} is fast-forwarded to it (and the trains it is stacked on land first).`))
-      api(`/api/trains/${id}/land`, { method: "POST", body: "{}" }, LONG_TIMEOUT_MS).then(refresh).catch(showError);
-    return;
-  }
+  if (el.dataset.landtrain) { landTrain(el.dataset.landtrain, el.dataset.base); return; }
   if (el.dataset.act) {
-    el.closest("details.menu")?.removeAttribute("open");
+    const menu = el.closest("details.menu");
+    // The focus stays on the row when its menu closes.
+    if (menu) { menu.open = false; menu.querySelector("summary").focus({ preventScroll: true }); }
     if (el.dataset.act === "resolve") {
       const reason = prompt("Why does this task need no change? (kept with the task and sent to its ticket)", "already solved");
       if (reason !== null) act(el.dataset.id, "resolve", { reason });
@@ -2095,19 +2516,13 @@ document.addEventListener("click", (ev) => {
       if (confirm(`Retry task ${el.dataset.id} from scratch? Its branch and worktree are discarded.`)) act(el.dataset.id, "retry-fresh");
     } else if (el.dataset.act === "split") {
       const id = el.dataset.id;
-      if (confirm(`Split task ${id}? An agent reads the code (without changing it) and creates subtasks in the backlog.`))
-        api(`/api/tasks/${id}/split`, { method: "POST", body: "{}" })
-          .then(() => { refresh(); openLog(`/api/tasks/${id}/log`, `Task ${id} · split`); }).catch(showError);
+      if (confirm(`Split task ${id}? An agent reads the code (without changing it) and creates subtasks in the backlog.`)) split(id);
     } else act(el.dataset.id, el.dataset.act);
   }
   else if (el.dataset.edit) openEdit(el.dataset.edit);
   else if (el.dataset.log) openLog(`/api/tasks/${el.dataset.log}/log`, `Task ${el.dataset.log} · ${el.dataset.name}`);
-  else if (el.dataset.droptrain) {
-    if (confirm(`Drop train ${el.dataset.droptrain}? Its tasks (and those of trains stacked on it) go back to completed.`))
-      api(`/api/trains/${el.dataset.droptrain}/drop`, { method: "POST", body: "{}" }).then(refresh).catch(showError);
-  }
+  else if (el.dataset.droptrain) dropTrain(el.dataset.droptrain);
   else if (el.dataset.trainlog) openLog(`/api/trains/${el.dataset.trainlog}/log`, `Train ${el.dataset.trainlog}`);
-  else if (el.dataset.filter) setView({ statuses: new Set([el.dataset.filter]) });
   else if (el.dataset.chip) {
     const statuses = new Set(view?.statuses);
     if (!statuses.delete(el.dataset.chip)) statuses.add(el.dataset.chip);
@@ -2119,11 +2534,28 @@ document.addEventListener("keydown", (ev) => {
   if (ev.key === "Escape") document.querySelectorAll("details.menu[open]").forEach(m => { m.open = false; m.querySelector("summary").focus(); });
 });
 $("statusChips").innerHTML = STATUSES.map(s =>
-  `<button type="button" data-chip="${s}" aria-pressed="false" data-tip="task:${s}" data-tip-id="chip-${s}"><span class="dot" style="background:var(--s-${s})"></span>${esc(label(s))}</button>`).join("");
+  `<button type="button" data-chip="${s}" aria-pressed="false" data-tip="task:${s}" data-tip-id="chip-${s}"><span class="dot" style="background:var(--s-${s})"></span>${esc(label(s))}<span class="n"></span></button>`).join("");
 $("search").addEventListener("input", () => setView({ q: $("search").value }));
 $("sort").addEventListener("change", () => setView({ sort: $("sort").value }));
 $("resetFilters").onclick = () => setView(parseView(() => null));
 for (const t of TABS) $("tab-" + t).onclick = () => selectTab(t);
+// Narrow screens show one section of Work at a time.
+const PANES = ["tasks", "trains", "activity"];
+for (const pane of PANES) $("pane-" + pane).onclick = () => {
+  $("work").className = `view pane-${pane}`;
+  for (const p of PANES) $("pane-" + p).setAttribute("aria-pressed", p === pane);
+};
+$("projectSelect").addEventListener("change", () => {
+  const name = $("projectSelect").value;
+  if (name === project) return;
+  if (changedFields().length && !confirm("Discard the unsaved settings of this project?")) { $("projectSelect").value = project; return; }
+  selectProject(name); refresh();
+});
+$("tokenForm").addEventListener("submit", submitToken);
+// Nothing works without the token, so the dialog stays until one is accepted.
+$("tokenDlg").addEventListener("cancel", (ev) => ev.preventDefault());
+$("tokenDlg").addEventListener("keydown", (ev) => { if (ev.key === "Escape") ev.preventDefault(); });
+$("tokenDlg").addEventListener("close", () => { if (tokenAsk) $("tokenDlg").showModal(); });
 $("views").addEventListener("keydown", (ev) => {
   const i = TABS.indexOf(tab), last = TABS.length - 1;
   const next = { ArrowRight: i === last ? 0 : i + 1, ArrowLeft: i === 0 ? last : i - 1, Home: 0, End: last }[ev.key];
@@ -2131,7 +2563,12 @@ $("views").addEventListener("keydown", (ev) => {
   ev.preventDefault();
   selectTab(TABS[next]); $("tab-" + TABS[next]).focus();
 });
-window.addEventListener("hashchange", () => { takeUrlToken(); openTab(tabFromHash()); });
+window.addEventListener("hashchange", () => {
+  const before = token();
+  takeUrlToken();
+  if (token() !== before) tokenDone?.();
+  openTab(tabFromHash());
+});
 $("restartBtn").onclick = restartServer;
 $("remoteForm").addEventListener("submit", saveRemote);
 $("remoteForm").addEventListener("input", () => { remoteDirty = true; $("rAddressWrap").hidden = remoteMode() !== "custom"; });
@@ -2194,7 +2631,22 @@ for (const type of ["input", "change"]) $("settingsFields").addEventListener(typ
 });
 $("settingsReset").onclick = discardSettings;
 $("logClose").onclick = () => $("logDlg").close();
-$("editClose").onclick = () => $("editDlg").close();
+$("editClose").onclick = closeEdit;
+// Escape asks like Cancel does before dropping changes.
+$("editDlg").addEventListener("cancel", (ev) => { ev.preventDefault(); closeEdit(); });
+$("editDlg").addEventListener("keydown", (ev) => {
+  if (ev.key !== "Escape") return;
+  ev.preventDefault();
+  // In the search box it clears the search first.
+  if (ev.target.id === "editDepSearch" && ev.target.value) { ev.target.value = ""; renderDepPicker(); } else closeEdit();
+});
+$("editDepSearch").addEventListener("input", renderDepPicker);
+// Enter in the search box does not save the task.
+$("editDepSearch").addEventListener("keydown", (ev) => { if (ev.key === "Enter") ev.preventDefault(); });
+$("editDeps").addEventListener("change", (ev) => {
+  if (ev.target.checked) editDeps.add(ev.target.value); else editDeps.delete(ev.target.value);
+  $("editDepsCount").textContent = editDeps.size ? `(${editDeps.size})` : "";
+});
 $("editForm").addEventListener("submit", saveEdit);
 $("logDlg").addEventListener("close", () => logTarget = null);
 $("newTask").addEventListener("submit", async (ev) => {
@@ -2205,6 +2657,7 @@ $("newTask").addEventListener("submit", async (ev) => {
   btn.disabled = true; btn.textContent = "Adding…";
   try {
     const body = { title: $("title").value.trim(), description: $("desc").value, ready: $("ready").checked };
+    if ($("priority").value !== "") body.priority = Number($("priority").value);
     if ($("model").value.trim()) body.model = $("model").value.trim();
     if (budget) body.max_budget_usd = parseFloat(budget);
     const labels = $("labels").value.split(",").map(s => s.trim()).filter(Boolean);
@@ -2213,8 +2666,9 @@ $("newTask").addEventListener("submit", async (ev) => {
     if ($("execution").value) body.execution = $("execution").value;
     const dependsOn = $("dependsOn").value.split(/[\s,]+/).filter(Boolean);
     if (dependsOn.length) body.depends_on = dependsOn;
-    await api("/api/tasks", { method: "POST", body: JSON.stringify(body) });
-    for (const id of ["title", "desc", "model", "budget", "labels", "parent", "execution", "dependsOn"]) $(id).value = "";
+    const added = await api("/api/tasks", { method: "POST", body: JSON.stringify(body) });
+    showSuccess(`Task ${added.id} added.`);
+    for (const id of ["title", "desc", "priority", "model", "budget", "labels", "parent", "execution", "dependsOn"]) $(id).value = "";
     $("title").focus();
     refresh();
   } catch (e) { showError(e); }
@@ -2230,7 +2684,7 @@ $("importBtn").onclick = async () => {
   } catch (e) { showError(e); }
   finally { b.disabled = false; b.textContent = "Import tickets"; }
 };
-$("trainBtn").onclick = async () => { try { await api("/api/trains", { method: "POST", body: "{}" }); setTimeout(refresh, 300); } catch (e) { showError(e); } };
+$("trainBtn").onclick = () => { if (!pending.has("train:run")) runTrain(); };
 showTab(tabFromHash());
 scrollToUsage = location.hash === "#" + USAGE_HASH;
 loop();

@@ -5,16 +5,19 @@ use crate::engine::{self, Engine, RunnerLock, SHUTDOWN};
 use crate::failure;
 use crate::procs;
 use crate::remote;
+use crate::store::TaskEdit;
 use crate::sysmon;
 use anyhow::{Context, Result, bail};
+use axum::body::Body;
 use axum::extract::{Extension, Path as UrlPath, Query, Request, State};
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
@@ -157,12 +160,40 @@ async fn auth(State(hub): State<Arc<Hub>>, headers: HeaderMap, mut req: Request,
             }
         }
     }
+    let get = req.method() == Method::GET;
+    let known = req.headers().get(header::IF_NONE_MATCH).cloned();
     let mut resp = next.run(req).await;
     if api {
+        if get && resp.status() == StatusCode::OK {
+            resp = with_etag(resp, known).await;
+        }
         // Live data: never let a browser or proxy serve a stale copy to the dashboard's polling.
         resp.headers_mut().insert(header::CACHE_CONTROL, header::HeaderValue::from_static("no-store"));
     }
     resp
+}
+
+/// Tag an answer with a hash of its body; a client that already has that body gets a 304 instead, so
+/// the dashboard's polling downloads only what changed.
+async fn with_etag(resp: Response, known: Option<header::HeaderValue>) -> Response {
+    let (mut parts, body) = resp.into_parts();
+    let bytes = match axum::body::to_bytes(body, usize::MAX).await {
+        Ok(b) => b,
+        Err(e) => return ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    };
+    let hash: String = Sha256::digest(&bytes).iter().take(16).map(|b| format!("{b:02x}")).collect();
+    let Ok(tag) = header::HeaderValue::from_str(&format!("\"{hash}\"")) else {
+        return Response::from_parts(parts, Body::from(bytes));
+    };
+    let unchanged = known.as_ref() == Some(&tag);
+    parts.headers.insert(header::ETAG, tag);
+    if unchanged {
+        parts.status = StatusCode::NOT_MODIFIED;
+        parts.headers.remove(header::CONTENT_TYPE);
+        parts.headers.remove(header::CONTENT_LENGTH);
+        return Response::from_parts(parts, Body::empty());
+    }
+    Response::from_parts(parts, Body::from(bytes))
 }
 
 async fn dashboard() -> impl IntoResponse {
@@ -338,21 +369,41 @@ async fn show_task(Extension(st): Extension<Arc<Project>>, UrlPath(id): UrlPath<
     .await
 }
 
+#[derive(Deserialize)]
+struct LogQuery {
+    /// Only what the log gained since this byte (see the `X-Log-Offset` header of the answer).
+    offset: Option<u64>,
+}
+
+/// How much of a log one answer carries at most.
+const LOG_TAIL: u64 = 256 * 1024;
+
 async fn task_log(
     Extension(st): Extension<Arc<Project>>,
     UrlPath(id): UrlPath<String>,
+    Query(q): Query<LogQuery>,
 ) -> std::result::Result<Response, ApiError> {
     let e = Arc::clone(&st.engine);
-    let text = blocking(move || {
+    let chunk = blocking(move || {
         let name = if id.starts_with("train-") { id } else { e.store.task(&id)?.id };
-        Ok(procs::tail(&e.log_path(&name), 256 * 1024))
+        let path = e.log_path(&name);
+        Ok(match q.offset {
+            Some(offset) => procs::read_from(&path, offset, LOG_TAIL),
+            None => procs::Chunk { text: procs::tail(&path, LOG_TAIL), next: 0, reset: true },
+        })
     })
     .await?;
-    Ok(([(header::CONTENT_TYPE, "text/plain; charset=utf-8")], text).into_response())
+    let mut resp = ([(header::CONTENT_TYPE, "text/plain; charset=utf-8")], chunk.text).into_response();
+    if q.offset.is_some() {
+        resp.headers_mut().insert("x-log-offset", chunk.next.into());
+        resp.headers_mut().insert("x-log-reset", u16::from(chunk.reset).into());
+    }
+    Ok(resp)
 }
 
-/// Apply a user's action to a task. `args` holds what some actions take: `reason` (resolve), `title`
-/// and `description` (edit), `max_budget_usd` (budget). Also returns what a retry chose to do.
+/// Apply a user's action to a task. `args` holds what some actions take: `reason` (resolve), `title`,
+/// `description`, `priority`, `model`, `max_budget_usd`, `labels`, `parent_id` and `depends_on` (edit),
+/// `max_budget_usd` (budget). Also returns what a retry chose to do.
 pub fn task_action(e: &Engine, id: &str, action: &str, args: &Value) -> Result<(crate::store::Task, Option<String>)> {
     let text = |key: &str| match args.get(key) {
         None | Some(Value::Null) => Ok(None),
@@ -367,11 +418,48 @@ pub fn task_action(e: &Engine, id: &str, action: &str, args: &Value) -> Result<(
     }
     let task = match action {
         "edit" => {
-            let (title, description) = (text("title")?, text("description")?);
-            if title.is_none() && description.is_none() {
-                bail!("nothing to change; pass title and/or description");
+            let list = |key: &str| match args.get(key) {
+                None | Some(Value::Null) => Ok(None),
+                Some(v) => serde_json::from_value::<Vec<String>>(v.clone())
+                    .map(Some)
+                    .map_err(|_| anyhow::anyhow!("{key} must be a list of strings")),
+            };
+            // For the priority and the parent, null clears the value.
+            let priority = match args.get("priority") {
+                None => None,
+                Some(Value::Null) => Some(None),
+                Some(v) => match v.as_i64().filter(|p| *p >= 0) {
+                    Some(p) => Some(Some(p)),
+                    None => bail!("priority must be a whole number from 0 (the most urgent), or null to clear it"),
+                },
+            };
+            let max_budget_usd = match args.get("max_budget_usd") {
+                None | Some(Value::Null) => None,
+                Some(v) => match v.as_f64() {
+                    Some(b) => Some(b),
+                    None => bail!("max_budget_usd must be a number of US dollars (0 clears it)"),
+                },
+            };
+            let change = TaskEdit {
+                title: text("title")?,
+                description: text("description")?,
+                priority,
+                model: text("model")?,
+                max_budget_usd,
+                labels: list("labels")?,
+                parent: match args.get("parent_id") {
+                    Some(Value::Null) => Some(None),
+                    _ => text("parent_id")?.map(Some),
+                },
+                depends_on: list("depends_on")?,
+            };
+            if change == TaskEdit::default() {
+                bail!(
+                    "nothing to change; pass title, description, priority, model, max_budget_usd, labels, \
+                     parent_id and/or depends_on"
+                );
             }
-            e.store.set_text(id, title, description)
+            e.store.edit(id, &change)
         }
         "ready" => e.store.transition(id, "ready", None),
         "backlog" => e.store.transition(id, "backlog", None),
@@ -1060,7 +1148,7 @@ fn router(hub: Arc<Hub>) -> Router {
         .route("/api/trains", get(list_trains).post(start_train))
         .route(
             "/api/trains/{id}/log",
-            get(|st, UrlPath(id): UrlPath<String>| task_log(st, UrlPath(format!("train-{id}")))),
+            get(|st, UrlPath(id): UrlPath<String>, q| task_log(st, UrlPath(format!("train-{id}")), q)),
         )
         .route("/api/trains/{id}/drop", post(drop_train))
         .route("/api/trains/{id}/land", post(land_train))
@@ -1713,11 +1801,127 @@ mod tests {
             .collect();
         let selector = DASHBOARD.split_once("const el = ev.target.closest(\"[data-act]").unwrap().1;
         let selector = format!("[data-act]{}", selector.split_once('"').unwrap().0);
-        for name in ["data-act", "data-landtrain", "data-bulk", "data-showall"] {
+        for name in ["data-act", "data-landtrain", "data-bulk", "data-showall", "data-retry"] {
             assert!(rendered.contains(name), "{name} not found in the page");
         }
         for name in rendered.iter().filter(|n| !PARAMETERS.contains(n)) {
             assert!(selector.contains(&format!("[{name}]")), "no click handler matches {name}: {selector}");
+        }
+    }
+
+    /// The source of a top-level function of the dashboard script.
+    fn function(name: &str) -> &'static str {
+        let at = DASHBOARD.find(&format!("function {name}(")).unwrap_or_else(|| panic!("no function {name}"));
+        &DASHBOARD[at..at + DASHBOARD[at..].find("\n}").unwrap()]
+    }
+
+    #[test]
+    fn dashboard_asks_for_the_token_in_one_dialog() {
+        assert!(DASHBOARD.contains(r#"<dialog id="tokenDlg""#));
+        assert!(DASHBOARD.contains(r#"<input type="password" id="tokenInput""#));
+        assert!(DASHBOARD.contains(r#"id="tokenError" role="alert""#));
+        assert!(!DASHBOARD.contains("requires an API token:"), "the token must not be asked with prompt()");
+        assert!(function("askToken").contains("if (!tokenAsk) tokenAsk = new Promise"));
+        for paused in ["loop", "refresh"] {
+            assert!(function(paused).contains("if (tokenAsk) return"), "{paused} polls while the dialog is open");
+        }
+    }
+
+    #[test]
+    fn dashboard_actions_have_a_pending_state() {
+        for (name, key) in [
+            ("act", "`${id}:${action}`"),
+            ("landTrain", "`${id}:land`"),
+            ("dropTrain", "`${id}:drop`"),
+            ("runTrain", "\"train:run\""),
+            ("raiseTaskBudget", "`${id}:budget`"),
+        ] {
+            assert!(function(name).contains(&format!("once({key}")), "{name} can post twice");
+        }
+        assert!(function("once").contains("if (pending.has(key)) return;"));
+        assert!(function("busyAttr").contains(r#"aria-disabled="true" aria-busy="true""#));
+        assert!(DASHBOARD.contains(r#"el.getAttribute("aria-disabled") === "true") return;"#));
+    }
+
+    #[test]
+    fn dashboard_keeps_errors_and_announces_changes_of_state() {
+        assert!(DASHBOARD.contains(r#"id="notices""#) && DASHBOARD.contains(".notice.success"));
+        assert!(function("notify").contains(r#"if (kind !== "error") n._timer = setTimeout"#));
+        // The age of the data changes every second: it must not be in a live region.
+        let live = DASHBOARD.split_once(r#"<span class="live""#).unwrap().1.split_once('>').unwrap().0;
+        assert!(!live.contains("aria-live") && !live.contains("role="), "{live}");
+        assert!(function("updateLive").contains("if (state !== liveState)"));
+        for section in ["tasks", "trains", "events", "accounts", "providers", "github", "remote", "system", "settings"]
+        {
+            assert!(DASHBOARD.contains(&format!("id=\"err-{section}\"")), "{section} cannot show that it failed");
+        }
+    }
+
+    #[test]
+    fn dashboard_has_one_status_filter_and_a_phone_layout() {
+        assert!(!DASHBOARD.contains(r#"id="counts""#) && function("renderChips").contains(".n\")"));
+        assert!(DASHBOARD.contains(r#"<select id="projectSelect""#));
+        for pane in ["tasks", "trains", "activity"] {
+            assert!(DASHBOARD.contains(&format!("id=\"pane-{pane}\"")), "{pane}");
+        }
+        // The sub-navigation is hidden by default and shown by the later narrow-screen rule.
+        let hidden = DASHBOARD.find(".subnav { display: none;").unwrap();
+        let narrow = &DASHBOARD[hidden..];
+        assert!(narrow.contains("header { position: static;") && narrow.contains(".subnav { display: flex; }"));
+        let coarse = DASHBOARD.rsplit_once("@media (pointer: coarse)").unwrap().1;
+        assert!(coarse.contains("min-height: 44px") && coarse.contains("button.help::after"));
+        assert!(DASHBOARD.contains(".acct.off .meter {") && !DASHBOARD.contains(".acct.off {"));
+    }
+
+    #[test]
+    fn dashboard_rows_are_keyed_with_few_tab_stops() {
+        assert!(function("renderTasks").contains("renderRows($(\"tasks\")"));
+        assert!(!function("tip").contains("tabindex"), "a tooltip alone does not make a tab stop");
+        for chip in ["statusChip", "trainChip"] {
+            assert!(function(chip).contains(r#"class="status" tabindex="0""#), "{chip}");
+        }
+        assert!(DASHBOARD.contains(r#"if (tipPointer === "touch" && control"#));
+    }
+
+    #[test]
+    fn dashboard_edits_every_task_field_and_lists_providers_from_the_server() {
+        for id in ["Title", "Desc", "Priority", "Model", "Budget", "Labels", "Parent", "Deps"] {
+            assert!(DASHBOARD.contains(&format!("id=\"edit{id}\"")), "{id}");
+        }
+        assert!(DASHBOARD.contains(r#"<input type="number" id="priority""#));
+        assert!(function("closeEdit").contains("editDirty() && !confirm"));
+        assert!(DASHBOARD.contains(r#"<select id="aProvider" required></select>"#));
+        assert!(DASHBOARD.contains("const PROVIDER_NAMES = {};"));
+        assert!(function("loadLog").contains("?offset=${target.offset}"));
+    }
+
+    #[test]
+    fn dashboard_control_borders_have_enough_contrast() {
+        // Relative luminance and contrast ratio as WCAG defines them.
+        let luminance = |hex: &str| {
+            let channel = |at: usize| {
+                let v = f64::from(u8::from_str_radix(&hex[at..at + 2], 16).unwrap()) / 255.0;
+                if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+            };
+            0.2126 * channel(0) + 0.7152 * channel(2) + 0.0722 * channel(4)
+        };
+        // Each token is defined for the light theme, then for the dark one.
+        let token = |name: &str, theme: usize| {
+            let at = DASHBOARD.match_indices(&format!("--{name}: #")).nth(theme).unwrap().0;
+            let value = &DASHBOARD[at + name.len() + 5..];
+            luminance(&value[..6])
+        };
+        for theme in [0, 1] {
+            for surface in ["bg", "panel", "field"] {
+                let (a, b) = (token("control", theme), token(surface, theme));
+                let ratio = (a.max(b) + 0.05) / (a.min(b) + 0.05);
+                assert!(ratio >= 3.0, "theme {theme}, on --{surface}: {ratio:.2}");
+            }
+        }
+        for control in ["button { font: inherit;", "select { font: inherit;", "input[type=text], input[type=password]"]
+        {
+            let rule = DASHBOARD.split_once(control).unwrap().1.split_once('}').unwrap().0;
+            assert!(rule.contains("var(--control)"), "{control}");
         }
     }
 
