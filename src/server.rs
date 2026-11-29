@@ -2225,6 +2225,87 @@ mod tests {
     }
 
     #[test]
+    fn dashboard_has_a_chat_tab_next_to_work() {
+        let at = |id: &str| DASHBOARD.find(&format!("id=\"tab-{id}\"")).unwrap_or_else(|| panic!("no tab {id}"));
+        assert!(at("work") < at("chat") && at("chat") < at("projects") && at("projects") < at("options"));
+        assert!(DASHBOARD.contains(r#"const TABS = ["work", "chat", "projects", "options"];"#));
+        let view = DASHBOARD.split_once(r#"id="chat" role="tabpanel""#).unwrap().1;
+        let view = view.split_once(r#"id="projects" role="tabpanel""#).unwrap().0;
+        for id in [
+            "chatSide",
+            "chatNew",
+            "chatSearch",
+            "chatArchived",
+            "chatList",
+            "chatSideToggle",
+            "chatTitle",
+            "chatScroll",
+            "chatLog",
+            "chatJump",
+            "chatLive",
+            "chatForm",
+            "chatEditWarn",
+            "chatAttachBtn",
+            "chatFile",
+            "chatFileList",
+            "chatInput",
+            "chatModel",
+            "chatStop",
+            "chatSend",
+            "err-chats",
+            "err-chat",
+        ] {
+            let attr = format!("id=\"{id}\"");
+            assert!(view.contains(&attr), "the chat tab lacks {id}");
+            assert_eq!(DASHBOARD.matches(&attr).count(), 1, "{id}");
+        }
+        // Read-only unless the user chooses otherwise.
+        assert!(view.contains(r#"value="plan" checked> Plan mode (read-only)"#) && view.contains("Allow edits"));
+        assert!(view.contains(r#"id="chatLive" aria-live="polite""#) && view.contains(r#"role="combobox""#));
+        // Phones get the conversation list as a drawer.
+        assert!(DASHBOARD.contains(".view.chat.drawer-open .chat-side"));
+        assert!(function("chatDrawer").contains(r#"$("chatMain").inert = open"#));
+    }
+
+    #[test]
+    fn dashboard_chat_renders_messages_without_trusting_them() {
+        assert!(!DASHBOARD.contains("<script src"), "no external libraries");
+        assert!(function("mdHref").contains(r"/^(https?:\/\/|mailto:|#(chat|work)(\/|$))/i"));
+        assert!(function("mdLink").contains(r#"href="${esc(href)}""#));
+        assert!(function("mdInline").contains("!mdHref(url) ? esc(all)"));
+        assert!(function("mdCode").contains("<code>${esc(code)}</code>"));
+        assert!(function("mdCode").contains(r#"data-chat="copy""#));
+        for block in ["<table>", "<blockquote>", "<h${level}>"] {
+            assert!(function("mdBlocks").contains(block), "{block}");
+        }
+        assert!(function("toolCard").contains("esc(text)") && function("toolCard").contains("#work/task/${task}"));
+        assert!(function("toolSummary").contains("`Created task ${id}`"));
+    }
+
+    #[test]
+    fn dashboard_chat_streams_and_keeps_its_state() {
+        // EventSource cannot send the token.
+        let stream = function("startStream");
+        assert!(stream.contains(r#"headers["Authorization"]"#) && stream.contains("X-ForgeTrain-Project"));
+        assert!(!DASHBOARD.contains("new EventSource"));
+        assert!(function("chatIdFromHash").contains(r"#chat\/"));
+        assert!(function("refresh").contains("loadChat();"));
+        assert!(function("selectProject").contains("chatReset();"));
+        // Only changed blocks are redrawn, and the view follows the answer only while at its end.
+        assert!(function("patchBlocks").contains("if (old?._html === html) return;"));
+        assert!(function("chatScrollSync").contains("if (chat.stick) el.scrollTop = el.scrollHeight;"));
+        assert!(function("chatScrolled").contains("sessionStorage.setItem"));
+        assert!(function("chatSaveDraft").contains("localStorage.setItem"));
+        let sends = function("sendsOn");
+        assert!(sends.contains("!ev.shiftKey && !ev.isComposing") && sends.contains("chatTouch.matches"));
+        for action in ["regenerate", "edit", "fork", "pin", "rename", "archive", "delete", "copy", "unattach"] {
+            assert!(function("chatAction").contains(&format!("\"{action}\"")), "{action}");
+        }
+        assert!(function("chatStop").contains(r#"chatPath(id, "stop")"#));
+        assert!(function("setupChat").contains("confirm(`Allow edits"));
+    }
+
+    #[test]
     fn dashboard_control_borders_have_enough_contrast() {
         // Relative luminance and contrast ratio as WCAG defines them.
         let luminance = |hex: &str| {

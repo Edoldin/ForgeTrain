@@ -23,6 +23,23 @@ pub(super) fn routes<S: Clone + Send + Sync + 'static>() -> Router<S> {
         .route("/api/chats/{id}/stop", post(stop))
         .route("/api/chats/{id}/regenerate", post(regenerate))
         .route("/api/chats/{id}/fork", post(fork))
+        .route("/api/files", get(files))
+}
+
+#[derive(Deserialize)]
+struct FilesQuery {
+    #[serde(default)]
+    q: String,
+}
+
+/// Files of the project to attach to a message.
+async fn files(Extension(st): Extension<Arc<Project>>, Query(q): Query<FilesQuery>) -> ApiResult {
+    let e = Arc::clone(&st.engine);
+    blocking(move || {
+        let (files, truncated) = e.chat_files(&q.q)?;
+        Ok(Json(json!({ "files": files, "truncated": truncated })))
+    })
+    .await
 }
 
 #[derive(Deserialize)]
@@ -124,14 +141,20 @@ async fn stop(Extension(st): Extension<Arc<Project>>, UrlPath(id): UrlPath<Strin
     blocking(move || Ok(Json(json!({ "stopping": e.chat_stop(&id)? })))).await
 }
 
+#[derive(Deserialize)]
+struct Regenerate {
+    /// What the message to answer again says from now on.
+    content: Option<String>,
+}
+
 async fn regenerate(
     Extension(st): Extension<Arc<Project>>,
     UrlPath(id): UrlPath<String>,
-    Json(_): Json<Value>,
+    Json(body): Json<Regenerate>,
 ) -> ApiResult {
     let e = Arc::clone(&st.engine);
     let finished = wake(&st);
-    blocking(move || Ok(Json(json!({ "answer": e.chat_regenerate(&id, finished)? })))).await
+    blocking(move || Ok(Json(json!({ "answer": e.chat_regenerate(&id, body.content.as_deref(), finished)? })))).await
 }
 
 #[derive(Deserialize)]

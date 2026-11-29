@@ -212,6 +212,12 @@ impl Store {
         Ok(id)
     }
 
+    /// Change what a message says.
+    pub fn set_message_content(&self, id: i64, content: &str) -> Result<()> {
+        self.conn()?.execute("UPDATE messages SET content=?2 WHERE id=?1", params![id, content])?;
+        Ok(())
+    }
+
     /// What has arrived of an answer.
     pub fn save_answer(&self, id: i64, content: &str, tools: &[ToolEvent]) -> Result<()> {
         self.conn()?.execute(
