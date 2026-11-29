@@ -18,7 +18,7 @@ keep_worktrees = "failed"
 
 [agent]
 provider = "claude"
-#   claude | codex | gemini | grok | opencode | custom   (opencode has free models, no account needed)
+#   claude | codex | gemini | antigravity | grok | opencode | custom   (opencode has free models, no account needed)
 executable = ""
 #   empty = the provider's CLI from PATH
 permissions = "edit"

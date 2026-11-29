@@ -1016,6 +1016,7 @@ impl Engine {
         spec.env.extend(self.cfg.project.env.iter().map(|(k, v)| (k.clone(), v.clone())));
         if let Some((a, u)) = &account {
             spec.env.extend(accounts::env_for(a));
+            spec.args.splice(0..0, accounts::args_for(a).into_iter().map(Into::into));
             procs::log_line(
                 log,
                 &format!(

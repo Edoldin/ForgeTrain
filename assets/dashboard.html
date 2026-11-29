@@ -168,6 +168,12 @@ button.disclose[aria-expanded="true"]::before { transform: rotate(45deg); }
 .meter b { color: var(--ink); font-weight: 600; text-align: right; font-variant-numeric: tabular-nums; }
 .acct .foot { display: flex; flex-wrap: wrap; gap: 2px 10px; align-items: center; }
 .acct .status-bad { color: var(--s-failed); }
+.acct.login { border-color: var(--accent); margin-bottom: 8px; }
+.acct.login[hidden] { display: none; }
+.acct.login .row[hidden] { display: none; }
+.acct.login input { flex: 1 1 180px; min-width: 0; }
+.acct.login pre { max-height: 180px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; }
+.acct.login .device { font-size: 20px; letter-spacing: .06em; user-select: all; }
 code.cmd { font-family: var(--mono); font-size: 12px; background: var(--bg); border: 1px solid var(--line); border-radius: 5px; padding: 1px 6px; overflow-wrap: anywhere; }
 details.panel { border-top: 1px solid var(--line); margin-top: 10px; padding-top: 8px; }
 details.panel > summary { cursor: pointer; font-weight: 600; font-size: 13px; list-style: none; display: flex; gap: 8px; align-items: center; }
@@ -344,24 +350,32 @@ button.help { flex: none; width: 18px; height: 18px; padding: 0; border-radius: 
   <div class="column">
     <section aria-labelledby="acctHead">
       <div class="section-head"><h2 id="acctHead">Agent accounts</h2><span class="small" id="acctNote"></span></div>
+      <div class="acct login" id="acctLogin" hidden>
+        <div class="small" id="loginInfo" aria-live="polite"></div>
+        <form class="row" id="loginForm" hidden>
+          <input type="text" id="loginCode" aria-label="Code from the login page" placeholder="Paste the code from the login page" autocomplete="off" autocapitalize="off" spellcheck="false" required>
+          <button class="primary" type="submit">Send code</button>
+        </form>
+        <details class="panel" id="loginOutPanel" hidden><summary>Output of the login command</summary><pre id="loginOut"></pre></details>
+      </div>
       <div class="list" id="accounts"></div>
       <details class="panel" id="addAcct">
         <summary>Add account</summary>
         <form class="acct-form" id="acctForm">
           <div class="row">
             <label class="field">Provider
-              <select id="aProvider"><option value="claude">Claude Code</option><option value="codex">Codex</option><option value="gemini">Gemini CLI</option><option value="grok">Grok Build</option></select>
+              <select id="aProvider"><option value="claude">Claude Code</option><option value="codex">Codex</option><option value="gemini">Gemini CLI</option><option value="antigravity">Antigravity CLI</option><option value="grok">Grok Build</option></select>
             </label>
             <label class="field">Name <input type="text" id="aName" placeholder="e.g. work" required pattern="[A-Za-z0-9._-]+"></label>
           </div>
           <div class="seg" role="radiogroup" aria-label="Login">
-            <label><input type="radio" name="aMode" value="login" checked> New login</label>
+            <label><input type="radio" name="aMode" value="login" checked> New login (through the web)</label>
             <label><input type="radio" name="aMode" value="default"> Current login of this computer</label>
             <label><input type="radio" name="aMode" value="api_key"> API key</label>
           </div>
           <label class="field" id="aKeyWrap" hidden>API key <input type="text" id="aKey" autocomplete="off" spellcheck="false"></label>
           <label class="field">Weekly token allowance <input type="text" id="aLimit" inputmode="numeric" placeholder="only for providers that do not report usage"></label>
-          <div class="row" style="align-items:center"><span class="small" id="aHint"></span><div class="spacer"></div><button class="primary" type="submit">Add account</button></div>
+          <div class="row" style="align-items:center"><span class="small" id="aHint">Log in through the web right after adding the account.</span><div class="spacer"></div><button class="primary" type="submit">Add account</button></div>
         </form>
       </details>
     </section>
@@ -982,7 +996,7 @@ function selectProject(name) {
 }
 
 // ---------------------------------------------------------------- accounts and providers
-const PROVIDER_NAMES = { claude: "Claude Code", codex: "Codex", gemini: "Gemini CLI", grok: "Grok Build", opencode: "OpenCode" };
+const PROVIDER_NAMES = { claude: "Claude Code", codex: "Codex", gemini: "Gemini CLI", antigravity: "Antigravity CLI", grok: "Grok Build", opencode: "OpenCode" };
 function until(ts) {
   if (!ts) return "";
   const s = (new Date(ts).getTime() - Date.now()) / 1000;
@@ -1001,7 +1015,11 @@ function meter(label, w, key, id, detail) {
     `<b>${p.toFixed(0)}%</b></div>`;
 }
 function fmtTokens(n) { return n >= 1e6 ? (n / 1e6).toFixed(1) + "M" : n >= 1e3 ? Math.round(n / 1e3) + "k" : String(n); }
+let accountNames = {};
 function renderAccounts(list, st) {
+  accountNames = Object.fromEntries(list.map(a => [a.id, a.name]));
+  const pending = list.find(a => a.logging_in);
+  if (pending && !loginId) { loginId = pending.id; loginName = pending.name; watchLogin(); }
   // The account the next run of this project would use: same provider, available, most usage left.
   const mine = list.filter(a => a.provider === st.provider && a.usage.status === "available");
   const next = mine.sort((a, b) => ((b.usage.remaining_pct ?? 50) - 10 * b.running) - ((a.usage.remaining_pct ?? 50) - 10 * a.running))[0];
@@ -1019,6 +1037,7 @@ function renderAccounts(list, st) {
         <details class="menu" data-menu="acct-${a.id}"><summary aria-label="Actions for account ${esc(a.name)}">More</summary><div class="pop">
           <button data-acct="${a.id}" data-acct-act="${a.enabled ? "disable" : "enable"}">${a.enabled ? "Disable" : "Enable"}<span class="hint">${a.enabled ? "Stop using it for new runs" : "Use it again"}</span></button>
           <button data-acct="${a.id}" data-acct-act="limit" data-limit="${a.weekly_limit ?? ""}">Weekly allowance…<span class="hint">Tokens per week, when the provider does not report usage</span></button>
+          ${a.web_login ? `<button data-acct="${a.id}" data-acct-act="login">Log in through the web<span class="hint">Open the login page here and enter its code</span></button>` : ""}
           <button data-acct="${a.id}" data-acct-act="remove" data-name="${esc(a.name)}">Remove<span class="hint">Its login files are kept</span></button>
         </div></details></div>
       ${meter("5 hours", u.five_hour, "usageFive", `acct-${a.id}-five`)}${meter("week", u.weekly, "usageWeek", `acct-${a.id}-week`)}
@@ -1026,7 +1045,8 @@ function renderAccounts(list, st) {
         ${u.weekly && until(u.weekly.resets_at) ? `<span>week ${until(u.weekly.resets_at)}</span>` : ""}
         <span${tip("accountTokens", `acct-${a.id}-tokens`)}>${fmtTokens(u.tokens_7d)} tokens in 7 days${u.cost_7d > 0 ? " · $" + u.cost_7d.toFixed(2) : ""}</span>
         <span${tip("usageSource", `acct-${a.id}-source`, u.note)}>${esc(source)}${u.plan ? " · " + esc(u.plan) : ""}</span></div>
-      ${u.status === "needs login" && a.login_command ? `<div class="small">Log in on the server's computer: <code class="cmd">${esc(a.login_command)}</code> <button class="link" data-copy="${esc(a.login_command)}">copy</button></div>` : ""}
+      ${u.status === "needs login" && a.web_login ? `<div><button type="button" class="primary" data-acct="${a.id}" data-acct-act="login">Log in through the web</button></div>` : ""}
+      ${u.status === "needs login" && a.login_command ? `<div class="small">${a.web_login ? "Or log" : "Log"} in on the server's computer: <code class="cmd">${esc(a.login_command)}</code> <button class="link" data-copy="${esc(a.login_command)}">copy</button></div>` : ""}
       ${u.note && u.source !== "live" && u.status !== "needs login" ? `<div class="small">${esc(u.note)}</div>` : ""}
     </div>`;
   }).join("") : `<div class="empty">No accounts: every provider uses the current login of this computer.<br>Add several accounts and each run picks the one with the most usage left this week.</div>`);
@@ -1065,6 +1085,73 @@ async function watchInstall(id) {
     }
     await new Promise(res => setTimeout(res, 1500));
   }
+}
+
+// ---------------------------------------------------------------- web login of an account
+// One login is shown at a time; its input box stays put while the rest is redrawn.
+let loginId = null, loginName = "", watchingLogin = false;
+function showLogin(s) {
+  const name = `<b>${esc(loginName)}</b>`;
+  const button = (act, text) => `<button type="button" class="link" data-acct="${esc(loginId)}" data-acct-act="${act}">${text}</button>`;
+  $("acctLogin").hidden = false;
+  render("loginInfo", s.running
+    ? `<div>Logging in ${name}. ${s.url ? "" : "Waiting for the login page address…"}</div>
+      ${s.url ? `<div><a href="${esc(s.url)}" target="_blank" rel="noopener noreferrer">Open the login page</a> <button type="button" class="link" data-copy="${esc(s.url)}">copy</button></div>` : ""}
+      ${s.code ? `<div>One-time code <code class="cmd device">${esc(s.code)}</code> <button type="button" class="link" data-copy="${esc(s.code)}">copy</button></div>` : ""}
+      ${s.needs_input ? `<div>${s.input_sent ? "Code sent. Checking it… If the command asks again (see its output below), paste it again." : "Sign in, then paste the code the page shows below."}</div>` : s.url ? "<div>Waiting for you to finish in the browser…</div>" : ""}
+      <div>${Math.ceil(s.expires_in_secs / 60)} min left · ${button("login-cancel", "cancel")}</div>`
+    : `<div class="${s.status === "succeeded" ? "" : "status-bad"}">${name}: ${s.status === "succeeded" ? "logged in." : esc(s.error || "login cancelled.")}</div>
+      <div>${s.status === "succeeded" ? "" : button("login", "try again") + " · "}${button("login-close", "close")}</div>`);
+  $("loginForm").hidden = !(s.running && s.needs_input);
+  $("loginOutPanel").hidden = !s.output;
+  $("loginOut").textContent = s.output;
+}
+async function startLogin(id, name) {
+  if (loginId && loginId !== id) api(`/api/accounts/${loginId}/login`, { method: "DELETE" }).catch(() => {});
+  loginId = id; loginName = name; $("loginCode").value = "";
+  showLogin({ running: true, expires_in_secs: 900, output: "" });
+  $("acctLogin").scrollIntoView({ block: "nearest" });
+  try {
+    const s = await api(`/api/accounts/${id}/login`, { method: "POST", body: "{}" }, 30000);
+    if (loginId !== id) return;
+    showLogin(s);
+    watchLogin();
+  } catch (e) {
+    if (loginId === id) closeLogin();
+    showError(e);
+  }
+}
+function closeLogin() { loginId = null; $("acctLogin").hidden = true; }
+async function watchLogin() {
+  if (watchingLogin) return;
+  watchingLogin = true;
+  let failures = 0;
+  while (loginId) {
+    const id = loginId;
+    try {
+      const s = await api(`/api/accounts/${id}/login`);
+      failures = 0;
+      if (loginId !== id) continue;
+      showLogin(s);
+      if (!s.running) { refresh(); break; }
+    } catch (e) {
+      // A phone switching to the browser can lose a request or two.
+      if (++failures > 5) { showError(e); break; }
+    }
+    await new Promise(res => setTimeout(res, 2000));
+  }
+  watchingLogin = false;
+}
+// navigator.clipboard only exists over HTTPS or on localhost, not on a phone using plain HTTP.
+function copyText(text) {
+  if (navigator.clipboard) return navigator.clipboard.writeText(text);
+  const box = document.createElement("textarea");
+  box.value = text;
+  document.body.append(box);
+  box.select();
+  const ok = document.execCommand("copy");
+  box.remove();
+  return ok ? Promise.resolve() : Promise.reject();
 }
 
 // ---------------------------------------------------------------- GitHub account
@@ -1571,7 +1658,7 @@ document.addEventListener("click", (ev) => {
   const el = ev.target.closest("[data-act],[data-log],[data-trainlog],[data-droptrain],[data-filter],[data-chip],[data-showall],[data-project],[data-acct],[data-install],[data-github],[data-copy],[data-epic]");
   if (!el) return;
   if (el.dataset.epic) { toggleEpic(el.dataset.epic); return; }
-  if (el.dataset.copy) { navigator.clipboard?.writeText(el.dataset.copy).then(() => { el.textContent = "copied"; setTimeout(() => el.textContent = "copy", 1500); }).catch(() => {}); return; }
+  if (el.dataset.copy) { copyText(el.dataset.copy).then(() => { el.textContent = "copied"; setTimeout(() => el.textContent = "copy", 1500); }).catch(() => {}); return; }
   if (el.dataset.github) { githubAction(el); return; }
   if (el.dataset.install) {
     if (confirm(`Install ${PROVIDER_NAMES[el.dataset.install] || el.dataset.install} on the server's computer by running:\n\n${el.dataset.cmd}`)) {
@@ -1584,12 +1671,18 @@ document.addEventListener("click", (ev) => {
     el.closest("details.menu")?.removeAttribute("open");
     const id = el.dataset.acct, a = el.dataset.acctAct;
     let req = null;
+    if (a === "login") { startLogin(id, accountNames[id] || loginName); return; }
+    if (a === "login-cancel") { api(`/api/accounts/${id}/login`, { method: "DELETE" }).then(() => { closeLogin(); refresh(); }).catch(showError); return; }
+    if (a === "login-close") { closeLogin(); return; }
     if (a === "enable" || a === "disable") req = api(`/api/accounts/${id}`, { method: "POST", body: JSON.stringify({ enabled: a === "enable" }) });
     if (a === "limit") {
       const v = prompt("Weekly token allowance for this account (empty or 0 = none). Used when the provider does not report usage itself.", el.dataset.limit);
       if (v !== null) req = api(`/api/accounts/${id}`, { method: "POST", body: JSON.stringify({ weekly_limit: parseInt(v, 10) || 0 }) });
     }
-    if (a === "remove" && confirm(`Remove account ${el.dataset.name}? Its login files are kept.`)) req = api(`/api/accounts/${id}`, { method: "DELETE" });
+    if (a === "remove" && confirm(`Remove account ${el.dataset.name}? Its login files are kept.`)) {
+      if (id === loginId) closeLogin();
+      req = api(`/api/accounts/${id}`, { method: "DELETE" });
+    }
     req?.then(refresh).catch(showError);
     return;
   }
@@ -1659,10 +1752,16 @@ document.addEventListener("click", (ev) => { if (ev.target.id === "checkUpdate")
 document.querySelectorAll('input[name="aMode"]').forEach(r => r.addEventListener("change", () => {
   const mode = document.querySelector('input[name="aMode"]:checked').value;
   $("aKeyWrap").hidden = mode !== "api_key";
-  $("aHint").textContent = mode === "login" ? "You log it in afterwards with the command shown." : "";
+  $("aHint").textContent = mode === "login" ? "Log in through the web right after adding the account." : "";
 }));
-$("aProvider").addEventListener("change", () => {
-  if ($("aProvider").value === "grok") document.querySelector('input[name="aMode"][value="api_key"]').click();
+$("loginForm").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  const id = loginId;
+  try {
+    const s = await api(`/api/accounts/${id}/login/input`, { method: "POST", body: JSON.stringify({ text: $("loginCode").value }) });
+    $("loginCode").value = "";
+    if (loginId === id) showLogin(s);
+  } catch (e) { showError(e); }
 });
 $("acctForm").addEventListener("submit", async (ev) => {
   ev.preventDefault();
@@ -1674,7 +1773,9 @@ $("acctForm").addEventListener("submit", async (ev) => {
   try {
     const r = await api("/api/accounts", { method: "POST", body: JSON.stringify(body) });
     for (const id of ["aName", "aKey", "aLimit"]) $(id).value = "";
-    $("aHint").textContent = r.login_command && mode === "login" ? `Added. Log it in on the server's computer: ${r.login_command}` : "Added.";
+    $("aHint").textContent = r.login_command && mode === "login"
+      ? r.web_login ? (r.needs_login ? "Added. Logging it in through the web above." : "Added; it is already logged in.") : `Added. Log it in on the server's computer: ${r.login_command}` : "Added.";
+    if (mode !== "api_key" && r.web_login && r.needs_login) startLogin(r.account.id, r.account.name);
     refresh();
   } catch (e) { showError(e); }
 });

@@ -2619,3 +2619,112 @@ fn dashboard_api_offers_retry_land_and_clean() {
     assert_eq!(code, 200, "{started}");
     wait_for("the train to land", Duration::from_secs(60), || status_of(&r.root, &waiting) == "merged");
 }
+
+#[test]
+fn server_logs_agent_accounts_in_from_the_dashboard_api() {
+    let r = setup(1, "[server]\nbind = \"127.0.0.1:0\"\n");
+    let state = tempfile::tempdir().unwrap();
+    let bin = state.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let fixture = if cfg!(windows) { "fake-login.cmd" } else { "fake-login.sh" };
+    for cli in ["claude", "codex", "grok"] {
+        let name = if cfg!(windows) { format!("{cli}.cmd") } else { cli.to_string() };
+        // fs::copy keeps the executable bit.
+        std::fs::copy(fixture_agent().with_file_name(fixture), bin.join(name)).unwrap();
+    }
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let path = std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&path))).unwrap();
+    let out = Command::new(BIN)
+        .current_dir(&r.root)
+        .args(["serve", "--detach", "--no-scheduler"])
+        .env_remove("FORGETRAIN_TOKEN")
+        .env("FORGETRAIN_HOME", home_for(&r.root))
+        .env("FORGETRAIN_UPDATE_API", "http://127.0.0.1:9/no-update-checks-in-tests")
+        .env("PATH", path)
+        .env("FAKE_LOGIN_STATE", state.path())
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", text(&out));
+    struct Guard(PathBuf);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            ft(&self.0, &["stop", "--all"]);
+        }
+    }
+    let _guard = Guard(r.root.clone());
+    let url = server_url(&r.root);
+    let call = |method: &str, path: &str, body: Option<&str>| {
+        let (code, body) = http(&url, method, path, None, body);
+        (code, serde_json::from_str::<Value>(&body).unwrap_or(Value::Null))
+    };
+    let add = |name: &str, provider: &str| {
+        let body = serde_json::json!({ "name": name, "provider": provider, "mode": "login" });
+        let (code, a) = call("POST", "/api/accounts", Some(&body.to_string()));
+        assert_eq!((code, a["web_login"].as_bool(), a["needs_login"].as_bool()), (200, Some(true), Some(true)), "{a}");
+    };
+    let account = |name: &str| {
+        let list = call("GET", "/api/accounts", None).1;
+        list.as_array().unwrap().iter().find(|a| a["name"] == name).unwrap().clone()
+    };
+    let finished = |name: &str| {
+        let path = format!("/api/accounts/{name}/login");
+        wait_for("the login to finish", Duration::from_secs(30), || call("GET", &path, None).1["running"] == false);
+        call("GET", &path, None).1
+    };
+
+    // Device code: the dashboard gets the URL and the code, and sees the login complete.
+    add("cx", "codex");
+    assert_eq!(account("cx")["usage"]["status"], "needs login");
+    let (code, l) = call("POST", "/api/accounts/cx/login", Some("{}"));
+    assert_eq!((code, l["status"].as_str()), (200, Some("running")), "{l}");
+    assert_eq!(l["url"], "https://auth.example/codex/device", "{l}");
+    wait_for("the one-time code", Duration::from_secs(10), || {
+        call("GET", "/api/accounts/cx/login", None).1["code"] == "ABCD-12345"
+    });
+    assert_eq!(account("cx")["logging_in"], true);
+    std::fs::write(state.path().join("approve"), "").unwrap();
+    let l = finished("cx");
+    assert_eq!(l["status"], "succeeded", "{l}");
+    assert!(!l.to_string().contains("sk-fake"), "tokens are redacted: {l}");
+    assert_eq!(account("cx")["usage"]["status"], "available");
+    std::fs::remove_file(state.path().join("approve")).unwrap();
+
+    // A code pasted back to the CLI.
+    add("cl", "claude");
+    for (pasted, status) in [("wrong-code", "failed"), ("good-code", "succeeded")] {
+        assert_eq!(call("POST", "/api/accounts/cl/login", Some("{}")).0, 200);
+        wait_for("the request for a code", Duration::from_secs(10), || {
+            call("GET", "/api/accounts/cl/login", None).1["needs_input"] == true
+        });
+        assert_eq!(call("POST", "/api/accounts/cl/login/input", Some(r#"{"text": "a\nb"}"#)).0, 400);
+        let body = serde_json::json!({ "text": pasted });
+        assert_eq!(call("POST", "/api/accounts/cl/login/input", Some(&body.to_string())).0, 200);
+        let l = finished("cl");
+        assert_eq!(l["status"], status, "{l}");
+        assert!(!l.to_string().contains(pasted), "{l}");
+    }
+    assert_eq!(account("cl")["usage"]["status"], "available");
+
+    // Cancel and timeout.
+    add("gk", "grok");
+    let (_, l) = call("POST", "/api/accounts/gk/login", Some("{}"));
+    assert_eq!(l["url"], "https://accounts.example/oauth2/device?user_code=WXYZ-9876", "{l}");
+    assert_eq!(l["code"], "WXYZ-9876", "{l}");
+    assert_eq!(call("DELETE", "/api/accounts/gk/login", None).1["cancelled"], true);
+    assert_eq!(finished("gk")["status"], "cancelled");
+    assert_eq!(call("DELETE", "/api/accounts/gk/login", None).1["cancelled"], false);
+    assert_eq!(call("POST", "/api/accounts/gk/login/input", Some(r#"{"text": "late"}"#)).0, 400);
+    assert_eq!(call("POST", "/api/accounts/gk/login", Some(r#"{"timeout_secs": 1}"#)).0, 200);
+    assert_eq!(finished("gk")["status"], "timed_out");
+    assert_eq!(account("gk")["usage"]["status"], "needs login");
+
+    // API key accounts have nothing to log in.
+    let body = r#"{"name": "key", "provider": "antigravity", "mode": "api_key", "api_key": "AIza-test-key"}"#;
+    let (code, a) = call("POST", "/api/accounts", Some(body));
+    assert_eq!((code, a["web_login"].as_bool()), (200, Some(false)), "{a}");
+    assert!(!a.to_string().contains("AIza-test-key"), "{a}");
+    assert_eq!(call("POST", "/api/accounts/key/login", Some("{}")).0, 400);
+    let providers = call("GET", "/api/providers", None).1;
+    let agy = providers.as_array().unwrap().iter().find(|p| p["id"] == "antigravity").unwrap();
+    assert!(agy["install_command"].as_str().unwrap().contains("antigravity.google/cli/install"), "{agy}");
+}

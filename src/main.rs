@@ -8,6 +8,7 @@ mod engine;
 mod epics;
 mod github;
 mod gitops;
+mod login;
 mod mcp;
 mod overlap;
 mod procs;

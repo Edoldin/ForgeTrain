@@ -5,9 +5,10 @@
 //! (`server::hub_dir()`), so every project served by the same server shares them.
 //!
 //! Each account is a separate configuration directory for its CLI (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`,
-//! `GEMINI_CLI_HOME`) or an API key (`XAI_API_KEY`...). Usage comes from the provider when it exposes
-//! it (Claude: OAuth usage endpoint; Codex: rate limits recorded in its session files) and otherwise
-//! from ForgeTrain's own ledger of tokens per run, compared with a weekly limit set by the user.
+//! `GEMINI_CLI_HOME`, `GROK_HOME`, Antigravity's `--gemini_dir`) or an API key (`XAI_API_KEY`...).
+//! Usage comes from the provider when it exposes it (Claude: OAuth usage endpoint; Codex: rate limits
+//! recorded in its session files) and otherwise from ForgeTrain's own ledger of tokens per run,
+//! compared with a weekly limit set by the user.
 
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
@@ -20,7 +21,10 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 /// Providers that support several accounts.
-pub const ACCOUNT_PROVIDERS: &[&str] = &["claude", "codex", "gemini", "grok"];
+pub const ACCOUNT_PROVIDERS: &[&str] = &["claude", "codex", "gemini", "antigravity", "grok"];
+
+/// Providers whose API keys are kept in their own owner-only files instead of the account database.
+const FILE_KEY_PROVIDERS: &[&str] = &["antigravity", "grok"];
 
 /// How often live usage is fetched again for an account.
 const LIVE_TTL_SECS: i64 = 120;
@@ -77,6 +81,8 @@ pub struct AccountView {
     pub account: Account,
     pub usage: Usage,
     pub login_command: Option<String>,
+    /// The account can be logged in from the dashboard.
+    pub web_login: bool,
     pub running: usize,
 }
 
@@ -194,14 +200,35 @@ impl Accounts {
     pub fn list(&self) -> Result<Vec<Account>> {
         let c = self.conn()?;
         let mut st = c.prepare(&format!("SELECT {COLS} FROM accounts ORDER BY provider, created_at"))?;
-        Ok(st.query_map([], row)?.collect::<rusqlite::Result<_>>()?)
+        Ok(st.query_map([], row)?.map(|a| a.map(|a| self.with_key_file(a))).collect::<rusqlite::Result<_>>()?)
     }
 
     pub fn get(&self, key: &str) -> Result<Account> {
         let c = self.conn()?;
         c.query_row(&format!("SELECT {COLS} FROM accounts WHERE id=?1 OR name=?1"), [key], row)
             .optional()?
+            .map(|a| self.with_key_file(a))
             .with_context(|| format!("no account '{key}'"))
+    }
+
+    fn key_file(&self, id: &str) -> PathBuf {
+        self.dir().join("keys").join(id)
+    }
+
+    /// Directory of the account database: the per-user ForgeTrain directory.
+    fn dir(&self) -> &Path {
+        self.path.parent().unwrap_or(Path::new("."))
+    }
+
+    fn with_key_file(&self, mut a: Account) -> Account {
+        if a.api_key.is_none()
+            && FILE_KEY_PROVIDERS.contains(&a.provider.as_str())
+            && let Ok(k) = std::fs::read_to_string(self.key_file(&a.id))
+        {
+            a.api_key = Some(k.trim().to_string()).filter(|k| !k.is_empty());
+            a.has_api_key = a.api_key.is_some();
+        }
+        a
     }
 
     pub fn for_provider(&self, provider: &str) -> Result<Vec<Account>> {
@@ -218,32 +245,46 @@ impl Accounts {
         }
         let id = uuid::Uuid::new_v4().simple().to_string()[..8].to_string();
         let mode = if new.mode.is_empty() { "login" } else { new.mode.as_str() };
-        let (home, key) = match mode {
-            "default" => (None, None),
+        let key = match mode {
+            "default" | "login" => None,
             "api_key" => {
                 let k = new.api_key.as_deref().map(str::trim).filter(|k| !k.is_empty());
-                (None, Some(k.context("an API key is required")?.to_string()))
-            }
-            "login" => {
-                let dir = match new.home.as_deref().map(str::trim).filter(|h| !h.is_empty()) {
-                    Some(h) => PathBuf::from(h),
-                    None => crate::server::hub_dir().join("accounts").join(format!("{}-{name}", new.provider)),
-                };
-                std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
-                (Some(dir.to_string_lossy().into_owned()), None)
+                Some(k.context("an API key is required")?.to_string())
             }
             other => bail!("unknown account mode '{other}' (login, default or api_key)"),
         };
-        if new.provider == "grok" && key.is_none() && mode != "default" {
-            bail!("Grok accounts are API keys (XAI_API_KEY); use mode 'api_key' or 'default'");
-        }
         let c = self.conn()?;
         if c.query_row("SELECT 1 FROM accounts WHERE name=?1", [name], |_| Ok(())).optional()?.is_some() {
             bail!("an account named '{name}' already exists");
         }
+        // Grok prefers a stored login over the key, and Antigravity reads the key only when its settings
+        // say so: their key accounts need a configuration directory of their own too.
+        let own_dir = mode == "login" || (key.is_some() && FILE_KEY_PROVIDERS.contains(&new.provider.as_str()));
+        let home = if own_dir {
+            let dir = match new.home.as_deref().map(str::trim).filter(|h| !h.is_empty()) {
+                Some(h) => PathBuf::from(h),
+                None => self.dir().join("accounts").join(format!("{}-{name}", new.provider)),
+            };
+            std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+            if key.is_some() && new.provider == "antigravity" {
+                use_gemini_api_key(&dir)?;
+            }
+            Some(dir.to_string_lossy().into_owned())
+        } else {
+            None
+        };
+        let stored_key = match &key {
+            Some(k) if FILE_KEY_PROVIDERS.contains(&new.provider.as_str()) => {
+                let file = self.key_file(&id);
+                crate::github::write_secret(&file, k)
+                    .with_context(|| format!("storing the API key in {}", file.display()))?;
+                None
+            }
+            k => k.clone(),
+        };
         c.execute(
             "INSERT INTO accounts (id,name,provider,home,api_key,weekly_limit,enabled,created_at) VALUES (?1,?2,?3,?4,?5,?6,1,?7)",
-            params![id, name, new.provider, home, key, new.weekly_limit.filter(|l| *l > 0), now()],
+            params![id, name, new.provider, home, stored_key, new.weekly_limit.filter(|l| *l > 0), now()],
         )?;
         self.get(&id)
     }
@@ -263,6 +304,7 @@ impl Accounts {
     pub fn remove(&self, key: &str) -> Result<Account> {
         let a = self.get(key)?;
         self.conn()?.execute("DELETE FROM accounts WHERE id=?1", [&a.id])?;
+        let _ = std::fs::remove_file(self.key_file(&a.id));
         Ok(a)
     }
 
@@ -384,7 +426,13 @@ impl Accounts {
             .into_iter()
             .map(|a| {
                 let usage = self.usage(&a, force)?;
-                Ok(AccountView { login_command: login_command(&a), running: running(&a.id), account: a, usage })
+                Ok(AccountView {
+                    login_command: login_command(&a),
+                    web_login: crate::login::supported(&a),
+                    running: running(&a.id),
+                    account: a,
+                    usage,
+                })
             })
             .collect()
     }
@@ -425,11 +473,59 @@ pub fn config_dir(a: &Account) -> PathBuf {
         "claude" => env("CLAUDE_CONFIG_DIR").unwrap_or_else(|| user_home().join(".claude")),
         "codex" => env("CODEX_HOME").unwrap_or_else(|| user_home().join(".codex")),
         "gemini" => env("GEMINI_CLI_HOME").unwrap_or_else(|| user_home().join(".gemini")),
-        _ => user_home().join(".grok"),
+        // The Antigravity CLI shares ~/.gemini and keeps its own files in antigravity-cli/ inside it.
+        "antigravity" => user_home().join(".gemini"),
+        _ => env("GROK_HOME").unwrap_or_else(|| user_home().join(".grok")),
     }
 }
 
-/// Environment that makes the provider's CLI use this account.
+/// Where the Antigravity CLI keeps its login when it does not use the system keyring.
+fn antigravity_token(dir: &Path) -> PathBuf {
+    dir.join("antigravity-cli").join("antigravity-oauth-token")
+}
+
+/// Whether the Antigravity CLI's default login is probably in the system keyring (it stores it in a
+/// file under WSL, over SSH and without a keyring service).
+fn antigravity_keyring() -> bool {
+    let set = |k: &str| std::env::var_os(k).is_some_and(|v| !v.is_empty());
+    !cfg!(target_os = "linux")
+        || (set("DBUS_SESSION_BUS_ADDRESS") && !["SSH_CONNECTION", "SSH_TTY", "WSL_DISTRO_NAME"].into_iter().any(set))
+}
+
+/// Make the Antigravity CLI configured in `dir` use `GEMINI_API_KEY`, keeping its other settings.
+fn use_gemini_api_key(dir: &Path) -> Result<()> {
+    let file = dir.join("antigravity-cli").join("settings.json");
+    let mut settings: Value = match std::fs::read_to_string(&file) {
+        Ok(text) => serde_json::from_str(&text).with_context(|| format!("reading {}", file.display()))?,
+        Err(_) => json!({}),
+    };
+    settings
+        .as_object_mut()
+        .with_context(|| format!("{} is not a JSON object", file.display()))?
+        .insert("modelProvider".into(), "gemini".into());
+    std::fs::create_dir_all(dir.join("antigravity-cli"))?;
+    std::fs::write(&file, serde_json::to_string_pretty(&settings)?)
+        .with_context(|| format!("writing {}", file.display()))
+}
+
+/// Environment that makes the Antigravity CLI keep its login in a file (as over SSH) instead of the
+/// system keyring, which all configuration directories would share.
+pub fn antigravity_file_login() -> Option<(String, String)> {
+    std::env::var_os("SSH_CONNECTION")
+        .is_none_or(|v| v.is_empty())
+        .then(|| ("SSH_CONNECTION".to_string(), "127.0.0.1 0 127.0.0.1 22".to_string()))
+}
+
+/// Arguments that make the provider's CLI use this account, to put before all others.
+pub fn args_for(a: &Account) -> Vec<String> {
+    match (&a.home, a.provider.as_str()) {
+        // Antigravity has no environment variable for its configuration directory, only this flag.
+        (Some(h), "antigravity") => vec![format!("--gemini_dir={h}")],
+        _ => vec![],
+    }
+}
+
+/// Environment that makes the provider's CLI use this account (see also `args_for`).
 pub fn env_for(a: &Account) -> Vec<(String, String)> {
     let mut env = vec![];
     if let Some(h) = &a.home {
@@ -437,17 +533,21 @@ pub fn env_for(a: &Account) -> Vec<(String, String)> {
             "claude" => "CLAUDE_CONFIG_DIR",
             "codex" => "CODEX_HOME",
             "gemini" => "GEMINI_CLI_HOME",
+            "grok" => "GROK_HOME",
             _ => "",
         };
         if !var.is_empty() {
             env.push((var.to_string(), h.clone()));
         }
     }
+    if a.provider == "antigravity" && (a.home.is_some() || antigravity_token(&config_dir(a)).exists()) {
+        env.extend(antigravity_file_login());
+    }
     if let Some(k) = a.api_key.as_deref().filter(|k| !k.is_empty()) {
         let vars: &[&str] = match a.provider.as_str() {
             "claude" => &["ANTHROPIC_API_KEY"],
             "codex" => &["OPENAI_API_KEY", "CODEX_API_KEY"],
-            "gemini" => &["GEMINI_API_KEY"],
+            "gemini" | "antigravity" => &["GEMINI_API_KEY"],
             _ => &["XAI_API_KEY", "GROK_CODE_XAI_API_KEY"],
         };
         env.extend(vars.iter().map(|v| (v.to_string(), k.to_string())));
@@ -456,20 +556,37 @@ pub fn env_for(a: &Account) -> Vec<(String, String)> {
     env
 }
 
+/// The file holding the account's login, where the provider uses one.
+pub fn credential_file(a: &Account) -> Option<PathBuf> {
+    let dir = config_dir(a);
+    match a.provider.as_str() {
+        "claude" => Some(dir.join(".credentials.json")),
+        "codex" | "grok" => Some(dir.join("auth.json")),
+        "gemini" => Some(dir.join("oauth_creds.json")),
+        "antigravity" => Some(antigravity_token(&dir)),
+        _ => None,
+    }
+}
+
 /// Whether the account can run: a key, or a login stored in its configuration directory.
 pub fn login_ready(a: &Account) -> bool {
     if a.has_api_key {
         return true;
     }
-    let dir = config_dir(a);
+    if credential_file(a).is_some_and(|f| f.exists()) {
+        return true;
+    }
+    let default = a.home.is_none();
+    let set = |k: &str| std::env::var_os(k).is_some();
     match a.provider.as_str() {
         // macOS keeps Claude's login in the keychain; trust the default login there.
-        "claude" => dir.join(".credentials.json").exists() || (cfg!(target_os = "macos") && a.home.is_none()),
-        "codex" => dir.join("auth.json").exists(),
-        "gemini" => {
-            dir.join("oauth_creds.json").exists() || std::env::var_os("GEMINI_API_KEY").is_some() && a.home.is_none()
+        "claude" => cfg!(target_os = "macos") && default,
+        "gemini" => default && set("GEMINI_API_KEY"),
+        // A login in the keyring cannot be checked; trust the default one once the CLI has been set up.
+        "antigravity" => {
+            default && antigravity_keyring() && config_dir(a).join("antigravity-cli").join("installation_id").exists()
         }
-        "grok" => a.home.is_none() && (std::env::var_os("XAI_API_KEY").is_some() || user_home().join(".grok").exists()),
+        "grok" => default && set("XAI_API_KEY"),
         _ => false,
     }
 }
@@ -483,11 +600,12 @@ pub fn login_command(a: &Account) -> Option<String> {
         "claude" => "claude /login",
         "codex" => "codex login",
         "gemini" => "gemini",
+        "antigravity" => "agy",
         _ => "grok login",
     };
-    Some(match (&a.home, a.provider.as_str()) {
-        (Some(_), _) => format!("forgetrain account login {}", a.name),
-        (None, _) => cli.to_string(),
+    Some(match &a.home {
+        Some(_) => format!("forgetrain account login {}", a.name),
+        None => cli.to_string(),
     })
 }
 
@@ -497,6 +615,7 @@ pub fn login_program(a: &Account) -> (String, Vec<String>) {
         "claude" => ("claude".into(), vec!["/login".into()]),
         "codex" => ("codex".into(), vec!["login".into()]),
         "gemini" => ("gemini".into(), vec![]),
+        "antigravity" => ("agy".into(), args_for(a)),
         _ => ("grok".into(), vec!["login".into()]),
     }
 }
@@ -625,6 +744,9 @@ fn install_command(id: &str) -> Option<&'static str> {
             "claude" => Some("npm install -g @anthropic-ai/claude-code"),
             "codex" => Some("npm install -g @openai/codex"),
             "gemini" => Some("npm install -g @google/gemini-cli"),
+            "antigravity" => Some(
+                "powershell -NoProfile -ExecutionPolicy Bypass -Command \"irm https://antigravity.google/cli/install.ps1 | iex\"",
+            ),
             "opencode" => Some("npm install -g opencode-ai"),
             "grok" => Some(
                 "powershell -NoProfile -ExecutionPolicy Bypass -Command \"irm https://x.ai/cli/install.ps1 | iex\"",
@@ -638,13 +760,14 @@ fn install_command(id: &str) -> Option<&'static str> {
             "gemini" => Some("npm install -g @google/gemini-cli"),
             "opencode" => Some("npm install -g opencode-ai"),
             "grok" => Some("curl -fsSL https://x.ai/cli/install.sh | bash"),
+            "antigravity" => Some("curl -fsSL https://antigravity.google/cli/install.sh | bash"),
             _ => None,
         }
     }
 }
 
 pub fn providers() -> Vec<ProviderInfo> {
-    let entries: [(&str, &str, &str, &str, &str); 5] = [
+    let entries: [(&str, &str, &str, &str, &str); 6] = [
         ("claude", "Claude Code", "claude", "paid", "Claude Pro/Max subscription or an Anthropic API key"),
         ("codex", "Codex", "codex", "paid", "ChatGPT plan or an OpenAI API key"),
         (
@@ -652,7 +775,14 @@ pub fn providers() -> Vec<ProviderInfo> {
             "Gemini CLI",
             "gemini",
             "paid",
-            "Gemini API key (free personal Google logins moved to Antigravity CLI)",
+            "Gemini API key; free personal Google accounts no longer work here: use the antigravity provider",
+        ),
+        (
+            "antigravity",
+            "Antigravity CLI",
+            "agy",
+            "free_account",
+            "Free Individual plan with a Google account (weekly limits); a Gemini API key also works",
         ),
         (
             "grok",
@@ -781,6 +911,70 @@ mod tests {
         assert!(matches!(s.pick("claude").unwrap(), Pick::Default));
         s.block(&a.id, Utc::now() + ChronoDuration::hours(1), "limit").unwrap();
         assert!(s.usage(&s.get("a").unwrap(), false).unwrap().status.starts_with("limit reached"));
+    }
+
+    #[test]
+    fn antigravity_and_grok_accounts() {
+        let (d, s) = store();
+        let add = |name: &str, provider: &str, mode: &str, key: Option<&str>| {
+            s.add(&NewAccount {
+                name: name.into(),
+                provider: provider.into(),
+                mode: mode.into(),
+                api_key: key.map(str::to_string),
+                ..Default::default()
+            })
+            .unwrap()
+        };
+        let login = add("g", "antigravity", "login", None);
+        let home = login.home.clone().unwrap();
+        assert_eq!(args_for(&login), [format!("--gemini_dir={home}")]);
+        assert!(!login_ready(&login));
+        let token = credential_file(&login).unwrap();
+        assert!(token.starts_with(&home));
+        std::fs::create_dir_all(token.parent().unwrap()).unwrap();
+        std::fs::write(&token, "{}").unwrap();
+        assert!(login_ready(&login));
+        let env = env_for(&login);
+        assert!(env.iter().all(|(k, _)| k != "GEMINI_API_KEY"), "{env:?}");
+
+        // API keys live in their own files and reach only their account.
+        for (name, provider, var) in [("gk", "antigravity", "GEMINI_API_KEY"), ("xk", "grok", "XAI_API_KEY")] {
+            let a = add(name, provider, "api_key", Some("secret-key-1"));
+            let a = s.get(&a.id).unwrap();
+            assert!(a.has_api_key && login_ready(&a) && login_command(&a).is_none());
+            assert!(env_for(&a).iter().any(|(k, v)| k == var && v == "secret-key-1"));
+            let file = d.path().join("keys").join(&a.id);
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), "secret-key-1");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+            }
+            let in_db: Option<String> =
+                s.conn().unwrap().query_row("SELECT api_key FROM accounts WHERE id=?1", [&a.id], |r| r.get(0)).unwrap();
+            assert_eq!(in_db, None);
+            assert!(s.list().unwrap().iter().any(|l| l.id == a.id && l.has_api_key));
+            if provider == "antigravity" {
+                let settings = Path::new(a.home.as_ref().unwrap()).join("antigravity-cli/settings.json");
+                assert!(std::fs::read_to_string(settings).unwrap().contains("\"modelProvider\": \"gemini\""));
+            }
+            s.remove(&a.id).unwrap();
+            assert!(!file.exists());
+        }
+        let g = add("x", "grok", "login", None);
+        assert!(env_for(&g).iter().any(|(k, v)| k == "GROK_HOME" && Some(v) == g.home.as_ref()));
+    }
+
+    #[test]
+    fn antigravity_is_in_the_catalog() {
+        let list = providers();
+        let a = list.iter().find(|p| p.id == "antigravity").unwrap();
+        assert_eq!((a.executable, a.access, a.accounts), ("agy", "free_account", true));
+        let script =
+            if cfg!(windows) { "antigravity.google/cli/install.ps1" } else { "antigravity.google/cli/install.sh" };
+        assert!(a.install_command.as_deref().unwrap().contains(script));
+        assert!(list.iter().find(|p| p.id == "gemini").unwrap().access_note.contains("antigravity"));
     }
 
     #[test]

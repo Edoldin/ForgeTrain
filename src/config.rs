@@ -155,7 +155,7 @@ pub struct ProjectConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AgentConfig {
-    /// Coding agent CLI that runs the tasks: claude | codex | gemini | grok | opencode | custom (which needs
+    /// Coding agent CLI that runs the tasks: claude | codex | gemini | antigravity | grok | opencode | custom (which needs
     /// agent.executable).
     pub provider: String,
     /// Executable to run. Empty = provider default ("claude" / "codex").
@@ -415,7 +415,9 @@ impl Config {
                 }
             }
             other => {
-                bail!("unknown agent.provider '{other}' (expected claude, codex, gemini, grok, opencode or custom)")
+                bail!(
+                    "unknown agent.provider '{other}' (expected claude, codex, gemini, antigravity, grok, opencode or custom)"
+                )
             }
         }
         if !PERMISSIONS.contains(&self.agent.permissions.as_str()) {
@@ -616,7 +618,7 @@ keep_worktrees = "failed"
 
 [agent]
 provider = "claude"
-#   claude | codex | gemini | grok | opencode | custom   (opencode has free models, no account needed)
+#   claude | codex | gemini | antigravity | grok | opencode | custom   (opencode has free models, no account needed)
 executable = ""
 #   empty = the provider's CLI from PATH
 permissions = "edit"

@@ -2,7 +2,7 @@
 
 **From backlog to integrated software, autonomously.**
 
-ForgeTrain is a local server that runs AI coding agents (Claude Code, Codex, or any CLI) on a queue of
+ForgeTrain is a local server that runs AI coding agents (Claude Code, Codex, Antigravity CLI, or any CLI) on a queue of
 tasks. Each task gets its own git worktree, the result is validated with your project's own test
 commands, and passing work is combined into a validated **candidate branch** by an *integration train*.
 Tasks that break the build are isolated and rejected one by one. By default your target branch is never
@@ -105,7 +105,8 @@ An optional agent skill describing the workflow is in [`skills/forgetrain/SKILL.
 |---|---|---|---|
 | `claude` | Claude Code | subscription or API key | live: 5-hour and weekly windows |
 | `codex` | Codex | ChatGPT plan or API key | live: 5-hour and weekly windows |
-| `gemini` | Gemini CLI | API key | tokens counted by ForgeTrain |
+| `gemini` | Gemini CLI | API key (no longer serves free personal accounts: use `antigravity`) | tokens counted by ForgeTrain |
+| `antigravity` | Antigravity CLI (`agy`) | free Individual plan with a Google account (weekly limits), or a Gemini API key | tokens counted by ForgeTrain |
 | `grok` | Grok Build (xAI) | free tier with an account, or API key | tokens counted by ForgeTrain |
 | `opencode` | OpenCode | **free models, no account needed** | tokens counted by ForgeTrain |
 
@@ -121,6 +122,8 @@ forgetrain account add work --provider claude      # own login directory (CLAUDE
 forgetrain account login work                      # log it in once
 forgetrain account add main --provider claude --current   # the login this computer already has
 forgetrain account add keyed --provider grok --api-key-env XAI_API_KEY --weekly-limit 2000000
+forgetrain account add google --provider antigravity      # own agy configuration directory
+forgetrain account add gkey --provider antigravity --api-key-env GEMINI_API_KEY
 forgetrain account list                            # 5-hour / weekly usage of each account
 ```
 
@@ -129,7 +132,32 @@ ForgeTrain counts the tokens of every run against it. When an agent hits a usage
 paused until the window resets and the task is requeued on another account. When every account is out of
 usage, tasks wait in `ready`. Accounts belong to the user, so every repository served by the server
 shares them. Without any account, each CLI uses its current login as before. The dashboard shows them under
-*Agent accounts* in its *Options* tab, where you can also add, pause and remove them.
+*Agent accounts* in its *Options* tab, where you can also add, pause, remove and log them in.
+
+**Log in from the dashboard.** No terminal on the server is needed, so it works from a phone (for example
+over Tailscale). *Add account* with a new login, or *Log in through the web* on an account that
+**needs login** (including the current login of this computer): ForgeTrain runs the CLI's login on the
+server, shows the page to open and the one-time code to copy, and offers a box for the code the page gives
+back when the CLI asks for one. A login can be cancelled and gives up after 15 minutes. Its output is
+never written to disk and is redacted before it is shown. The command to run on the server stays listed as
+a fallback.
+
+| provider | command run on the server | you |
+|---|---|---|
+| `claude` | `claude auth login --claudeai` | open the link, paste the code back |
+| `codex` | `codex login --device-auth` | open the link, enter the one-time code (device code sign-in may need enabling in your ChatGPT security settings) |
+| `grok` | `grok login --device-auth` | open the link, confirm the code |
+| `antigravity` | `agy` in a pseudo-terminal, choosing *Google OAuth* | open the link, paste the code back (Linux and macOS servers; on Windows log in on the server) |
+
+Separate logins live in per-account directories (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `GEMINI_CLI_HOME`,
+`GROK_HOME`). Antigravity has no such variable: ForgeTrain passes `agy --gemini_dir=DIR` (a flag of `agy`
+that its documentation does not list) and sets `SSH_CONNECTION`, which makes `agy` keep the login in a
+file in that directory instead of the system keyring shared by all of them.
+
+API keys of `grok` (`XAI_API_KEY`) and `antigravity` (`GEMINI_API_KEY`) accounts are kept in one file per
+account in the per-user ForgeTrain folder, readable only by you, and given only to that account's runs.
+Each of those accounts also gets its own configuration directory, so that a stored Grok login does not
+take precedence over the key, and so that `agy` is set to use it (`modelProvider = "gemini"`).
 
 ## GitHub account
 
@@ -392,7 +420,7 @@ What remains is handled according to what the task conflicts with:
     integration tip, runs `git merge --no-ff` of the previous work leaving zdiff3 conflict markers, and
     gives the agent a short prompt: the task title, the conflicted files, resolve only the markers keeping
     the intent of both sides, run the task checks and commit. It uses `repair_model` (empty = `haiku` for
-    claude, `gpt-5.1-codex-mini` for codex, `gemini-2.5-flash` for gemini, a free model for opencode,
+    claude, `gpt-5.1-codex-mini` for codex, `gemini-2.5-flash` for gemini, `gemini-4-hydrogen-low` for antigravity, a free model for opencode,
     otherwise the task's model) and at most `repair_budget_usd` (0.5; 0 = no limit), within the task's own
     budget. The task history records the cost, e.g. "repaired conflict ($0.12)". A task gets at most
     `conflict_retries` + 1 repairs.
@@ -492,7 +520,7 @@ keep_worktrees = "failed"            # worktrees kept once a task is done: faile
 env = { CARGO_TARGET_DIR = "/home/me/.cache/ft-target" }  # extra env for agents and checks
 
 [agent]
-provider = "claude"                  # claude | codex | gemini | grok | opencode | custom
+provider = "claude"                  # claude | codex | gemini | antigravity | grok | opencode | custom
 executable = ""                      # default: the provider's CLI from PATH
 permissions = "auto"                 # edit | auto | full (see below)
 args = []                            # explicit args override `permissions`
@@ -591,7 +619,7 @@ exceed the limit by the cost of one step. Other agents can report cost by printi
 `project.env`, for example `CARGO_TARGET_DIR` (worktrees then wait for each other's builds) or
 `RUSTC_WRAPPER = "sccache"` (shared cache, parallel builds).
 
-**Agent permissions.** The prompt is always sent on stdin.
+**Agent permissions.** The prompt is sent on stdin (Grok Build and Antigravity CLI take it as an argument).
 
 | `permissions` | Claude Code | Codex |
 |---|---|---|
@@ -600,8 +628,11 @@ exceed the limit by the cost of one step. Other agents can report cost by printi
 | `full` | `-p --permission-mode bypassPermissions` | `exec --dangerously-bypass-approvals-and-sandbox -` |
 
 For the other providers, `edit` / `auto` / `full` mean: Gemini CLI `--approval-mode auto_edit` for `edit`
-and `yolo` otherwise; Grok Build adds `--always-approve` except with `edit`; OpenCode runs
-`run --format json` with every preset.
+and `yolo` otherwise; Grok Build adds `--always-approve` except with `edit`; Antigravity CLI runs
+`-p PROMPT --output-format json` with `--mode accept-edits` for `edit` and
+`--dangerously-skip-permissions` otherwise; OpenCode runs `run --format json` with every preset. Headless
+`agy` cannot ask: with `edit` a command it wants to run is denied and ends the attempt with that error,
+unless `agy`'s `settings.json` allows it.
 
 `custom` agents use `executable` + `args` and receive `FORGETRAIN_TASK_ID`, `FORGETRAIN_TASK_TITLE`,
 `FORGETRAIN_PROMPT_FILE` and `FORGETRAIN_WORKSPACE`. Use `full` only on a machine and repository where
@@ -633,6 +664,8 @@ All endpoints are JSON. Send `Authorization: Bearer <token>` when a token is con
 | `GET /api/system` | Server resources: `hostname`, `os`, `cpu` (`count`, `usage_percent`, `load_average`, null on Windows), `memory` and `swap`, `server` (`version`, `uptime_seconds`, own `memory`), `projects` (`disk` `total`/`free` of the repository's volume, `worktrees_bytes`, measured in the background at most once a minute and null until the first result) and `agents` (processes, `cpu_percent` of the machine and `memory` of each running task's process tree). Sizes in bytes |
 | `GET /api/accounts[?refresh=1]`, `POST /api/accounts` `{name, provider, mode, api_key?, weekly_limit?}` | Agent accounts with usage / add |
 | `POST /api/accounts/{id}` `{enabled?, weekly_limit?}`, `DELETE /api/accounts/{id}` | Change / remove an account |
+| `POST /api/accounts/{id}/login` `{timeout_secs?}`, `GET /api/accounts/{id}/login`, `DELETE /api/accounts/{id}/login` | Start a web login / poll it (`status`: `running`, `succeeded`, `failed`, `cancelled` or `timed_out`; `url`, `code`, `needs_input`, redacted `output`, `error`, `expires_in_secs`) / cancel. Accounts have `web_login` (possible) and `logging_in` |
+| `POST /api/accounts/{id}/login/input` `{text}` | Pass the code the login page shows to the CLI |
 | `GET /api/providers`, `POST /api/providers/{id}/install`, `GET /api/providers/{id}/install` | Agent CLIs / install one / progress |
 | `GET /api/github` | GitHub link: `gh_installed`, `version`, `logged_in`, `user`, `host`, `scopes`, `missing_scopes`, `token_source` (`gh`, `GH_TOKEN` or `stored`), `error`; also the pending `login` and how `gh` can be installed. Tokens are never returned |
 | `POST /api/github/login` `{}`, `GET /api/github/login`, `DELETE /api/github/login` | Start a browser login (`code`, `url`) / poll it (`running`, `success`, `error`) / cancel |
