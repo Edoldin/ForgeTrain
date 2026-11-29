@@ -3,7 +3,7 @@
 Connectors link ForgeTrain to the outside world:
 
 - **Ticket sources** (GitHub Issues, Jira, Linear, GitLab, a folder of files...) provide tickets that
-  become tasks, and receive progress reports: started, integrable, merged, failed...
+  become tasks, and receive progress reports: started, validated, landed, failed... (event values `integrable`, `merged`)
 - **Delivery targets** (GitHub pull requests, GitLab merge requests, Gitea...) open a review for each
   validated candidate branch.
 
@@ -126,7 +126,7 @@ Sent when a task created from one of your tickets reaches an event listed in `re
 | `started` | an agent starts working on the task (each attempt) |
 | `completed` | the change passed the task checks |
 | `integrable` | it is part of a candidate that passed the train checks |
-| `merged` | its changes landed in the base branch |
+| `merged` | its changes landed in the target branch |
 | `no_change` | nothing to do: the agent found it already solved, or a user resolved it (`task.last_error` holds the reason) |
 | `failed` | the attempt failed or a train rejected it (`task.last_error` says why) |
 | `cancelled` | the task was cancelled |
@@ -171,7 +171,7 @@ pushed to `remote`.
 ### `github`: Issues and pull requests through the GitHub CLI
 
 Uses `gh`, so authentication, GitHub Enterprise and proxies follow your `gh` setup (`gh auth login`) or the
-account linked in ForgeTrain (`forgetrain github`, or *GitHub* in the dashboard's Options tab).
+account linked in ForgeTrain (`forgetrain github`, or *GitHub* in the dashboard's Settings tab).
 
 | option | default | |
 |---|---|---|

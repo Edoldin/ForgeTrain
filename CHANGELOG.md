@@ -7,6 +7,18 @@ configuration keys but existing `ForgeTrain.toml` files keep working.
 
 Makes the pipeline work for large projects (slow test suites, remote-first workflows) without workarounds.
 
+### Names and dashboard settings
+- **One set of names** in the dashboard, CLI output and docs: `completed` reads *checked*, `integrable`
+  *validated (not landed)*, `merged` *landed*, `no_change` *nothing to do*, a `partial` train *passed, N
+  rejected*; the actions are *Re-validate without agent*, *Close as not needed* and (failed tasks) *Close*;
+  *epic*, *attempts*, *Runs on*, *target branch*, and the *Options* tab is now **Settings**. API, database,
+  connector values and command names are unchanged (`task revalidate` is also accepted).
+- `integration.push` is now **`push_candidates`** (the old name is still read).
+- The dashboard edits the **task and train check lists**, target branch and base, `conflict_retries`,
+  `agent.instructions`, the **`[[agent.route]]` rules** and a new **Connectors** card (GitHub issues import,
+  labels, `import_as`, reported events, Test), keeping the file's comments and applying without a restart
+  (a new base or target branch reloads the project).
+
 ### Easier to operate
 - Saved settings **apply to the running project** without stopping its agents. Only a new provider or
   permissions (or base, target or `work_dir`) reload it, which `POST /api/settings` refuses while work runs

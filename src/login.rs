@@ -77,7 +77,7 @@ pub fn flow(a: &Account) -> Result<Flow> {
     };
     let args = accounts::args_for(a).into_iter().chain(args.into_iter().map(String::from)).collect();
     let program = which::which(program).with_context(|| {
-        format!("'{program}' is not installed on the server (install it under Agent CLIs in Options)")
+        format!("'{program}' is not installed on the server (install it under Agent CLIs in Settings)")
     })?;
     // Copilot may ask a yes/no question after the authorization, which needs a terminal where there is one.
     let terminal = a.provider == "antigravity" || (a.provider == "copilot" && cfg!(unix));

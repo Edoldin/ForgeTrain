@@ -46,7 +46,7 @@ Tools: `forgetrain_status`, `forgetrain_add_task`, `forgetrain_list_tasks`, `for
 `forgetrain_task_action` (ready, backlog, retry, retry-keep-branch, retry-fresh, retry-dependency, reintegrate, budget with `max_budget_usd`, cancel, resolve, edit with `title`/`description`, execution-local/cloud/auto), `forgetrain_split_task`,
 `forgetrain_import_tickets`, `forgetrain_list_trains`, `forgetrain_start_server`.
 
-`retry` picks what fits the failure (re-integrate without an agent, keep the branch or start fresh) and
+`retry` picks what fits the failure (re-validate without an agent, keep the branch or start fresh) and
 answers `chosen: ...`. Tasks say why they are not running (`waiting_reason`; `blocked` ones list
 `blocked_by`) and, when failed, `failure` (kind, one-line cause, end of the failing check, recommended
 action). `forgetrain_status` lists `paused` with the time each pause ends. Added tasks are queued unless
@@ -63,10 +63,10 @@ forgetrain status
 forgetrain task show <id>      # history and last error
 forgetrain task log <id>       # full agent + validation log
 forgetrain task retry <id> [--keep-branch|--fresh]   # without a flag: whatever fits the failure
-forgetrain task resolve <id> --reason "..."   # close a task that needs no change
+forgetrain task resolve <id> --reason "..."   # Close as not needed: the task needs no change
 forgetrain trains              # integration results and candidate branches
 forgetrain train --drop <id>   # discard a candidate the user will not merge
-forgetrain sync                # mark landed tasks as merged and land waiting trains
+forgetrain sync                # mark landed tasks as landed (`merged`) and land waiting trains
 forgetrain stop                # stop serving this repository; --all stops the server
 forgetrain projects            # repositories served by the running server
 forgetrain remote enable       # remote access from a shell: --tailscale|--all, --restart (user's decision)
@@ -83,19 +83,19 @@ forgetrain github status       # GitHub link, needed for issues and pull request
 ## GitHub
 
 If a GitHub feature fails with "GitHub is not linked", ask the user to link it: *GitHub* in the dashboard's
-Options tab, `forgetrain github login` (they enter a one-time code in the browser) or
+Settings tab, `forgetrain github login` (they enter a one-time code in the browser) or
 `forgetrain github token` (they provide the token; never ask them to paste it into the chat).
 
 ## Logging accounts in
 
-If an account `needs login`, the user can do it from any device: *Options* tab, *Agent accounts*, *Log in
+If an account `needs login`, the user can do it from any device: *Settings* tab, *Agent accounts*, *Log in
 through the web* (claude, codex, grok, antigravity, copilot). `forgetrain account login NAME` does it in a terminal
 on the server. Logins and API keys are the user's: never ask them to paste codes, tokens or keys into the
 chat. Gemini CLI no longer serves free personal Google accounts; use the `antigravity` provider.
 
 ## Remote access
 
-To use ForgeTrain from a phone or another computer, the user does it in the dashboard's Options tab,
+To use ForgeTrain from a phone or another computer, the user does it in the dashboard's Settings tab,
 *Remote access*: generate a token, choose where to listen (this computer, all interfaces, Tailscale or
 custom) and *Restart server* (running tasks are requeued). Nothing to put in `.bashrc` or the config: the CLI
 reads the stored token by itself. On a headless server the user can run `forgetrain remote enable` and
@@ -104,8 +104,9 @@ read the token file or ask them to paste the token into the chat.
 
 ## Settings
 
-The dashboard's Options tab (`#options`) manages agent accounts and CLIs, GitHub, updates and the project
-and server settings, which it writes to `ForgeTrain.toml`. Ask the user before changing settings, installing
+The dashboard's Settings tab (`#options`) manages agent accounts and CLIs, GitHub, updates, connectors (GitHub
+issues import, with a Test button) and the project and server settings (check lists, target branch, prompt
+instructions, `[[agent.route]]` rules...), which it writes to `ForgeTrain.toml`. Ask the user before changing settings, installing
 agent CLIs or updating ForgeTrain (an update restarts the server and requeues running tasks).
 
 ## Tickets
@@ -143,13 +144,17 @@ only stops waiting: neither CLI can cancel the session, and neither reports its 
 
 ## Results
 
-- `integrable`: merged into a passing candidate branch. Review/merge that branch (or the PR, when `create_pr = true`).
+Use these names when talking to the user (API, `--status` and connector values in code): `completed` =
+checked, `integrable` = validated (not landed), `merged` = landed, `no_change` = nothing to do, train
+`partial` = passed, N rejected.
+
+- `integrable` (validated, not landed): part of a passing candidate branch. Review/merge that branch (or the PR, when `create_pr = true`).
   Later trains stack on an unmerged candidate, so merging the newest candidate merges the whole stack.
   With `[integration] land = "push"` (fast-forward the target, never forced) or `"pr"` (pull request,
   optionally `auto_merge = true`) ForgeTrain lands it itself: the train shows `landing`, then `landed`.
-  `push = true` alone only pushes the candidate branches; it never updates the target branch.
-- `merged`: its changes are in the base.
-- `no_change`: the agent found nothing to do (e.g. already solved on the base); `last_error` holds its reason.
+  `push_candidates = true` (formerly `push`) alone only pushes the candidate branches; it never updates the target branch.
+- `merged` (landed): its changes are in the target branch.
+- `no_change` (nothing to do): the agent found nothing to do (e.g. already solved on the base); `last_error` holds its reason.
   Not retried. Tasks that ask to "check first whether it is already solved" end this way instead of failing.
 - `failed`: see `last_error` and the log; retry, rewrite, or close it (`task cancel`, or `task resolve` when
   the change turned out to be unnecessary).

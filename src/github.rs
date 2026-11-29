@@ -17,7 +17,7 @@ pub const HOST: &str = "github.com";
 pub const REQUIRED_SCOPES: &[&str] = &["repo", "read:org"];
 /// Told to the user whenever a GitHub feature is used without a working login.
 pub const LINK_HINT: &str =
-    "link GitHub in Options (dashboard) or run 'forgetrain github login' (or 'forgetrain github token')";
+    "link GitHub in Settings (dashboard) or run 'forgetrain github login' (or 'forgetrain github token')";
 
 const TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -574,7 +574,7 @@ mod tests {
     #[test]
     fn only_credential_failures_on_github_https_ask_to_link() {
         let fail = || anyhow!("git push failed: fatal: could not read Username for 'https://github.com'");
-        let explained = |url: &str| format!("{:#}", push_error(url, fail())).contains("link GitHub in Options");
+        let explained = |url: &str| format!("{:#}", push_error(url, fail())).contains("link GitHub in Settings");
         assert!(explained("https://github.com/o/r.git"));
         assert!(explained("https://user@github.com/o/r"));
         assert!(!explained("git@github.com:o/r.git"));

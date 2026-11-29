@@ -741,15 +741,29 @@ mod files {
 
 // ------------------------------------------------------------------ conformance test
 
-/// `forgetrain connector test`: exercise a connector without side effects. Returns failures.
+/// One step of the connector test.
+#[derive(Debug, serde::Serialize)]
+pub struct Check {
+    pub ok: bool,
+    pub what: &'static str,
+    pub detail: String,
+}
+
+/// `forgetrain connector test`: print the [`checks`] of a connector. Returns failures.
 pub fn conformance(c: &Connector) -> Vec<String> {
-    let mut failures = vec![];
-    let mut report = |ok: bool, what: &str, detail: String| {
-        println!("[{}] {what}: {detail}", if ok { " ok " } else { "FAIL" });
-        if !ok {
-            failures.push(format!("{what}: {detail}"));
-        }
-    };
+    checks(c)
+        .into_iter()
+        .filter_map(|Check { ok, what, detail }| {
+            println!("[{}] {what}: {detail}", if ok { " ok " } else { "FAIL" });
+            (!ok).then(|| format!("{what}: {detail}"))
+        })
+        .collect()
+}
+
+/// Exercise a connector without side effects.
+pub fn checks(c: &Connector) -> Vec<Check> {
+    let mut checks = vec![];
+    let mut report = |ok: bool, what: &'static str, detail: String| checks.push(Check { ok, what, detail });
     let ops = match c.capabilities() {
         Ok(ops) => {
             report(true, "capabilities", ops.join(", "));
@@ -757,7 +771,7 @@ pub fn conformance(c: &Connector) -> Vec<String> {
         }
         Err(e) => {
             report(false, "capabilities", format!("{e:#}"));
-            return failures;
+            return checks;
         }
     };
     let mut sample = json!({ "id": "1", "url": null });
@@ -799,7 +813,7 @@ pub fn conformance(c: &Connector) -> Vec<String> {
             Err(e) => report(false, "deliver (dry run)", format!("{e:#}")),
         }
     }
-    failures
+    checks
 }
 
 #[cfg(test)]

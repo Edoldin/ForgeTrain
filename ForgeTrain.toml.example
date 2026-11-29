@@ -1,5 +1,5 @@
 # ForgeTrain configuration. Reference: https://github.com/Edoldin/ForgeTrain#configuration
-# The dashboard's Options tab edits most settings. See also the commands `forgetrain account` (several
+# The dashboard's Settings tab edits most settings. See also the commands `forgetrain account` (several
 # logins per provider), `provider` (agent CLIs), `github` (link your account) and `update`.
 
 [project]
@@ -78,7 +78,7 @@ flaky_retries = 0
 
 [integration]
 max_batch = 10
-#   a train takes every completed task up to this, as soon as no other train is running
+#   a train takes every checked task up to this, as soon as no other train is running
 auto_train = true
 chain = true
 #   stack new trains (and new tasks) on the previous accepted candidate until it lands in `base`
@@ -117,7 +117,7 @@ union_files = []
 suggest_union_files = true
 #   suggest adding files that conflicted 2+ times with both sides only adding lines
 max_unlanded = 10
-#   no new agent runs while more tasks than this are integrable but not landed (0 = no limit);
+#   no new agent runs while more tasks than this are validated but not landed (0 = no limit);
 #   ignored while automatic landing works
 auto_reintegrate = true
 #   a task rejected only for a merge conflict, or for a failure it does not have alone, is rebased
@@ -128,7 +128,7 @@ land = "manual"
 #   | pr (open a pull request and wait until it is merged or closed)
 auto_merge = false
 #   land = "pr": ask GitHub to merge each pull request once its checks pass
-push = false
+push_candidates = false
 #   only pushes the candidate branches (forgetrain/train-*); it never updates the target branch
 remote = "origin"
 create_pr = false

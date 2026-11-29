@@ -230,7 +230,7 @@ impl Engine {
         match moved {
             Ok(note) => {
                 self.store.update_recovery(&t.id, |r| r.reintegrated_run = Some(t.attempts))?;
-                let note = format!("{why}; re-integrated without an agent: {note}");
+                let note = format!("{why}; re-validated without an agent: {note}");
                 self.store.event(Some(&t.id), Some(tid), "reintegrated", &note)?;
                 self.record_files(&t.id)?;
                 Ok(true)
@@ -403,7 +403,7 @@ impl Engine {
         // If staleness cannot be checked now, the retry checks again.
         let stale = unfinished && self.stale_dependencies(t).is_ok_and(|m| !m.is_empty());
         let (action, reason) = if conflict && can_reintegrate {
-            ("reintegrate", "re-integrate: it was rejected for a merge conflict; no agent is needed to try".into())
+            ("reintegrate", "re-validate: it was rejected for a merge conflict; no agent is needed to try".into())
         } else if stale {
             ("retry-fresh", "from scratch: its branch was started without the work of its dependencies".into())
         } else if t.branch.is_some() {
@@ -497,7 +497,7 @@ impl Engine {
             .iter()
             .map(|id| {
                 let done = if action == "reintegrate" {
-                    self.reintegrate(id).map(|_| (action.to_string(), "completed again".to_string()))
+                    self.reintegrate(id).map(|_| (action.to_string(), "checked again".to_string()))
                 } else {
                     self.retry_smart(id).map(|(_, a)| (a.action.to_string(), a.reason))
                 };
@@ -517,7 +517,7 @@ impl Engine {
     pub fn reintegrate(&self, id: &str) -> Result<Task> {
         let t = self.store.task(id)?;
         if !matches!(t.status.as_str(), "failed" | "cancelled") {
-            bail!("only failed or cancelled tasks can be re-integrated (task {} is {})", t.id, t.status);
+            bail!("only failed or cancelled tasks can be re-validated (task {} is {})", t.id, t.status);
         }
         if self.train_running() {
             bail!("an integration train is running; try again when it finishes");
@@ -532,7 +532,7 @@ impl Engine {
             Err(e) => {
                 let why = format!("{e:#}");
                 self.store.event(Some(&t.id), None, "reintegrate_failed", &why)?;
-                Err(anyhow!("task {} cannot be re-integrated: {why}", t.id))
+                Err(anyhow!("task {} cannot be re-validated: {why}", t.id))
             }
         }
     }
@@ -550,7 +550,7 @@ impl Engine {
             bail!("it has (or is getting) subtasks");
         }
         let note = self.move_to_tip(&t, None)?;
-        self.store.transition(&t.id, "completed", Some("re-integrated"))?;
+        self.store.transition(&t.id, "completed", Some("re-validated without an agent"))?;
         Ok(note)
     }
 
@@ -646,7 +646,11 @@ impl Engine {
         }
         let train = self.store.train(id)?;
         if !is_pending(&train.status) {
-            bail!("train {} is '{}'; only passed, partial or landing trains can be landed", train.id, train.status);
+            bail!(
+                "train {} is '{}'; only passed (even with rejections) or landing trains can be landed",
+                train.id,
+                train.status
+            );
         }
         if !self.awaits_landing(&train) {
             bail!("train {} has no tasks waiting to land", train.id);

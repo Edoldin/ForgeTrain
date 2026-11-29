@@ -299,7 +299,7 @@ fn run_then_train_isolates_failing_task() {
 
     let main_before = git(&r.root, &["rev-parse", "main"]);
     let out = ft_ok(&r.root, &["train"]);
-    assert!(out.contains("partial"), "{out}");
+    assert!(out.contains("passed, 1 rejected"), "{out}");
     assert_eq!(status_of(&r.root, &normal), "integrable");
     assert_eq!(status_of(&r.root, &fa), "integrable");
     assert_eq!(status_of(&r.root, &fb), "failed");
@@ -375,7 +375,7 @@ fn conflicting_task_is_requeued_on_top_of_the_candidate() {
     let (winner, loser) = if status_of(&r.root, &c) == "integrable" { (c, d) } else { (d, c) };
     // Without chaining, the deferred task waits for the winner to land.
     let out = ft_ok(&r.root, &["train"]);
-    assert!(out.contains("No completed tasks"), "{out}");
+    assert!(out.contains("No checked tasks"), "{out}");
     assert_eq!(status_of(&r.root, &loser), "completed");
     git(&r.root, &["merge", "-q", "--no-ff", "--no-edit", candidate]);
     ft_ok(&r.root, &["train"]);
@@ -743,7 +743,7 @@ fn a_combined_failure_is_repaired_on_the_integration_tip() {
     let (r, a, b) = combined_failure("");
     // First it is re-integrated without an agent, as it passes alone.
     let out = ft_ok(&r.root, &["train"]);
-    assert!(out.contains("1 accepted, 1 rejected, 1 re-integrated"), "{out}");
+    assert!(out.contains("1 accepted, 1 rejected, 1 re-validated"), "{out}");
     // Its branch now holds the other work too, but the review still knows that it passed without it.
     let out = ft_ok(&r.root, &["train"]);
     assert!(out.contains("1 requeued by a review"), "{out}");
@@ -1376,7 +1376,7 @@ fn task_and_train_checks_are_separate() {
     let prompt = std::fs::read_to_string(r.root.join(format!(".forgetrain/logs/{a}.prompt.md"))).unwrap();
     assert!(prompt.contains("Do not run it yourself"), "{prompt}");
     let out = ft_ok(&r.root, &["train"]);
-    assert!(out.contains("partial"), "{out}");
+    assert!(out.contains("passed, 1 rejected"), "{out}");
     assert_eq!(status_of(&r.root, &a), "integrable");
     assert_eq!(status_of(&r.root, &b), "failed");
 }
@@ -1516,7 +1516,7 @@ fn remote_base_chained_trains_drop_and_landing() {
     // The candidate lands on the remote: sync marks its tasks merged and the train landed.
     git(&root, &["push", "-q", "origin", &format!("forgetrain/train-{train3}:main")]);
     let out = ft_ok(&root, &["sync"]);
-    assert!(out.starts_with("2 task(s) marked merged"), "{out}");
+    assert!(out.starts_with("2 task(s) marked landed"), "{out}");
     assert_eq!(status_of(&root, &t1), "merged");
     assert!(ft_ok(&root, &["trains"]).lines().any(|l| l.starts_with(&train3) && l.contains("landed")));
 
@@ -1529,7 +1529,7 @@ fn remote_base_chained_trains_drop_and_landing() {
     git(&other, &["commit", "-q", "-m", "squashed third change"]);
     git(&other, &["push", "-q", "origin", "HEAD:main"]);
     let out = ft_ok(&root, &["train"]);
-    assert!(out.contains("No completed tasks"), "already-merged work is not re-integrated: {out}");
+    assert!(out.contains("No checked tasks"), "already-merged work is not re-integrated: {out}");
     assert_eq!(status_of(&root, &t3), "merged");
 }
 
@@ -2224,8 +2224,14 @@ fn epic_runs_children_in_dependency_order_and_lands_when_all_do() {
     assert!(!r.root.join(format!(".forgetrain/logs/{epic}.log")).exists());
 
     let show = ft_ok(&r.root, &["task", "show", &epic]);
-    assert!(show.contains("Epic:      integrable") && show.contains("Progress:  3/3 done, 0 failed"), "{show}");
-    assert!(show.lines().any(|l| l.contains(&c) && l.contains("integrable") && l.contains("Child C")), "{show}");
+    assert!(
+        show.contains("Epic:      validated (not landed)") && show.contains("Progress:  3/3 done, 0 failed"),
+        "{show}"
+    );
+    assert!(
+        show.lines().any(|l| l.contains(&c) && l.contains("validated (not landed)") && l.contains("Child C")),
+        "{show}"
+    );
     let list = ft_ok(&r.root, &["task", "list"]);
     assert!(list.contains("└ Child A") && list.contains("The epic  [3/3 done]"), "{list}");
 
@@ -2292,7 +2298,7 @@ fn dependency_and_parent_cycles_are_rejected() {
     refused(&["task", "edit", &a, "--depends-on", &a], "cycle");
     refused(&["task", "edit", &a, "--depends-on", &epic], "cycle");
     refused(&["task", "edit", &epic, "--parent", &a], "cycle");
-    refused(&["task", "edit", &a, "--parent", &a], "own parent");
+    refused(&["task", "edit", &a, "--parent", &a], "own epic");
     refused(&["task", "edit", &a, "--parent", "zzzz"], "unknown task");
     refused(&["task", "add", "D", "--parent", &epic, "--depends-on", &epic], "cycle");
     assert_eq!(tasks(&r.root).len(), 4, "a refused task is not created");
@@ -2699,7 +2705,7 @@ fn github_links_with_gh_or_a_validated_token() {
     assert_eq!(s["error"], "not logged in to github.com");
     let doctor = text(&ft_gh(&r.root, state, &["doctor"]));
     assert!(doctor.contains("[FAIL] github: GitHub: not linked"), "{doctor}");
-    assert!(doctor.contains("link GitHub in Options"), "{doctor}");
+    assert!(doctor.contains("link GitHub in Settings"), "{doctor}");
 
     // gh's own login.
     std::fs::write(state.join("logged-in"), "").unwrap();
@@ -2749,7 +2755,7 @@ fn github_connector_asks_to_link_github() {
     let r = setup(1, "[[connectors]]\nname = \"github\"\nbuiltin = \"github\"\n");
     let state = tempfile::tempdir().unwrap();
     let out = text(&ft_gh(&r.root, state.path(), &["import"]));
-    assert!(out.contains("GitHub is not linked") && out.contains("link GitHub in Options"), "{out}");
+    assert!(out.contains("GitHub is not linked") && out.contains("link GitHub in Settings"), "{out}");
     assert!(!out.contains("To get started with GitHub CLI"), "{out}");
     let out = text(&ft(&r.root, &["import"]));
     assert!(out.contains("GitHub is not linked") && out.contains("not installed"), "{out}");
@@ -2757,6 +2763,62 @@ fn github_connector_asks_to_link_github() {
     assert!(ft_gh(&r.root, state.path(), &["github", "token", "--env", "TEST_TOKEN_GOOD"]).status.success());
     let out = text(&ft_gh(&r.root, state.path(), &["import"]));
     assert!(out.contains("github: 0 new task(s)"), "{out}");
+}
+
+#[test]
+fn server_edits_connectors_and_checks_from_the_dashboard_api() {
+    let r = setup(
+        1,
+        "[server]\nbind = \"127.0.0.1:0\"\n\n[[connectors]]\nname = \"tickets\"\nbuiltin = \"files\"\nimport = false\n",
+    );
+    let state = tempfile::tempdir().unwrap();
+    let out = ft_gh(&r.root, state.path(), &["serve", "--detach", "--no-scheduler"]);
+    assert!(out.status.success(), "{}", text(&out));
+    struct Guard(PathBuf);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            ft(&self.0, &["stop", "--all"]);
+        }
+    }
+    let _guard = Guard(r.root.clone());
+    let url = server_url(&r.root);
+    let call = |method: &str, path: &str, body: Option<&str>| {
+        let (code, body) = http(&url, method, path, None, body);
+        (code, serde_json::from_str::<Value>(&body).unwrap_or(Value::Null))
+    };
+    let file = r.root.join("ForgeTrain.toml");
+    std::fs::create_dir_all(r.root.join("tickets")).unwrap();
+    std::fs::write(r.root.join("tickets/1.md"), "# A ticket\n").unwrap();
+
+    let (code, c) = call("GET", "/api/connectors", None);
+    assert_eq!(code, 200, "{c}");
+    assert!(c["github"]["name"].is_null() && c["github"]["import"] == false, "{c}");
+    assert_eq!(c["others"][0]["name"], "tickets", "{c}");
+
+    let (code, t) = call("POST", "/api/connectors/test?name=tickets", None);
+    assert_eq!((code, t["ok"].as_bool()), (200, Some(true)), "{t}");
+
+    // Settings can be tried before they are saved.
+    let before = std::fs::read_to_string(&file).unwrap();
+    let github = r#"{"import":false,"labels":["agent"],"import_as":"ready","report":["merged","failed"]}"#;
+    let (code, t) = call("POST", "/api/connectors/test", Some(github));
+    assert_eq!(code, 200, "{t}");
+    assert_eq!(t["checks"][0]["what"], "capabilities", "{t}");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), before);
+
+    let (code, c) = call("POST", "/api/connectors/github", Some(github));
+    assert_eq!(code, 200, "{c}");
+    assert_eq!(c["github"]["name"], "github", "{c}");
+    let (_, status) = call("GET", "/api/status", None);
+    assert_eq!(status["connectors"].as_array().unwrap().len(), 2, "{status}");
+    assert_eq!(call("GET", "/api/connectors", None).1["github"]["labels"], serde_json::json!(["agent"]));
+
+    let saved = std::fs::read_to_string(&file).unwrap();
+    let bad = r#"{"import":true,"labels":[],"import_as":"later","report":[]}"#;
+    assert_eq!(call("POST", "/api/connectors/github", Some(bad)).0, 400);
+    let (code, e) = call("POST", "/api/settings", Some(r#"{"project.base":"no-such-branch"}"#));
+    assert_eq!(code, 400, "{e}");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), saved);
 }
 
 #[test]
@@ -2982,7 +3044,7 @@ fn switching_to_land_push_lands_stacked_trains_in_order() {
 
     write_config(&r.root, 1, "commands = []", "[integration]\nland = \"push\"\n");
     let out = ft_ok(&r.root, &["sync"]);
-    assert!(out.starts_with("2 task(s) marked merged"), "{out}");
+    assert!(out.starts_with("2 task(s) marked landed"), "{out}");
     for (train, id) in trains.iter().zip(&ids) {
         assert!(train_line(&r.root, train).contains("landed"));
         assert_eq!(status_of(&r.root, id), "merged");
@@ -3054,7 +3116,7 @@ fn reintegrate_rebases_a_rejected_task_without_an_agent() {
     assert_eq!(status_of(&r.root, &b), "failed");
 
     let out = ft_ok(&r.root, &["task", "reintegrate", &b]);
-    assert!(out.contains("completed"), "{out}");
+    assert!(out.contains("checked"), "{out}");
     let (status, runs, after) = work_of(&r.root, &b);
     assert_eq!((status.as_str(), runs), ("completed", attempts), "no agent ran");
     assert_ne!(after, before);
@@ -3103,7 +3165,7 @@ fn reintegrate_reports_conflicts_and_succeeds_once_they_are_gone() {
     ft_ok(&r.root, &["train", "--drop", &train1]);
     assert_eq!(status_of(&r.root, &loser), "failed");
     let out = ft_ok(&r.root, &["task", "reintegrate", "--all-conflicts"]);
-    assert!(out.contains(&loser) && out.contains("completed again"), "{out}");
+    assert!(out.contains(&loser) && out.contains("checked again"), "{out}");
     assert_eq!(status_of(&r.root, &loser), "completed");
 }
 
@@ -3166,7 +3228,7 @@ fn a_rejection_that_disappears_alone_is_reintegrated_without_an_agent() {
     let (_, attempts, before) = work_of(&r.root, &b);
     let cost = field(&r.root, &b, "cost_usd");
     let out = ft_ok(&r.root, &["train"]);
-    assert!(out.contains("1 accepted, 1 rejected, 1 re-integrated"), "{out}");
+    assert!(out.contains("1 accepted, 1 rejected, 1 re-validated"), "{out}");
     assert!(train_log(&r.root, &out).contains(&format!("{b}: the failure disappears alone")));
     assert_eq!(status_of(&r.root, &a), "integrable");
     let (status, runs, after) = work_of(&r.root, &b);
@@ -3192,7 +3254,7 @@ fn a_task_failing_alone_or_still_conflicting_is_not_reintegrated() {
     add(&r.root, "Normal change");
     ft_ok(&r.root, &["run", "--limit", "5"]);
     let out = ft_ok(&r.root, &["train"]);
-    assert!(out.contains("1 requeued by a review") && !out.contains("re-integrated"), "{out}");
+    assert!(out.contains("1 requeued by a review") && !out.contains("re-validated"), "{out}");
     assert!(events_of(&r.root, &id, "auto_reintegrate_failed").is_empty());
 
     // A conflict is tried first; the repair follows only because that fails.
@@ -3391,7 +3453,7 @@ fn dashboard_api_offers_retry_land_and_clean() {
     assert!(!forgetrain_branches(&remote).contains(&format!("forgetrain/task-{landed}")));
 
     let (code, err) = call("POST", &format!("/api/tasks/{failed}/reintegrate"), Some("{}"));
-    assert!(code == 400 && err["error"].as_str().unwrap().contains("cannot be re-integrated"), "{err}");
+    assert!(code == 400 && err["error"].as_str().unwrap().contains("cannot be re-validated"), "{err}");
     let body = format!("{{\"action\":\"retry-smart\",\"ids\":[\"{failed}\",\"{waiting}\"]}}");
     let (code, bulk) = call("POST", "/api/tasks/bulk", Some(&body));
     assert_eq!(code, 200, "{bulk}");

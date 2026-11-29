@@ -1,5 +1,5 @@
 //! Remote access: where the server listens, its API token and the addresses that reach it, managed
-//! from the dashboard's Options tab. Like agent accounts they belong to the user, not to a
+//! from the dashboard's Settings tab. Like agent accounts they belong to the user, not to a
 //! repository, so they are kept in the per-user ForgeTrain directory (`server::hub_dir()`).
 
 use crate::server::hub_dir;

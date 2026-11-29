@@ -383,6 +383,12 @@ impl Engine {
 
     /// Use new settings from now on, without stopping running work.
     pub fn apply_config(&self, cfg: Config) {
+        // A connector that changed imports again right away.
+        self.last_import.lock().unwrap().retain(|name, _| {
+            let of =
+                |c: &Config| c.connectors.iter().find(|c| &c.name == name).and_then(|c| serde_json::to_value(c).ok());
+            of(&self.cfg) == of(&cfg)
+        });
         self.cfg.replace(cfg);
         // Look at landing right away: it may just have been turned on.
         *self.last_sync.lock().unwrap() = None;
@@ -476,8 +482,11 @@ impl Engine {
                 if gitops::rev(&self.root, head).is_err() || !gitops::already_contains(&self.root, &base, head) {
                     continue;
                 }
-                let note =
-                    if status == "integrable" { "landed in the base" } else { "changes already present in the base" };
+                let note = if status == "integrable" {
+                    "landed in the target branch"
+                } else {
+                    "changes already present in the target branch"
+                };
                 self.store.transition(&t.id, "merged", None)?;
                 self.store.event(Some(&t.id), None, "merged", note)?;
                 self.retire_merged(&t, &base);
@@ -923,7 +932,7 @@ impl Engine {
             }
         }
         let remote = &self.cfg.integration.remote;
-        let published = self.cfg.integration.push
+        let published = self.cfg.integration.push_candidates
             || self.delivery_connector().is_some()
             || (self.cfg.integration.lands() && gitops::git_ok(&self.root, &["remote", "get-url", remote]));
         if published {
@@ -964,12 +973,12 @@ impl Engine {
             Ok(End::Completed(head)) => {
                 self.store.set_head(id, &head)?;
                 self.store.transition(id, "completed", None)?;
-                procs::log_line(&log, "=== forgetrain: task completed ===");
+                procs::log_line(&log, "=== forgetrain: task checked ===");
                 "completed"
             }
             Ok(End::NoChange(reason)) => {
                 self.store.transition(id, "no_change", Some(&reason))?;
-                procs::log_line(&log, &format!("=== forgetrain: no change needed: {reason} ==="));
+                procs::log_line(&log, &format!("=== forgetrain: nothing to do: {reason} ==="));
                 "no_change"
             }
             Ok(End::Deferred(why)) => {
@@ -2751,12 +2760,19 @@ impl Engine {
     pub fn resolve(&self, id: &str, reason: Option<&str>) -> Result<Task> {
         let t = self.store.task(id)?;
         if !matches!(t.status.as_str(), "backlog" | "ready" | "failed" | "cancelled") {
-            bail!("only backlog, ready, failed or cancelled tasks can be resolved (task {} is {})", t.id, t.status);
+            bail!(
+                "only backlog, ready, failed or cancelled tasks can be closed as not needed (task {} is {})",
+                t.id,
+                t.status
+            );
         }
         if t.progress.is_some() {
-            bail!("task {} has subtasks; its status follows theirs (resolve the subtasks, or cancel it)", t.id);
+            bail!(
+                "task {} has subtasks; its status follows theirs (close the subtasks as not needed, or cancel it)",
+                t.id
+            );
         }
-        let reason = reason.map(str::trim).filter(|r| !r.is_empty()).unwrap_or("resolved by user: no change needed");
+        let reason = reason.map(str::trim).filter(|r| !r.is_empty()).unwrap_or("closed by the user as not needed");
         let t = self.store.transition(&t.id, "no_change", Some(reason))?;
         self.retire_worktree(&t.id, "no_change");
         self.store.task(&t.id)
@@ -2994,7 +3010,7 @@ impl Engine {
             details.push_str(&format!(", {reviewed} requeued by a review"));
         }
         if reintegrated > 0 {
-            details.push_str(&format!(", {reintegrated} re-integrated"));
+            details.push_str(&format!(", {reintegrated} re-validated"));
         }
         if combined > 0 {
             details.push_str(&format!(", {combined} queued for an integration repair"));
@@ -3006,7 +3022,7 @@ impl Engine {
         let mut pr_url = None;
         if accepted.is_empty() {
             let _ = gitops::delete_branch(&self.root, &branch);
-        } else if self.cfg.integration.push || self.delivery_connector().is_some() {
+        } else if self.cfg.integration.push_candidates || self.delivery_connector().is_some() {
             // With land = "pr", a failed publication is tried again while the train is landing.
             match self.publish(&branch, &tid, &accepted, parent.as_ref()) {
                 Ok(url) => pr_url = url,
@@ -3696,7 +3712,11 @@ impl Engine {
         }
         let target = self.store.train(id)?;
         if !is_pending(&target.status) {
-            bail!("train {} is '{}'; only passed, partial or landing trains can be dropped", target.id, target.status);
+            bail!(
+                "train {} is '{}'; only passed (even with rejections) or landing trains can be dropped",
+                target.id,
+                target.status
+            );
         }
         let note = format!("dropped (requested on train {})", target.id);
         self.drop_candidates(vec![target.id], &[], &note)
@@ -3996,10 +4016,12 @@ impl Engine {
             "integrable" => {
                 let mut m = match &train {
                     Some(tr) => format!(
-                        "ForgeTrain: integrated into candidate branch `{}` (train `{}`), which passed the train checks.",
+                        "ForgeTrain: validated (not landed) in candidate branch `{}` (train `{}`), which passed the train checks.",
                         tr.branch, tr.id
                     ),
-                    None => "ForgeTrain: integrated into a candidate branch that passed the train checks.".into(),
+                    None => {
+                        "ForgeTrain: validated (not landed) in a candidate branch that passed the train checks.".into()
+                    }
                 };
                 if let Some(url) = train.as_ref().and_then(|tr| tr.pr_url.clone()) {
                     m.push_str(&format!(" Review: {url}"));
@@ -4026,7 +4048,7 @@ impl Engine {
         Some(match event {
             "started" => format!("ForgeTrain started working on the {} subtask(s) of this epic.", p.total),
             "integrable" => {
-                let mut m = format!("ForgeTrain: all {} subtask(s) are integrated or need no change.", p.total);
+                let mut m = format!("ForgeTrain: all {} subtask(s) are validated or have nothing to do.", p.total);
                 if let Some(tr) = train {
                     m.push_str(&format!(" Latest candidate branch: `{}` (train `{}`).", tr.branch, tr.id));
                     if let Some(url) = &tr.pr_url {
@@ -4036,7 +4058,7 @@ impl Engine {
                 m
             }
             "merged" => format!(
-                "ForgeTrain: all {} subtask(s) landed in `{}` or needed no change.",
+                "ForgeTrain: all {} subtask(s) landed in `{}` or had nothing to do.",
                 p.total,
                 self.cfg.project.base_ref()
             ),
