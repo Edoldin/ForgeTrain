@@ -35,6 +35,8 @@ const MESSAGE_MAX: usize = 200_000;
 const ATTEMPTS: usize = 3;
 /// Spending limit of naming a conversation (USD).
 const TITLE_BUDGET_USD: f64 = 0.1;
+/// Most files suggested for an attachment.
+const FILES_MAX: usize = 50;
 
 /// Why a chat request cannot be carried out.
 #[derive(Debug)]
@@ -268,6 +270,46 @@ fn title_of(text: &str) -> Option<String> {
     (!title.is_empty()).then_some(title)
 }
 
+/// A message of the user as it is stored.
+fn message_content(content: &str) -> Result<&str> {
+    let content = content.trim();
+    if content.is_empty() {
+        bail!("the message is empty");
+    }
+    if content.len() > MESSAGE_MAX {
+        bail!("the message is too long (at most {MESSAGE_MAX} bytes)");
+    }
+    Ok(content)
+}
+
+/// The paths that match `query` (ignoring case), best first: those whose file name starts with it,
+/// then those whose name or whose path contains it, then those with its characters in order.
+fn matching_files<'a>(files: impl Iterator<Item = &'a str>, query: &str) -> Vec<&'a str> {
+    let query = query.trim().to_lowercase();
+    let mut found: Vec<(u8, usize, &str)> = files
+        .filter_map(|path| {
+            let lower = path.to_lowercase();
+            let name = lower.rsplit('/').next().unwrap_or(&lower);
+            let mut rest = lower.chars();
+            let rank = if name.starts_with(&query) {
+                0
+            } else if name.contains(&query) {
+                1
+            } else if lower.contains(&query) {
+                2
+            } else if query.chars().all(|q| rest.any(|c| c == q)) {
+                3
+            } else {
+                return None;
+            };
+            Some((rank, path.len(), path))
+        })
+        .collect();
+    found.sort_unstable();
+    found.dedup();
+    found.into_iter().map(|f| f.2).collect()
+}
+
 fn branch_of(id: &str) -> String {
     format!("forgetrain/chat-{id}")
 }
@@ -292,6 +334,17 @@ enum Attempt {
 }
 
 impl Engine {
+    /// Files of the project to attach to a message: those git tracks or would add, matching
+    /// `query` (see [`matching_files`]). The flag says that there are more.
+    pub fn chat_files(&self, query: &str) -> Result<(Vec<String>, bool)> {
+        let listed = gitops::git(&self.root, &["ls-files", "-z", "--cached", "--others", "--exclude-standard"])?;
+        let files = listed.split('\0').filter(|f| !f.is_empty() && !f.starts_with(".forgetrain/"));
+        // Deleted files may still be tracked.
+        let mut found = matching_files(files, query).into_iter().filter(|f| self.root.join(f).is_file());
+        let shown = found.by_ref().take(FILES_MAX).map(str::to_string).collect();
+        Ok((shown, found.next().is_some()))
+    }
+
     pub fn chat_create(&self, title: Option<&str>, model: Option<&str>, allow_edits: bool) -> Result<Conversation> {
         let title = title.and_then(title_of);
         let auto = title.is_none();
@@ -356,13 +409,7 @@ impl Engine {
         content: &str,
         finished: impl FnOnce() + Send + 'static,
     ) -> Result<(Message, Message)> {
-        let content = content.trim();
-        if content.is_empty() {
-            bail!("the message is empty");
-        }
-        if content.len() > MESSAGE_MAX {
-            bail!("the message is too long (at most {MESSAGE_MAX} bytes)");
-        }
+        let content = message_content(content)?;
         let claim = self.chat_claim(id)?;
         let c = self.store.conversation(id)?;
         self.chat_budget(&c)?;
@@ -378,8 +425,15 @@ impl Engine {
         Ok((self.store.message(user)?, answer))
     }
 
-    /// Replace the last answer with a new one, in a new session.
-    pub fn chat_regenerate(self: &Arc<Self>, id: &str, finished: impl FnOnce() + Send + 'static) -> Result<Message> {
+    /// Replace the last answer with a new one, in a new session. With `content`, the message it
+    /// answers is changed to that first.
+    pub fn chat_regenerate(
+        self: &Arc<Self>,
+        id: &str,
+        content: Option<&str>,
+        finished: impl FnOnce() + Send + 'static,
+    ) -> Result<Message> {
+        let content = content.map(message_content).transpose()?;
         let claim = self.chat_claim(id)?;
         let c = self.store.conversation(id)?;
         let user = self
@@ -393,6 +447,9 @@ impl Engine {
         // The session remembers the answer being replaced.
         self.store.set_chat_session(id, None)?;
         self.store.truncate_conversation(id, user)?;
+        if let Some(content) = content {
+            self.store.set_message_content(user, content)?;
+        }
         self.chat_start(claim, user, finished)
     }
 
@@ -979,6 +1036,16 @@ mod tests {
         assert_eq!(title_of("**Queue status**").as_deref(), Some("Queue status"));
         assert_eq!(title_of(&"word ".repeat(40)).unwrap().chars().count(), TITLE_MAX + 2);
         assert_eq!(title_of(" \n \"\" "), None);
+    }
+
+    #[test]
+    fn files_are_matched_by_name_first() {
+        let files = ["docs/server.md", "src/server.rs", "src/server/chat.rs", "src/observer.rs", "README.md"];
+        let found = |q| matching_files(files.into_iter(), q);
+        assert_eq!(found("serve"), ["src/server.rs", "docs/server.md", "src/observer.rs", "src/server/chat.rs"]);
+        assert_eq!(found("SRVCHAT"), ["src/server/chat.rs"]);
+        assert_eq!(found("").len(), files.len());
+        assert!(found("nothing").is_empty());
     }
 
     #[test]

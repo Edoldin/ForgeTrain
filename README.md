@@ -184,8 +184,14 @@ An optional agent skill describing the workflow is in [`skills/forgetrain/SKILL.
 ## Chat
 
 Talk to an agent about a project: ask what the queue is doing, have it write and queue tasks and epics, or
-read task logs and trains. This is the server side ([HTTP API](#http-api)); each project keeps its own
-conversations, with their messages, tool calls, cost and tokens, in its database.
+read task logs and trains. Use the dashboard's **Chat** tab or the [HTTP API](#http-api); each project
+keeps its own conversations, with their messages, tool calls, cost and tokens, in its database.
+
+- The tab lists the conversations by date (search, pin, rename, archive, delete) and shows answers as they
+  are written, with their tool calls (linking to the tasks touched), model and cost. **Stop**, **regenerate**,
+  **edit and resend** the last message or **fork** from any message. `#chat/<id>` links to a conversation.
+- Enter sends and Shift+Enter starts a new line (on touch screens, use the button). **Attach file** completes
+  paths of the project and adds them to the message, for the agent to read.
 
 - Each message runs the provider's CLI once and **continues its session**, also after a server restart:
   Claude Code with `-p --input-format stream-json --output-format stream-json` and `--resume`, Codex with
@@ -1054,8 +1060,9 @@ All endpoints are JSON. Send `Authorization: Bearer <token>` when a token is con
 | `GET /api/chats/{id}`, `POST /api/chats/{id}` `{title?, model?, archived?, pinned?, allow_edits?}`, `DELETE /api/chats/{id}` | `{conversation, messages}`, each message with `role`, `content`, `tool_events` (`{id, name, input, result, is_error}`), `status` (`running`, `done`, `stopped`, `error`), `error`, `model`, `account`, `cost_usd`, `tokens`, times / change (`model: null` follows `agent.model`) / delete. 409 while it answers, for delete and `allow_edits` |
 | `POST /api/chats/{id}/messages` `{content}` | Send a message: answers at once with `{message, answer}` and writes the answer in the background. 409 while one is being written; 400 when a budget is spent |
 | `GET /api/chats/{id}/stream` | Server-Sent Events of the answer being written, from its start: `start` `{conversation_id, message_id}`, `delta` `{text}`, `tool_call` `{id, name, input}`, `tool_result` `{id, content, is_error}`, then `done` `{message}` (also when stopped) or `error` `{error, message}`, and the stream ends. Every `data` also has the event name as `type`. Without one running, only the end of the latest answer. With a token, read it with `fetch` (`EventSource` cannot send headers) |
-| `POST /api/chats/{id}/stop` `{}`, `POST /api/chats/{id}/regenerate` `{}` | Stop the answer being written (`stopping`), keeping what arrived / replace the last answer (`{answer}`) |
+| `POST /api/chats/{id}/stop` `{}`, `POST /api/chats/{id}/regenerate` `{content?}` | Stop the answer being written (`stopping`), keeping what arrived / replace the last answer (`{answer}`), with `content` after changing the message it answers |
 | `POST /api/chats/{id}/fork` `{message_id}` | A new, read-only conversation with the messages up to that one |
+| `GET /api/files?q=Q` | Up to 50 paths of the project (tracked or new, not ignored) matching `q`, best first (`files`, `truncated`) |
 | `GET /api/events?limit=N` (each with a human `label`), `GET /api/health`, `POST /api/shutdown` | Misc (`health`, which needs no token, has an `instance` that changes with every server start) |
 | `GET /api/projects[?all=true]`, `POST /api/hub/shutdown` | Repositories served by the server (`name`, `repo`, `provider`, `last_activity`, `counts`, `active`, `train_running`); with `all`, also the detached ones (`served: false`, `missing`) / stop it |
 | `POST /api/projects` `{path}` or `{name}` | Serve an initialized repository / a detached project again |

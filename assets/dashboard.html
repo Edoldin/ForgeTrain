@@ -315,6 +315,127 @@ button.help { flex: none; width: 18px; height: 18px; padding: 0; border-radius: 
 .deps legend { font-size: 12px; color: var(--muted); }
 .picker { display: grid; max-height: 150px; overflow: auto; }
 .picker label { display: flex; gap: 8px; align-items: center; padding: 3px 0; font-size: 13px; overflow-wrap: anywhere; }
+/* Chat: the conversation list, the messages and the composer fill the window. */
+body.on-chat main { padding-bottom: 12px; }
+body.on-chat #savers:empty { display: none; }
+.view.chat { grid-template-columns: 280px minmax(0, 1fr); gap: 12px; height: var(--chat-h, 70vh); align-items: stretch; grid-template-rows: minmax(0, 1fr); }
+.view.chat.side-closed { grid-template-columns: minmax(0, 1fr); }
+.view.chat.side-closed .chat-side, .chat-scrim { display: none; }
+.chat-side, .chat-main { display: flex; flex-direction: column; gap: 8px; min-height: 0; min-width: 0; }
+.chat-main { padding: 0; gap: 0; }
+.chat-side-head { display: flex; gap: 8px; }
+.chat-side-head .primary { flex: 1; }
+.chat-side label.small { display: flex; gap: 8px; align-items: center; }
+.chat-list { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; margin: 0 -6px; padding: 0 6px; }
+.chat-list h3 { font-size: 12px; color: var(--muted); margin: 10px 0 4px; }
+.chat-list ul { list-style: none; margin: 0; padding: 0; display: grid; gap: 2px; }
+.chat-item { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: start; gap: 2px 4px; border-radius: 7px; }
+.chat-item:hover { background: var(--bg); }
+.chat-item.current { background: color-mix(in srgb, var(--accent) 12%, transparent); }
+.chat-item a { display: grid; padding: 6px 8px; color: var(--ink); text-decoration: none; min-width: 0; }
+.chat-item a:focus-visible { outline-offset: -2px; }
+.chat-item .chat-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; }
+.chat-item.current .chat-name { font-weight: 600; }
+.chat-item a .dot { margin-right: 5px; }
+.chat-item .menu { margin: 6px 4px 0 0; }
+.chat-item .menu > summary { padding: 1px 8px; border-color: transparent; background: none; }
+.chat-head { display: flex; gap: 10px; align-items: center; padding: 10px 14px; border-bottom: 1px solid var(--line); }
+.chat-heading { flex: 1; min-width: 0; }
+.chat-heading h2 { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.chat-heading .small { overflow-wrap: anywhere; }
+.chat-main > .section-error { margin: 6px 14px; }
+.chat-body { position: relative; flex: 1; min-height: 0; display: flex; flex-direction: column; }
+.chat-scroll { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 14px; }
+.chat-scroll:focus-visible { outline-offset: -2px; }
+#chatLog { display: grid; gap: 16px; grid-template-columns: minmax(0, 1fr); max-width: 820px; margin: 0 auto; }
+.chat-jump { position: absolute; bottom: 8px; left: 50%; transform: translateX(-50%); box-shadow: 0 4px 14px rgba(0,0,0,.18); }
+.msg { display: grid; gap: 6px; min-width: 0; grid-template-columns: minmax(0, 1fr); }
+.msg-who { font-size: 12px; font-weight: 600; color: var(--muted); }
+.msg-user { justify-self: end; max-width: 85%; }
+.msg-user .msg-who, .msg-user .msg-foot > div { justify-content: flex-end; text-align: right; }
+.msg-user .msg-body { background: var(--bg); border: 1px solid var(--line); border-radius: 10px; padding: 8px 12px; }
+.msg-tools:empty, .msg-body:empty { display: none; }
+.msg-tools { display: grid; gap: 4px; grid-template-columns: minmax(0, 1fr); }
+.tool { display: flex; flex-wrap: wrap; gap: 2px 10px; align-items: start; border: 1px solid var(--line); border-radius: 7px; padding: 5px 10px; font-size: 12px; }
+.tool.error { border-color: var(--s-failed); }
+.tool details { flex: 1 1 170px; min-width: 0; }
+.tool summary { cursor: pointer; overflow-wrap: anywhere; }
+.tool summary .dot { margin-right: 7px; }
+.tool-detail { display: grid; gap: 3px; margin-top: 4px; grid-template-columns: minmax(0, 1fr); }
+.tool pre { margin: 0; max-height: 220px; overflow: auto; background: var(--bg); border-radius: 6px; padding: 6px 8px; font-size: 11px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.msg-foot > div { display: flex; flex-wrap: wrap; gap: 4px 12px; align-items: center; }
+.msg-foot .err { margin: 0; }
+.msg-edit { display: grid; gap: 6px; min-width: min(560px, 70vw); }
+.chat-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+
+.md { overflow-wrap: anywhere; min-width: 0; }
+.md > * { margin: 0; }
+.md > * + * { margin-top: 8px; }
+.md :is(h3, h4, h5, h6) { font-size: 14px; line-height: 1.3; }
+.md h3 { font-size: 17px; }
+.md h4 { font-size: 15px; }
+.md :is(ul, ol) { padding-left: 22px; }
+.md li > :is(p, ul, ol, blockquote, .md-code) { margin: 4px 0 0; }
+.md blockquote { border-left: 3px solid var(--line); padding-left: 10px; color: var(--muted); margin-left: 0; margin-right: 0; }
+.md blockquote > * { margin: 4px 0; }
+.md hr { border: 0; border-top: 1px solid var(--line); }
+.md code { font-family: var(--mono); font-size: 12px; background: var(--bg); border: 1px solid var(--line); border-radius: 4px; padding: 0 4px; }
+.md-code { border: 1px solid var(--line); border-radius: 8px; overflow: hidden; background: var(--field); }
+.md-code-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 2px 10px; border-bottom: 1px solid var(--line); font-size: 12px; color: var(--muted); }
+.md-code pre { margin: 0; padding: 8px 10px; overflow: auto; max-height: 420px; }
+.md-code code { background: none; border: 0; padding: 0; white-space: pre; overflow-wrap: normal; }
+.md-table { overflow-x: auto; }
+/* Tables of an answer stay tables, also where the task table turns into cards. */
+.md table { display: table; width: auto; overflow-wrap: normal; }
+.md thead { display: table-header-group; }
+.md tbody { display: table-row-group; }
+.md tbody tr { display: table-row; padding: 0; border: 0; }
+.md :is(th, td) { display: table-cell; border: 1px solid var(--line); padding: 4px 8px; white-space: normal; }
+.md .md-c { text-align: center; }
+.md .md-r { text-align: right; }
+
+.composer { display: grid; gap: 8px; grid-template-columns: minmax(0, 1fr); padding: 10px 14px; border-top: 1px solid var(--line); }
+.composer textarea { min-height: 62px; max-height: 200px; resize: none; }
+.composer .banner { padding: 6px 10px; }
+.composer .err { margin: 0; }
+.chat-controls { display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: center; }
+.chat-controls select { width: auto; max-width: 220px; }
+.chat-mode label { display: flex; gap: 5px; align-items: center; }
+.chat-files { display: flex; flex-wrap: wrap; gap: 4px; }
+.chat-files:empty { display: none; }
+.chat-files .chip { display: inline-flex; gap: 6px; align-items: center; white-space: normal; overflow-wrap: anywhere; font-family: var(--mono); }
+.chat-attach { display: grid; gap: 4px; grid-template-columns: minmax(0, 1fr); }
+#chatFileList { max-height: 180px; overflow-y: auto; border: 1px solid var(--line); border-radius: 7px; }
+#chatFileList > div { padding: 5px 10px; font-family: var(--mono); font-size: 12px; overflow-wrap: anywhere; }
+#chatFileList [role="option"] { cursor: pointer; }
+#chatFileList [aria-selected="true"] { background: color-mix(in srgb, var(--accent) 14%, transparent); }
+
+/* Phones: the conversation list is a drawer. */
+@media (max-width: 700px) {
+  .view.chat, .view.chat.side-closed { grid-template-columns: minmax(0, 1fr); }
+  .view.chat .chat-side, .view.chat.side-closed .chat-side { display: flex; position: fixed; z-index: 15; top: 0; bottom: 0; left: 0; width: min(320px, 86vw); border-radius: 0; transform: translateX(-105%); visibility: hidden; transition: transform .18s ease-out, visibility .18s; }
+  .view.chat.drawer-open .chat-side { transform: none; visibility: visible; transition: transform .18s ease-out; }
+  .view.chat.drawer-open .chat-scrim { display: block; position: fixed; inset: 0; z-index: 14; background: rgba(0,0,0,.45); }
+  body.on-chat header :is(.meta, .spacer, #usageBtn, #importBtn, #trainBtn) { display: none; }
+  body.on-chat main { padding: 8px 8px 8px; gap: 8px; }
+  .chat-scroll { padding: 10px; }
+  .chat-head, .composer { padding: 8px 10px; }
+  .composer textarea { min-height: 44px; }
+  .chat-controls { gap: 4px 8px; }
+  .chat-controls select { max-width: 100%; flex: 1 1 0; min-width: 0; }
+  .chat-mode { order: -1; flex-basis: 100%; }
+  .chat-controls .spacer { display: none; }
+  .msg-user { max-width: 95%; }
+  .msg-edit { min-width: 0; }
+}
+@media (pointer: coarse) {
+  .composer textarea, .msg-edit textarea, #chatFile { font-size: 16px; }
+  #chatHint { display: none; }
+  .chat-item a, .tool summary, .tool > a, #chatFileList [role="option"] { min-height: 44px; align-content: center; }
+  .msg-foot button.link, .md-code-head button.link { min-height: 44px; }
+}
+@media (prefers-reduced-motion: reduce) { .view.chat .chat-side, .view.chat.drawer-open .chat-side { transition: none; } }
+
 /* Fingers: every control is at least 44px; the round help buttons grow their hit area only. */
 @media (pointer: coarse) {
   button, select, .menu > summary, input[type=text], input[type=password], input[type=search], input[type=number] { min-height: 44px; min-width: 44px; }
@@ -345,6 +466,7 @@ button.help { flex: none; width: 18px; height: 18px; padding: 0; border-radius: 
 <div class="tabbar">
   <div class="views" id="views" role="tablist" aria-label="View">
     <button type="button" role="tab" id="tab-work" data-tab="work" aria-controls="work" aria-selected="true">Work</button>
+    <button type="button" role="tab" id="tab-chat" data-tab="chat" aria-controls="chat" aria-selected="false" tabindex="-1">Chat</button>
     <button type="button" role="tab" id="tab-projects" data-tab="projects" aria-controls="projects" aria-selected="false" tabindex="-1">Projects</button>
     <button type="button" role="tab" id="tab-options" data-tab="options" aria-controls="options" aria-selected="false" tabindex="-1">Settings <span class="badge new" id="updateBadge" hidden>update</span></button>
   </div>
@@ -529,6 +651,53 @@ button.help { flex: none; width: 18px; height: 18px; padding: 0; border-radius: 
     </form>
   </section>
   </div>
+  </div>
+  <div class="view chat" id="chat" role="tabpanel" aria-labelledby="tab-chat" hidden>
+    <div class="chat-scrim" id="chatScrim"></div>
+    <section class="chat-side" id="chatSide" aria-label="Conversations">
+      <div class="chat-side-head"><button type="button" class="primary" id="chatNew">New chat</button><button type="button" id="chatSideClose" aria-label="Hide the conversation list">Hide</button></div>
+      <input type="search" id="chatSearch" aria-label="Search conversations" placeholder="Search conversations" autocomplete="off" spellcheck="false">
+      <label class="small"><input type="checkbox" id="chatArchived"> Show archived</label>
+      <div class="section-error" id="err-chats" role="alert" hidden></div>
+      <nav class="chat-list" id="chatList" aria-label="Conversations by date"><div class="empty loading">Loading…</div></nav>
+    </section>
+    <section class="chat-main" id="chatMain" aria-labelledby="chatTitle">
+      <div class="chat-head">
+        <button type="button" id="chatSideToggle" aria-controls="chatSide" aria-expanded="true">Conversations</button>
+        <div class="chat-heading"><h2 id="chatTitle">New chat</h2><div class="small" id="chatInfo"></div></div>
+        <div id="chatMenu"></div>
+      </div>
+      <div class="section-error" id="err-chat" role="alert" hidden></div>
+      <div class="chat-body">
+        <div class="chat-scroll" id="chatScroll" tabindex="0" role="region" aria-label="Messages">
+          <div id="chatLog" role="log" aria-live="off"></div>
+        </div>
+        <button type="button" class="chat-jump" id="chatJump" hidden>Jump to latest</button>
+      </div>
+      <div class="sr-only" id="chatLive" aria-live="polite" aria-atomic="false"></div>
+      <form class="composer" id="chatForm">
+        <div class="banner warn small" id="chatEditWarn" role="status" hidden></div>
+        <div class="chat-files" id="chatFiles"></div>
+        <div class="chat-attach" id="chatAttach" hidden>
+          <input type="text" id="chatFile" role="combobox" aria-label="File to attach, by path" aria-autocomplete="list" aria-expanded="false" aria-controls="chatFileList" placeholder="Type part of a path in the project" autocomplete="off" autocapitalize="off" spellcheck="false">
+          <div id="chatFileList" role="listbox" aria-label="Matching files"></div>
+        </div>
+        <textarea id="chatInput" rows="1" aria-label="Message" aria-describedby="chatHint" placeholder="Ask about the project…"></textarea>
+        <div class="chat-controls">
+          <select id="chatModel" aria-label="Model"></select>
+          <div class="seg chat-mode" role="radiogroup" aria-label="What the agent may do">
+            <label><input type="radio" name="chatMode" value="plan" checked> Plan mode (read-only)</label>
+            <label><input type="radio" name="chatMode" value="edit"> Allow edits</label>
+          </div>
+          <button type="button" id="chatAttachBtn" aria-expanded="false" aria-controls="chatAttach">Attach file</button>
+          <div class="spacer"></div>
+          <span class="small" id="chatHint">Enter sends · Shift+Enter new line</span>
+          <button type="button" id="chatStop" hidden>Stop</button>
+          <button type="submit" class="primary" id="chatSend">Send</button>
+        </div>
+        <div class="err" id="chatError" role="alert" hidden></div>
+      </form>
+    </section>
   </div>
   <div class="view projects" id="projects" role="tabpanel" aria-labelledby="tab-projects" hidden>
     <section aria-labelledby="projHead">
@@ -912,7 +1081,7 @@ function patchRow(tr, fresh) {
 }
 
 // A section that could not be loaded says so, with a button to try again.
-const SECTIONS = { tasks: "the tasks", trains: "the trains", events: "the activity", accounts: "the accounts", providers: "the agent CLIs", github: "GitHub", connectors: "the connectors", remote: "remote access", system: "the server resources", settings: "the settings" };
+const SECTIONS = { tasks: "the tasks", trains: "the trains", events: "the activity", accounts: "the accounts", providers: "the agent CLIs", github: "GitHub", connectors: "the connectors", remote: "remote access", system: "the server resources", settings: "the settings", chats: "the conversations", chat: "the conversation" };
 function sectionError(name, message) {
   const id = "err-" + name;
   render(id, message ? `<span>Could not load ${SECTIONS[name]}: ${esc(message)}</span><button type="button" data-retry="${name}">Retry</button>` : "");
@@ -920,7 +1089,7 @@ function sectionError(name, message) {
 }
 function retrySection(el) {
   const name = el.dataset.retry;
-  const lazy = { log: loadLog, providers: loadProviders, github: loadGithub, remote: loadRemote, system: loadSystem, settings: loadSettings, connectors: loadConnectors }[name];
+  const lazy = { log: loadLog, providers: loadProviders, github: loadGithub, remote: loadRemote, system: loadSystem, settings: loadSettings, connectors: loadConnectors, chats: loadChat, chat: loadChat }[name];
   setBusy(el, true);
   Promise.resolve(lazy ? lazy(true) : refresh()).finally(() => setBusy(el, false));
 }
@@ -1589,7 +1758,9 @@ function renderData() {
     renderChips(tasks);
     renderTasks();
     renderParents();
+    showPendingTask();
   }
+  chatRender();
   if (accounts && st) renderAccounts(accounts, st);
   if (trains && st) renderTrains(trains, st);
   if (events) renderEvents(events);
@@ -1636,6 +1807,7 @@ async function refresh() {
     loadSettings(false);
     loadConnectors(false);
     loadProjects();
+    loadChat();
     loadUpdate(false);
     if (again) { again = false; await refresh(); }
   })();
@@ -1672,6 +1844,7 @@ function selectProject(name) {
   for (const id of ["trains", "events"]) { $(id)._html = null; $(id).innerHTML = `<div class="empty loading">Loading…</div>`; }
   resetSettings();
   resetConnectors();
+  chatReset();
   $("parent").innerHTML = `<option value="">None</option>`; $("dependsOn").value = ""; // ids of the previous project
 }
 
@@ -2167,8 +2340,8 @@ async function runUpdate() {
 }
 
 // ---------------------------------------------------------------- tabs
-// "Work", "Projects" and "Settings" (#options: all configuration). The open one is kept in the URL hash.
-const TABS = ["work", "projects", "options"];
+// "Work", "Chat", "Projects" and "Settings" (#options: all configuration). The open one is kept in the URL hash.
+const TABS = ["work", "chat", "projects", "options"];
 const tabFromHash = () => TABS.find(t => location.hash.split("/")[0] === "#" + t) || "work";
 const USAGE_HASH = "options/usage"; // deep link to AI providers & usage
 let tab = "work";
@@ -2179,8 +2352,11 @@ function showTab(name) {
     b.setAttribute("aria-selected", selected); b.tabIndex = selected ? 0 : -1;
     $(t).hidden = !selected;
   }
+  document.body.classList.toggle("on-chat", name === "chat");
 }
 function selectTab(name) {
+  // Back to the conversation that was open.
+  if (name === "chat" && chat.id) name = `chat/${chat.id}`;
   const u = new URL(location.href);
   u.hash = name === "work" ? "" : name;
   try { history.replaceState(null, "", u); } catch {}
@@ -2193,6 +2369,8 @@ function openTab(name) {
   showUsageSection();
   if (lastOk) { loadProviders(true); loadGithub(true); loadRemote(true); loadSettings(true); loadConnectors(true); }
   if (name === "projects") { loadProjects(); browse(); }
+  if (name === "chat") chatOpen();
+  if (name === "work") { pendingTask = taskFromHash(); showPendingTask(); }
 }
 
 // ---------------------------------------------------------------- settings
@@ -2719,6 +2897,885 @@ async function testConnector(button, name) {
   finally { button.disabled = false; }
 }
 
+// ---------------------------------------------------------------- markdown
+// A small renderer for chat messages. Safe by construction: all text is escaped, only the tags
+// written here appear, and links lead to http(s), mailto or a place in this dashboard.
+const MD_DEPTH = 8;
+// Code span, link or image, bare URL, bold, italic, struck through, escaped character.
+const MD_INLINE = /(`+)([\s\S]*?[^`])\1(?!`)|!?\[((?:\\.|[^\[\]\\])*)\]\(\s*<?((?:[^\s()<>]|\([^\s()<>]*\))*)>?(?:\s+"[^"\n]*")?\s*\)|\b(https?:\/\/[^\s<>"'`]+)|\*\*(?=\S)([\s\S]*?\S)\*\*|(?<!\w)__(?=\S)([\s\S]*?\S)__(?!\w)|\*(?=[^\s*])([\s\S]*?[^\s*])\*(?!\*)|(?<!\w)_(?=[^\s_])([\s\S]*?[^\s_])_(?!\w)|~~(?=\S)([\s\S]*?\S)~~|\\([\\`*_{}\[\]()#+\-.!|~<>])/g;
+const MD_FENCE = /^( {0,3})(`{3,}|~{3,})\s*([^`]*)$/;
+const MD_HEADING = /^ {0,3}(#{1,6})(?:\s+|$)(.*)$/;
+const MD_RULE = /^ {0,3}([-*_])(?:\s*\1){2,}\s*$/;
+const MD_QUOTE = /^ {0,3}> ?/;
+const MD_ITEM = /^( *)([-*+]|\d{1,9}[.)])(?:( +)(.*))?$/;
+const MD_TABLE_RULE = /^\s*\|?\s*:?-+:?\s*(?:\|\s*:?-+:?\s*)*\|?\s*$/;
+function mdHref(url) { return /^(https?:\/\/|mailto:|#(chat|work)(\/|$))/i.test(url) ? url : ""; }
+function mdLink(href, html) {
+  return `<a href="${esc(href)}"${href.startsWith("#") ? "" : ` target="_blank" rel="noopener noreferrer"`}>${html}</a>`;
+}
+function mdInline(text, depth = 0, linked = false) {
+  if (depth > MD_DEPTH) return esc(text);
+  const inner = (s, inLink = linked) => mdInline(s, depth + 1, inLink);
+  const re = new RegExp(MD_INLINE);
+  let out = "", at = 0, m;
+  while ((m = re.exec(text))) {
+    const [all, ticks, code, linkText, url, bare, bold, bold2, italic, italic2, struck, escaped] = m;
+    out += esc(text.slice(at, m.index));
+    let length = all.length;
+    if (ticks) out += `<code>${esc(code.replace(/^ ([\s\S]*) $/, "$1"))}</code>`;
+    else if (linkText !== undefined) out += linked || !mdHref(url) ? esc(all) : mdLink(url, inner(linkText, true) || esc(url));
+    else if (bare) {
+      let link = bare;
+      // Punctuation after a URL is not part of it; a closing parenthesis is if the URL opened one.
+      while (/[.,;:!?)\]*_~]$/.test(link) && !(link.endsWith(")") && link.split("(").length >= link.split(")").length)) link = link.slice(0, -1);
+      length = link.length;
+      out += linked ? esc(link) : mdLink(link, esc(link));
+    } else if (bold ?? bold2) out += `<strong>${inner(bold ?? bold2)}</strong>`;
+    else if (italic ?? italic2) out += `<em>${inner(italic ?? italic2)}</em>`;
+    else if (struck) out += `<del>${inner(struck)}</del>`;
+    else out += esc(escaped);
+    at = re.lastIndex = m.index + length;
+  }
+  return out + esc(text.slice(at));
+}
+function mdCode(code, language) {
+  return `<div class="md-code"><div class="md-code-head"><span>${esc(language || "code")}</span><button type="button" class="link" data-chat="copy">Copy</button></div><pre tabindex="0"><code>${esc(code)}</code></pre></div>`;
+}
+function mdCells(row) {
+  return row.trim().replace(/^\|/, "").replace(/(?<!\\)\|$/, "").split(/(?<!\\)\|/).map(c => c.trim().replace(/\\\|/g, "|"));
+}
+function mdIsTable(lines, i) {
+  const rule = lines[i + 1];
+  return lines[i].includes("|") && !!rule && rule.includes("|") && MD_TABLE_RULE.test(rule) && mdCells(lines[i]).length === mdCells(rule).length;
+}
+function mdStartsBlock(lines, i) {
+  return [MD_FENCE, MD_HEADING, MD_RULE, MD_QUOTE, MD_ITEM].some(re => re.test(lines[i])) || mdIsTable(lines, i);
+}
+// What ends a paragraph without a blank line; of the numbered lists only one starting at 1.
+function mdInterrupts(lines, i) {
+  return [MD_FENCE, MD_HEADING, MD_RULE, MD_QUOTE, /^ {0,3}(?:[-*+]|1[.)]) +\S/].some(re => re.test(lines[i])) || mdIsTable(lines, i);
+}
+// The HTML of each top-level block, one element each, so that a growing answer only redraws its end.
+function mdBlocks(source, depth = 0) {
+  const lines = String(source).replace(/\r\n?/g, "\n").split("\n"), out = [];
+  let i = 0, m;
+  while (i < lines.length) {
+    const line = lines[i];
+    if (!line.trim()) i++;
+    else if ((m = line.match(MD_FENCE))) {
+      // A fence still open (an answer being written) takes the rest.
+      const [, indent, fence, info] = m, code = [];
+      const close = new RegExp(`^ {0,3}${fence[0]}{${fence.length},}\\s*$`), margin = new RegExp(`^ {0,${indent.length}}`);
+      for (i++; i < lines.length && !close.test(lines[i]); i++) code.push(lines[i].replace(margin, ""));
+      i++;
+      out.push(mdCode(code.join("\n"), info.trim().split(/\s+/)[0]));
+    } else if ((m = line.match(MD_HEADING))) {
+      // Below the title of the conversation (h2).
+      const level = Math.min(m[1].length + 2, 6);
+      out.push(`<h${level}>${mdInline(m[2].replace(/\s+#+\s*$/, ""))}</h${level}>`);
+      i++;
+    } else if (MD_RULE.test(line)) { out.push("<hr>"); i++; }
+    else if (MD_QUOTE.test(line) && depth < MD_DEPTH) {
+      const quoted = [];
+      for (; i < lines.length && lines[i].trim() && (MD_QUOTE.test(lines[i]) || !mdStartsBlock(lines, i)); i++) quoted.push(lines[i].replace(MD_QUOTE, ""));
+      out.push(`<blockquote>${mdBlocks(quoted.join("\n"), depth + 1).join("")}</blockquote>`);
+    } else if (mdIsTable(lines, i)) {
+      const head = mdCells(line);
+      const align = mdCells(lines[i + 1]).map(c => !c.endsWith(":") ? "" : c.startsWith(":") ? ` class="md-c"` : ` class="md-r"`);
+      const row = (cells, tag) => `<tr>${head.map((_, n) => `<${tag}${align[n]}>${mdInline(cells[n] || "")}</${tag}>`).join("")}</tr>`;
+      const body = [];
+      for (i += 2; i < lines.length && lines[i].trim() && lines[i].includes("|"); i++) body.push(row(mdCells(lines[i]), "td"));
+      out.push(`<div class="md-table" tabindex="0" role="region" aria-label="Table"><table><thead>${row(head, "th")}</thead><tbody>${body.join("")}</tbody></table></div>`);
+    } else if (MD_ITEM.test(line) && depth < MD_DEPTH) {
+      const list = mdList(lines, i, depth);
+      out.push(list.html);
+      i = list.next;
+    } else {
+      const text = [line.trim()];
+      for (i++; i < lines.length && lines[i].trim() && !mdInterrupts(lines, i); i++) text.push(lines[i].trim());
+      out.push(`<p>${mdInline(text.join("\n")).replace(/\n/g, "<br>")}</p>`);
+    }
+  }
+  return out;
+}
+function mdList(lines, i, depth) {
+  const first = lines[i].match(MD_ITEM), base = first[1].length, ordered = /\d/.test(first[2]), items = [];
+  let blank = false, loose = false;
+  for (; i < lines.length; i++) {
+    const line = lines[i], item = items[items.length - 1];
+    if (!line.trim()) { blank = true; item?.lines.push(""); continue; }
+    const m = line.match(MD_ITEM), indent = line.length - line.trimStart().length;
+    if (item && indent >= base + 2) item.lines.push(line.slice(Math.min(indent, item.at)));
+    else if (m && indent >= base && /\d/.test(m[2]) === ordered && !MD_RULE.test(line)) {
+      items.push({ at: indent + m[2].length + Math.min(m[3]?.length || 1, 4), lines: [m[4] || ""] });
+    } else if (item && !blank && !mdStartsBlock(lines, i)) item.lines.push(line.trim());
+    else break;
+    if (blank) { loose = true; blank = false; }
+  }
+  const html = items.map(item => {
+    const text = item.lines.join("\n").replace(/^\[ \] /, "☐ ").replace(/^\[[xX]\] /, "☑ ");
+    const blocks = mdBlocks(text, depth + 1);
+    return `<li>${(loose ? blocks : blocks.map(b => b.replace(/^<p>([\s\S]*)<\/p>$/, "$1"))).join("")}</li>`;
+  }).join("");
+  const start = ordered ? parseInt(first[2], 10) : 1;
+  const tag = ordered ? "ol" : "ul";
+  return { html: `<${tag}${start !== 1 ? ` start="${start}"` : ""}>${html}</${tag}>`, next: i };
+}
+
+// ---------------------------------------------------------------- chat
+// Conversations with an agent about the project. The open one is in the URL (#chat/<id>), its list
+// and messages come with the polling, and the answer being written from its event stream.
+const CHAT_ATTACHED = "Attached files (paths in the project):";
+const CHAT_SEND_TIMEOUT_MS = 30000, STREAM_IDLE_MS = 45000, SPEAK_MS = 1200, CHAT_MIN_HEIGHT = 320;
+const CHAT_GROUPS = ["Pinned", "Today", "Yesterday", "Last 7 days", "Older"];
+const chatNarrow = matchMedia("(max-width: 700px)"), chatTouch = matchMedia("(pointer: coarse)");
+const chat = {
+  id: null, // the conversation shown; null is a new one, created with its first message
+  data: null, // { conversation, messages }, as the server last answered; never changed in place
+  list: null, settings: null, missing: false,
+  live: null, // the answer arriving: { id, content, tools, said, saidAt }
+  finals: new Map(), // finished answers by id, which a poll under way may still report as running
+  editing: null, // the message being edited: { id, text, focus }
+  files: [], model: "", edits: false, sending: false,
+  draftKey: null,
+  stick: true, // follow the end of the messages
+  restore: true, // the scroll position is still to be set
+};
+let chatGen = 0; // answers to requests made before the latest change are dropped
+let chatLoading = false, chatAgain = false, chatStream = null, chatDrawTimer = null;
+const chatLink = (id) => `#chat/${encodeURIComponent(id)}`;
+const chatPath = (id, action = "") => `/api/chats/${encodeURIComponent(id)}${action && "/" + action}`;
+const chatPost = (path, body, timeout) => api(path, { method: "POST", body: JSON.stringify(body) }, timeout);
+function chatIdFromHash() {
+  const m = location.hash.match(/^#chat\/([\w-]+)/);
+  return m ? m[1] : null;
+}
+function chatNavigate(id) {
+  const hash = id ? chatLink(id) : "#chat";
+  if (location.hash === hash) chatOpen(); else location.hash = hash;
+}
+// The Chat tab was opened, or the URL names another conversation.
+function chatOpen() {
+  const id = chatIdFromHash();
+  if (id !== chat.id) chatSwitch(id);
+  chat.restore = true;
+  chat.settings = null;
+  chatDrawer(false);
+  chatRender();
+  loadChat();
+}
+function chatSwitch(id) {
+  stopStream();
+  chatGen++;
+  Object.assign(chat, { id, data: null, missing: false, live: null, editing: null, files: [], model: "", edits: false, draftKey: null, stick: true, restore: true });
+  chat.finals.clear();
+  $("chatInput").value = "";
+  chatGrow();
+  chatComposerError("");
+  showAttach(false);
+  sectionError("chat", "");
+  $("chatLive").replaceChildren();
+}
+// Another project: none of this is about it.
+function chatReset() {
+  chatSwitch(null);
+  chat.list = chat.settings = null;
+  $("chatSearch").value = "";
+  $("chatList")._html = null;
+  $("chatList").innerHTML = `<div class="empty loading">Loading…</div>`;
+  if (chatIdFromHash()) history.replaceState(null, "", location.pathname + location.search + "#chat");
+  chatRender();
+}
+
+async function loadChat() {
+  if (tab !== "chat" || tokenAsk) return;
+  if (chatLoading) { chatAgain = true; return; }
+  chatLoading = true;
+  const gen = chatGen, asked = project, id = chat.id, archived = $("chatArchived").checked;
+  try {
+    const [list, data, settings] = await Promise.allSettled([
+      api(archived ? "/api/chats?archived=true" : "/api/chats"),
+      id ? api(chatPath(id)) : null,
+      chat.settings || api("/api/settings"),
+    ]);
+    if (gen !== chatGen || asked !== project || archived !== $("chatArchived").checked) { chatAgain = true; return; }
+    if (list.status === "fulfilled") chat.list = list.value;
+    sectionError("chats", list.status === "rejected" ? list.reason.message : "");
+    if (settings.status === "fulfilled") chat.settings = settings.value;
+    let error = "";
+    if (data.status === "fulfilled") { chat.data = data.value; chat.missing = false; }
+    else if (/^unknown conversation/.test(data.reason.message)) { chat.data = null; chat.missing = true; }
+    else error = data.reason.message;
+    sectionError("chat", error);
+    chatRender();
+    // An answer is being written, perhaps since before a reload: follow it.
+    if (!chatStream && chatAnswering()) startStream(chat.id);
+  } finally {
+    chatLoading = false;
+    if (chatAgain) { chatAgain = false; loadChat(); }
+  }
+}
+
+// ----- the answer being written
+// Read with fetch: EventSource cannot send the token.
+async function startStream(id) {
+  const ctl = new AbortController(), stream = chatStream = { ctl };
+  let idle;
+  // The server sends keep-alives: silence means a lost connection.
+  const alive = () => { clearTimeout(idle); idle = setTimeout(() => ctl.abort(), STREAM_IDLE_MS); };
+  try {
+    const headers = {};
+    if (token()) headers["Authorization"] = "Bearer " + token();
+    if (project) headers["X-ForgeTrain-Project"] = project;
+    alive();
+    const r = await fetch(chatPath(id, "stream"), { headers, cache: "no-store", signal: ctl.signal });
+    if (!r.ok || !r.body) return; // the next poll tries again, and asks for the token if needed
+    const reader = r.body.getReader(), decoder = new TextDecoder();
+    const parse = sseParser(data => { if (chatStream === stream) chatEvent(JSON.parse(data)); });
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      alive();
+      parse(decoder.decode(value, { stream: true }));
+    }
+  } catch {} // the next poll reconnects, and the stream starts over
+  finally { clearTimeout(idle); if (chatStream === stream) chatStream = null; }
+}
+function stopStream() { chatStream?.ctl.abort(); chatStream = null; }
+// Calls `on` with the data of each Server-Sent Event in the text given to it piece by piece.
+function sseParser(on) {
+  let buffer = "", data = [];
+  return (text) => {
+    const lines = (buffer + text).split("\n");
+    buffer = lines.pop();
+    for (const line of lines.map(l => l.replace(/\r$/, ""))) {
+      if (line.startsWith("data:")) data.push(line.slice(5).replace(/^ /, ""));
+      else if (!line && data.length) { on(data.join("\n")); data = []; }
+    }
+  };
+}
+function chatEvent(e) {
+  if (e.type === "start") {
+    // After a reconnect, what was already saved is not read out again.
+    const saved = chat.data?.messages.find(m => m.id === e.message_id);
+    chat.live = { id: e.message_id, content: "", tools: [], said: saved?.content.length || 0, saidAt: 0 };
+    chat.finals.delete(e.message_id);
+  } else if (e.type === "done" || e.type === "error") {
+    const m = e.message;
+    if (chat.live?.id === m.id) {
+      chatSpeak(true);
+      chatSay(m.status === "done" ? "Answer complete." : m.status === "stopped" ? "Answer stopped." : `Answer failed: ${m.error || "unknown error"}`);
+    }
+    chat.finals.set(m.id, m);
+    chat.live = null;
+    chatRender();
+    loadChat();
+    refresh(); // its tools may have changed the tasks
+    return;
+  } else if (!chat.live) return;
+  else if (e.type === "delta") chat.live.content += e.text;
+  else if (e.type === "tool_call") chat.live.tools.push({ id: e.id, name: e.name, input: e.input, result: null, is_error: false });
+  else if (e.type === "tool_result") chat.live.tools = chat.live.tools.map(t => t.id === e.id ? { ...t, result: e.content, is_error: e.is_error } : t);
+  // Drawn a few times a second, however fast the text arrives.
+  if (!chatDrawTimer) chatDrawTimer = setTimeout(() => { chatDrawTimer = null; chatSpeak(false); chatRenderLog(); chatRenderComposer(); }, 60);
+}
+// Screen readers hear the answer in whole sentences as it arrives, not at every piece.
+function chatSpeak(all) {
+  const live = chat.live;
+  if (!live || !all && Date.now() - live.saidAt < SPEAK_MS) return;
+  let text = live.content.slice(live.said);
+  if (!all) text = text.match(/^[\s\S]*(?:[.!?:](?=\s)|\n)/)?.[0] || "";
+  if (!text) return;
+  live.said += text.length;
+  live.saidAt = Date.now();
+  chatSay(text.replace(/```[\s\S]*?(```|$)/g, " code block ").replace(/[*_`#>|]/g, ""));
+}
+function chatSay(text) {
+  if (!text.trim()) return;
+  const box = $("chatLive"), p = document.createElement("p");
+  p.textContent = text;
+  box.append(p);
+  while (box.childElementCount > 4) box.firstElementChild.remove();
+}
+// The messages as shown: what the stream has beyond the last poll.
+function chatMessages() {
+  return (chat.data?.messages || []).map(m => {
+    if (m.status !== "running") return m;
+    const final = chat.finals.get(m.id), live = chat.live;
+    if (final) return final;
+    if (live?.id !== m.id) return m;
+    const tools = new Map(m.tool_events.map(t => [t.id, t]));
+    for (const t of live.tools) if (t.result != null || tools.get(t.id)?.result == null) tools.set(t.id, t);
+    // A stream starting over has less than was saved until it catches up.
+    return { ...m, content: live.content.length >= m.content.length ? live.content : m.content, tool_events: [...tools.values()] };
+  });
+}
+function chatAnswering() { return chatMessages().some(m => m.status === "running"); }
+
+// ----- drawing
+function chatRender() {
+  if (tab !== "chat") return;
+  chatSize();
+  chatSyncDraft();
+  chatRenderList();
+  chatRenderHead();
+  chatRenderLog();
+  chatRenderComposer();
+}
+function chatGroup(c, now) {
+  if (c.pinned) return "Pinned";
+  const day = (back) => new Date(now.getFullYear(), now.getMonth(), now.getDate() - back);
+  const at = new Date(c.updated_at);
+  return at >= day(0) ? "Today" : at >= day(1) ? "Yesterday" : at >= day(7) ? "Last 7 days" : "Older";
+}
+function chatActions(c) {
+  const button = (action, text, hint) => `<button type="button" data-chat="${action}" data-id="${esc(c.id)}"${busyAttr(`chat:${c.id}`)}>${text}<span class="hint">${hint}</span></button>`;
+  return (c.pinned ? button("unpin", "Unpin", "Back to its date") : button("pin", "Pin", "Keep it at the top")) +
+    button("rename", "Rename", "Give it another title") +
+    (c.archived ? button("unarchive", "Unarchive", "Back to the list") : button("archive", "Archive", "Hide it without deleting")) +
+    button("delete", "Delete", "Remove its messages");
+}
+function chatItem(c) {
+  const current = c.id === chat.id;
+  const state = c.running ? `<span class="dot pulse" style="background:var(--s-running)"></span>answering…` : esc(ago(c.updated_at));
+  return `<li class="chat-item${current ? " current" : ""}"><a href="${chatLink(c.id)}"${current ? ` aria-current="page"` : ""}><span class="chat-name">${esc(c.title)}</span>` +
+    `<span class="small">${state}${c.allow_edits ? " · edits allowed" : ""}</span></a>` +
+    `<details class="menu" data-menu="chat-${esc(c.id)}"><summary aria-label="Actions for ${esc(c.title)}">⋯</summary><div class="pop">${chatActions(c)}</div></details></li>`;
+}
+function chatRenderList() {
+  if (!chat.list) return;
+  const q = $("chatSearch").value.trim().toLowerCase(), now = new Date();
+  const shown = chat.list.filter(c => !q || c.title.toLowerCase().includes(q));
+  const groups = CHAT_GROUPS.map(name => [name, shown.filter(c => chatGroup(c, now) === name)]).filter(([, list]) => list.length);
+  render("chatList", groups.map(([name, list]) => `<h3>${name}</h3><ul aria-label="${name}">${list.map(chatItem).join("")}</ul>`).join("") ||
+    `<div class="empty">${q ? "No conversation matches." : $("chatArchived").checked ? "No archived conversations." : "No conversations yet."}</div>`);
+}
+function chatRenderHead() {
+  const c = chat.data?.conversation;
+  const title = c ? c.title : !chat.id ? "New chat" : chat.missing ? "Conversation not found" : "Loading…";
+  if ($("chatTitle").textContent !== title) $("chatTitle").textContent = title;
+  render("chatInfo", c ? [
+    c.provider ? esc(c.provider) : "",
+    c.cost_usd > 0 || c.max_budget_usd ? `${money(c.cost_usd)}${c.max_budget_usd ? ` of ${money(c.max_budget_usd)}` : ""} spent` : "",
+    c.allow_edits && c.branch ? `branch <span class="mono">${esc(c.branch)}</span>` : "",
+    c.forked_from ? `<a href="${chatLink(c.forked_from)}">forked from another conversation</a>` : "",
+    c.archived ? "archived" : "",
+  ].filter(Boolean).join(" · ") : "");
+  render("chatMenu", c ? `<details class="menu" data-menu="chat-head"><summary aria-label="Actions on this conversation">More</summary><div class="pop">${chatActions(c)}</div></details>` : "");
+}
+// Replaces only the blocks that changed, keeping the others (and what is selected in them).
+function patchBlocks(el, blocks) {
+  blocks.forEach((html, i) => {
+    const old = el.children[i];
+    if (old?._html === html) return;
+    const template = document.createElement("template");
+    template.innerHTML = html;
+    const node = template.content.firstElementChild;
+    node._html = html;
+    const details = node.querySelector("details");
+    if (details && old?.querySelector("details")?.open) details.open = true;
+    if (old) old.replaceWith(node); else el.append(node);
+  });
+  while (el.children.length > blocks.length) el.lastElementChild.remove();
+}
+// What a tool call did, in words, and the task it was about.
+function toolSummary(t) {
+  const name = String(t.name).replace(/^mcp__forgetrain__(forgetrain_)?/, ""), forge = name !== String(t.name);
+  const input = t.input && typeof t.input === "object" ? t.input : {};
+  const short = (v) => { const s = String(v ?? "").replace(/\s+/g, " "); return s.length > 80 ? s.slice(0, 80) + "…" : s; };
+  const said = (t.result || "").match(/^(?:chosen: .*\n)?(?:Created task|Edited task|Task) ([\w-]+)/)?.[1];
+  const id = String((!t.is_error && said) || input.id || "");
+  const file = short(input.file_path || input.path || input.notebook_path);
+  const texts = forge ? {
+    status: "Checked the queue", list_tasks: "Listed tasks", list_trains: "Listed trains", import_tickets: "Imported tickets", start_server: "Started the server",
+    add_task: id && !t.is_error ? `Created task ${id}` : `Create task “${short(input.title)}”`,
+    show_task: `Looked at task ${id}`, split_task: `Split task ${id}`,
+    task_action: input.action === "edit" ? `Edit of task ${id}` : `Action “${short(input.action)}” on task ${id}`,
+  } : {
+    Read: `Read ${file}`, Glob: `Searched files ${short(input.pattern)}`, Grep: `Searched for ${short(input.pattern)}`,
+    Edit: `Edit ${file}`, Write: `Write ${file}`, Bash: `Run ${short(input.command)}`, shell: `Run ${short(input.command)}`,
+    file_change: "Changed files", web_search: "Searched the web",
+  };
+  const task = forge && ["add_task", "show_task", "split_task", "task_action"].includes(name) && /^[\w-]+$/.test(id) ? id : null;
+  return { text: Object.hasOwn(texts, name) ? texts[name] : name, task };
+}
+function toolCard(t, running) {
+  const { text, task } = toolSummary(t);
+  const waiting = running && t.result == null;
+  const color = t.is_error ? "failed" : waiting ? "running" : t.result == null ? "cancelled" : "integrable";
+  const input = typeof t.input === "string" ? t.input : JSON.stringify(t.input, null, 2);
+  const part = (name, value) => value && value !== "null" && value !== "{}" ? `<div class="small">${name}</div><pre tabindex="0">${esc(value)}</pre>` : "";
+  return `<div class="tool${t.is_error ? " error" : ""}"><details><summary><span class="dot${waiting ? " pulse" : ""}" style="background:var(--s-${color})"></span>${t.is_error ? "Failed: " : ""}${esc(text)}${waiting ? "…" : ""}</summary>` +
+    `<div class="tool-detail"><div class="mono small">${esc(t.name)}</div>${part("Input", input)}${part(t.is_error ? "Error" : "Result", t.result)}</div></details>` +
+    (task ? `<a href="#work/task/${task}">Open task ${task}</a>` : "") + `</div>`;
+}
+// A message as sent: its text, followed by the paths of the attached files.
+function chatContent(text, files) {
+  return files.length ? `${text}${text ? "\n\n" : ""}${CHAT_ATTACHED}\n${files.map(f => `- ${f}`).join("\n")}` : text;
+}
+function chatParts(content) {
+  const at = content.lastIndexOf(CHAT_ATTACHED + "\n");
+  const lines = at < 0 ? [] : content.slice(at + CHAT_ATTACHED.length + 1).split("\n");
+  if (at < 0 || at > 0 && content[at - 1] !== "\n" || !lines.every(l => l.startsWith("- "))) return { text: content, files: [] };
+  return { text: content.slice(0, at).trimEnd(), files: lines.map(l => l.slice(2)) };
+}
+function chatBlocks(m) {
+  if (m.role !== "user") return mdBlocks(m.content);
+  const { text, files } = chatParts(m.content);
+  return [...mdBlocks(text), ...(files.length ? [`<div class="chat-files" aria-label="Attached files">${files.map(f => `<span class="chip">${esc(f)}</span>`).join("")}</div>`] : [])];
+}
+function chatFoot(m, how) {
+  const running = m.status === "running";
+  const state = running ? `<span class="status"><span class="dot pulse" style="background:var(--s-running)"></span>${m.content || m.tool_events.length ? "Writing…" : "Thinking…"}</span>`
+    : m.status === "stopped" ? `<span class="small">Stopped${m.error ? `: ${esc(m.error)}` : ""}</span>`
+    : m.status === "error" ? `<span class="err">Failed: ${esc(m.error || "unknown error")}</span>` : "";
+  const meta = running ? [] : m.role === "assistant"
+    ? [m.model, m.cost_usd != null ? money(m.cost_usd) : "", m.tokens ? `${fmtTokens(m.tokens)} tokens` : "", m.account, ago(m.created_at)]
+    : [ago(m.created_at)];
+  const button = (action, text, id = "") => `<button type="button" class="link" data-chat="${action}"${id && ` data-id="${id}"`}${busyAttr(`chat:${chat.id}`)}>${text}</button>`;
+  const actions = running || how.editing ? "" : (how.editable ? button("edit", "Edit and resend", m.id) : "") +
+    (how.last && !how.answering ? button("regenerate", m.role === "user" ? "Answer" : "Regenerate", m.id) : "") + button("fork", "Fork from here", m.id);
+  const about = meta.filter(Boolean).map(esc).join(" · ");
+  return `<div>${state}${about ? `<span class="small">${about}</span>` : ""}${actions}</div>`;
+}
+function chatEditForm() {
+  const form = document.createElement("form");
+  form.className = "msg-edit";
+  form.innerHTML = `<textarea id="chatEdit" rows="4" aria-label="Edit your message"></textarea><div class="small">Sending it again replaces this message and its answer.</div>` +
+    `<div class="chat-actions"><button type="submit" class="primary">Send again</button><button type="button" data-chat="editcancel">Cancel</button></div>`;
+  const box = form.querySelector("textarea");
+  box.value = chat.editing.text;
+  box.addEventListener("input", () => chat.editing.text = box.value);
+  box.addEventListener("keydown", (ev) => {
+    if (ev.key === "Escape") { ev.preventDefault(); cancelEdit(); }
+    else if (sendsOn(ev)) { ev.preventDefault(); form.requestSubmit(); }
+  });
+  form.addEventListener("submit", (ev) => {
+    ev.preventDefault();
+    if (chat.editing?.text.trim()) chatRegenerate(chat.editing.text);
+  });
+  return form;
+}
+function chatPatch(node, m, how) {
+  const [, tools, body, foot] = node.children;
+  patchBlocks(tools, m.tool_events.map(t => toolCard(t, m.status === "running")));
+  if (how.editing) {
+    if (!body._editing) { body._editing = true; body.replaceChildren(chatEditForm()); }
+  } else {
+    if (body._editing) { body._editing = false; body._source = null; body.replaceChildren(); }
+    if (body._source !== m.content) { body._source = m.content; patchBlocks(body, chatBlocks(m)); }
+  }
+  patchBlocks(foot, [chatFoot(m, how)]);
+}
+function chatNode(m) {
+  const node = document.createElement("article");
+  node.className = `msg msg-${m.role === "user" ? "user" : "assistant"}`;
+  node.setAttribute("aria-label", m.role === "user" ? "Your message" : "Answer");
+  node.innerHTML = `<div class="msg-who">${m.role === "user" ? "You" : "Agent"}</div><div class="msg-tools"></div><div class="msg-body md"></div><div class="msg-foot"></div>`;
+  node._key = m.id;
+  return node;
+}
+function chatRenderLog() {
+  if (tab !== "chat") return;
+  const log = $("chatLog"), messages = chatMessages();
+  const note = messages.length ? "" : chat.missing ? "This conversation does not exist: it may have been deleted. Choose another one or start a new chat."
+    : chat.id && !chat.data ? "Loading…"
+    : "Ask what the queue is doing, have tasks and epics written and queued, or ask about the code. The agent only reads unless you allow edits.";
+  if (note) {
+    if (log._note !== note) { log._note = note; log.innerHTML = `<div class="empty">${esc(note)}</div>`; }
+    $("chatJump").hidden = true;
+    return;
+  }
+  if (log._note) { log._note = null; log.replaceChildren(); }
+  const answering = chatAnswering(), lastUser = messages.findLast(m => m.role === "user")?.id, last = messages[messages.length - 1];
+  if (chat.editing && (answering || chat.editing.id !== lastUser)) chat.editing = null;
+  keepState(log, () => {
+    const shown = new Set(messages.map(m => m.id));
+    for (const node of [...log.children]) if (!shown.has(node._key)) node.remove();
+    const nodes = new Map([...log.children].map(node => [node._key, node]));
+    let at = log.firstElementChild;
+    for (const m of messages) {
+      const node = nodes.get(m.id) || chatNode(m);
+      chatPatch(node, m, { answering, editing: chat.editing?.id === m.id, editable: !answering && m.id === lastUser, last: m === last });
+      if (node === at) at = at.nextElementSibling; else log.insertBefore(node, at);
+    }
+  });
+  if (chat.editing?.focus) { chat.editing.focus = false; $("chatEdit").focus(); }
+  chatScrollSync();
+}
+
+// ----- scrolling: follows the answer only while at its end; kept per conversation across reloads
+const chatAtBottom = (el) => el.scrollHeight - el.scrollTop - el.clientHeight < 40;
+function chatPositions() { try { return JSON.parse(sessionStorage.getItem("forgetrain-chat-scroll")) || {}; } catch { return {}; } }
+function chatScrollSync() {
+  const el = $("chatScroll");
+  if (!el.clientHeight) return;
+  if (chat.restore && chat.data) {
+    chat.restore = false;
+    const top = chatPositions()[chat.id];
+    chat.stick = top === undefined;
+    if (!chat.stick) el.scrollTop = top;
+  }
+  if (chat.stick) el.scrollTop = el.scrollHeight;
+  $("chatJump").hidden = chat.stick || chatAtBottom(el);
+}
+function chatScrolled() {
+  const el = $("chatScroll");
+  if (chat.restore || !chat.data || !el.clientHeight) return;
+  chat.stick = chatAtBottom(el);
+  const positions = chatPositions();
+  if (chat.stick) delete positions[chat.id]; else positions[chat.id] = Math.round(el.scrollTop);
+  try { sessionStorage.setItem("forgetrain-chat-scroll", JSON.stringify(positions)); } catch {}
+  $("chatJump").hidden = chat.stick;
+}
+// The chat fills what is left of the window (less when a phone shows its keyboard).
+function chatSize() {
+  if (tab !== "chat") return;
+  const el = $("chat"), height = window.visualViewport?.height || window.innerHeight;
+  const top = el.getBoundingClientRect().top + window.scrollY;
+  el.style.setProperty("--chat-h", `${Math.max(CHAT_MIN_HEIGHT, Math.floor(height - top - 12))}px`);
+}
+
+// ----- composer
+// What was typed survives reloads, per conversation. Allowing edits is never remembered.
+function chatSyncDraft() {
+  if (!project) return;
+  const key = `forgetrain-chat-draft:${project}:${chat.id || "new"}`;
+  if (chat.draftKey === key) return;
+  chat.draftKey = key;
+  let draft = null;
+  try { draft = JSON.parse(localStorage.getItem(key)); } catch {}
+  if (!draft) return;
+  if (!$("chatInput").value) $("chatInput").value = draft.text || "";
+  chat.files = draft.files || [];
+  if (!chat.id) chat.model = draft.model || "";
+  chatGrow();
+}
+function chatSaveDraft() {
+  if (!chat.draftKey) return;
+  const text = $("chatInput").value, model = chat.id ? "" : chat.model;
+  try {
+    if (text || model || chat.files.length) localStorage.setItem(chat.draftKey, JSON.stringify({ text, model, files: chat.files }));
+    else localStorage.removeItem(chat.draftKey);
+  } catch {}
+}
+function chatGrow() {
+  const box = $("chatInput");
+  box.style.height = "auto";
+  if (box.scrollHeight) box.style.height = Math.min(box.scrollHeight + 2, 200) + "px";
+}
+function chatComposerError(message) { $("chatError").textContent = message; $("chatError").hidden = !message; }
+// Enter sends and Shift+Enter breaks the line; on touch screens Enter breaks it and a button sends.
+function sendsOn(ev) {
+  return ev.key === "Enter" && !ev.shiftKey && !ev.isComposing && (!chatTouch.matches || ev.ctrlKey || ev.metaKey);
+}
+function chatModelOptions(chosen) {
+  const values = chat.settings?.values || {}, defaults = chat.settings?.options?.["agent.tiers"], provider = values["agent.provider"];
+  const base = values["agent.model"] === "auto" ? "automatic" : values["agent.model"];
+  const models = new Set(TIERS.map(t => values["agent.tiers"]?.[provider]?.[t] || defaults?.[provider]?.[t]).filter(Boolean));
+  if (chosen) models.add(chosen);
+  models.delete("auto");
+  return `<option value="">${base ? `Default (${esc(base)})` : "Default model"}</option><option value="auto">Automatic</option>` +
+    [...models].map(m => `<option value="${esc(m)}">${esc(m)}</option>`).join("") + `<option value="__other">Other model…</option>`;
+}
+function chatRenderComposer() {
+  const c = chat.data?.conversation, answering = chatAnswering();
+  const unready = chat.missing || !!chat.id && !c;
+  const stop = $("chatStop"), send = $("chatSend");
+  stop.hidden = !answering;
+  setBusy(stop, pending.has("chat:stop"));
+  setBusy(send, chat.sending);
+  send.disabled = !chat.sending && (answering || unready);
+  const model = c ? c.model || "" : chat.model;
+  render("chatModel", chatModelOptions(model));
+  $("chatModel").value = model;
+  $("chatModel").disabled = unready;
+  const edits = c ? c.allow_edits : chat.edits;
+  for (const radio of document.querySelectorAll('input[name="chatMode"]')) {
+    radio.checked = (radio.value === "edit") === edits;
+    radio.disabled = answering || unready;
+  }
+  const values = chat.settings?.values || {};
+  $("chatEditWarn").hidden = !edits;
+  render("chatEditWarn", edits ? `<b>Edits allowed.</b> The agent changes files and runs commands${values["agent.permissions"] ? ` with permissions “${esc(values["agent.permissions"])}”` : ""}` +
+    ` in a worktree of its own${c?.branch ? `, on branch <span class="mono">${esc(c.branch)}</span>` : ""}. Each answer is committed there; the target branch is not touched.` : "");
+  render("chatFiles", chat.files.map((f, i) => `<span class="chip">${esc(f)}<button type="button" class="link" data-chat="unattach" data-key="${i}" aria-label="Remove ${esc(f)}">Remove</button></span>`).join(""));
+}
+async function chatSubmit() {
+  const typed = $("chatInput").value, content = chatContent(typed.trim(), chat.files);
+  if (!content || chat.sending || chatAnswering() || chat.missing || chat.id && !chat.data) return;
+  chat.sending = true;
+  chatComposerError("");
+  showAttach(false);
+  chatRender();
+  let id = chat.id;
+  const gen = chatGen;
+  try {
+    if (!id) {
+      const c = await chatPost("/api/chats", { model: chat.model || null, allow_edits: chat.edits }, CHAT_SEND_TIMEOUT_MS);
+      if (gen !== chatGen) return; // another conversation was opened meanwhile
+      // The draft moves to the conversation, in case the message is refused.
+      try { localStorage.removeItem(chat.draftKey); } catch {}
+      id = chat.id = c.id;
+      chatGen++;
+      chat.data = { conversation: c, messages: [] };
+      chat.draftKey = `forgetrain-chat-draft:${project}:${id}`;
+      chatSaveDraft();
+      history.replaceState(null, "", chatLink(id));
+    }
+    const sentKey = chat.draftKey;
+    const r = await chatPost(chatPath(id, "messages"), { content }, CHAT_SEND_TIMEOUT_MS);
+    if (chat.id !== id || !chat.data) { try { localStorage.removeItem(sentKey); } catch {} return; }
+    chatGen++;
+    stopStream();
+    const earlier = chat.data.messages.filter(m => m.id !== r.message.id && m.id !== r.answer.id);
+    chat.data = { conversation: { ...chat.data.conversation, running: true }, messages: [...earlier, r.message, r.answer] };
+    // What was typed while it was sent stays.
+    if ($("chatInput").value === typed) $("chatInput").value = "";
+    chat.files = [];
+    chatSaveDraft();
+    chatGrow();
+    chat.stick = true;
+    chat.restore = false;
+    startStream(id);
+  } catch (e) {
+    if (chat.id === id) chatComposerError(e.message); else showError(e);
+  } finally {
+    chat.sending = false;
+    chatRender();
+    loadChat();
+  }
+}
+function chatStop() {
+  const id = chat.id;
+  once("chat:stop", async () => {
+    chatRenderComposer();
+    await chatPost(chatPath(id, "stop"), {});
+    await loadChat();
+  }).finally(chatRender);
+}
+// A new answer to the last message of the user, optionally after changing it.
+function chatRegenerate(content) {
+  const id = chat.id;
+  once(`chat:${id}`, async () => {
+    const r = await chatPost(chatPath(id, "regenerate"), content === undefined ? {} : { content }, CHAT_SEND_TIMEOUT_MS);
+    if (chat.id !== id || !chat.data) return;
+    chatGen++;
+    stopStream();
+    const at = chat.data.messages.findLastIndex(m => m.role === "user");
+    const messages = chat.data.messages.slice(0, at + 1);
+    if (content !== undefined) messages[at] = { ...messages[at], content: content.trim() };
+    chat.data = { ...chat.data, messages: [...messages, r.answer] };
+    Object.assign(chat, { editing: null, live: null, stick: true });
+    startStream(id);
+    loadChat();
+  }).finally(chatRender);
+}
+function cancelEdit() {
+  const id = chat.editing?.id;
+  chat.editing = null;
+  chatRenderLog();
+  $("chatLog").querySelector(`[data-chat="edit"][data-id="${id}"]`)?.focus();
+}
+// Pin, rename, archive, delete and fork.
+function chatManage(id, run) {
+  once(`chat:${id}`, async () => {
+    chatRender();
+    await run();
+    chatGen++;
+    await loadChat();
+  }).finally(chatRender);
+}
+function chatChange(id, change) {
+  chatManage(id, async () => {
+    const c = await chatPost(chatPath(id), change);
+    if (chat.data?.conversation.id === id) chat.data = { ...chat.data, conversation: c };
+  });
+}
+function chatAction(el) {
+  const action = el.dataset.chat, id = el.dataset.id;
+  const menu = el.closest("details.menu");
+  if (menu) { menu.open = false; menu.querySelector("summary").focus({ preventScroll: true }); }
+  const c = chat.list?.find(x => x.id === id) || chat.data?.conversation;
+  if (action === "copy") {
+    copyText(el.closest(".md-code").querySelector("code").textContent)
+      .then(() => { el.textContent = "Copied"; announce("Code copied"); setTimeout(() => el.textContent = "Copy", 1500); })
+      .catch(() => showError(new Error("Could not copy the code.")));
+  } else if (action === "unattach") {
+    chat.files = chat.files.filter((_, i) => i !== Number(el.dataset.key));
+    chatSaveDraft(); chatRenderComposer(); $("chatInput").focus();
+  } else if (action === "regenerate") chatRegenerate();
+  else if (action === "edit") {
+    const m = chat.data?.messages.find(x => x.id === Number(id));
+    if (m) { chat.editing = { id: m.id, text: m.content, focus: true }; chatRenderLog(); }
+  } else if (action === "editcancel") cancelEdit();
+  else if (action === "fork") {
+    const from = chat.id;
+    chatManage(from, async () => {
+      const fork = await chatPost(chatPath(from, "fork"), { message_id: Number(id) });
+      showSuccess("Forked into a new conversation, in plan mode.");
+      if (chat.id === from) chatNavigate(fork.id);
+    });
+  } else if (action === "pin" || action === "unpin") chatChange(id, { pinned: action === "pin" });
+  else if (action === "archive" || action === "unarchive") chatChange(id, { archived: action === "archive" });
+  else if (action === "rename") {
+    const title = prompt("Title of the conversation", c?.title || "");
+    if (title?.trim()) chatChange(id, { title: title.trim() });
+  } else if (action === "delete") {
+    if (!confirm(`Delete the conversation “${c?.title || id}” and its messages? A branch with commits is kept.`)) return;
+    chatManage(id, async () => {
+      await api(chatPath(id), { method: "DELETE" }, LONG_TIMEOUT_MS);
+      try { localStorage.removeItem(`forgetrain-chat-draft:${project}:${id}`); } catch {}
+      if (chat.id === id) chatNavigate(null);
+    });
+  }
+}
+
+// ----- attaching files by path
+let fileSeq = 0, fileTimer = null, fileMatches = [], fileActive = 0;
+function showAttach(open) {
+  $("chatAttach").hidden = !open;
+  $("chatAttachBtn").setAttribute("aria-expanded", open);
+  $("chatFile").setAttribute("aria-expanded", open);
+  fileSeq++;
+  fileMatches = [];
+  if (!open) return;
+  $("chatFile").value = "";
+  renderFiles("Searching…");
+  $("chatFile").focus();
+  searchFiles();
+}
+async function searchFiles() {
+  const seq = ++fileSeq;
+  try {
+    const r = await api(`/api/files?q=${encodeURIComponent($("chatFile").value)}`);
+    if (seq !== fileSeq) return;
+    fileMatches = r.files.filter(f => !chat.files.includes(f));
+    fileActive = 0;
+    renderFiles(!fileMatches.length ? "No file matches." : r.truncated ? "Type more to narrow the list." : "");
+  } catch (e) { if (seq === fileSeq) { fileMatches = []; renderFiles(`Could not search the files: ${e.message}`); } }
+}
+function renderFiles(note = "") {
+  render("chatFileList", fileMatches.map((f, i) => `<div role="option" id="chatFileOption${i}" data-key="${i}" aria-selected="${i === fileActive}">${esc(f)}</div>`).join("") +
+    (note ? `<div class="small" role="presentation">${esc(note)}</div>` : ""));
+  const active = fileMatches.length ? $(`chatFileOption${fileActive}`) : null;
+  if (active) { $("chatFile").setAttribute("aria-activedescendant", active.id); active.scrollIntoView({ block: "nearest" }); }
+  else $("chatFile").removeAttribute("aria-activedescendant");
+}
+function attachFile(i) {
+  const file = fileMatches[i];
+  if (!file) return;
+  chat.files = [...chat.files, file];
+  chatSaveDraft();
+  showAttach(false);
+  chatRenderComposer();
+  announce(`Attached ${file}`);
+  $("chatInput").focus();
+}
+function fileKey(ev) {
+  const move = { ArrowDown: 1, ArrowUp: -1 }[ev.key];
+  if (move && fileMatches.length) { ev.preventDefault(); fileActive = (fileActive + move + fileMatches.length) % fileMatches.length; renderFiles(); }
+  else if (ev.key === "Enter") { ev.preventDefault(); attachFile(fileActive); }
+  else if (ev.key === "Escape") { ev.preventDefault(); showAttach(false); $("chatAttachBtn").focus(); }
+}
+
+// ----- the conversation list: a column that can be hidden, a drawer on phones
+function chatDrawer(open) {
+  const view = $("chat"), was = view.classList.contains("drawer-open");
+  open = open && chatNarrow.matches;
+  view.classList.toggle("drawer-open", open);
+  $("chatMain").inert = open;
+  chatSideState();
+  if (open) $("chatNew").focus();
+  else if (was) $("chatSideToggle").focus({ preventScroll: true });
+}
+function chatSideState() {
+  const view = $("chat");
+  $("chatSideToggle").setAttribute("aria-expanded", chatNarrow.matches ? view.classList.contains("drawer-open") : !view.classList.contains("side-closed"));
+}
+function chatToggleSide(open) {
+  const view = $("chat");
+  if (chatNarrow.matches) { chatDrawer(open ?? !view.classList.contains("drawer-open")); return; }
+  const closed = !(open ?? view.classList.contains("side-closed"));
+  view.classList.toggle("side-closed", closed);
+  try { localStorage.setItem("forgetrain-chat-side", closed ? "closed" : "open"); } catch {}
+  chatSideState();
+  if (closed) $("chatSideToggle").focus();
+}
+function setupChat() {
+  try { $("chat").classList.toggle("side-closed", localStorage.getItem("forgetrain-chat-side") === "closed"); } catch {}
+  chatSideState();
+  $("chatSideToggle").onclick = () => chatToggleSide();
+  $("chatSideClose").onclick = () => chatToggleSide(false);
+  $("chatScrim").onclick = () => chatDrawer(false);
+  chatNarrow.addEventListener("change", () => chatDrawer(false));
+  $("chatNew").onclick = () => { chatNavigate(null); chatDrawer(false); $("chatInput").focus(); };
+  $("chatList").addEventListener("click", (ev) => { if (ev.target.closest("a")) chatDrawer(false); });
+  // A menu opened at the end of the list is scrolled into sight. (toggle does not bubble.)
+  $("chatList").addEventListener("toggle", (ev) => { if (ev.target.open) ev.target.querySelector(".pop").scrollIntoView({ block: "nearest" }); }, true);
+  $("chatSearch").addEventListener("input", chatRenderList);
+  $("chatArchived").addEventListener("change", () => { chat.list = null; loadChat(); });
+  $("chatForm").addEventListener("submit", (ev) => { ev.preventDefault(); chatSubmit(); });
+  $("chatInput").addEventListener("input", () => { chatSaveDraft(); chatGrow(); });
+  $("chatInput").addEventListener("keydown", (ev) => { if (sendsOn(ev)) { ev.preventDefault(); chatSubmit(); } });
+  $("chatStop").onclick = chatStop;
+  $("chatModel").addEventListener("change", () => {
+    let model = $("chatModel").value;
+    if (model === "__other") {
+      const typed = prompt("Model name, as the agent CLI takes it", chat.data?.conversation.model || chat.model);
+      if (typed === null) { chatRenderComposer(); return; }
+      model = typed.trim();
+    }
+    if (chat.id) chatChange(chat.id, { model: model || null });
+    else { chat.model = model; chatSaveDraft(); chatRenderComposer(); }
+  });
+  for (const radio of document.querySelectorAll('input[name="chatMode"]')) radio.addEventListener("change", () => {
+    const edits = radio.value === "edit", permissions = chat.settings?.values?.["agent.permissions"];
+    if (edits && !confirm(`Allow edits in this conversation?\n\nThe agent will change files and run commands${permissions ? ` with permissions “${permissions}”` : ""}, in a worktree and branch of its own. Each answer is committed there; the target branch is not touched.`)) {
+      chatRenderComposer();
+      return;
+    }
+    if (chat.id) chatChange(chat.id, { allow_edits: edits });
+    else { chat.edits = edits; chatRenderComposer(); }
+  });
+  $("chatAttachBtn").onclick = () => showAttach($("chatAttach").hidden);
+  $("chatFile").addEventListener("input", () => { clearTimeout(fileTimer); fileTimer = setTimeout(searchFiles, 150); });
+  $("chatFile").addEventListener("keydown", fileKey);
+  // The focus stays in the search box while an option is clicked.
+  $("chatFileList").addEventListener("mousedown", (ev) => ev.preventDefault());
+  $("chatFileList").addEventListener("click", (ev) => {
+    const option = ev.target.closest('[role="option"]');
+    if (option) attachFile(Number(option.dataset.key));
+  });
+  $("chatScroll").addEventListener("scroll", chatScrolled, { passive: true });
+  $("chatJump").onclick = () => { chat.stick = true; chatScrollSync(); $("chatScroll").focus({ preventScroll: true }); };
+  // The composer growing or the keyboard opening keeps the end in sight.
+  new ResizeObserver(() => { if (chat.stick && !chat.restore) chatScrollSync(); }).observe($("chatScroll"));
+  window.addEventListener("resize", chatSize);
+  window.visualViewport?.addEventListener("resize", chatSize);
+  document.addEventListener("keydown", (ev) => { if (ev.key === "Escape" && $("chat").classList.contains("drawer-open")) chatDrawer(false); });
+}
+
+// A link to a task (#work/task/<id>, as in the chat's tool calls): list it and put the focus on it.
+let pendingTask = null;
+const taskFromHash = () => location.hash.match(/^#work\/task\/([\w-]+)/)?.[1] || null;
+function showPendingTask() {
+  if (!pendingTask || !view || !allTasks) return;
+  const id = pendingTask, task = allTasks.find(t => t.id === id);
+  pendingTask = null;
+  if (!task) { showError(new Error(`There is no task ${id}.`)); return; }
+  for (let epic = allTasks.find(t => t.id === task.parent_id); epic; epic = allTasks.find(t => t.id === epic.parent_id)) epicsOpen.set(epicKey(epic.id), true);
+  $("pane-tasks").click();
+  // Not saved: following a link does not replace the remembered filters.
+  Object.assign(view, { statuses: new Set(STATUSES), q: id });
+  showView();
+  const row = [...$("tasks").children].find(tr => tr._key === id);
+  if (!row) return;
+  row.tabIndex = -1;
+  row.scrollIntoView({ block: "center" });
+  row.focus({ preventScroll: true });
+}
+
 // Poll on a self-scheduling loop (not setInterval) so slow answers never pile up.
 async function loop() {
   clearTimeout(timer);
@@ -2880,10 +3937,11 @@ $("legendClose").onclick = () => $("legendDlg").close();
 document.addEventListener("click", (ev) => {
   // Close an open action menu when clicking elsewhere.
   document.querySelectorAll("details.menu[open]").forEach(m => { if (!m.contains(ev.target)) m.open = false; });
-  const el = ev.target.closest("[data-act],[data-log],[data-trainlog],[data-droptrain],[data-chip],[data-showall],[data-acct],[data-install],[data-github],[data-copy],[data-epic],[data-edit],[data-remote],[data-landtrain],[data-bulk],[data-budget],[data-union],[data-landalways],[data-retry],[data-ctest],[data-addroute],[data-removeroute],[data-proj]");
+  const el = ev.target.closest("[data-act],[data-log],[data-trainlog],[data-droptrain],[data-chip],[data-showall],[data-acct],[data-install],[data-github],[data-copy],[data-epic],[data-edit],[data-remote],[data-landtrain],[data-bulk],[data-budget],[data-union],[data-landalways],[data-retry],[data-ctest],[data-addroute],[data-removeroute],[data-proj],[data-chat]");
   // A button whose request is under way ignores clicks.
   if (!el || el.getAttribute("aria-disabled") === "true") return;
   if (el.dataset.retry) { retrySection(el); return; }
+  if (el.dataset.chat) { chatAction(el); return; }
   if (el.dataset.epic) { toggleEpic(el.dataset.epic); return; }
   if (el.dataset.copy) { copyText(el.dataset.copy).then(() => { el.textContent = "copied"; setTimeout(() => el.textContent = "copy", 1500); }).catch(() => {}); return; }
   if (el.dataset.github) { githubAction(el); return; }
@@ -3125,8 +4183,11 @@ $("importBtn").onclick = async () => {
   finally { b.disabled = false; b.textContent = "Import tickets"; }
 };
 $("trainBtn").onclick = () => { if (!pending.has("train:run")) runTrain(); };
+setupChat();
 showTab(tabFromHash());
 if (tab === "projects") browse();
+if (tab === "chat") chatOpen();
+pendingTask = taskFromHash();
 scrollToUsage = location.hash === "#" + USAGE_HASH;
 loop();
 systemLoop();

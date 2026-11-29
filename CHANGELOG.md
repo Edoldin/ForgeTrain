@@ -15,6 +15,15 @@ Makes the pipeline work for large projects (slow test suites, remote-first workf
   conversation to its own worktree and branch. New setting `chat.max_budget_usd`; chat spending counts in the
   daily budget. API: `/api/chats` and below.
 
+### Chat tab
+- A **Chat** tab next to Work: conversations grouped by date with search, pin, rename, archive and delete
+  (a drawer on phones); answers stream in as markdown (code with copy, tables, lists; no external
+  libraries), with collapsible tool calls linking to the tasks they touched, and model and cost per answer.
+- Stop, regenerate, edit and resend the last message, fork from any message; a model picker, **Plan mode**
+  (read-only, default) or **Allow edits** with a warning, and files attached by path. Links:
+  `#chat/<id>` and `#work/task/<id>`. Drafts and scroll position survive reloads.
+- API: `GET /api/files?q=` suggests project files; `regenerate` takes `{content}` to change the message first.
+
 ### Projects in the dashboard
 - A **Projects** tab lists the repositories and opens, **detaches**, re-attaches or removes them (files are
   never deleted); a **New project** wizard takes an existing folder, clones a git URL or creates an empty

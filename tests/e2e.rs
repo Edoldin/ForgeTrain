@@ -4589,6 +4589,34 @@ fn chat_answers_are_stopped_and_survive_a_killed_server() {
 }
 
 #[test]
+fn chat_suggests_project_files_and_resends_an_edited_message() {
+    let s = Chats::new("");
+    std::fs::create_dir_all(s.repo.root.join("src")).unwrap();
+    std::fs::write(s.repo.root.join("src/widget.rs"), "// widget\n").unwrap();
+    std::fs::write(s.repo.root.join(".gitignore"), "secret-widget.txt\n").unwrap();
+    std::fs::write(s.repo.root.join("secret-widget.txt"), "no\n").unwrap();
+    // New files are offered too; ignored ones are not.
+    let found = s.ok("GET", "/api/files?q=widget", None);
+    assert_eq!((&found["files"], found["truncated"].as_bool()), (&json!(["src/widget.rs"]), Some(false)));
+    let all = s.ok("GET", "/api/files", None)["files"].to_string();
+    assert!(all.contains("ForgeTrain.toml") && !all.contains(".forgetrain/"), "{all}");
+
+    let id = s.create(json!({ "title": "Edits of a message" }));
+    s.send(&id, "original question");
+    s.answered(&id);
+    let regenerate = format!("/api/chats/{id}/regenerate");
+    assert_eq!(s.request("POST", &regenerate, Some(json!({ "content": "  " }))).0, 400);
+    assert_eq!(s.show(&id)["messages"].as_array().unwrap().len(), 2);
+    s.ok("POST", &regenerate, Some(json!({ "content": "changed question" })));
+    s.answered(&id);
+    let messages = s.show(&id)["messages"].clone();
+    assert_eq!(messages.as_array().unwrap().len(), 2, "{messages}");
+    assert_eq!(messages[0]["content"], "changed question");
+    let run = s.last_run(&id);
+    assert!(run.contains("changed question") && !run.contains("original question"), "{run}");
+}
+
+#[test]
 fn chat_budgets_stop_new_messages() {
     let s = Chats::new("[chat]\nmax_budget_usd = 0.3\n");
     let id = s.create(json!({ "title": "Costly" }));
