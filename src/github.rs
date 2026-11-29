@@ -34,9 +34,16 @@ pub fn stored_token() -> Option<String> {
 
 /// Write the token readable by this user only (on Windows the hub directory's ACL does that).
 fn store_token(token: &str) -> Result<()> {
-    use std::io::Write;
     let path = token_file();
-    std::fs::create_dir_all(crate::server::hub_dir())?;
+    write_secret(&path, token).with_context(|| format!("storing the token in {}", path.display()))
+}
+
+/// Atomically write a secret to a file readable by this user only, creating its directory.
+pub(crate) fn write_secret(path: &Path, secret: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
     let tmp = path.with_extension(format!("tmp{}", std::process::id()));
     let _ = std::fs::remove_file(&tmp);
     let mut options = std::fs::OpenOptions::new();
@@ -46,13 +53,10 @@ fn store_token(token: &str) -> Result<()> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let written = options.open(&tmp).and_then(|mut f| f.write_all(token.as_bytes()));
-    written
-        .and_then(|()| std::fs::rename(&tmp, &path))
-        .inspect_err(|_| {
-            let _ = std::fs::remove_file(&tmp);
-        })
-        .with_context(|| format!("storing the token in {}", path.display()))
+    let written = options.open(&tmp).and_then(|mut f| f.write_all(secret.as_bytes()));
+    written.and_then(|()| std::fs::rename(&tmp, path)).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })
 }
 
 /// Delete the stored token; false if there was none.

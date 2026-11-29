@@ -275,7 +275,7 @@ pub enum AccountCommands {
     /// Add an account. By default it gets its own login (then run 'forgetrain account login NAME')
     Add {
         name: String,
-        /// claude | codex | gemini | grok
+        /// claude | codex | gemini | antigravity | grok
         #[arg(long)]
         provider: String,
         /// Use the CLI's current login instead of a new one
@@ -287,7 +287,7 @@ pub enum AccountCommands {
         /// Existing configuration directory for this account (e.g. another ~/.claude)
         #[arg(long)]
         home: Option<PathBuf>,
-        /// Weekly token allowance, for providers that do not report usage (gemini, grok, API keys)
+        /// Weekly token allowance, for providers that do not report usage (gemini, antigravity, grok, API keys)
         #[arg(long, value_name = "TOKENS")]
         weekly_limit: Option<i64>,
     },

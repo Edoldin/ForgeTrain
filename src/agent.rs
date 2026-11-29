@@ -13,13 +13,14 @@ pub fn default_executable(cfg: &AgentConfig) -> String {
         "codex" => "codex".into(),
         "gemini" => "gemini".into(),
         "grok" => "grok".into(),
+        "antigravity" => "agy".into(),
         "opencode" => "opencode".into(),
         _ => "claude".into(),
     }
 }
 
 /// Providers with built-in defaults. "custom" runs any program.
-pub const PROVIDERS: &[&str] = &["claude", "codex", "gemini", "grok", "opencode"];
+pub const PROVIDERS: &[&str] = &["claude", "codex", "gemini", "antigravity", "grok", "opencode"];
 
 /// Placeholder in agent arguments replaced by the prompt text (for CLIs that do not read stdin).
 pub const PROMPT_ARG: &str = "{prompt}";
@@ -47,6 +48,13 @@ pub fn default_args(provider: &str, permissions: &str) -> Vec<String> {
         // that need approval are refused.
         ("grok", "edit") => vec!["-p", PROMPT_ARG, "--output-format", "json", "--no-auto-update"],
         ("grok", _) => vec!["-p", PROMPT_ARG, "--output-format", "json", "--no-auto-update", "--always-approve"],
+        // Antigravity CLI: headless with -p PROMPT (no stdin). Tools that need approval are denied
+        // there: edit lets it change files only, and with no "safe commands only" mode auto runs every
+        // tool like full.
+        ("antigravity", "edit") => vec!["-p", PROMPT_ARG, "--output-format", "json", "--mode", "accept-edits"],
+        ("antigravity", _) => {
+            vec!["-p", PROMPT_ARG, "--output-format", "json", "--dangerously-skip-permissions"]
+        }
         // OpenCode: `run` reads the prompt from stdin and runs tools without asking.
         ("opencode", _) => vec!["run", "--format", "json"],
         _ => vec![],
@@ -65,7 +73,7 @@ pub struct RunLimits {
 fn model_flags(provider: &str) -> &'static [&'static str] {
     match provider {
         "codex" | "gemini" | "grok" | "opencode" => &["-m", "--model"],
-        "claude" => &["--model"],
+        "claude" | "antigravity" => &["--model"],
         _ => &[],
     }
 }
@@ -146,6 +154,7 @@ pub fn cheap_model(provider: &str) -> Option<&'static str> {
         "claude" => Some("haiku"),
         "codex" => Some("gpt-5.1-codex-mini"),
         "gemini" => Some("gemini-2.5-flash"),
+        "antigravity" => Some("gemini-4-hydrogen-low"),
         _ => None,
     }
 }
@@ -263,7 +272,41 @@ pub fn is_usage_limit(text: &str) -> bool {
 }
 
 pub fn parse_result(output: &str) -> Option<AgentResult> {
-    parse_claude_style(output).or_else(|| parse_events(output))
+    // Antigravity first: its answer may quote the field the Claude-style lines are recognized by.
+    parse_antigravity(output).or_else(|| parse_claude_style(output)).or_else(|| parse_events(output))
+}
+
+/// Antigravity CLI `--output-format json`:
+/// `{"conversation_id":..,"status":"SUCCESS","response":..,"error":..,"usage":{..},"denied_actions":[..]}`.
+fn parse_antigravity(output: &str) -> Option<AgentResult> {
+    use serde_json::Value;
+    let v: Value = output
+        .lines()
+        .rev()
+        .map(str::trim)
+        .filter(|l| l.starts_with('{') && l.contains("\"conversation_id\""))
+        .find_map(|l| serde_json::from_str::<Value>(l).ok().filter(|v| v["status"].is_string()))?;
+    let status = v["status"].as_str().unwrap_or_default();
+    let response = v["response"].as_str().filter(|r| !r.trim().is_empty());
+    // A denied tool ends the turn without an answer, with status SUCCESS.
+    let denied: Vec<&str> =
+        v["denied_actions"].as_array().into_iter().flatten().filter_map(|d| d["action"].as_str()).collect();
+    let cut_short = response.is_none() && !denied.is_empty();
+    let text = if cut_short {
+        Some(format!(
+            "agy stopped because headless mode denied the permission(s) {}; set agent.permissions to \"auto\" or \
+             \"full\", or add allow rules to its settings.json",
+            denied.join(", ")
+        ))
+    } else {
+        v["error"].as_str().filter(|e| !e.is_empty()).or(response).map(str::to_string)
+    };
+    Some(AgentResult {
+        cost_usd: None,
+        text,
+        is_error: status != "SUCCESS" || cut_short,
+        subtype: Some(status.to_string()),
+    })
 }
 
 /// OpenCode `--format json` events: text parts, per-step cost and error events.
@@ -522,6 +565,42 @@ mod tests {
         let cfg = AgentConfig { provider: "gemini".into(), ..Default::default() };
         let args = effective_args(&cfg, &RunLimits { model: Some("gemini-2.5-pro".into()), budget_usd: Some(1.0) });
         assert!(args.join(" ").ends_with("-m gemini-2.5-pro"), "{args:?}");
+    }
+
+    #[test]
+    fn antigravity_arguments_and_output() {
+        let a = |perm: &str| default_args("antigravity", perm).join(" ");
+        assert_eq!(a("edit"), "-p {prompt} --output-format json --mode accept-edits");
+        for perm in ["auto", "full"] {
+            assert_eq!(a(perm), "-p {prompt} --output-format json --dangerously-skip-permissions");
+        }
+        let cfg = AgentConfig {
+            provider: "antigravity".into(),
+            extra_args: vec!["--model".into(), "old".into()],
+            ..Default::default()
+        };
+        assert_eq!(default_executable(&cfg), "agy");
+        let limits = RunLimits { model: Some("gemini-3.8-flash-low".into()), budget_usd: Some(1.0) };
+        let args = effective_args(&cfg, &limits).join(" ");
+        assert!(args.ends_with("--model gemini-3.8-flash-low") && !args.contains("old"), "{args}");
+
+        // Output of agy 1.2, after the lines ForgeTrain and the CLI's stderr put in the log.
+        let ok = "--- agent: agy [\"-p\", \"x\"]\nwarning\n{\"conversation_id\":\"c\",\"status\":\"SUCCESS\",\
+                  \"response\":\"total_cost_usd checked\\nFORGETRAIN: NO_CHANGE done in abc\\n\",\"num_turns\":1,\
+                  \"usage\":{\"input_tokens\":9943,\"output_tokens\":139,\"thinking_tokens\":138,\
+                  \"cache_read_tokens\":50,\"total_tokens\":10082}}\n";
+        let r = parse_result(ok).unwrap();
+        assert!(!r.is_error && r.cost_usd.is_none(), "{r:?}");
+        assert_eq!(no_change_reason(r.text.as_deref().unwrap()).as_deref(), Some("done in abc"));
+        assert_eq!(parse_tokens(ok), Some(10082));
+
+        let denied = r#"{"conversation_id":"c","status":"SUCCESS","response":"","denied_actions":[{"action":"command","display_name":"Bash"}]}"#;
+        let r = parse_result(denied).unwrap();
+        assert!(r.is_error && r.text.as_deref().unwrap().contains("command"), "{r:?}");
+
+        let limit = r#"{"conversation_id":"c","status":"ERROR","response":"","error":"RESOURCE_EXHAUSTED (code 429): Individual quota reached."}"#;
+        let r = parse_result(limit).unwrap();
+        assert!(r.is_error && is_usage_limit(r.text.as_deref().unwrap()), "{r:?}");
     }
 
     #[test]

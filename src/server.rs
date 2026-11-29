@@ -45,6 +45,8 @@ pub struct Hub {
     projects: RwLock<Vec<Arc<Project>>>,
     /// Provider CLIs being installed from the dashboard.
     installs: Mutex<std::collections::HashMap<String, std::process::Child>>,
+    /// Agent account logins started from the dashboard.
+    logins: crate::login::Logins,
     /// The last browser login to GitHub started from the dashboard.
     github_login: Mutex<Option<crate::github::DeviceLogin>>,
     updating: std::sync::atomic::AtomicBool,
@@ -516,16 +518,29 @@ struct RefreshQuery {
     refresh: Option<String>,
 }
 
-async fn list_accounts(Query(q): Query<RefreshQuery>) -> ApiResult {
+async fn list_accounts(State(hub): State<Arc<Hub>>, Query(q): Query<RefreshQuery>) -> ApiResult {
     let force = q.refresh.is_some_and(|r| r != "0");
-    blocking(move || Ok(Json(json!(crate::accounts::Accounts::open_default()?.views(force)?)))).await
+    blocking(move || {
+        let mut list = json!(crate::accounts::Accounts::open_default()?.views(force)?);
+        // So that a reloaded dashboard can follow a login in progress.
+        for a in list.as_array_mut().into_iter().flatten() {
+            a["logging_in"] = json!(a["id"].as_str().is_some_and(|id| hub.logins.running(id)));
+        }
+        Ok(Json(list))
+    })
+    .await
 }
 
 async fn add_account(Json(body): Json<crate::accounts::NewAccount>) -> ApiResult {
     blocking(move || {
         let s = crate::accounts::Accounts::open_default()?;
         let a = s.add(&body)?;
-        Ok(Json(json!({ "account": a, "login_command": crate::accounts::login_command(&a) })))
+        Ok(Json(json!({
+            "account": a,
+            "login_command": crate::accounts::login_command(&a),
+            "web_login": crate::login::supported(&a),
+            "needs_login": !crate::accounts::login_ready(&a),
+        })))
     })
     .await
 }
@@ -549,8 +564,78 @@ async fn update_account(UrlPath(id): UrlPath<String>, Json(body): Json<AccountPa
     .await
 }
 
-async fn remove_account(UrlPath(id): UrlPath<String>) -> ApiResult {
-    blocking(move || Ok(Json(json!({ "removed": crate::accounts::Accounts::open_default()?.remove(&id)?.name })))).await
+async fn remove_account(State(hub): State<Arc<Hub>>, UrlPath(id): UrlPath<String>) -> ApiResult {
+    blocking(move || {
+        let a = crate::accounts::Accounts::open_default()?.remove(&id)?;
+        hub.logins.cancel(&a.id);
+        Ok(Json(json!({ "removed": a.name })))
+    })
+    .await
+}
+
+// The login POSTs take a JSON body, so that another web page cannot send them without a CORS preflight.
+
+#[derive(Deserialize)]
+struct LoginStart {
+    /// Give up after this long (default 15 minutes, at most 30).
+    timeout_secs: Option<u64>,
+}
+
+/// Start a login (or return the one in progress) once the CLI has printed where to go.
+async fn account_login(
+    State(hub): State<Arc<Hub>>,
+    UrlPath(id): UrlPath<String>,
+    Json(body): Json<LoginStart>,
+) -> ApiResult {
+    blocking(move || {
+        let a = crate::accounts::Accounts::open_default()?.get(&id)?;
+        let timeout = body
+            .timeout_secs
+            .map(|s| Duration::from_secs(s.clamp(1, 30 * 60)))
+            .unwrap_or(crate::login::DEFAULT_TIMEOUT);
+        let mut view = hub.logins.start(&a, crate::login::flow(&a)?, timeout)?;
+        let start = Instant::now();
+        // A slow CLI keeps running: the dashboard asks again.
+        while view.running && view.url.is_none() && start.elapsed() < Duration::from_secs(8) {
+            std::thread::sleep(Duration::from_millis(100));
+            view = hub.logins.view(&a.id).context("the login was cancelled")?;
+        }
+        Ok(Json(json!(view)))
+    })
+    .await
+}
+
+async fn account_login_state(State(hub): State<Arc<Hub>>, UrlPath(id): UrlPath<String>) -> ApiResult {
+    blocking(move || {
+        let a = crate::accounts::Accounts::open_default()?.get(&id)?;
+        Ok(Json(json!(hub.logins.view(&a.id).context("no login was started for this account")?)))
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+struct LoginInput {
+    text: String,
+}
+
+async fn account_login_input(
+    State(hub): State<Arc<Hub>>,
+    UrlPath(id): UrlPath<String>,
+    Json(body): Json<LoginInput>,
+) -> ApiResult {
+    blocking(move || {
+        let a = crate::accounts::Accounts::open_default()?.get(&id)?;
+        Ok(Json(json!(hub.logins.send(&a.id, &body.text)?)))
+    })
+    .await
+}
+
+async fn account_login_cancel(State(hub): State<Arc<Hub>>, UrlPath(id): UrlPath<String>) -> ApiResult {
+    blocking(move || {
+        let a = crate::accounts::Accounts::open_default()?.get(&id)?;
+        Ok(Json(json!({ "cancelled": hub.logins.cancel(&a.id) })))
+    })
+    .await
 }
 
 async fn list_providers(State(hub): State<Arc<Hub>>) -> ApiResult {
@@ -839,6 +924,8 @@ fn router(hub: Arc<Hub>) -> Router {
         .route("/api/update", get(update_info).post(update_now))
         .route("/api/accounts", get(list_accounts).post(add_account))
         .route("/api/accounts/{id}", post(update_account).delete(remove_account))
+        .route("/api/accounts/{id}/login", get(account_login_state).post(account_login).delete(account_login_cancel))
+        .route("/api/accounts/{id}/login/input", post(account_login_input))
         .route("/api/providers", get(list_providers))
         .route("/api/providers/{id}/install", get(install_status).post(install_provider))
         .route("/api/github", get(github_status))
@@ -1186,6 +1273,7 @@ pub fn serve(root: &Path, opts: ServeOptions) -> Result<()> {
     let hub = Arc::new(Hub {
         projects: RwLock::new(vec![]),
         installs: Mutex::new(Default::default()),
+        logins: Default::default(),
         github_login: Default::default(),
         updating: Default::default(),
         changes: Default::default(),
@@ -1242,6 +1330,7 @@ pub fn serve(root: &Path, opts: ServeOptions) -> Result<()> {
     });
     SHUTDOWN.store(true, Ordering::SeqCst);
     login_hub.github_login.lock().unwrap().take(); // stops a pending 'gh auth login'
+    login_hub.logins.cancel_all();
     let first_root = hub.projects.read().unwrap().first().map(|p| p.engine.root.clone());
     let changes = hub.lock_changes(); // let a reload in progress finish first
     let names: Vec<String> = hub.projects.read().unwrap().iter().map(|p| p.name.clone()).collect();

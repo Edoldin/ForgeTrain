@@ -8,6 +8,15 @@ configuration keys but existing `ForgeTrain.toml` files keep working.
 Makes the pipeline work for large projects (slow test suites, remote-first workflows) without workarounds.
 
 ### Added
+- **Antigravity CLI** (`provider = "antigravity"`, binary `agy`), the replacement of Gemini CLI for personal
+  Google accounts: headless runs with JSON output, token counting, usage-limit and no-change handling,
+  several accounts, API key accounts (`GEMINI_API_KEY`) and an *Install* button.
+- **Web login of agent accounts**: log `claude`, `codex`, `grok` and `antigravity` accounts in from the
+  dashboard, also from a phone: it shows the login link and one-time code and takes a pasted code back.
+  It is the default for new logins; the command to run on the server remains as a fallback.
+- Grok accounts can have their own login (`GROK_HOME`). API keys of new `grok` and `antigravity` accounts
+  are stored in owner-only files. The current Grok login now needs `~/.grok/auth.json` (or `XAI_API_KEY`)
+  to count as logged in.
 - **Dashboard buttons for maintenance**: *Retry* picks the way that fits the failure (with a menu for
   keeping the branch, from scratch or re-integrating), *Retry all failed* and *Re-integrate all conflicts*
   act on the listed tasks, trains get a *Land* button with manual landing, and Options can *Clean merged
