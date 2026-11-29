@@ -3,6 +3,7 @@
 
 use super::{Busy, Engine, is_pending, short};
 use crate::gitops;
+use crate::procs;
 use crate::store::{Task, Train};
 use anyhow::{Context, Result, anyhow, bail};
 use serde::Serialize;
@@ -15,7 +16,7 @@ pub(super) const MERGE_CONFLICT: &str = "merge conflict with the base";
 /// The best way to retry a task, and what else is possible.
 #[derive(Debug, Clone, Serialize)]
 pub struct RetryAdvice {
-    /// The suggested task action: `reintegrate`, `retry` (keeps the branch) or `retry-fresh`.
+    /// The suggested task action: `reintegrate` or `retry` (keeps the branch).
     pub action: &'static str,
     pub reason: String,
     /// It was rejected for a merge conflict.
@@ -118,9 +119,9 @@ fn remote_branches(root: &Path, remote: &str) -> Result<Vec<(String, String)>> {
 impl Engine {
     // ---------------------------------------------------------------- retry
 
-    /// Dependencies of `t` (the subtasks, for an epic) whose work its branch was started without.
-    fn missing_dependencies(&self, t: &Task, all: &[Task]) -> Vec<String> {
-        let Some(start) = t.start_commit.as_deref() else { return vec![] };
+    /// Dependencies of `t` (the subtasks, for an epic) whose work is in none of `commits`, as
+    /// (id, status).
+    fn missing_dependencies(&self, t: &Task, all: &[Task], commits: &[&str]) -> Vec<(String, String)> {
         let mut pending: Vec<&str> = t.depends_on.iter().map(String::as_str).collect();
         let mut seen = HashSet::new();
         let mut missing = vec![];
@@ -139,28 +140,94 @@ impl Engine {
             if let Some(head) = dep.head_commit.as_deref()
                 && has_work
                 && gitops::rev(&self.root, head).is_ok()
-                && !gitops::already_contains(&self.root, start, head)
+                && !commits.iter().any(|c| gitops::already_contains(&self.root, c, head))
             {
-                missing.push(dep.id.clone());
+                missing.push((dep.id.clone(), dep.status.clone()));
             }
         }
         missing.sort();
         missing
     }
 
-    /// The best way to retry `t`; None unless it is failed, cancelled or no_change. `all` are all tasks.
-    pub fn retry_advice(&self, t: &Task, all: &[Task]) -> Option<RetryAdvice> {
+    /// The dependencies a run starting from `commits` (the integration tip among them) cannot have.
+    /// Merged ones are in the base, even where later changes hide that.
+    pub(super) fn unavailable_dependencies(&self, t: &Task, all: &[Task], commits: &[&str]) -> Vec<String> {
+        let missing = self.missing_dependencies(t, all, commits);
+        missing.into_iter().filter(|(_, status)| status != "merged").map(|(id, _)| id).collect()
+    }
+
+    /// Before an agent works on `t`: make sure the commit it starts from contains the work of its
+    /// dependencies. A branch started without it is rebased onto the integration tip or, if that is
+    /// not possible, started again from there (porting its commits). Returns why the task has to
+    /// wait, if the tip does not have that work either.
+    pub(super) fn preflight(&self, t: &Task, branch: &str, ws: &Path, log: &Path) -> Result<Option<String>> {
+        let all = self.store.tasks(None)?;
+        self.write_union_attributes()?;
+        let _g = self.git_lock.lock().unwrap();
+        let (tip, _) = self.integration_tip()?;
+        let start = t.start_commit.as_deref().filter(|_| gitops::branch_exists(&self.root, branch));
+        let full = format!("refs/heads/{branch}");
+        if let Some(start) = start {
+            let head = gitops::rev(&self.root, &full)?;
+            if self.missing_dependencies(t, &all, &[start, &head]).is_empty() {
+                return Ok(None);
+            }
+        }
+        let missing = self.unavailable_dependencies(t, &all, &[&tip]);
+        if !missing.is_empty() {
+            return Ok(Some(super::needs_work_of(&missing)));
+        }
+        // Nothing newer than what it started from can be given to it.
+        let Some(start) = start.filter(|s| *s != tip) else { return Ok(None) };
+        if gitops::is_worktree(ws) && gitops::is_dirty(ws)? {
+            if !self.cfg.agent.auto_commit {
+                bail!("the worktree has uncommitted changes and its branch lacks the work of dependencies");
+            }
+            gitops::commit_all(ws, "WIP: unfinished work of an earlier ForgeTrain attempt")?;
+        }
+        gitops::remove_worktree(&self.root, ws)?;
+        let head = gitops::rev(&self.root, &full)?;
+        let commits = gitops::commits_ahead(&self.root, start, &head)?;
+        // A plain rebase would drop merge commits, and conflict resolutions with them.
+        if commits > 0 && gitops::git(&self.root, &["rev-list", "--merges", &format!("{start}..{head}")])?.is_empty() {
+            let scratch = self.cfg.work_root(&self.root).join(format!("rebase-{}", t.id));
+            gitops::add_detached_worktree(&self.root, &scratch, &head)?;
+            let rebased = gitops::rebase(&scratch, &self.merge_options(), &tip, start, &head)
+                .and_then(|_| gitops::rev(&scratch, "HEAD"));
+            gitops::remove_worktree(&self.root, &scratch)?;
+            if let Ok(new) = rebased {
+                gitops::git(&self.root, &["update-ref", &full, &new, &head])?;
+                self.store.set_start(&t.id, &tip)?;
+                let note = format!("onto {}, to have the work of its dependencies", short(&tip));
+                procs::log_line(log, &format!("--- rebased {note}"));
+                self.store.event(Some(&t.id), None, "rebased", &note)?;
+                return Ok(None);
+            }
+        }
+        let mut note = "its branch was started without the work of its dependencies; starting again".to_string();
+        if commits > 0 {
+            gitops::git(&self.root, &["update-ref", &format!("refs/heads/forgetrain/prev-{}", t.id), &head])?;
+            note.push_str(&format!(", porting the work kept in branch forgetrain/prev-{}", t.id));
+        }
+        gitops::delete_branch(&self.root, branch)?;
+        self.store.reset_branch(&t.id)?;
+        if commits > 0 {
+            self.store.update_recovery(&t.id, |r| r.port = Some(head))?;
+        }
+        procs::log_line(log, &format!("--- {note}"));
+        self.store.event(Some(&t.id), None, "fresh_start", &note)?;
+        Ok(None)
+    }
+
+    /// The best way to retry `t`; None unless it is failed, cancelled or no_change.
+    pub fn retry_advice(&self, t: &Task) -> Option<RetryAdvice> {
         if !matches!(t.status.as_str(), "failed" | "cancelled" | "no_change") {
             return None;
         }
         let unfinished = t.status != "no_change" && t.progress.is_none();
         let can_reintegrate = unfinished && t.branch.is_some() && t.head_commit.is_some();
         let conflict = unfinished && t.last_error.as_deref().is_some_and(|e| e.contains(MERGE_CONFLICT));
-        let missing = self.missing_dependencies(t, all);
-        let (action, reason) = if !missing.is_empty() {
-            let reason = format!("from scratch: its branch was started without the work of {}", missing.join(", "));
-            ("retry-fresh", reason)
-        } else if conflict && can_reintegrate {
+        let (action, reason) = if conflict && can_reintegrate {
             ("reintegrate", "re-integrate: it was rejected for a merge conflict; no agent is needed to try".into())
         } else if t.branch.is_some() {
             ("retry", "keeping the branch: the agent continues from its previous work".into())
@@ -173,7 +240,7 @@ impl Engine {
     /// Retry a task the way [`Engine::retry_advice`] suggests.
     pub fn retry_smart(&self, id: &str) -> Result<(Task, RetryAdvice)> {
         let t = self.store.task(id)?;
-        let Some(advice) = self.retry_advice(&t, &self.store.tasks(None)?) else {
+        let Some(advice) = self.retry_advice(&t) else {
             bail!("only failed, cancelled or no_change tasks can be retried (task {} is {})", t.id, t.status);
         };
         let t = match advice.action {

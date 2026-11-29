@@ -62,7 +62,7 @@ pub const SETTINGS: &[(&str, SettingKind)] = &[
     ("agent.daily_budget_usd", SettingKind::Amount),
     ("agent.default_execution", SettingKind::Text),
     ("agent.cloud_environment", SettingKind::Text),
-    ("integration.batch_size", SettingKind::Count),
+    ("integration.max_batch", SettingKind::Count),
     ("integration.auto_train", SettingKind::Flag),
     ("integration.isolation", SettingKind::Text),
     ("integration.chain", SettingKind::Flag),
@@ -72,11 +72,14 @@ pub const SETTINGS: &[(&str, SettingKind)] = &[
     ("integration.conflict_repair", SettingKind::Flag),
     ("integration.repair_model", SettingKind::Text),
     ("integration.repair_budget_usd", SettingKind::Amount),
+    ("integration.mid_model", SettingKind::Text),
+    ("integration.second_repair_budget_usd", SettingKind::Amount),
     ("integration.review", SettingKind::Flag),
     ("integration.review_model", SettingKind::Text),
     ("integration.review_budget_usd", SettingKind::Amount),
     ("validation.flaky_retries", SettingKind::Count),
     ("scheduler.avoid_overlap", SettingKind::Flag),
+    ("scheduler.overlap_max_wait_minutes", SettingKind::Count),
     ("server.poll_seconds", SettingKind::Count),
     ("accounts.usage_refresh_minutes", SettingKind::Count),
 ];
@@ -227,8 +230,10 @@ pub struct ValidationConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct IntegrationConfig {
-    /// Maximum completed tasks per integration train.
-    pub batch_size: usize,
+    /// Maximum completed tasks per integration train; a train takes the whole queue up to this.
+    /// (`batch_size`, its former name, is still read.)
+    #[serde(alias = "batch_size")]
+    pub max_batch: usize,
     /// Server only: start trains automatically when work is available.
     pub auto_train: bool,
     /// Build a new train on top of the previous accepted candidate until it lands in `base`.
@@ -248,6 +253,11 @@ pub struct IntegrationConfig {
     pub repair_model: String,
     /// Spending limit of one conflict repair (USD, 0 = none).
     pub repair_budget_usd: f64,
+    /// Mid-tier model of a second conflict repair and of porting work that could not be repaired.
+    /// Empty = sonnet for claude, otherwise the task's model.
+    pub mid_model: String,
+    /// Spending limit of the second conflict repair, tried when the first fails (USD, 0 = none).
+    pub second_repair_budget_usd: f64,
     /// When a task fails or a train rejects it, first let a cheap read-only agent decide: fix it, repair the
     /// conflict, redo it, run the checks again or give up.
     pub review: bool,
@@ -282,9 +292,11 @@ pub struct IntegrationConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SchedulerConfig {
-    /// Server: start other ready tasks before one expected to touch the same files as a running task
-    /// or a finished one that has not landed.
+    /// Server: hold a ready task expected to touch the same files as a running task or a finished one
+    /// that has not landed, and start others meanwhile.
     pub avoid_overlap: bool,
+    /// Longest an overlapping task is held before it starts anyway (minutes, 0 = no limit).
+    pub overlap_max_wait_minutes: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -357,7 +369,7 @@ impl Default for ValidationConfig {
 impl Default for IntegrationConfig {
     fn default() -> Self {
         Self {
-            batch_size: 3,
+            max_batch: 10,
             auto_train: true,
             chain: true,
             isolation: "bisect".into(),
@@ -367,6 +379,8 @@ impl Default for IntegrationConfig {
             conflict_repair: true,
             repair_model: String::new(),
             repair_budget_usd: 0.5,
+            mid_model: String::new(),
+            second_repair_budget_usd: 2.0,
             review: true,
             review_model: String::new(),
             review_budget_usd: 0.3,
@@ -383,7 +397,7 @@ impl Default for IntegrationConfig {
 }
 impl Default for SchedulerConfig {
     fn default() -> Self {
-        Self { avoid_overlap: true }
+        Self { avoid_overlap: true, overlap_max_wait_minutes: 120 }
     }
 }
 impl Default for ServerConfig {
@@ -479,7 +493,11 @@ impl Config {
         }
         let budgets = [self.agent.max_budget_usd, self.agent.daily_budget_usd]
             .into_iter()
-            .chain([self.integration.repair_budget_usd, self.integration.review_budget_usd])
+            .chain([
+                self.integration.repair_budget_usd,
+                self.integration.second_repair_budget_usd,
+                self.integration.review_budget_usd,
+            ])
             .chain(self.agent.route.iter().map(|r| r.max_budget_usd));
         if budgets.into_iter().any(|b| !b.is_finite() || b < 0.0) {
             bail!("budgets must be zero (no limit) or positive amounts in USD");
@@ -490,8 +508,8 @@ impl Config {
         if self.project.max_parallel == 0 {
             bail!("project.max_parallel must be at least 1");
         }
-        if self.integration.batch_size == 0 {
-            bail!("integration.batch_size must be at least 1");
+        if self.integration.max_batch == 0 {
+            bail!("integration.max_batch must be at least 1");
         }
         let mut names = std::collections::HashSet::new();
         for c in &self.connectors {
@@ -591,6 +609,10 @@ impl Config {
                 .or_insert_with(toml_edit::table)
                 .as_table_like_mut()
                 .with_context(|| format!("[{table}] in {CONFIG_FILE} is not a table"))?;
+            // The former name of the setting: both at once would not parse.
+            if key == "integration.max_batch" {
+                table.remove("batch_size");
+            }
             match table.get_mut(name) {
                 Some(item) => {
                     // Keep a comment written on the same line.
@@ -697,7 +719,8 @@ flaky_retries = 0
 #   re-run a failing command this many times before blaming a task
 
 [integration]
-batch_size = 3
+max_batch = 10
+#   a train takes every completed task up to this, as soon as no other train is running
 auto_train = true
 chain = true
 #   stack new trains (and new tasks) on the previous accepted candidate until it lands in `base`
@@ -716,6 +739,10 @@ repair_model = ""
 #   empty = the cheapest model of the agent provider, e.g. "haiku" for claude
 repair_budget_usd = 0.5
 #   spending limit of one conflict repair, 0 = none
+mid_model = ""
+#   model of a second repair and of porting unrepaired work; empty = "sonnet" for claude, else the task's
+second_repair_budget_usd = 2.0
+#   spending limit of the second repair, tried before redoing a task, 0 = none
 review = true
 #   when a task fails or a train rejects it, a cheap read-only agent first decides what to do:
 #   a targeted fix, a conflict repair, a redo, running the checks again or giving up
@@ -746,7 +773,9 @@ delivery = ""
 
 [scheduler]
 avoid_overlap = true
-#   start other tasks before one expected to touch the same files as a running or unlanded task
+#   hold a task expected to touch the same files as a running or unlanded task; start others meanwhile
+overlap_max_wait_minutes = 120
+#   start a held task anyway after this long, 0 = no limit
 
 [server]
 bind = "127.0.0.1:7878"
@@ -835,6 +864,11 @@ mod tests {
                    [integration]\nbatch_size = 3\nauto_train = true\npush = false\nremote = \"origin\"\ncreate_pr = false\n";
         let cfg: Config = toml::from_str(v01).unwrap();
         cfg.check().unwrap();
+        assert_eq!(cfg.integration.max_batch, 3, "batch_size is the former name of max_batch");
+        let changes = serde_json::json!({ "integration.max_batch": 7 });
+        let (text, changed) = Config::edit_settings(v01, changes.as_object().unwrap()).unwrap();
+        assert!(changed.integration.max_batch == 7 && !text.contains("batch_size"), "{text}");
+        assert_eq!(IntegrationConfig::default().max_batch, 10);
         assert_eq!(cfg.project.base_ref(), "main");
         assert_eq!(cfg.agent.permissions, "edit");
         assert_eq!(cfg.validation.task_checks(), ["cargo test"]);
@@ -916,8 +950,8 @@ mod tests {
         }
         assert_eq!(
             help["scheduler.avoid_overlap"],
-            "Server: start other ready tasks before one expected to touch the same files as a running task \
-             or a finished one that has not landed."
+            "Server: hold a ready task expected to touch the same files as a running task or a finished one \
+             that has not landed, and start others meanwhile."
         );
     }
 

@@ -28,7 +28,7 @@ impl Point {
     }
 }
 
-pub fn prompt(task: &Task, sha: &str, extra: &str) -> String {
+pub fn prompt(task: &Task, sha: &str, provider: &str, extra: &str) -> String {
     let desc = if task.description.trim().is_empty() { "(no further description)" } else { task.description.trim() };
     let mut p = format!(
         "You are a triage agent for ForgeTrain. Split the task below into subtasks; a separate coding agent will \
@@ -38,7 +38,7 @@ pub fn prompt(task: &Task, sha: &str, extra: &str) -> String {
          Task {id}: {title}\n\n{desc}\n\n\
          You are in a worktree of the code at commit {sha}.\n\n\
          Rules:\n\
-         - Read repository guidance first (CLAUDE.md, AGENTS.md, CONTRIBUTING.md, README).\n\
+         - {guidance}\n\
          - One small point per subtask, sized for one agent; group tiny points of the same family into one.\n\
          - Check every point against the current code and docs. Report a point that is already done with \
          \"done_in\" set to the commit that did it (see git log and git blame).\n\
@@ -59,6 +59,7 @@ pub fn prompt(task: &Task, sha: &str, extra: &str) -> String {
          \"needs_local\": <true or false>, \"local_reason\": <string, when true>}}]\n",
         id = task.id,
         title = task.title,
+        guidance = crate::agent::guidance_rule(provider),
         rule = crate::cloud::NEEDS_LOCAL_RULE,
     );
     if !extra.trim().is_empty() {
@@ -197,6 +198,6 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = crate::store::Store::open(&dir.path().join("s.sqlite3")).unwrap();
         let task = store.add_task("t", "see [{the docs}]", false).unwrap();
-        assert!(parse(&prompt(&task, "abc", "")).is_err());
+        assert!(parse(&prompt(&task, "abc", "claude", "")).is_err());
     }
 }

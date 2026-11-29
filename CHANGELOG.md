@@ -7,6 +7,20 @@ configuration keys but existing `ForgeTrain.toml` files keep working.
 
 Makes the pipeline work for large projects (slow test suites, remote-first workflows) without workarounds.
 
+### Token savers
+- The scheduler now **holds** a task overlapping a running or unlanded one instead of only reordering it,
+  until that one fails or lands or for `scheduler.overlap_max_wait_minutes` (120), and shows why it waits.
+- A failed conflict repair gets a **second one** with a mid-tier model (`integration.mid_model`,
+  `second_repair_budget_usd` = 2); a redo after it **ports** the previous work's diff instead of starting
+  again. Repair prompts no longer ask to run the checks.
+- The next attempt, repair or review gets the last 120 lines of the failing check's output.
+- Prompts ask only for guidance the agent CLI does not load itself (README only if needed) and for quiet,
+  single check runs. Task logs record each attempt's prompt size and tokens.
+- No agent starts without the work of its dependencies: its branch is rebased or started again from the
+  integration tip, or the task waits (this replaces `retry --smart` starting such tasks from scratch).
+- Trains start as soon as a task is completed and take the whole queue, up to `integration.max_batch` (10;
+  `batch_size`, its former name, is still read).
+
 ### Added
 - **GitHub Copilot CLI provider** (`provider = "copilot"`): install button, version in `doctor`, headless
   runs with tool permissions from `agent.permissions`, model selection, AI credits as cost, token counts,

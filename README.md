@@ -329,7 +329,7 @@ backlog ─► ready ─► running ─► completed ─► integrable ─► me
    task already done ends its answer with a line `FORGETRAIN: NO_CHANGE <reason>` (the prompt asks for
    it): the task becomes `no_change` with that reason, which is not a failure and is not retried.
    Before a failed task is paid for again, a cheap [review](#reviews) decides what to do with it.
-3. **Integrate.** A train takes up to `batch_size` completed tasks in queue order and merges them onto the
+3. **Integrate.** A train takes every completed task, up to `max_batch`, in queue order and merges them onto the
    base in a fresh candidate branch. Conflicts are [resolved mechanically](#merge-conflicts) when possible.
    A task that still conflicts with the base is rejected right away, with no tests needed, and requeued
    to [repair the conflict](#merge-conflicts) (or be redone on top of the new candidate); one that only conflicts
@@ -386,11 +386,10 @@ A failed or cancelled task can be tried again in three ways:
 |---|---|
 | `forgetrain task reintegrate ID` | **No agent.** For work that is fine but failed for an external reason (a merge conflict, a combined-test failure): the branch is rebased on the current integration tip (a branch containing merge commits gets the tip merged into it) and, if that is clean, the task is `completed` again for the next train, which checks it as usual. Otherwise nothing changes and the reason is reported. It needs work that passed the task checks. |
 | `forgetrain task retry ID` | The agent continues on its branch (cheaper than starting over). |
-| `forgetrain task retry ID --fresh` | The branch and worktree are discarded and the task starts from scratch. |
+| `forgetrain task retry ID --fresh` | The branch and worktree (and any work waiting to be ported) are discarded and the task starts from scratch. |
 
-`forgetrain task retry ID --smart` (the **Retry** button) chooses: from scratch when the task's start
-commit lacks work of its dependencies, otherwise re-integration for merge-conflict rejections, otherwise
-keeping the branch. `task retry --all-failed` does that for every failed task and
+`forgetrain task retry ID --smart` (the **Retry** button) chooses: re-integration for merge-conflict
+rejections, otherwise keeping the branch. `task retry --all-failed` does that for every failed task and
 `task reintegrate --all-conflicts` re-integrates those rejected for a conflict; the dashboard offers both
 for the failed tasks currently listed.
 
@@ -455,6 +454,11 @@ current base and answers `FORGETRAIN: NO_CHANGE` with the commit otherwise.
   add ([details](docs/connectors.md#built-in-connectors)).
 - Dependents build on their dependencies' changes through chained candidates (`chain = true`). With
   `chain = false` an `integrable` dependency is not yet part of the base a dependent starts from.
+- **Checked before every run.** No agent starts on code that lacks the work of the task's dependencies. A
+  task whose integration tip does not have it waits (shown as "waiting: needs the work of 1a2b3c4d…"). A
+  branch started without it is first rebased onto the tip; if it has nothing to rebase it starts again from
+  there, and if its commits do not rebase (conflicts, merge commits) the new attempt
+  [ports them](#merge-conflicts).
 
 ### Avoiding conflicts
 
@@ -465,10 +469,11 @@ Tasks that change the same files in parallel tend to conflict in the train, so t
 - A ready task is expected to touch the file paths named in its title or description, the files its earlier
   attempts changed, and the files changed by the other subtasks of its epic.
 - If one of those is also touched by a running task, or by a finished one whose changes new work would not
-  start from, the next ready task without such an overlap starts first. The delayed task gets one `waiting`
-  event, e.g. "overlaps 1a2b3c4d on src/engine.rs". Nothing starves: slots that no other task can use go to
-  the overlapping ones. Files merged with `merge=union` (see `union_files`) do not count. Conflict repairs
-  never wait.
+  start from, the task is **held**, even if agent slots stay free, and other tasks run meanwhile. It is
+  released when that task fails or its work lands (or enters the candidate new work starts from), or after
+  `scheduler.overlap_max_wait_minutes` (120; 0 = no limit). `task show`, `task list` and the dashboard say
+  "waiting: overlaps 1a2b3c4d on src/engine.rs", and the history gets a `waiting` event. Files merged with
+  `merge=union` (see `union_files`) do not count. Conflict repairs never wait.
 - When a train lands, the branches of `completed` tasks are rebased onto the new base, without an agent. A
   branch is left as it is if the rebase conflicts (the train handles that, see below), if it contains merge
   commits, or if it builds on a candidate that has not landed.
@@ -510,16 +515,20 @@ What remains is handled according to what the task conflicts with:
   - **Repair** (`conflict_repair`, on by default). The next run creates the worktree at the current
     integration tip, runs `git merge --no-ff` of the previous work leaving zdiff3 conflict markers, and
     gives the agent a short prompt: the task title, the conflicted files, resolve only the markers keeping
-    the intent of both sides, run the task checks and commit. It uses `repair_model` (empty = `haiku` for
+    the intent of both sides and commit (ForgeTrain runs the task checks right after). It uses `repair_model` (empty = `haiku` for
     claude, `gpt-5.1-codex-mini` for codex, `gemini-2.5-flash` for gemini, `gemini-4-hydrogen-low` for antigravity, `auto` for copilot, a free
     model for opencode,
     otherwise the task's model) and at most `repair_budget_usd` (0.5; 0 = no limit), within the task's own
-    budget. The task history records the cost, e.g. "repaired conflict ($0.12)". A task gets at most
-    `conflict_retries` + 1 repairs.
-  - **Redo.** If the repair fails (agent error, markers left, checks fail, budget hit, or a conflict
-    without markers, such as a binary or deleted file), or with `conflict_repair = false`, the task is
-    redone from scratch while `conflict_retries` allows (repairs do not count), and the agent is told
-    which files conflicted. Otherwise it fails and its branch keeps the previous work.
+    budget. The task history records the cost, e.g. "repaired conflict ($0.12)".
+  - **Second repair.** If the repair fails (agent error, markers left, checks fail, budget hit, or a
+    conflict without markers, such as a binary or deleted file), and `conflict_retries` is not 0, it is
+    tried once more with `mid_model` (empty = `sonnet` for claude, otherwise the task's model) and at most
+    `second_repair_budget_usd` (2; 0 = no limit). The agent is told how the first one failed.
+  - **Redo.** If that fails too, a review decides, or the task is redone while `conflict_retries` allows
+    (repairs do not count). After a failed repair the redo is a **port**: the agent gets the diff of the
+    previous work and re-applies it on the current code, with `mid_model`, instead of starting again. With
+    `conflict_repair = false` the task is redone from scratch and told which files conflicted. Without
+    retries left it fails and its branch keeps the previous work.
 
 ### Reviews
 
@@ -527,6 +536,9 @@ Redoing a task costs a full agent run, so before that happens ForgeTrain asks a 
 reviewer what to do (`integration.review`, on by default). A review follows a failed task (task checks
 fail, agent error or timeout, nothing changed, a failed conflict repair or fix) and a train rejection
 (merge conflict, or train checks that fail, also when only in combination with other tasks).
+
+The next attempt, repair or review of a task that failed a check also gets the last 120 lines of that
+check's output.
 
 The reviewer works in a throwaway worktree of the current base and gets the task title, a summary of the
 diff (files, stat and truncated hunks), the failure (the failing check and the last lines of its output,
@@ -536,7 +548,7 @@ the conflicted files) and the base commit. It answers with a JSON object naming 
 |---|---|
 | `fix` | The work is mostly right: the next run merges it into the integration tip and the repair model gets a short prompt (the reviewer's instruction and the failure) instead of the task prompt. The task checks run as usual. |
 | `repair_conflict` | The [conflict repair](#merge-conflicts) above (conflicts only). |
-| `redo` | The task is done again from scratch with its normal model, which is given the reviewer's notes. |
+| `redo` | The task is done again from scratch with its normal model, which is given the reviewer's notes. After a failed conflict repair, the work is [ported](#merge-conflicts) instead. |
 | `flaky` | The failed check runs once more without changes: right away for a task check, in a later train for a train check. Possible once per task. |
 | `give_up` | The task fails with the reviewer's reason. |
 | `no_change` | The task becomes `no_change`. |
@@ -681,7 +693,7 @@ timeout_minutes = 120
 flaky_retries = 1                    # re-run a failing check once before blaming a task
 
 [integration]
-batch_size = 3
+max_batch = 10                       # most tasks per train; one starts as soon as a task is completed
 auto_train = true                    # safe with chain = true
 chain = true                         # stack trains on the previous unlanded candidate
 isolation = "bisect"                 # bisect | linear | parallel | none
@@ -691,6 +703,8 @@ conflict_retries = 1                 # requeue a conflicting task from scratch o
 conflict_repair = true               # first let an agent resolve only the conflict markers
 repair_model = ""                    # empty = the cheapest model of the agent provider
 repair_budget_usd = 0.5              # spending limit of one repair, 0 = none
+mid_model = ""                       # second repair and porting; empty = sonnet for claude, else the task's
+second_repair_budget_usd = 2.0       # spending limit of the second repair, 0 = none
 review = true                        # review failed and rejected tasks before paying for them again
 review_model = ""                    # empty = the cheapest model of the agent provider
 review_budget_usd = 0.3              # spending limit of one review, 0 = none
@@ -705,7 +719,8 @@ create_pr = false                    # shorthand for delivery through the built-
 # delete_merged_branches = true      # delete landed branches; default: true when land = push | pr
 
 [scheduler]
-avoid_overlap = true                 # run other tasks before one touching the same files as unlanded work
+avoid_overlap = true                 # hold a task touching the same files as running or unlanded work
+overlap_max_wait_minutes = 120       # start it anyway after this long, 0 = no limit
 
 [server]
 bind = "127.0.0.1:7878"               # used by the repository that starts the server; others join it
@@ -720,7 +735,9 @@ usage_refresh_minutes = 5            # background check of agent usage (spends n
 candidate; isolation checks (if set) run while looking for culprits, followed by one final run of the train
 checks on the accepted set. Every command gets `FORGETRAIN_STAGE=task|train|isolation`. The agent prompt
 lists the task checks and tells the agent *not* to run the full train suite itself. That instruction takes
-precedence over repository guidance such as a CLAUDE.md that says "run all tests before finishing".
+precedence over repository guidance such as a CLAUDE.md that says "run all tests before finishing". It asks for the checks to be run once, at the
+end, with short output, and only for the guidance the agent's CLI does not load by itself (README and
+CONTRIBUTING only if needed). The task log records each attempt's prompt size and the tokens it used.
 
 **Merged branches.** With `land = "manual"` the `forgetrain/task-<id>` and `forgetrain/train-<id>`
 branches are kept by default; with `"push"` or `"pr"` they are deleted once landed
@@ -788,7 +805,7 @@ All endpoints are JSON. Send `Authorization: Bearer <token>` when a token is con
 | | |
 |---|---|
 | `GET /api/status` | Counts, running tasks, config summary |
-| `GET /api/settings` | Editable settings of the project (`values`, keyed `table.key`: `project.max_parallel`, `project.keep_worktrees`, `agent.provider`, `agent.model`, `agent.permissions`, `agent.timeout_minutes`, `agent.max_budget_usd`, `agent.daily_budget_usd`, `agent.default_execution`, `agent.cloud_environment`, `integration.batch_size`, `integration.auto_train`, `integration.isolation`, `integration.chain`, `integration.land`, `integration.auto_merge`, `integration.union_files` (a list), `integration.conflict_repair`, `integration.repair_model`, `integration.repair_budget_usd`, `integration.review`, `integration.review_model`, `integration.review_budget_usd`, `validation.flaky_retries`, `scheduler.avoid_overlap`, `server.poll_seconds`, `accounts.usage_refresh_minutes`) and the allowed `options` of enumerations |
+| `GET /api/settings` | Editable settings of the project (`values`, keyed `table.key`: `project.max_parallel`, `project.keep_worktrees`, `agent.provider`, `agent.model`, `agent.permissions`, `agent.timeout_minutes`, `agent.max_budget_usd`, `agent.daily_budget_usd`, `agent.default_execution`, `agent.cloud_environment`, `integration.max_batch`, `integration.auto_train`, `integration.isolation`, `integration.chain`, `integration.land`, `integration.auto_merge`, `integration.union_files` (a list), `integration.conflict_repair`, `integration.repair_model`, `integration.repair_budget_usd`, `integration.mid_model`, `integration.second_repair_budget_usd`, `integration.review`, `integration.review_model`, `integration.review_budget_usd`, `validation.flaky_retries`, `scheduler.avoid_overlap`, `scheduler.overlap_max_wait_minutes`, `server.poll_seconds`, `accounts.usage_refresh_minutes`) and the allowed `options` of enumerations |
 | `POST /api/settings` `{"project.max_parallel": 3, ...}` | Change any of those settings: validated (400 if invalid), written to `ForgeTrain.toml` keeping comments, and applied by reloading the project; its running tasks are requeued |
 | `GET /api/tasks[?status=S]`, `POST /api/tasks` `{title, description, ready, parent_id?, depends_on?, execution?}` | List (with `parent_id`, `depends_on`, `execution`, `execution_reason`, `ran_on`, `ran_reason`; epics add `derived_status`, `progress`) / add |
 | `GET /api/tasks/{id}`, `GET /api/tasks/{id}/log` | Details + events / log text |

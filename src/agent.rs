@@ -179,6 +179,30 @@ pub fn cheap_model(provider: &str) -> Option<&'static str> {
     }
 }
 
+/// A mid-tier model of the provider, for work too hard for the cheap one, if one is known.
+pub fn mid_model(provider: &str) -> Option<&'static str> {
+    (provider == "claude").then_some("sonnet")
+}
+
+/// What an agent of `provider` has to read of the repository's guidance. Only what its CLI does not
+/// load by itself is asked for: long files read by hand are paid for again on every turn.
+pub fn guidance_rule(provider: &str) -> &'static str {
+    match provider {
+        "claude" => {
+            "Follow the repository guidance: CLAUDE.md is loaded already; read AGENTS.md if there is one. \
+             Consult README or CONTRIBUTING only if needed."
+        }
+        "codex" | "opencode" | "copilot" => {
+            "Follow the repository guidance: AGENTS.md is loaded already; if there is none, read CLAUDE.md. \
+             Consult README or CONTRIBUTING only if needed."
+        }
+        _ => {
+            "Read AGENTS.md and CLAUDE.md first, if there are any. Consult README or CONTRIBUTING only if \
+             needed."
+        }
+    }
+}
+
 /// Result summary an agent printed as a JSON line (Claude Code `--output-format json`, or any agent
 /// printing `{"total_cost_usd": ..., "result": "...", "is_error": false}`).
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -758,6 +782,7 @@ pub fn spec(
 
 /// Everything besides the task itself that shapes the prompt.
 pub struct PromptContext<'a> {
+    pub provider: &'a str,
     pub target: &'a str,
     pub task_checks: &'a [String],
     pub train_checks: &'a [String],
@@ -768,6 +793,8 @@ pub struct PromptContext<'a> {
     pub fresh: bool,
     /// A subtask with `agent.retriage`: verify the point is still open before working on it.
     pub retriage: bool,
+    /// Finished work of this task to re-apply instead of doing it again, see [`crate::review::port_notes`].
+    pub port: Option<&'a str>,
 }
 
 fn bullet_list(cmds: &[String]) -> String {
@@ -779,7 +806,7 @@ pub fn prompt(task: &Task, ctx: &PromptContext) -> String {
         "You are an autonomous coding agent working inside an isolated git worktree managed by ForgeTrain.\n\n\
          Task {id}: {title}\n\n{desc}\n\n\
          Rules:\n\
-         - Read repository guidance first (CLAUDE.md, AGENTS.md, CONTRIBUTING.md, README).\n\
+         - {guidance}\n\
          - Implement only this task. Avoid unrelated edits and refactors.\n\
          - Never weaken, skip or delete tests or validation to make them pass.\n\
          - Do not push, merge, rebase onto other branches or change git configuration.\n\
@@ -787,6 +814,7 @@ pub fn prompt(task: &Task, ctx: &PromptContext) -> String {
          - If the task is already done or needs no change, change nothing and end your final message with \
          one line `{marker} <reason>`, where the reason says why (e.g. the commit that already solved it).\n",
         marker = NO_CHANGE_MARKER,
+        guidance = guidance_rule(ctx.provider),
         id = task.id,
         title = task.title,
         desc = if task.description.trim().is_empty() { "(no further description)" } else { task.description.trim() },
@@ -811,7 +839,7 @@ pub fn prompt(task: &Task, ctx: &PromptContext) -> String {
         p.push_str("- ForgeTrain runs no checks on this task by itself.\n");
     } else {
         p.push_str(&format!(
-            "- When you finish, ForgeTrain runs these checks on your work; make sure they pass:\n{}\n",
+            "- When you finish, ForgeTrain runs these checks on your work; make sure they pass. {QUIET_CHECKS}\n{}\n",
             bullet_list(ctx.task_checks)
         ));
     }
@@ -828,19 +856,37 @@ pub fn prompt(task: &Task, ctx: &PromptContext) -> String {
         p.push_str(&format!("\nProject instructions:\n{}\n", ctx.extra.trim()));
     }
     if let Some(err) = task.previous_failure().filter(|_| task.attempts > 1) {
-        let state = if ctx.fresh {
-            "The previous attempt was discarded: start again from the current code, which may now include \
-             changes from other tasks. Keep your change compatible with them."
-        } else {
-            "The worktree contains the previous attempt's work."
+        let state = match (ctx.fresh, ctx.port) {
+            (true, Some(_)) => "Its work is kept: port it to the current code as described below.",
+            (true, None) => {
+                "The previous attempt was discarded: start again from the current code, which may now include \
+                 changes from other tasks. Keep your change compatible with them."
+            }
+            (false, _) => "The worktree contains the previous attempt's work.",
         };
         p.push_str(&format!(
-            "\nThis is attempt {}. The previous attempt ended with:\n{}\n{state}\n",
-            task.attempts, err
+            "\nThis is attempt {}. The previous attempt ended with:\n{}{}\n{state}\n",
+            task.attempts,
+            err,
+            check_output(task)
         ));
+    }
+    if let Some(port) = ctx.port {
+        p.push_str(&format!("\n{port}\n"));
     }
     p.push_str(&format!("\nTarget branch: {}\n", ctx.target));
     p
+}
+
+/// How agents are asked to run the checks: ForgeTrain runs them again, so their output is not needed.
+const QUIET_CHECKS: &str = "Run them once, at the end, keeping the output short (e.g. `<check> 2>&1 | tail -40`):";
+
+/// The last lines of the check the previous run failed on, if it failed on one.
+fn check_output(task: &Task) -> String {
+    match task.recovery.output.as_str() {
+        "" => String::new(),
+        out => format!("\nLast lines of the failing check's output:\n{out}"),
+    }
 }
 
 /// The short prompt of a conflict repair: the worktree holds an unfinished merge of the task's work.
@@ -860,16 +906,14 @@ pub fn repair_prompt(task: &Task, files: &[String], ctx: &PromptContext) -> Stri
         title = task.title,
         files = bullet_list(files),
     );
-    if !ctx.task_checks.is_empty() {
-        p.push_str(&format!("- Run these checks and make sure they pass:\n{}\n", bullet_list(ctx.task_checks)));
-    }
-    if ctx.train_checks != ctx.task_checks && !ctx.train_checks.is_empty() {
-        p.push_str("- Do not run the full test suite; it runs later.\n");
-    }
+    p.push_str("- Do not run checks or tests: ForgeTrain runs them right after you finish.\n");
     if ctx.auto_commit {
         p.push_str("- Commit the merge when done; ForgeTrain commits it if you cannot.\n");
     } else {
         p.push_str("- Commit the merge when done (`git commit --no-edit`).\n");
+    }
+    if let Some(err) = task.previous_failure().filter(|_| task.recovery.second_repair) {
+        p.push_str(&format!("\nAn earlier repair of this conflict failed:\n{err}{}\n", check_output(task)));
     }
     if !ctx.extra.trim().is_empty() {
         p.push_str(&format!("\nProject instructions:\n{}\n", ctx.extra.trim()));
@@ -904,7 +948,7 @@ pub fn fix_prompt(task: &Task, fix: &FixStep, files: &[String], ctx: &PromptCont
         ));
     }
     if !ctx.task_checks.is_empty() {
-        p.push_str(&format!("- Run these checks and make sure they pass:\n{}\n", bullet_list(ctx.task_checks)));
+        p.push_str(&format!("- Make sure these checks pass. {QUIET_CHECKS}\n{}\n", bullet_list(ctx.task_checks)));
     }
     if ctx.train_checks != ctx.task_checks && !ctx.train_checks.is_empty() {
         p.push_str("- Do not run the full test suite; it runs later.\n");
@@ -1139,6 +1183,8 @@ mod tests {
             execution_reason: None,
             ran_on: None,
             ran_reason: None,
+            waiting: None,
+            waiting_since: None,
             derived_status: None,
             progress: None,
         }
@@ -1292,6 +1338,8 @@ mod tests {
         let p = prompt(
             &task(),
             &PromptContext {
+                provider: "claude",
+                port: None,
                 target: "main",
                 task_checks: &task_checks,
                 train_checks: &train_checks,
@@ -1308,6 +1356,8 @@ mod tests {
         let same = prompt(
             &task(),
             &PromptContext {
+                provider: "claude",
+                port: None,
                 target: "main",
                 task_checks: &task_checks,
                 train_checks: &task_checks,
@@ -1321,5 +1371,45 @@ mod tests {
         assert!(same.contains("still open on the current base") && !p.contains("still open on the current base"));
         // An agent CLI echoing the prompt must not look like a no-change answer.
         assert_eq!(no_change_reason(&same), None);
+    }
+
+    #[test]
+    fn prompts_ask_only_for_reading_and_checks_that_are_needed() {
+        let checks = vec!["cargo check".to_string()];
+        let ctx = |provider: &'static str, port| PromptContext {
+            provider,
+            port,
+            target: "main",
+            task_checks: &checks,
+            train_checks: &checks,
+            auto_commit: true,
+            extra: "",
+            fresh: true,
+            retriage: false,
+        };
+        let claude = prompt(&task(), &ctx("claude", None));
+        assert!(claude.contains("CLAUDE.md is loaded already; read AGENTS.md"), "{claude}");
+        assert!(claude.contains("README or CONTRIBUTING only if needed") && claude.contains("2>&1 | tail -40"));
+        assert!(prompt(&task(), &ctx("codex", None)).contains("AGENTS.md is loaded already"));
+        assert!(prompt(&task(), &ctx("custom", None)).contains("Read AGENTS.md and CLAUDE.md"));
+
+        let mut again = task();
+        again.attempts = 2;
+        again.last_error = Some("check failed".into());
+        again.recovery.output = "| assertion failed".into();
+        let p = prompt(&again, &ctx("claude", None));
+        assert!(p.contains("check failed\nLast lines of the failing check's output:\n| assertion failed"), "{p}");
+        assert!(p.contains("start again"));
+        let p = prompt(&again, &ctx("claude", Some("PORT-DIFF")));
+        assert!(p.contains("PORT-DIFF") && !p.contains("start again"), "{p}");
+
+        let files = ["a.rs".to_string()];
+        let first = repair_prompt(&again, &files, &ctx("claude", None));
+        assert!(first.contains("Do not run checks or tests") && !first.contains("cargo check"), "{first}");
+        assert!(!first.contains("assertion failed"), "{first}");
+        again.recovery.second_repair = true;
+        let second = repair_prompt(&again, &files, &ctx("claude", None));
+        assert!(second.contains("An earlier repair of this conflict failed:\ncheck failed"), "{second}");
+        assert!(second.contains("| assertion failed"), "{second}");
     }
 }
