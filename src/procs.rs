@@ -6,8 +6,9 @@ use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{ChildStdin, Command, Stdio};
 use std::sync::Mutex;
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -110,6 +111,15 @@ impl Drop for Tracked {
     }
 }
 
+/// Write `input` to a child's stdin on a separate thread, then close it. A child may exit without
+/// reading it all: that must not raise SIGPIPE, which would kill the whole CLI.
+fn feed_stdin(mut pipe: ChildStdin, input: String) -> JoinHandle<()> {
+    std::thread::spawn(move || {
+        platform::ignore_sigpipe(&pipe);
+        let _ = pipe.write_all(input.as_bytes());
+    })
+}
+
 /// Run a supervised child. `should_stop` is polled a few times per second.
 pub fn run(spec: Spec, should_stop: &dyn Fn() -> bool) -> Result<Outcome> {
     let log = open_log(&spec.log)?;
@@ -133,11 +143,8 @@ pub fn run(spec: Spec, should_stop: &dyn Fn() -> bool) -> Result<Outcome> {
         .with_context(|| format!("starting {} in {}", Path::new(&spec.program).display(), spec.cwd.display()))?;
     let _tracked = Tracked::new(&spec.cwd, child.id());
     if let Some(input) = spec.stdin {
-        let mut pipe = child.stdin.take().expect("stdin piped");
-        // Separate thread: a child that never reads stdin must not block supervision.
-        std::thread::spawn(move || {
-            let _ = pipe.write_all(input.as_bytes());
-        });
+        // Not joined: a child that never reads stdin must not block supervision.
+        feed_stdin(child.stdin.take().expect("stdin piped"), input);
     }
     let start = Instant::now();
     let mut last_poll = Instant::now() - Duration::from_secs(10);
@@ -189,11 +196,7 @@ pub fn capture(
     }
     platform::prepare(&mut cmd, None);
     let mut child = cmd.spawn().with_context(|| format!("starting {}", program.display()))?;
-    let mut stdin = child.stdin.take().expect("stdin piped");
-    let input = input.to_string();
-    let writer = std::thread::spawn(move || {
-        let _ = stdin.write_all(input.as_bytes());
-    });
+    let writer = feed_stdin(child.stdin.take().expect("stdin piped"), input.to_string());
     let reader = |mut r: Box<dyn Read + Send>| {
         std::thread::spawn(move || {
             let mut buf = Vec::new();
@@ -233,7 +236,25 @@ pub fn tail(path: &Path, max: u64) -> String {
 #[cfg(unix)]
 pub(crate) mod platform {
     use std::os::unix::process::CommandExt;
-    use std::process::{Child, Command};
+    use std::process::{Child, ChildStdin, Command};
+
+    /// Make writes to `pipe` from the calling thread fail with EPIPE instead of raising SIGPIPE.
+    pub fn ignore_sigpipe(_pipe: &ChildStdin) {
+        // SAFETY: `set` is initialised by sigemptyset before use; only this thread's mask changes.
+        unsafe {
+            let mut set: libc::sigset_t = std::mem::zeroed();
+            libc::sigemptyset(&mut set);
+            libc::sigaddset(&mut set, libc::SIGPIPE);
+            libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
+        }
+        // macOS may deliver the signal to another thread: turn it off on the pipe itself.
+        #[cfg(target_os = "macos")]
+        // SAFETY: the descriptor is open for as long as `_pipe` is borrowed.
+        unsafe {
+            use std::os::fd::AsRawFd;
+            libc::fcntl(_pipe.as_raw_fd(), libc::F_SETNOSIGPIPE, 1);
+        }
+    }
 
     pub fn prepare(cmd: &mut Command, _raw: Option<&str>) {
         // Own process group so the whole tree can be signalled.
@@ -251,7 +272,10 @@ pub(crate) mod platform {
 #[cfg(windows)]
 pub(crate) mod platform {
     use std::os::windows::process::CommandExt;
-    use std::process::{Child, Command, Stdio};
+    use std::process::{Child, ChildStdin, Command, Stdio};
+
+    /// Writing to a closed pipe is already just an error here.
+    pub fn ignore_sigpipe(_pipe: &ChildStdin) {}
 
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;

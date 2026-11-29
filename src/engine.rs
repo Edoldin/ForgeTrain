@@ -6,7 +6,8 @@ use crate::connectors::Connector;
 use crate::epics::Progress;
 use crate::gitops::Conflict;
 use crate::overlap::{self, FileRef};
-use crate::store::{NewSubtask, OutboxItem, Store, Task, Train, short_id};
+use crate::review::{self, Action, Case, Decision, Failure, REVIEW_LIMIT};
+use crate::store::{FixStep, NewSubtask, OutboxItem, Store, Task, Train, short_id};
 use crate::{accounts, agent, gitops, procs, split};
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Value, json};
@@ -70,9 +71,17 @@ pub const REPORT_ATTEMPTS: i64 = 8;
 
 enum Check {
     Pass,
-    /// (reason, command that failed)
-    Fail(String, String),
+    Fail(CheckFailure),
     Stopped,
+}
+
+#[derive(Debug, Clone, Default)]
+struct CheckFailure {
+    why: String,
+    /// The command that failed (empty when merging the tasks to check failed).
+    command: String,
+    /// Last lines of its output.
+    output: String,
 }
 
 enum End {
@@ -81,10 +90,22 @@ enum End {
     NoChange(String),
     /// Not run now (no agent account has usage left); back to ready.
     Deferred(String),
-    /// A conflict repair failed (why): redo the task from scratch.
-    Redo(String),
+    /// Back to the queue, for another kind of run: (why, note for the history).
+    Requeue(String, String),
+    /// A failure a review can act on.
+    Failed(Box<Failure>),
     Cancelled,
     Interrupted,
+}
+
+/// What to do with a failed task, once a review decided.
+enum Verdict {
+    /// Run it again: (why, note for the history). Its branch is ready for the next run.
+    Requeue(String, String),
+    /// Run the failed checks again on the same work.
+    RunChecks,
+    Fail(String),
+    NoChange(String),
 }
 
 enum AgentRun {
@@ -189,8 +210,10 @@ struct Assembly {
     rejected: Vec<(Task, String)>,
     /// Tasks whose changes turned out to be in the base already.
     redundant: Vec<Task>,
-    /// Rejected tasks whose only problem was a merge conflict.
-    conflicted: HashSet<String>,
+    /// Rejected tasks whose only problem was a merge conflict, with the conflicted files.
+    conflicted: HashMap<String, Vec<String>>,
+    /// Rejected tasks that broke a check.
+    failures: HashMap<String, CheckFailure>,
     /// Tasks left for a later train, with the earlier tasks of this batch they conflict with.
     deferred: Vec<(Task, Vec<String>)>,
 }
@@ -204,7 +227,9 @@ struct Isolation<'a> {
     memo: HashMap<String, bool>,
     accepted: Vec<Task>,
     rejected: Vec<(Task, String)>,
-    last_failure: String,
+    last_failure: CheckFailure,
+    /// See [`Assembly::failures`].
+    failures: HashMap<String, CheckFailure>,
     runs: usize,
     /// FORGETRAIN_STAGE for isolation runs: "train" unless dedicated isolation checks are configured.
     stage: Stage,
@@ -608,7 +633,7 @@ impl Engine {
         }
         self.store.rebuild_train(tid, base, &head, &accepted, &rejected, &details)?;
         let nothing_left = out.accepted.is_empty();
-        self.settle(tid, &out)?;
+        self.settle(tid, &out, &head)?;
         if nothing_left {
             let status = match (out.rejected.is_empty(), out.redundant.is_empty()) {
                 (false, _) => "failed",
@@ -851,6 +876,10 @@ impl Engine {
         if let Err(e) = self.record_files(id) {
             procs::log_line(&log, &format!("--- forgetrain: could not record the changed files: {e:#}"));
         }
+        let result = match result {
+            Ok(End::Failed(failure)) => self.handle_failure(id, *failure),
+            other => other,
+        };
         let final_status = match result {
             Ok(End::Completed(head)) => {
                 self.store.set_head(id, &head)?;
@@ -869,12 +898,13 @@ impl Engine {
                 procs::log_line(&log, &format!("=== forgetrain: not run now: {why} ==="));
                 "ready"
             }
-            Ok(End::Redo(why)) => {
+            Ok(End::Requeue(why, note)) => {
                 self.store.transition(id, "ready", Some(&why))?;
-                self.store.event(Some(id), None, "requeued", "merge conflict; retrying from the current code")?;
-                procs::log_line(&log, "=== forgetrain: task requeued to be redone from scratch ===");
+                self.store.event(Some(id), None, "requeued", &note)?;
+                procs::log_line(&log, &format!("=== forgetrain: task requeued: {note} ==="));
                 "ready"
             }
+            Ok(End::Failed(_)) => unreachable!("handle_failure never returns it"),
             Ok(End::Cancelled) => {
                 self.store.transition(id, "cancelled", Some("cancelled by user"))?;
                 procs::log_line(&log, "=== forgetrain: task cancelled ===");
@@ -1041,7 +1071,7 @@ impl Engine {
                 limits.budget_usd.map(|b| format!(" [budget left {}]", usd(b))).unwrap_or_default()
             ),
         );
-        let offset = std::fs::metadata(log).map(|m| m.len()).unwrap_or(0);
+        let offset = log_len(log);
         let outcome = procs::run(spec, stop)?;
         let output = read_from(log, offset);
         let result = agent::parse_result(&output);
@@ -1125,7 +1155,11 @@ impl Engine {
         let ws = self.cfg.work_root(&self.root).join(&task.id);
         if let Some(work) = &task.repair {
             self.store.set_ran(id, cloud::LOCAL, "conflicts are repaired on this machine")?;
-            return self.repair(id, work, &branch, &ws, &log);
+            return self.merge_run(id, work, &branch, &ws, &log, None);
+        }
+        if let Some(fix) = &task.recovery.fix {
+            self.store.set_ran(id, cloud::LOCAL, "targeted fixes run on this machine")?;
+            return self.merge_run(id, &fix.work, &branch, &ws, &log, Some(fix));
         }
         let fresh = !gitops::branch_exists(&self.root, &branch);
         let start = {
@@ -1190,7 +1224,12 @@ impl Engine {
         }
         let mut in_cloud = None;
         if place == cloud::CLOUD {
-            match self.run_cloud(&task, &ws, &branch, &prompt, &log, &stop)? {
+            let offset = log_len(&log);
+            let run = match self.run_cloud(&task, &ws, &branch, &prompt, &log, &stop) {
+                Ok(run) => run,
+                Err(e) => return Ok(self.agent_failed(&ws, &start, &log, offset, e)),
+            };
+            match run {
                 CloudRun::Done(said) => in_cloud = Some(said),
                 CloudRun::Deferred(why) => return Ok(End::Deferred(why)),
                 CloudRun::Stopped => return Ok(self.stop_reason()),
@@ -1213,8 +1252,10 @@ impl Engine {
                         }
                         AgentRun::Ran(run) => run,
                     };
-                if !run.check(&log, self.cfg.agent.timeout_minutes)? {
-                    return Ok(self.stop_reason());
+                match run.check(&log, self.cfg.agent.timeout_minutes) {
+                    Ok(true) => {}
+                    Ok(false) => return Ok(self.stop_reason()),
+                    Err(e) => return Ok(self.agent_failed(&ws, &start, &log, run.offset, e)),
                 }
                 (run.result.and_then(|r| r.text), run.offset)
             }
@@ -1233,18 +1274,28 @@ impl Engine {
             if let Some(reason) = agent::no_change_reason(&answer) {
                 return Ok(End::NoChange(reason));
             }
-            match said.as_deref().map(excerpt).filter(|t| !t.is_empty()) {
-                Some(text) => bail!(
+            let why = match said.as_deref().map(excerpt).filter(|t| !t.is_empty()) {
+                Some(text) => format!(
                     "agent finished without producing any change (if that is right, mark it with \
                      'forgetrain task resolve {}'); the agent said: {text}",
                     task.id
                 ),
-                None => bail!("agent finished without producing any change"),
-            }
+                None => "agent finished without producing any change".to_string(),
+            };
+            return Ok(End::Failed(Box::new(Failure { why, output: review::tail(&answer), ..Default::default() })));
         }
         match self.validate(&ws, &log, &stop, self.cfg.validation.task_checks(), Stage::Task)? {
             Check::Pass => {}
-            Check::Fail(why, _) => bail!("{why}"),
+            Check::Fail(f) => {
+                return Ok(End::Failed(Box::new(Failure {
+                    why: f.why,
+                    check: Some(f.command),
+                    output: f.output,
+                    work: Some(gitops::rev(&ws, "HEAD")?),
+                    rerun: true,
+                    ..Default::default()
+                })));
+            }
             Check::Stopped => return Ok(self.stop_reason()),
         }
         Ok(End::Completed(gitops::rev(&ws, "HEAD")?))
@@ -1453,35 +1504,77 @@ impl Engine {
 
     // ---------------------------------------------------------------- repair
 
-    /// The "repair" phase of a task whose branch conflicted: merge its work into the integration tip
-    /// and have a cheap agent resolve the conflict markers. If that fails the task is redone from
-    /// scratch while `conflict_retries` allows, and otherwise fails keeping its work.
-    fn repair(&self, id: &str, work: &str, branch: &str, ws: &Path, log: &Path) -> Result<End> {
-        self.store.count_repair(id)?;
+    /// The agent of a full attempt failed or ran out of time. With reviews on, what it left in the
+    /// worktree is committed, so that a targeted fix can build on it.
+    fn agent_failed(&self, ws: &Path, start: &str, log: &Path, offset: u64, error: anyhow::Error) -> End {
+        let output = review::tail(&read_from(log, offset));
+        if self.cfg.integration.review
+            && self.cfg.agent.auto_commit
+            && gitops::is_dirty(ws).unwrap_or(false)
+            && let Err(e) = gitops::commit_all(ws, "Unfinished work of a failed ForgeTrain attempt")
+        {
+            procs::log_line(log, &format!("--- forgetrain: could not commit the unfinished work: {e:#}"));
+        }
+        let work =
+            gitops::commits_ahead(ws, start, "HEAD").ok().filter(|&n| n > 0).and_then(|_| gitops::rev(ws, "HEAD").ok());
+        End::Failed(Box::new(Failure { why: format!("{error:#}"), output, work, ..Default::default() }))
+    }
+
+    // ---------------------------------------------------------------- conflict repairs and targeted fixes
+
+    /// A run that does not redo the task: it merges its `work` into the integration tip and has an
+    /// agent resolve the conflicts (a repair) or apply what a review asked for (`fix`), with a short
+    /// prompt. A failure leaves the task with the branch holding `work` again.
+    fn merge_run(
+        &self,
+        id: &str,
+        work: &str,
+        branch: &str,
+        ws: &Path,
+        log: &Path,
+        fix: Option<&FixStep>,
+    ) -> Result<End> {
+        match fix {
+            None => self.store.count_repair(id)?,
+            Some(_) => self.store.update_recovery(id, |r| r.fix_runs += 1)?,
+        }
         let task = self.store.task(id)?;
-        let result = self.repair_in(&task, work, branch, ws, log);
+        let offset = log_len(log);
+        let result = self.merge_in(&task, work, branch, ws, log, fix);
         let spent = self.store.task(id)?.cost_usd - task.cost_usd;
+        if fix.is_some() && spent > 0.0 {
+            self.store.update_recovery(id, |r| r.fix_cost_usd += spent)?;
+        }
         let cost = if spent > 0.0 { format!(" ({})", usd(spent)) } else { String::new() };
         let record = |kind: &str, note: String| {
             procs::log_line(log, &format!("--- {note}"));
             self.store.event(Some(id), None, kind, &note)
         };
-        let error = match result {
+        let (what, done, done_note, stopped, failed) = match fix {
+            None => ("conflict repair", "repaired", "repaired conflict", "repair_stopped", "repair_failed"),
+            Some(_) => ("targeted fix", "fixed", "applied the targeted fix", "fix_stopped", "fix_failed"),
+        };
+        let failure = match result {
+            Ok(End::Failed(failure)) => *failure,
             Ok(end) => {
                 if matches!(end, End::Completed(_)) {
                     self.store.set_repair(id, None)?;
-                    record("repaired", format!("repaired conflict{cost}"))?;
+                    self.store.update_recovery(id, |r| r.fix = None)?;
+                    record(done, format!("{done_note}{cost}"))?;
                 } else if spent > 0.0 {
-                    record("repair_stopped", format!("conflict repair stopped{cost}"))?;
+                    record(stopped, format!("{what} stopped{cost}"))?;
                 }
                 return Ok(end);
             }
-            Err(e) => format!("{e:#}"),
+            Err(e) => {
+                Failure { why: format!("{e:#}"), output: review::tail(&read_from(log, offset)), ..Default::default() }
+            }
         };
-        record("repair_failed", format!("conflict repair failed{cost}: {error}"))?;
+        let error = &failure.why;
+        record(failed, format!("{what} failed{cost}: {error}"))?;
         let why = match &task.last_error {
-            Some(before) => format!("{before}; conflict repair failed: {error}"),
-            None => format!("conflict repair failed: {error}"),
+            Some(before) => format!("{before}; {what} failed: {error}"),
+            None => format!("{what} failed: {error}"),
         };
         {
             let _g = self.git_lock.lock().unwrap();
@@ -1490,22 +1583,37 @@ impl Engine {
         }
         self.store.reset_branch(id)?;
         self.store.clear_workspace(id)?;
-        if task.attempts - task.repairs <= self.cfg.integration.conflict_retries as i64 {
-            return Ok(End::Redo(why));
-        }
         {
             let _g = self.git_lock.lock().unwrap();
             gitops::git(&self.root, &["update-ref", &format!("refs/heads/{branch}"), work])?;
         }
         self.store.restore_branch(id, branch, work)?;
-        bail!("{why}")
+        Ok(End::Failed(Box::new(Failure {
+            why,
+            conflict: fix.is_none_or(|f| f.conflict),
+            work: Some(work.to_string()),
+            rerun: false,
+            ..failure
+        })))
     }
 
-    /// Any error means the repair failed.
-    fn repair_in(&self, task: &Task, work: &str, branch: &str, ws: &Path, log: &Path) -> Result<End> {
+    /// Any error (or [`End::Failed`]) means the repair or fix failed.
+    fn merge_in(
+        &self,
+        task: &Task,
+        work: &str,
+        branch: &str,
+        ws: &Path,
+        log: &Path,
+        fix: Option<&FixStep>,
+    ) -> Result<End> {
         let id = &task.id;
+        let (kind, message) = match fix {
+            None => ("repair", format!("{}\n\nRepair the merge conflict of ForgeTrain task {id}", task.title)),
+            Some(_) => ("fix", format!("{}\n\nFix of ForgeTrain task {id}", task.title)),
+        };
         self.write_union_attributes()?;
-        // An interrupted repair starts over: the tip may have moved.
+        // An interrupted run starts over: the tip may have moved.
         let (tip, files) = {
             let _g = self.git_lock.lock().unwrap();
             gitops::remove_worktree(&self.root, ws)?;
@@ -1515,37 +1623,37 @@ impl Engine {
                 Some(t) => format!("candidate of train {t} (not landed yet)"),
                 None => self.cfg.project.base_ref().to_string(),
             };
-            procs::log_line(log, &format!("--- repair: worktree from {what} @ {}", short(&tip)));
+            procs::log_line(log, &format!("--- {kind}: worktree from {what} @ {}", short(&tip)));
             self.store.set_start(id, &tip)?;
-            gitops::add_worktree(&self.root, ws, branch, &tip).context("creating repair worktree")?;
+            gitops::add_worktree(&self.root, ws, branch, &tip).context(format!("creating {kind} worktree"))?;
             self.store.set_workspace(id, branch, &ws.to_string_lossy())?;
             let attributes = (!self.cfg.integration.union_files.is_empty()).then(|| self.union_attributes());
             let options = gitops::repair_options(&self.root, attributes.as_deref());
-            let message = format!("{}\n\nRepair the merge conflict of ForgeTrain task {id}", task.title);
             let files = gitops::merge_leaving_conflicts(ws, &options, work, &message)?;
             (tip, files)
         };
         let stop = || self.stopping() || self.store.cancel_requested(id);
-        if !files.is_empty() {
-            let parents = [tip.as_str(), work];
-            if let Some(f) = files.iter().find(|f| !gitops::has_conflict_markers(ws, f, &parents)) {
-                bail!("{f} conflicts without markers (a binary, deleted or renamed file)");
-            }
+        let parents = [tip.as_str(), work];
+        if let Some(f) = files.iter().find(|f| !gitops::has_conflict_markers(ws, f, &parents)) {
+            bail!("{f} conflicts without markers (a binary, deleted or renamed file)");
+        }
+        // A merge without conflicts needs no repair agent.
+        if fix.is_some() || !files.is_empty() {
             let extra = self.prompt_extra();
-            let prompt = agent::repair_prompt(
-                task,
-                &files,
-                &agent::PromptContext {
-                    target: &self.cfg.project.target_branch,
-                    task_checks: self.cfg.validation.task_checks(),
-                    train_checks: self.cfg.validation.train_checks(),
-                    auto_commit: self.cfg.agent.auto_commit,
-                    extra: &extra,
-                    fresh: false,
-                    retriage: false,
-                },
-            );
-            let prompt_file = state_dir(&self.root).join("logs").join(format!("{id}.repair.prompt.md"));
+            let ctx = agent::PromptContext {
+                target: &self.cfg.project.target_branch,
+                task_checks: self.cfg.validation.task_checks(),
+                train_checks: self.cfg.validation.train_checks(),
+                auto_commit: self.cfg.agent.auto_commit,
+                extra: &extra,
+                fresh: false,
+                retriage: false,
+            };
+            let prompt = match fix {
+                None => agent::repair_prompt(task, &files, &ctx),
+                Some(fix) => agent::fix_prompt(task, fix, &files, &ctx),
+            };
+            let prompt_file = state_dir(&self.root).join("logs").join(format!("{id}.{kind}.prompt.md"));
             std::fs::write(&prompt_file, &prompt)?;
             let limits = self.repair_limits(task)?;
             let budget = limits.budget_usd;
@@ -1564,7 +1672,7 @@ impl Engine {
                 && !agent::enforces_budget(&self.cfg.agent.provider)
                 && spent > b
             {
-                bail!("the agent spent {}, over the repair budget of {}", usd(spent), usd(b));
+                bail!("the agent spent {}, over the {kind} budget of {}", usd(spent), usd(b));
             }
             let left: Vec<&str> =
                 files.iter().filter(|f| gitops::has_conflict_markers(ws, f, &parents)).map(String::as_str).collect();
@@ -1576,26 +1684,36 @@ impl Engine {
             if !self.cfg.agent.auto_commit {
                 bail!("agent left uncommitted changes (auto_commit = false)");
             }
-            gitops::commit_all(ws, &format!("{}\n\nRepair the merge conflict of ForgeTrain task {id}", task.title))?;
-            procs::log_line(log, "--- forgetrain: committed the repaired merge");
+            gitops::commit_all(ws, &message)?;
+            procs::log_line(log, &format!("--- forgetrain: committed the {kind}"));
         }
         if !gitops::is_ancestor(ws, work, "HEAD") || !gitops::is_ancestor(ws, &tip, "HEAD") {
             bail!("the merge of the task's work was not committed");
         }
+        if fix.is_some() && gitops::tree(ws, "HEAD")? == gitops::tree(ws, &tip)? {
+            bail!("nothing is left of the task's change");
+        }
         match self.validate(ws, log, &stop, self.cfg.validation.task_checks(), Stage::Task)? {
             Check::Pass => {}
-            Check::Fail(why, _) => bail!("{why}"),
+            Check::Fail(f) => {
+                return Ok(End::Failed(Box::new(Failure {
+                    why: f.why,
+                    check: Some(f.command),
+                    output: f.output,
+                    ..Default::default()
+                })));
+            }
             Check::Stopped => return Ok(self.stop_reason()),
         }
         Ok(End::Completed(gitops::rev(ws, "HEAD")?))
     }
 
-    /// Model and budget of a conflict repair: `integration.repair_model` (or a cheap model of the
-    /// provider) and `integration.repair_budget_usd`, within what is left of the task's own budget.
-    fn repair_limits(&self, task: &Task) -> Result<agent::RunLimits> {
+    /// Model and budget of a small job on `task`: `model` (or a cheap model of the provider) and
+    /// `cap` (USD, 0 = none), within what is left of the task's own budget.
+    fn small_limits(&self, task: &Task, model: &str, cap: f64) -> Result<agent::RunLimits> {
         let (task_limits, _) = self.limits_for(task);
         let provider = self.cfg.agent.provider.as_str();
-        let model = Some(self.cfg.integration.repair_model.trim().to_string())
+        let model = Some(model.trim().to_string())
             .filter(|m| !m.is_empty())
             .or_else(|| agent::cheap_model(provider).map(str::to_string))
             // OpenCode without a model picks a free one.
@@ -1603,9 +1721,242 @@ impl Engine {
         if task_limits.budget_usd.is_some_and(|left| left <= 0.0) {
             bail!("the task's budget is exhausted");
         }
-        let repair = Some(self.cfg.integration.repair_budget_usd).filter(|b| *b > 0.0);
-        let budget_usd = [repair, task_limits.budget_usd].into_iter().flatten().reduce(f64::min);
+        let cap = Some(cap).filter(|b| *b > 0.0);
+        let budget_usd = [cap, task_limits.budget_usd].into_iter().flatten().reduce(f64::min);
         Ok(agent::RunLimits { model, budget_usd })
+    }
+
+    /// Limits of a conflict repair or targeted fix: `integration.repair_model` and
+    /// `integration.repair_budget_usd`.
+    fn repair_limits(&self, task: &Task) -> Result<agent::RunLimits> {
+        let i = &self.cfg.integration;
+        self.small_limits(task, &i.repair_model, i.repair_budget_usd)
+    }
+
+    // ---------------------------------------------------------------- reviews
+
+    /// Deal with a failed run: ask a reviewer what to do and do it. Without a usable decision the
+    /// task fails, or is redone if the failure involves a merge conflict and retries are left.
+    fn handle_failure(&self, id: &str, mut failure: Failure) -> Result<End> {
+        let log = self.log_path(id);
+        let stop = || self.stopping() || self.store.cancel_requested(id);
+        loop {
+            let decision = self.review(id, &failure, None, "");
+            if self.store.cancel_requested(id) {
+                return Ok(End::Cancelled);
+            }
+            let Some(decision) = decision else { return self.without_review(id, failure) };
+            let verdict = self
+                .apply(id, &failure, &decision)
+                .with_context(|| format!("{}; applying the review's decision", failure.why))?;
+            match verdict {
+                Verdict::Requeue(why, note) => return Ok(End::Requeue(why, note)),
+                Verdict::Fail(why) => bail!("{why}"),
+                Verdict::NoChange(reason) => return Ok(End::NoChange(reason)),
+                Verdict::RunChecks => {
+                    let ws = self.store.task(id)?.workspace.context("the task has no worktree to check")?;
+                    let ws = Path::new(&ws);
+                    procs::log_line(&log, "--- forgetrain: running the checks again without changes");
+                    match self.validate(ws, &log, &stop, self.cfg.validation.task_checks(), Stage::Task)? {
+                        Check::Pass => return Ok(End::Completed(gitops::rev(ws, "HEAD")?)),
+                        Check::Stopped => return Ok(self.stop_reason()),
+                        Check::Fail(f) => {
+                            failure.why = format!("{} (again when run a second time)", f.why);
+                            failure.check = Some(f.command);
+                            failure.output = f.output;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn without_review(&self, id: &str, failure: Failure) -> Result<End> {
+        let task = self.store.task(id)?;
+        if failure.conflict && task.full_runs() <= self.cfg.integration.conflict_retries as i64 {
+            self.discard_workspace(&task)?;
+            self.store.reset_branch(id)?;
+            return Ok(End::Requeue(failure.why, "merge conflict; retrying from the current code".into()));
+        }
+        bail!("{}", failure.why)
+    }
+
+    /// Ask a cheap read-only agent what to do about a failure of task `id`, on top of `base` (None:
+    /// the integration tip). The decision, or why there is none, is recorded. None means the old
+    /// behaviour applies: reviews are off or not affordable, or the answer cannot be used.
+    fn review(&self, id: &str, failure: &Failure, base: Option<&str>, others: &str) -> Option<Decision> {
+        if !self.cfg.integration.review {
+            return None;
+        }
+        let log = self.log_path(id);
+        let record = |kind: &str, note: String| {
+            procs::log_line(&log, &format!("--- {kind}: {note}"));
+            if let Err(e) = self.store.event(Some(id), None, kind, &note) {
+                eprintln!("[forgetrain] task {id}: {e:#}");
+            }
+        };
+        let task = match self.store.task(id) {
+            Ok(t) => t,
+            Err(e) => {
+                record("review_failed", format!("{e:#}"));
+                return None;
+            }
+        };
+        let skip = if task.recovery.reviews >= REVIEW_LIMIT {
+            Some(format!("the task was reviewed {} times already", task.recovery.reviews))
+        } else if self.limits_for(&task).0.budget_usd.is_some_and(|left| left <= 0.0) {
+            Some("the task's budget is exhausted".to_string())
+        } else {
+            self.daily_budget_reached().unwrap_or_else(|e| Some(format!("{e:#}")))
+        };
+        if let Some(why) = skip {
+            record("review_skipped", why);
+            return None;
+        }
+        let result = self.run_review(&task, failure, base, others);
+        let spent = self.store.task(id).map(|t| t.cost_usd - task.cost_usd).unwrap_or(0.0);
+        if spent > 0.0
+            && let Err(e) = self.store.update_recovery(id, |r| r.review_cost_usd += spent)
+        {
+            eprintln!("[forgetrain] task {id}: {e:#}");
+        }
+        let cost = if spent > 0.0 { format!(" ({})", usd(spent)) } else { String::new() };
+        match result {
+            Ok(d) => {
+                let mut note = format!("{}{cost}", d.action.name());
+                for (label, text) in [("reason", &d.reason), ("instruction", &d.instruction)] {
+                    if !text.is_empty() {
+                        note.push_str(&format!("; {label}: {text}"));
+                    }
+                }
+                record("review", note);
+                Some(d)
+            }
+            Err(e) => {
+                record("review_failed", format!("no decision{cost}: {e:#}"));
+                None
+            }
+        }
+    }
+
+    /// One run of the reviewer, in a throwaway worktree of the base. Its output goes to a log of its
+    /// own (`review-<id>`), apart from the task's.
+    fn run_review(&self, task: &Task, failure: &Failure, base: Option<&str>, others: &str) -> Result<Decision> {
+        let id = &task.id;
+        let i = &self.cfg.integration;
+        let limits = self.small_limits(task, &i.review_model, i.review_budget_usd)?;
+        let has_work = failure.work.is_some();
+        let actions: Vec<Action> = Action::ALL
+            .into_iter()
+            .filter(|a| match a {
+                Action::Fix => has_work,
+                Action::RepairConflict => {
+                    has_work && failure.conflict && i.conflict_repair && task.repairs <= i.conflict_retries as i64
+                }
+                Action::Flaky => failure.rerun && failure.check.is_some() && !task.recovery.flaky_used,
+                Action::Redo | Action::GiveUp | Action::NoChange => true,
+            })
+            .collect();
+        let ws = self.cfg.work_root(&self.root).join(format!("review-{id}"));
+        let base = {
+            let _g = self.git_lock.lock().unwrap();
+            let base = match base {
+                Some(b) => b.to_string(),
+                None => self.integration_tip()?.0,
+            };
+            gitops::remove_worktree(&self.root, &ws)?;
+            gitops::add_detached_worktree(&self.root, &ws, &base).context("creating review worktree")?;
+            base
+        };
+        let log = self.log_path(&format!("review-{id}"));
+        let result = (|| {
+            let diff = review::diff_summary(&self.root, &base, failure.work.as_deref());
+            let prompt = review::prompt(&Case {
+                task,
+                failure,
+                actions: &actions,
+                base_ref: self.cfg.project.base_ref(),
+                base: &base,
+                diff: &diff,
+                others,
+            });
+            let prompt_file = state_dir(&self.root).join("logs").join(format!("{id}.review.prompt.md"));
+            std::fs::write(&prompt_file, &prompt)?;
+            procs::log_line(&log, &format!("\n=== forgetrain: review started {} ===", crate::store::now()));
+            self.store.update_recovery(id, |r| r.reviews += 1)?;
+            let cfg = agent::read_only(&self.cfg.agent);
+            let stop = || self.stopping() || self.store.cancel_requested(id);
+            let run = match self.run_agent(&cfg, task, &ws, &prompt, &prompt_file, &log, limits, &stop)? {
+                AgentRun::Deferred(why) | AgentRun::LimitHit(why) => bail!("{why}"),
+                AgentRun::Ran(run) => run,
+            };
+            if !run.check(&log, cfg.timeout_minutes)? {
+                bail!("the review was stopped");
+            }
+            let said = run.result.and_then(|r| r.text).unwrap_or_else(|| {
+                let output = read_from(&log, run.offset);
+                split::unwrap_message(&output).unwrap_or(output)
+            });
+            let decision = review::parse(&said).context("the reviewer's answer has no usable JSON decision")?;
+            if !actions.contains(&decision.action) {
+                bail!("'{}' is not possible for this failure", decision.action.name());
+            }
+            Ok(decision)
+        })();
+        {
+            let _g = self.git_lock.lock().unwrap();
+            if let Err(e) = gitops::remove_worktree(&self.root, &ws) {
+                procs::log_line(&log, &format!("--- forgetrain: could not remove the review worktree: {e:#}"));
+            }
+        }
+        result
+    }
+
+    /// Prepare what a review decided; the caller changes the task's status accordingly.
+    fn apply(&self, id: &str, failure: &Failure, d: &Decision) -> Result<Verdict> {
+        let task = self.store.task(id)?;
+        let why = &failure.why;
+        let reason = if d.reason.is_empty() { "(no reason given)" } else { &d.reason };
+        let notes = if d.instruction.is_empty() { reason } else { &d.instruction };
+        let (next, note) = match d.action {
+            Action::GiveUp => return Ok(Verdict::Fail(format!("{why}; review: gave up: {reason}"))),
+            Action::NoChange => return Ok(Verdict::NoChange(format!("review: {reason}"))),
+            Action::Flaky => {
+                self.store.update_recovery(id, |r| r.flaky_used = true)?;
+                return Ok(Verdict::RunChecks);
+            }
+            Action::Fix => (format!("targeted fix: {notes}"), "review: applying a targeted fix"),
+            Action::RepairConflict => ("repair the conflict".to_string(), "review: repairing the merge conflict"),
+            Action::Redo => {
+                (format!("redo from scratch. Reviewer notes: {notes}"), "review: redoing it from the current code")
+            }
+        };
+        if self.limits_for(&task).0.budget_usd.is_some_and(|left| left <= 0.0) {
+            let name = d.action.name();
+            return Ok(Verdict::Fail(format!("{why}; review: {name}, but the task's budget is exhausted")));
+        }
+        let mut why = format!("{why}; review: {next}");
+        // The branch is discarded, so another ref keeps the work reachable.
+        if let Some(work) = &failure.work {
+            let kept = self.keep_work(id, work)?;
+            why.push_str(&format!("; the previous work is kept in branch {kept}"));
+        }
+        self.discard_workspace(&task)?;
+        self.store.reset_branch(id)?;
+        match (d.action, &failure.work) {
+            (Action::Fix, Some(work)) => {
+                let step = FixStep {
+                    work: work.clone(),
+                    instruction: d.instruction.clone(),
+                    failure: failure.describe(),
+                    conflict: failure.conflict,
+                };
+                self.store.update_recovery(id, |r| r.fix = Some(step))?;
+            }
+            (Action::RepairConflict, Some(work)) => self.store.set_repair(id, Some(work))?,
+            _ => {}
+        }
+        Ok(Verdict::Requeue(why, note.to_string()))
     }
 
     // ---------------------------------------------------------------- split
@@ -1790,6 +2141,7 @@ impl Engine {
             let mut attempt = 0;
             loop {
                 procs::log_line(log, &format!("--- {} check: {command}", stage.env()));
+                let offset = log_len(log);
                 let mut spec = procs::shell_spec(&v.shell, command, dir, log);
                 spec.env.extend(self.cfg.project.env.iter().map(|(k, v)| (k.clone(), v.clone())));
                 spec.env.push(("FORGETRAIN_STAGE".into(), stage.env().into()));
@@ -1811,7 +2163,8 @@ impl Engine {
                     procs::Outcome::Cancelled => return Ok(Check::Stopped),
                 };
                 if attempt >= v.flaky_retries {
-                    return Ok(Check::Fail(failure, command.clone()));
+                    let output = review::tail(&read_from(log, offset));
+                    return Ok(Check::Fail(CheckFailure { why: failure, command: command.clone(), output }));
                 }
                 attempt += 1;
                 procs::log_line(log, &format!("--- {failure}; retrying ({attempt}/{})", v.flaky_retries));
@@ -1820,11 +2173,23 @@ impl Engine {
         Ok(Check::Pass)
     }
 
+    /// Retry on request of the user: the task gets its full allowance of reviews again.
     pub fn retry(&self, id: &str, fresh: bool) -> Result<Task> {
+        let t = self.retryable(id)?;
+        self.store.update_recovery(&t.id, |r| (r.reviews, r.flaky_used) = (0, false))?;
+        self.requeue(&t.id, fresh)
+    }
+
+    fn retryable(&self, id: &str) -> Result<Task> {
         let t = self.store.task(id)?;
         if !matches!(t.status.as_str(), "failed" | "cancelled" | "no_change") {
             bail!("only failed, cancelled or no_change tasks can be retried (task {} is {})", t.id, t.status);
         }
+        Ok(t)
+    }
+
+    fn requeue(&self, id: &str, fresh: bool) -> Result<Task> {
+        let t = self.retryable(id)?;
         if fresh {
             self.discard_workspace(&t)?;
             self.store.reset_branch(&t.id)?;
@@ -2052,7 +2417,7 @@ impl Engine {
             }
         };
 
-        let requeued = self.settle(&tid, &assembly)?;
+        let (requeued, reviewed) = self.settle(&tid, &assembly, head.as_deref().unwrap_or(&start))?;
         let Assembly { accepted, rejected, redundant, deferred, .. } = assembly;
         for t in &accepted {
             self.store.set_train(&t.id, &tid)?;
@@ -2073,6 +2438,9 @@ impl Engine {
         }
         if requeued > 0 {
             details.push_str(&format!(", {requeued} requeued after a merge conflict"));
+        }
+        if reviewed > 0 {
+            details.push_str(&format!(", {reviewed} requeued by a review"));
         }
         if let Some(p) = &parent {
             details.push_str(&format!("; stacked on train {}", p.id));
@@ -2100,18 +2468,64 @@ impl Engine {
         Ok(Some(self.store.train(&tid)?))
     }
 
-    /// Apply what an assembly decided about the tasks it did not accept: reject (and maybe requeue),
-    /// defer, or mark as already merged. Returns how many were requeued.
-    fn settle(&self, tid: &str, out: &Assembly) -> Result<usize> {
-        let mut requeued = 0;
+    /// Apply what an assembly decided about the tasks it did not accept: reject (and maybe requeue,
+    /// as a review of the failure on top of `tip` says), defer, or mark as already merged. Returns how
+    /// many were requeued after a merge conflict, and how many for another reason.
+    fn settle(&self, tid: &str, out: &Assembly, tip: &str) -> Result<(usize, usize)> {
+        let (mut requeued, mut reviewed) = (0, 0);
+        let others: Vec<String> = out.accepted.iter().map(|t| format!("{} {}", t.id, t.title)).collect();
+        let others = others.join("\n");
         for (t, why) in &out.rejected {
             let mut why = format!("rejected by train {tid}: {why}");
+            let conflict = out.conflicted.contains_key(&t.id);
+            let check = out.failures.get(&t.id);
+            let failure = Failure {
+                why: why.clone(),
+                check: check.map(|f| f.command.clone()).filter(|c| !c.is_empty()),
+                output: check.map(|f| f.output.clone()).unwrap_or_default(),
+                conflicts: out.conflicted.get(&t.id).cloned().unwrap_or_default(),
+                conflict,
+                work: t.head_commit.clone(),
+                rerun: check.is_some(),
+            };
+            if let Some(decision) = self.review(&t.id, &failure, Some(tip), &others) {
+                let verdict = self.apply(&t.id, &failure, &decision).unwrap_or_else(|e| {
+                    Verdict::Fail(format!("{why}; the review's decision could not be applied: {e:#}"))
+                });
+                match verdict {
+                    Verdict::Fail(why) => {
+                        self.store.transition(&t.id, "failed", Some(&why))?;
+                    }
+                    Verdict::NoChange(reason) => {
+                        self.store.transition_requeuing(&t.id, "failed", Some(&why))?;
+                        self.store.transition(&t.id, "no_change", Some(&reason))?;
+                        self.retire_worktree(&t.id, "no_change");
+                    }
+                    Verdict::RunChecks => {
+                        self.store.transition_requeuing(&t.id, "failed", Some(&why))?;
+                        self.store.transition(&t.id, "completed", None)?;
+                        let note = "review: flaky check; a later train runs it again";
+                        self.store.event(Some(&t.id), Some(tid), "requeued", note)?;
+                        reviewed += 1;
+                    }
+                    Verdict::Requeue(next, note) => {
+                        self.store.transition_requeuing(&t.id, "failed", Some(&why))?;
+                        self.store.transition(&t.id, "ready", Some(&next))?;
+                        self.store.event(Some(&t.id), Some(tid), "requeued", &note)?;
+                        if conflict {
+                            requeued += 1;
+                        } else {
+                            reviewed += 1;
+                        }
+                    }
+                }
+                continue;
+            }
             // A conflict is not the agent's fault: repair it, or redo the task on top of the code it
             // conflicted with.
-            let conflict = out.conflicted.contains(&t.id);
             let retries = self.cfg.integration.conflict_retries as i64;
             let mut repair = conflict && self.cfg.integration.conflict_repair && t.repairs <= retries;
-            let mut requeue = repair || (conflict && t.attempts - t.repairs <= retries);
+            let mut requeue = repair || (conflict && t.full_runs() <= retries);
             let mut work = None;
             if requeue {
                 // Requeuing discards the branch, so another ref keeps the work reachable.
@@ -2136,7 +2550,7 @@ impl Engine {
                     self.store.transition(&t.id, "ready", None)?;
                     "merge conflict; repairing it"
                 } else {
-                    self.retry(&t.id, true)?;
+                    self.requeue(&t.id, true)?;
                     "merge conflict; retrying from the current code"
                 };
                 self.store.event(Some(&t.id), Some(tid), "requeued", note)?;
@@ -2159,7 +2573,7 @@ impl Engine {
                 self.retire_merged(t, &base);
             }
         }
-        Ok(requeued)
+        Ok((requeued, reviewed))
     }
 
     /// Returns None when interrupted by shutdown.
@@ -2170,7 +2584,8 @@ impl Engine {
             accepted: vec![],
             rejected: vec![],
             redundant: vec![],
-            conflicted: HashSet::new(),
+            conflicted: HashMap::new(),
+            failures: HashMap::new(),
             deferred: vec![],
         };
 
@@ -2201,7 +2616,7 @@ impl Engine {
                             if !c.files.is_empty() {
                                 why.push_str(&format!(" in: {}", c.files.join(", ")));
                             }
-                            out.conflicted.insert(t.id.clone());
+                            out.conflicted.insert(t.id.clone(), c.files.clone());
                             out.rejected.push((t.clone(), why));
                         }
                     }
@@ -2220,15 +2635,15 @@ impl Engine {
 
         // 2. One full run of the train checks for the whole batch.
         let train_checks = self.cfg.validation.train_checks();
-        let why = match self.validate(ws, log, &stop, train_checks, Stage::Train)? {
+        let failure = match self.validate(ws, log, &stop, train_checks, Stage::Train)? {
             Check::Pass => {
                 out.accepted = merged;
                 return Ok(Some(out));
             }
             Check::Stopped => return Ok(None),
-            Check::Fail(why, cmd) => (why, cmd),
+            Check::Fail(failure) => failure,
         };
-        let (why, failed_cmd) = why;
+        let (why, failed_cmd) = (failure.why.clone(), failure.command.clone());
         procs::log_line(log, &format!("--- batch failed: {why}"));
 
         // 3. Find the culprits.
@@ -2236,6 +2651,7 @@ impl Engine {
         if mode == "none" || merged.len() == 1 {
             let reason =
                 if merged.len() == 1 { why.clone() } else { format!("batch failed ({why}); isolation = none") };
+            out.failures.extend(merged.iter().map(|t| (t.id.clone(), failure.clone())));
             out.rejected.extend(merged.into_iter().map(|t| (t, reason.clone())));
             gitops::git(ws, &["reset", "--hard", "-q", &floor])?;
             return Ok(Some(out));
@@ -2254,7 +2670,8 @@ impl Engine {
             memo: HashMap::new(),
             accepted: vec![],
             rejected: vec![],
-            last_failure: why.clone(),
+            last_failure: failure,
+            failures: HashMap::new(),
             runs: 0,
             stage: if explicit.is_some() && !same_checks { Stage::Isolation } else { Stage::Train },
         };
@@ -2274,8 +2691,9 @@ impl Engine {
                     }
                     Some(true) => st.accepted.push(t.clone()),
                     Some(false) => {
-                        let reason = st.last_failure.clone();
+                        let reason = st.last_failure.why.clone();
                         procs::log_line(log, &format!("--- reject {}: {reason}", t.id));
+                        st.failures.insert(t.id.clone(), st.last_failure.clone());
                         st.rejected.push((t.clone(), reason));
                     }
                 }
@@ -2309,11 +2727,13 @@ impl Engine {
             match self.validate(ws, log, &stop, train_checks, Stage::Train)? {
                 Check::Pass => out.accepted = accepted,
                 Check::Stopped => return Ok(None),
-                Check::Fail(why, _) => {
+                Check::Fail(f) => {
                     let reason = format!(
-                        "full train checks failed after isolation ({why}); the failure may come from an \
-                         interaction between tasks or a flaky test"
+                        "full train checks failed after isolation ({}); the failure may come from an \
+                         interaction between tasks or a flaky test",
+                        f.why
                     );
+                    st.failures.extend(accepted.iter().map(|t| (t.id.clone(), f.clone())));
                     rejected.extend(accepted.into_iter().map(|t| (t, reason.clone())));
                     gitops::git(ws, &["reset", "--hard", "-q", &floor])?;
                 }
@@ -2322,6 +2742,7 @@ impl Engine {
             out.accepted = accepted;
         }
         out.rejected.extend(rejected);
+        out.failures = st.failures;
         Ok(Some(out))
     }
 
@@ -2369,7 +2790,7 @@ impl Engine {
         procs::log_line(st.log, &format!("--- testing {} task(s) alone, {workers} at a time", merged.len()));
         let queue = Mutex::new(merged.iter().cloned().collect::<std::collections::VecDeque<Task>>());
         // Per task: None = stopped by shutdown, Some(Err(reason)) = fails alone.
-        type Alone = Option<std::result::Result<(), String>>;
+        type Alone = Option<std::result::Result<(), CheckFailure>>;
         let results: Mutex<Vec<(Task, Alone)>> = Mutex::new(vec![]);
         let floor = st.floor.clone();
         let log = st.log.to_path_buf();
@@ -2387,10 +2808,13 @@ impl Engine {
                                 continue;
                             }
                             let r = match self.build(dir, floor, std::slice::from_ref(&t))? {
-                                Some(_) => Some(Err("merge conflict with the base".to_string())),
+                                Some(_) => {
+                                    let why = "merge conflict with the base".to_string();
+                                    Some(Err(CheckFailure { why, ..Default::default() }))
+                                }
                                 None => match self.validate(dir, log, &|| self.stopping(), checks, stage)? {
                                     Check::Pass => Some(Ok(())),
-                                    Check::Fail(why, _) => Some(Err(why)),
+                                    Check::Fail(f) => Some(Err(f)),
                                     Check::Stopped => None,
                                 },
                             };
@@ -2432,9 +2856,10 @@ impl Engine {
         for (t, r) in results {
             match r {
                 Some(Ok(())) => passing.push(t),
-                Some(Err(why)) => {
-                    procs::log_line(st.log, &format!("--- reject {}: {why}", t.id));
-                    st.rejected.push((t, why));
+                Some(Err(f)) => {
+                    procs::log_line(st.log, &format!("--- reject {}: {}", t.id, f.why));
+                    st.rejected.push((t.clone(), f.why.clone()));
+                    st.failures.insert(t.id, f);
                 }
                 None => unreachable!(),
             }
@@ -2480,7 +2905,8 @@ impl Engine {
         let floor = st.floor.clone();
         if let Some(conflict) = self.build(st.ws, &floor, set)? {
             procs::log_line(st.log, &format!("--- test [{ids}]: merge conflict at {conflict}"));
-            st.last_failure = format!("merge conflict at task {conflict}");
+            let why = format!("merge conflict at task {conflict}");
+            st.last_failure = CheckFailure { why, ..Default::default() };
             st.memo.insert(key, false);
             return Ok(Some(false));
         }
@@ -2489,8 +2915,8 @@ impl Engine {
         let result = match self.validate(st.ws, st.log, &|| self.stopping(), checks, st.stage)? {
             Check::Pass => true,
             Check::Stopped => return Ok(None),
-            Check::Fail(why, _) => {
-                st.last_failure = why;
+            Check::Fail(f) => {
+                st.last_failure = f;
                 false
             }
         };
@@ -2503,9 +2929,10 @@ impl Engine {
     /// using O(k log n) check runs for k culprits. Returns true if stopped by shutdown.
     fn bisect(&self, st: &mut Isolation, set: Vec<Task>, checks: &[String]) -> Result<bool> {
         if set.len() == 1 {
-            let reason = st.last_failure.clone();
+            let reason = st.last_failure.why.clone();
             let t = set.into_iter().next().unwrap();
             procs::log_line(st.log, &format!("--- reject {}: {reason}", t.id));
+            st.failures.insert(t.id.clone(), st.last_failure.clone());
             st.rejected.push((t, reason));
             return Ok(false);
         }
@@ -2535,11 +2962,17 @@ impl Engine {
     /// Point `forgetrain/prev-<id>` at the task's branch, so a redo does not lose the work.
     fn keep_previous(&self, t: &Task) -> Result<(String, String)> {
         let branch = t.branch.as_deref().ok_or_else(|| anyhow!("task {} has no branch", t.id))?;
-        let kept = format!("forgetrain/prev-{}", t.id);
-        let _g = self.git_lock.lock().unwrap();
         let head = gitops::rev(&self.root, branch)?;
-        gitops::git(&self.root, &["update-ref", &format!("refs/heads/{kept}"), &head])?;
+        let kept = self.keep_work(&t.id, &head)?;
         Ok((kept, head))
+    }
+
+    /// Point `forgetrain/prev-<id>` at `commit`.
+    fn keep_work(&self, id: &str, commit: &str) -> Result<String> {
+        let kept = format!("forgetrain/prev-{id}");
+        let _g = self.git_lock.lock().unwrap();
+        gitops::git(&self.root, &["update-ref", &format!("refs/heads/{kept}"), commit])?;
+        Ok(kept)
     }
 
     /// Discard an accepted candidate (and every train stacked on it): its tasks go back to
@@ -2599,12 +3032,12 @@ impl Engine {
                 return false;
             }
             t.start_commit.as_deref().is_some_and(carries_lost)
-                || t.repair.as_deref().is_some_and(carries_lost)
+                || t.pending_work().is_some_and(carries_lost)
                 || t.start_commit.as_deref().is_some_and(|s| {
                     dropped_only(s) && heads.iter().any(|h| gitops::is_ancestor(&self.root, s, h))
                 })
-                // Work waiting for a repair has no start commit: look at what it shares with the candidates.
-                || t.repair.as_deref().is_some_and(|work| {
+                // Work waiting for a repair or fix has no start commit: look at what it shares with the candidates.
+                || t.pending_work().is_some_and(|work| {
                     heads.iter().any(|h| {
                         gitops::git(&self.root, &["merge-base", work, h]).is_ok_and(|shared| dropped_only(&shared))
                     })
@@ -2632,7 +3065,7 @@ impl Engine {
                         self.store.transition(&t.id, "completed", Some(reason))?;
                     }
                     self.store.transition_requeuing(&t.id, "failed", Some(reason))?;
-                    self.retry(&t.id, true)?;
+                    self.requeue(&t.id, true)?;
                 }
                 "failed" | "cancelled" | "ready" | "backlog" => {
                     self.discard_workspace(&current)?;
@@ -3301,6 +3734,10 @@ pub fn task_json(t: &Task) -> Value {
 }
 
 /// Log contents written after byte `offset` (lossy UTF-8).
+fn log_len(path: &Path) -> u64 {
+    std::fs::metadata(path).map(|m| m.len()).unwrap_or(0)
+}
+
 fn read_from(path: &Path, offset: u64) -> String {
     use std::io::{Read, Seek, SeekFrom};
     let Ok(mut f) = File::open(path) else { return String::new() };

@@ -3,6 +3,8 @@ rem Fake coding agent for ForgeTrain end-to-end tests. Behaviour depends on the 
 rem Like Claude Code with --output-format json, it ends with a JSON result line carrying the cost.
 more > prompt-received.txt
 set "T=%FORGETRAIN_TASK_TITLE%"
+findstr /c:"You are reviewing a failed ForgeTrain task" prompt-received.txt >NUL && goto review
+findstr /c:"You are fixing a failed ForgeTrain task" prompt-received.txt >NUL && goto fix
 findstr /c:"You are resolving a merge conflict" prompt-received.txt >NUL && goto repair
 if not "%T:SPLIT-BAD=%"=="%T%" goto splitbad
 if not "%T:SPLIT=%"=="%T%" goto split
@@ -13,6 +15,7 @@ if not "%T:ALREADY=%"=="%T%" goto already
 if not "%T:LIMIT=%"=="%T%" goto limit
 if not "%T:FLAG-A=%"=="%T%" (echo a> a.flag& goto done)
 if not "%T:FLAG-B=%"=="%T%" (echo b> b.flag& goto done)
+if not "%T:REVIEW-=%"=="%T%" goto reviewable
 if not "%T:CONFLICT=%"=="%T%" (echo %FORGETRAIN_TASK_ID%> shared.txt& goto done)
 if not "%T:APPEND=%"=="%T%" goto append
 move /Y prompt-received.txt task-%FORGETRAIN_TASK_ID%.txt >NUL
@@ -61,3 +64,28 @@ echo.
 echo model=%FORGETRAIN_MODEL% budget=%FORGETRAIN_BUDGET_USD%
 echo {"type":"result","total_cost_usd":0.25,"is_error":false,"result":"fake repair"}
 exit /b 0
+:review
+rem The decision depends on the task title; any other task gets none.
+type prompt-received.txt
+del prompt-received.txt
+echo.
+echo model=%FORGETRAIN_MODEL% budget=%FORGETRAIN_BUDGET_USD%
+if not "%T:REVIEW-FIX=%"=="%T%" echo {"type":"result","total_cost_usd":0.25,"is_error":false,"result":"{\"action\": \"fix\", \"reason\": \"mostly right\", \"instruction\": \"REVIEWER-NOTES: delete broken.flag\"}"}
+if not "%T:REVIEW-REDO=%"=="%T%" echo {"type":"result","total_cost_usd":0.25,"is_error":false,"result":"{\"action\": \"redo\", \"reason\": \"wrong approach\", \"instruction\": \"REVIEWER-NOTES: do not create broken.flag\"}"}
+if not "%T:REVIEW-GIVEUP=%"=="%T%" echo {"type":"result","total_cost_usd":0.25,"is_error":false,"result":"{\"action\": \"give_up\", \"reason\": \"REVIEWER-SAYS the task contradicts itself\"}"}
+if not "%T:REVIEW-FLAKY=%"=="%T%" echo {"type":"result","total_cost_usd":0.25,"is_error":false,"result":"{\"action\": \"flaky\", \"reason\": \"timing\"}"}
+exit /b 0
+:fix
+rem Targeted fix: echo the prompt and remove what breaks the check (unless STILLBROKEN).
+type prompt-received.txt
+del prompt-received.txt
+if not "%T:STILLBROKEN=%"=="%T%" (echo tried> attempt.txt) else (if exist broken.flag del broken.flag)
+echo.
+echo model=%FORGETRAIN_MODEL% budget=%FORGETRAIN_BUDGET_USD%
+echo {"type":"result","total_cost_usd":0.25,"is_error":false,"result":"fake fix"}
+exit /b 0
+:reviewable
+rem Breaks the check until the reviewer's notes reach it.
+findstr /c:"REVIEWER-NOTES" prompt-received.txt >NUL || echo x> broken.flag
+echo done> work-%FORGETRAIN_TASK_ID%.txt
+goto done

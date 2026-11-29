@@ -13,6 +13,7 @@ mod mcp;
 mod overlap;
 mod procs;
 mod remote;
+mod review;
 mod server;
 mod split;
 mod store;

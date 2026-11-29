@@ -1,7 +1,7 @@
 use crate::epics::{self, Graph, Progress};
 use anyhow::{Result, anyhow, bail};
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -34,6 +34,37 @@ pub struct NewSubtask {
     /// See [`Task::execution`] and [`Task::execution_reason`].
     pub execution: Option<&'static str>,
     pub execution_reason: Option<String>,
+}
+
+/// What reviews of a task's failures did and left to do.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Recovery {
+    /// Reviews since the user last retried the task.
+    pub reviews: u32,
+    /// A review already had the checks run again.
+    pub flaky_used: bool,
+    /// Runs of the task that were targeted fixes (they are counted in `attempts` too).
+    pub fix_runs: i64,
+    /// Set while the task's next run is a targeted fix instead of a full attempt.
+    pub fix: Option<FixStep>,
+    /// Part of the task's cost spent on reviews and on targeted fixes (USD).
+    pub review_cost_usd: f64,
+    pub fix_cost_usd: f64,
+}
+
+/// A targeted fix a review asked for.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FixStep {
+    /// Commit holding the work to fix.
+    pub work: String,
+    /// What the reviewer said to change.
+    pub instruction: String,
+    /// What failed, with the last lines of its output.
+    pub failure: String,
+    /// The work has a merge conflict, so a failed fix may still be followed by a redo.
+    pub conflict: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -78,6 +109,7 @@ pub struct Task {
     pub repair: Option<String>,
     /// Runs of the task that were conflict repairs (they are counted in `attempts` too).
     pub repairs: i64,
+    pub recovery: Recovery,
     /// Files its branch changed, as of the latest run that changed any.
     pub files: Vec<String>,
     /// Files changed by any of its runs, to predict what the next one touches.
@@ -99,6 +131,16 @@ pub struct Task {
 }
 
 impl Task {
+    /// Runs that were a full attempt at the task: neither conflict repairs nor targeted fixes.
+    pub fn full_runs(&self) -> i64 {
+        self.attempts - self.repairs - self.recovery.fix_runs
+    }
+
+    /// Commit holding work that the next run builds on (a conflict repair or a targeted fix).
+    pub fn pending_work(&self) -> Option<&str> {
+        self.repair.as_deref().or_else(|| self.recovery.fix.as_ref().map(|f| f.work.as_str()))
+    }
+
     /// The derived status of an epic, the stored one for other tasks.
     pub fn effective_status(&self) -> &str {
         self.derived_status.as_deref().unwrap_or(&self.status)
@@ -178,7 +220,7 @@ pub fn transition_allowed(from: &str, to: &str) -> bool {
             | ("completed", "failed") // rejected by an integration train
             | ("failed", "ready")
             | ("failed", "cancelled") // closed by the user without retrying
-            | ("failed" | "cancelled", "completed") // re-integrated: its work is fine
+            | ("failed" | "cancelled", "completed") // re-integrated: its work is fine; a review may blame a flaky check
             | ("cancelled", "ready")
             // nothing to do: the agent found the task already solved, or the user resolved it
             | ("running", "no_change")
@@ -192,7 +234,7 @@ pub struct Store {
     path: PathBuf,
 }
 
-const TASK_COLS: &str = "id,title,description,status,branch,workspace,head_commit,train_id,attempts,last_error,cancel_requested,created_at,updated_at,started_at,finished_at,start_commit,source,ext_id,ext_url,model,max_budget_usd,labels,cost_usd,account,priority,parent_id,(SELECT json_group_array(depends_on) FROM task_deps WHERE task_id=tasks.id),repair,repairs,files,touched_files,execution,execution_reason,ran_on,ran_reason";
+const TASK_COLS: &str = "id,title,description,status,branch,workspace,head_commit,train_id,attempts,last_error,cancel_requested,created_at,updated_at,started_at,finished_at,start_commit,source,ext_id,ext_url,model,max_budget_usd,labels,cost_usd,account,priority,parent_id,(SELECT json_group_array(depends_on) FROM task_deps WHERE task_id=tasks.id),repair,repairs,files,touched_files,execution,execution_reason,ran_on,ran_reason,recovery";
 
 fn map_task(r: &Row<'_>) -> rusqlite::Result<Task> {
     Ok(Task {
@@ -231,6 +273,7 @@ fn map_task(r: &Row<'_>) -> rusqlite::Result<Task> {
         execution_reason: r.get(32)?,
         ran_on: r.get(33)?,
         ran_reason: r.get(34)?,
+        recovery: r.get::<_, Option<String>>(35)?.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default(),
         derived_status: None,
         progress: None,
     })
@@ -440,6 +483,7 @@ impl Store {
             ("tasks", "execution_reason", "TEXT"),
             ("tasks", "ran_on", "TEXT"),
             ("tasks", "ran_reason", "TEXT"),
+            ("tasks", "recovery", "TEXT"),
             ("events", "train_id", "TEXT"),
             ("trains", "parent", "TEXT"),
         ];
@@ -814,8 +858,8 @@ impl Store {
 
     pub fn reset_branch(&self, id: &str) -> Result<()> {
         self.conn()?.execute(
-            "UPDATE tasks SET branch=NULL, workspace=NULL, head_commit=NULL, start_commit=NULL, repair=NULL, updated_at=?2
-             WHERE id=?1",
+            "UPDATE tasks SET branch=NULL, workspace=NULL, head_commit=NULL, start_commit=NULL, repair=NULL,
+             recovery=json_remove(recovery, '$.fix'), updated_at=?2 WHERE id=?1",
             params![id, now()],
         )?;
         Ok(())
@@ -830,6 +874,18 @@ impl Store {
     /// Count a run of the task as a conflict repair.
     pub fn count_repair(&self, id: &str) -> Result<()> {
         self.conn()?.execute("UPDATE tasks SET repairs=repairs+1 WHERE id=?1", [id])?;
+        Ok(())
+    }
+
+    /// Change the task's [`Recovery`] record.
+    pub fn update_recovery(&self, id: &str, change: impl FnOnce(&mut Recovery)) -> Result<()> {
+        let t = self.task(id)?;
+        let mut recovery = t.recovery;
+        change(&mut recovery);
+        self.conn()?.execute(
+            "UPDATE tasks SET recovery=?2, updated_at=?3 WHERE id=?1",
+            params![t.id, serde_json::to_string(&recovery)?, now()],
+        )?;
         Ok(())
     }
 
