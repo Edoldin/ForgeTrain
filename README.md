@@ -501,7 +501,7 @@ environment, push or session start), the task runs local with a `cloud_fallback`
 | `forgetrain stop [--all]` / `forgetrain open` | Stop serving this repository (or everything) / open its dashboard |
 | `forgetrain projects [--json]` | Repositories served by the running server |
 | `forgetrain task add TITLE [-d TEXT] [--ready] [--model M] [--budget USD] [--label L] [--priority N] [--parent ID] [--depends-on ID] [--execution local\|cloud\|auto]` | Add a task, optionally as a subtask and after other tasks |
-| `forgetrain task edit ID [--model M] [--budget USD] [--label L] [--priority N] [--parent ID] [--depends-on ID] [--execution local\|cloud\|auto]` | Change model, budget, labels, priority, epic, dependencies (`""` clears) or where it runs |
+| `forgetrain task edit ID [--title T] [--description TEXT\|--description-file FILE] [--model M] [--budget USD] [--label L] [--priority N] [--parent ID] [--depends-on ID] [--execution local\|cloud\|auto]` | Change title, description (backlog, ready, failed, cancelled and running tasks; a running one uses it in its next attempt), model, budget, labels, priority, epic, dependencies (`""` clears) or where it runs |
 | `forgetrain task split ID [--ready]` | Break a task into subtasks with a read-only agent |
 | `forgetrain task list [--status S] [--json]` | List tasks, subtasks indented under their epic |
 | `forgetrain task show ID` / `task log ID` | Details, dependencies, subtasks with progress, history / full log |

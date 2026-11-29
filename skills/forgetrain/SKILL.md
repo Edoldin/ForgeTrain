@@ -42,7 +42,7 @@ claude mcp add forgetrain -- forgetrain mcp
 ```
 
 Tools: `forgetrain_status`, `forgetrain_add_task`, `forgetrain_list_tasks`, `forgetrain_show_task`,
-`forgetrain_task_action` (ready, backlog, retry, retry-fresh, cancel, resolve, execution-local/cloud/auto), `forgetrain_split_task`,
+`forgetrain_task_action` (ready, backlog, retry, retry-fresh, cancel, resolve, edit with `title`/`description`, execution-local/cloud/auto), `forgetrain_split_task`,
 `forgetrain_import_tickets`, `forgetrain_list_trains`, `forgetrain_start_server`.
 
 ## 4. CLI equivalents

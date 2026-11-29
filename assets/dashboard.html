@@ -242,6 +242,9 @@ dialog { width: min(1000px, 94vw); height: min(80vh, 900px); border: 1px solid v
 dialog::backdrop { background: rgba(0,0,0,.45); }
 dialog .head { display: flex; align-items: center; gap: 10px; padding: 10px 14px; border-bottom: 1px solid var(--line); }
 dialog pre { margin: 0; padding: 12px 14px; font-family: var(--mono); font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; overflow: auto; height: calc(100% - 50px); }
+#editDlg[open] { display: flex; flex-direction: column; }
+#editForm { display: flex; flex: 1; flex-direction: column; gap: 8px; min-height: 0; padding: 12px 14px; }
+#editForm textarea { flex: 1; font-family: var(--mono); font-size: 12px; }
 
 /* Settings */
 #settingsFields { margin-bottom: 12px; display: grid; gap: 12px; }
@@ -441,6 +444,17 @@ button.help { flex: none; width: 18px; height: 18px; padding: 0; border-radius: 
   <div class="head"><b id="logTitle">Log</b><div class="spacer"></div><label class="small"><input type="checkbox" id="follow" checked> follow</label><button id="logClose">Close</button></div>
   <pre id="logBody" tabindex="0"></pre>
 </dialog>
+<dialog id="editDlg" aria-labelledby="editHeading">
+  <div class="head"><b id="editHeading">Edit task</b><div class="spacer"></div><button type="button" id="editClose">Cancel</button><button type="submit" form="editForm" class="primary" id="editSave">Save</button></div>
+  <form id="editForm" novalidate>
+    <div class="small" id="editNote" hidden>This task is running: the change applies to its next attempt.</div>
+    <div class="err" id="editError" role="alert" hidden></div>
+    <label for="editTitle">Title</label>
+    <input type="text" id="editTitle" autocomplete="off">
+    <label for="editDesc">Description</label>
+    <textarea id="editDesc"></textarea>
+  </form>
+</dialog>
 <script>
 const STATUSES = ["backlog","ready","running","completed","integrable","merged","no_change","failed","cancelled"];
 const LABELS = { no_change: "no change" };
@@ -629,8 +643,41 @@ function actionsFor(t, waits) {
   return main.join("");
 }
 
+// ---------------------------------------------------------------- editing a task
+let editing = null; // the task as it was when the dialog opened
+function openEdit(id) {
+  editing = allTasks?.find(t => t.id === id);
+  if (!editing) return;
+  $("editHeading").textContent = `Edit task ${id}`;
+  $("editTitle").value = editing.title;
+  $("editDesc").value = editing.description;
+  // What the fields hold now (they normalize line breaks), to send only what the user changes.
+  editing = { id, title: $("editTitle").value, description: $("editDesc").value, status: editing.status };
+  $("editNote").hidden = editing.status !== "running";
+  $("editError").hidden = true;
+  $("editSave").disabled = false;
+  $("editDlg").showModal();
+}
+async function saveEdit(ev) {
+  ev.preventDefault();
+  const { id } = editing, body = {};
+  if ($("editTitle").value !== editing.title) body.title = $("editTitle").value;
+  if ($("editDesc").value !== editing.description) body.description = $("editDesc").value;
+  if (!Object.keys(body).length) { $("editDlg").close(); return; }
+  $("editSave").disabled = true;
+  try {
+    await api(`/api/tasks/${id}/edit`, { method: "POST", body: JSON.stringify(body) });
+    $("editDlg").close();
+    refresh();
+  } catch (e) {
+    // Shown in the dialog (the page banner is behind it), which keeps what was typed.
+    $("editError").textContent = e.message; $("editError").hidden = false;
+  } finally { $("editSave").disabled = false; }
+}
+
 // ---------------------------------------------------------------- epics and dependencies
 const DONE = ["integrable","merged","no_change"];
+const EDITABLE = ["backlog","ready","running","failed","cancelled"]; // title and description
 // What a task is really doing: epics (tasks with subtasks) have a status derived from them.
 function stateOf(t) { return t.derived_status || t.status; }
 // "blocked" has no filter of its own: it counts and is filtered as failed.
@@ -721,7 +768,8 @@ function taskRow(t, tree) {
   const files = t.files || [];
   const changed = files.length ? `<span class="small"${tip("files", `task-${t.id}-files`, files.join("\n"))}>${files.length} ${files.length === 1 ? "file" : "files"} changed</span>` : "";
   const sub = [ticket, t.branch ? `<span class="mono small">${esc(t.branch)}</span>` : "", changed,
-    t.attempts > 0 || t.cost_usd > 0 || t.progress ? `<button class="link" data-log="${t.id}" data-name="${esc(t.title)}">View log</button>` : ""].filter(Boolean).join("");
+    t.attempts > 0 || t.cost_usd > 0 || t.progress ? `<button class="link" data-log="${t.id}" data-name="${esc(t.title)}">View log</button>` : "",
+    EDITABLE.includes(t.status) ? `<button class="link" data-edit="${t.id}" aria-label="Edit task ${t.id}"${tip("", `task-${t.id}-edit`, "Change its title and description.")}>Edit</button>` : ""].filter(Boolean).join("");
   const cost = t.cost_usd > 0 ? `<div${tip("cost", `task-${t.id}-cost`)}>${money(t.cost_usd)}${t.max_budget_usd ? ` / ${money(t.max_budget_usd)}` : ""}</div>` : "";
   const waits = tree.waits.length ? `<div class="waits small">waits for ${tree.waits.map(id => {
     const d = tree.byId.get(id);
@@ -1732,7 +1780,7 @@ $("legendClose").onclick = () => $("legendDlg").close();
 document.addEventListener("click", (ev) => {
   // Close an open action menu when clicking elsewhere.
   document.querySelectorAll("details.menu[open]").forEach(m => { if (!m.contains(ev.target)) m.open = false; });
-  const el = ev.target.closest("[data-act],[data-log],[data-trainlog],[data-droptrain],[data-filter],[data-chip],[data-showall],[data-project],[data-acct],[data-install],[data-github],[data-copy],[data-epic]");
+  const el = ev.target.closest("[data-act],[data-log],[data-trainlog],[data-droptrain],[data-filter],[data-chip],[data-showall],[data-project],[data-acct],[data-install],[data-github],[data-copy],[data-epic],[data-edit]");
   if (!el) return;
   if (el.dataset.epic) { toggleEpic(el.dataset.epic); return; }
   if (el.dataset.copy) { copyText(el.dataset.copy).then(() => { el.textContent = "copied"; setTimeout(() => el.textContent = "copy", 1500); }).catch(() => {}); return; }
@@ -1798,6 +1846,7 @@ document.addEventListener("click", (ev) => {
           .then(() => { refresh(); openLog(`/api/tasks/${id}/log`, `Task ${id} · split`); }).catch(showError);
     } else act(el.dataset.id, el.dataset.act);
   }
+  else if (el.dataset.edit) openEdit(el.dataset.edit);
   else if (el.dataset.log) openLog(`/api/tasks/${el.dataset.log}/log`, `Task ${el.dataset.log} · ${el.dataset.name}`);
   else if (el.dataset.droptrain) {
     if (confirm(`Drop train ${el.dataset.droptrain}? Its tasks (and those of trains stacked on it) go back to completed.`))
@@ -1882,6 +1931,8 @@ for (const type of ["input", "change"]) $("settingsFields").addEventListener(typ
 });
 $("settingsReset").onclick = discardSettings;
 $("logClose").onclick = () => $("logDlg").close();
+$("editClose").onclick = () => $("editDlg").close();
+$("editForm").addEventListener("submit", saveEdit);
 $("logDlg").addEventListener("close", () => logTarget = null);
 $("newTask").addEventListener("submit", async (ev) => {
   ev.preventDefault();
