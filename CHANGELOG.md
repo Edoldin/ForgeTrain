@@ -8,6 +8,11 @@ configuration keys but existing `ForgeTrain.toml` files keep working.
 Makes the pipeline work for large projects (slow test suites, remote-first workflows) without workarounds.
 
 ### Added
+- **Edit a task's title and description** after creating it: `forgetrain task edit ID --title ...
+  --description ...` (or `--description-file FILE`), the `edit` action of the MCP
+  `forgetrain_task_action` tool and an **Edit** button on the task in the dashboard. Allowed for backlog,
+  ready, failed, cancelled and running tasks (a running task uses the change in its next attempt); the
+  history records the old title.
 - **Live usage without spending tokens**: Codex limits come from `codex app-server`
   (`account/rateLimits/read`, what `/status` shows), falling back to the last session's figures with their
   age; Grok's from `grok usage --json` when available. The logins the installed CLIs already have appear as

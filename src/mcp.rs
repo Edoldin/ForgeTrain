@@ -2,6 +2,7 @@
 //! Lets coding agents (Claude Code, Codex, Cursor, ...) manage the ForgeTrain queue.
 
 use crate::engine::Engine;
+use crate::store::RUNNING_EDIT_NOTE;
 use crate::{procs, server};
 use anyhow::{Result, anyhow};
 use serde_json::{Value, json};
@@ -49,13 +50,15 @@ fn tools() -> Value {
         },
         {
             "name": "forgetrain_task_action",
-            "description": "Change a task: ready (queue it), backlog, retry (keep previous work), retry-fresh (discard branch), retry-smart (whichever of retry, retry-fresh or reintegrate fits the failure), reintegrate (no agent: rebase a branch that failed for an external reason, such as a merge conflict, and mark it completed), cancel (also closes a failed task), resolve (close it as needing no change, e.g. already solved; optional reason), execution-local / execution-cloud / execution-auto (where it runs).",
+            "description": "Change a task: ready (queue it), backlog, retry (keep previous work), retry-fresh (discard branch), retry-smart (whichever of retry, retry-fresh or reintegrate fits the failure), reintegrate (no agent: rebase a branch that failed for an external reason, such as a merge conflict, and mark it completed), cancel (also closes a failed task), resolve (close it as needing no change, e.g. already solved; optional reason), execution-local / execution-cloud / execution-auto (where it runs), edit (change title and/or description of a backlog, ready, running, failed or cancelled task; on a running task it applies to the next attempt).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "id": { "type": "string" },
-                    "action": { "type": "string", "enum": ["ready", "backlog", "retry", "retry-fresh", "retry-smart", "reintegrate", "cancel", "resolve", "execution-local", "execution-cloud", "execution-auto"] },
-                    "reason": { "type": "string", "description": "For resolve: why no change is needed" }
+                    "action": { "type": "string", "enum": ["ready", "backlog", "retry", "retry-fresh", "retry-smart", "reintegrate", "cancel", "resolve", "edit", "execution-local", "execution-cloud", "execution-auto"] },
+                    "reason": { "type": "string", "description": "For resolve: why no change is needed" },
+                    "title": { "type": "string", "description": "For edit: the new title" },
+                    "description": { "type": "string", "description": "For edit: the new description, replacing the whole old one" }
                 },
                 "required": ["id", "action"]
             }
@@ -154,8 +157,15 @@ fn call(engine: &Engine, name: &str, args: &Value) -> Result<String> {
         "forgetrain_task_action" => {
             let id = s("id").ok_or_else(|| anyhow!("id is required"))?;
             let action = s("action").ok_or_else(|| anyhow!("action is required"))?;
-            let t = server::task_action(engine, &id, &action, s("reason").as_deref())?;
-            Ok(format!("Task {} is now {}", t.id, t.status))
+            let t = server::task_action(engine, &id, &action, args)?;
+            if action != "edit" {
+                return Ok(format!("Task {} is now {}", t.id, t.status));
+            }
+            let mut out = format!("Edited task {} [{}]: {}", t.id, t.status, t.title);
+            if t.status == "running" {
+                out.push_str(&format!("\n{RUNNING_EDIT_NOTE}"));
+            }
+            Ok(out)
         }
         "forgetrain_split_task" => {
             let id = s("id").ok_or_else(|| anyhow!("id is required"))?;

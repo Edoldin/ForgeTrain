@@ -1,9 +1,10 @@
 use crate::config::{self, Config};
 use crate::engine::{self, Engine};
-use crate::store::{Store, Task};
+use crate::store::{self, Store, Task};
 use crate::{gitops, mcp, procs, server};
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
+use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -176,9 +177,19 @@ pub enum TaskCommands {
         #[arg(long, value_name = "WHERE", value_parser = ["local", "cloud", "auto"])]
         execution: Option<String>,
     },
-    /// Change a task's model, budget, labels, priority, epic or dependencies ("" / 0 clears)
+    /// Change a task's title, description, model, budget, labels, priority, epic or dependencies
+    /// ("" / 0 clears)
     Edit {
         id: String,
+        /// New title (backlog, ready, running, failed and cancelled tasks; same for the description)
+        #[arg(long)]
+        title: Option<String>,
+        /// New description, replacing the old one
+        #[arg(long, short)]
+        description: Option<String>,
+        /// Read the new description from this file
+        #[arg(long, value_name = "FILE", conflicts_with = "description")]
+        description_file: Option<PathBuf>,
         #[arg(long)]
         model: Option<String>,
         #[arg(long, value_name = "USD")]
@@ -740,14 +751,35 @@ fn task(root: &Path, command: TaskCommands) -> Result<()> {
                 println!("No server running; start one with 'forgetrain serve --detach' or run 'forgetrain run'.");
             }
         }
-        TaskCommands::Edit { id, model, budget, labels, priority, parent, depends_on, execution } => {
+        TaskCommands::Edit {
+            id,
+            title,
+            description,
+            description_file,
+            model,
+            budget,
+            labels,
+            priority,
+            parent,
+            depends_on,
+            execution,
+        } => {
+            let description = match description_file {
+                Some(f) => Some(std::fs::read_to_string(&f).with_context(|| format!("reading {}", f.display()))?),
+                None => description,
+            };
+            let text = title.is_some() || description.is_some();
             let links = parent.is_some() || depends_on.is_some();
-            let other = priority.is_none() && execution.is_none() && !links;
+            let other = priority.is_none() && execution.is_none() && !links && !text;
             if model.is_none() && budget.is_none() && labels.is_none() && other {
                 bail!(
-                    "nothing to change; pass --model, --budget, --label, --priority, --parent, --depends-on or \
-                     --execution"
+                    "nothing to change; pass --title, --description, --description-file, --model, --budget, \
+                     --label, --priority, --parent, --depends-on or --execution"
                 );
+            }
+            // Checked before anything changes; written last.
+            if text {
+                e.store.check_text(&id, title.as_deref())?;
             }
             // First, so that an unknown id or a cycle leaves the task untouched.
             let new_parent = parent.as_deref().map(|p| Some(p).filter(|p| !p.is_empty()));
@@ -764,7 +796,14 @@ fn task(root: &Path, command: TaskCommands) -> Result<()> {
                 let t = set_execution(&e.store, &id, x)?;
                 println!("Task {}: execution={}", t.id, t.execution.as_deref().unwrap_or("auto"));
             }
-            let t = e.store.set_options(&id, model.as_deref(), budget, labels.as_deref())?;
+            let mut t = e.store.set_options(&id, model.as_deref(), budget, labels.as_deref())?;
+            if text {
+                t = e.store.set_text(&id, title.as_deref(), description.as_deref())?;
+                println!("Task {}: title={}", t.id, t.title);
+                if t.status == "running" {
+                    println!("{}", store::RUNNING_EDIT_NOTE);
+                }
+            }
             let (limits, total) = e.limits_for(&t);
             println!(
                 "Task {}: model={} budget={} labels=[{}]",
@@ -890,8 +929,8 @@ fn task(root: &Path, command: TaskCommands) -> Result<()> {
             let t = e.store.task(&id)?;
             print!("{}", procs::tail(&e.log_path(&t.id), u64::MAX));
         }
-        TaskCommands::Ready { id } => report(server::task_action(&e, &id, "ready", None)?),
-        TaskCommands::Backlog { id } => report(server::task_action(&e, &id, "backlog", None)?),
+        TaskCommands::Ready { id } => report(server::task_action(&e, &id, "ready", &Value::Null)?),
+        TaskCommands::Backlog { id } => report(server::task_action(&e, &id, "backlog", &Value::Null)?),
         TaskCommands::Retry { id, fresh, smart, all_failed } => {
             if all_failed {
                 let failed = e.store.tasks(Some("failed"))?;

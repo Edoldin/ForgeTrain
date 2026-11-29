@@ -328,8 +328,22 @@ async fn task_log(
     Ok(([(header::CONTENT_TYPE, "text/plain; charset=utf-8")], text).into_response())
 }
 
-pub fn task_action(e: &Engine, id: &str, action: &str, reason: Option<&str>) -> Result<crate::store::Task> {
+/// Apply a user's action to a task. `args` holds what some actions take: `reason` (resolve), `title`
+/// and `description` (edit).
+pub fn task_action(e: &Engine, id: &str, action: &str, args: &Value) -> Result<crate::store::Task> {
+    let text = |key: &str| match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.as_str())),
+        Some(_) => Err(anyhow::anyhow!("{key} must be a string")),
+    };
     match action {
+        "edit" => {
+            let (title, description) = (text("title")?, text("description")?);
+            if title.is_none() && description.is_none() {
+                bail!("nothing to change; pass title and/or description");
+            }
+            e.store.set_text(id, title, description)
+        }
         "ready" => e.store.transition(id, "ready", None),
         "backlog" => e.store.transition(id, "backlog", None),
         "retry" => e.retry(id, false),
@@ -337,13 +351,13 @@ pub fn task_action(e: &Engine, id: &str, action: &str, reason: Option<&str>) -> 
         "retry-smart" => e.retry_smart(id).map(|(t, _)| t),
         "reintegrate" => e.reintegrate(id),
         "cancel" => e.store.request_cancel(id),
-        "resolve" => e.resolve(id, reason),
+        "resolve" => e.resolve(id, args.get("reason").and_then(Value::as_str)),
         "execution-local" | "execution-cloud" | "execution-auto" => {
             crate::cli::set_execution(&e.store, id, action.trim_start_matches("execution-"))
         }
         other => bail!(
             "unknown action '{other}' (ready, backlog, retry, retry-fresh, retry-smart, reintegrate, cancel, \
-             resolve, execution-local, execution-cloud, execution-auto)"
+             resolve, edit, execution-local, execution-cloud, execution-auto)"
         ),
     }
 }
@@ -367,10 +381,9 @@ async fn act(
     body: String,
 ) -> ApiResult {
     let e = Arc::clone(&st.engine);
-    let reason = serde_json::from_str::<Value>(&body)
-        .ok()
-        .and_then(|v| v.get("reason").and_then(Value::as_str).map(str::to_string));
-    let t = blocking(move || task_action(&e, &id, &action, reason.as_deref())).await?;
+    // Actions without arguments come with an empty body.
+    let args = serde_json::from_str::<Value>(&body).unwrap_or_default();
+    let t = blocking(move || task_action(&e, &id, &action, &args)).await?;
     let _ = st.wake.send(());
     Ok(Json(json!(t)))
 }

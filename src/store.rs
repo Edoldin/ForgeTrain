@@ -9,6 +9,12 @@ use std::time::Duration;
 pub const STATUSES: &[&str] =
     &["backlog", "ready", "running", "completed", "integrable", "merged", "no_change", "failed", "cancelled"];
 
+/// Statuses in which a task's title and description can be edited.
+const EDITABLE: &[&str] = &["backlog", "ready", "running", "failed", "cancelled"];
+
+/// Shown after editing the title or description of a running task.
+pub const RUNNING_EDIT_NOTE: &str = "The task is running: the change applies to its next attempt.";
+
 pub fn now() -> String {
     chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
@@ -238,6 +244,22 @@ fn sorted_ids(json: String) -> Vec<String> {
     let mut ids: Vec<String> = serde_json::from_str(&json).unwrap_or_default();
     ids.sort();
     ids
+}
+
+/// Whether the title and description of `t` can be changed (`title`: the new one, if it changes).
+fn check_text(t: &Task, title: Option<&str>) -> Result<()> {
+    if !EDITABLE.contains(&t.status.as_str()) {
+        bail!(
+            "task {} is '{}' and its title and description cannot be edited (only {} tasks can)",
+            t.id,
+            t.status,
+            EDITABLE.join(", ")
+        );
+    }
+    if title.is_some_and(|new| new.trim().is_empty()) {
+        bail!("task title cannot be empty");
+    }
+    Ok(())
 }
 
 /// Full id of the task matching `id` (a full id or unique prefix).
@@ -1054,6 +1076,42 @@ impl Store {
             .collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
+    /// Fail if [`Store::set_text`] would refuse these changes.
+    pub fn check_text(&self, id: &str, title: Option<&str>) -> Result<()> {
+        check_text(&self.task(id)?, title)
+    }
+
+    /// Change a task's title and/or description (None keeps it), recording the old title. A running
+    /// attempt already has its instructions: the change applies to the next one.
+    pub fn set_text(&self, id: &str, title: Option<&str>, description: Option<&str>) -> Result<Task> {
+        let mut c = self.conn()?;
+        // The status is checked and the text written in one transaction.
+        let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let id = resolve_id(&tx, id)?;
+        let t = tx.query_row(&format!("SELECT {TASK_COLS} FROM tasks WHERE id=?1"), [&id], map_task)?;
+        check_text(&t, title)?;
+        let title = title.map(str::trim).filter(|new| *new != t.title);
+        let description = description.filter(|new| *new != t.description);
+        let what = match (title, description) {
+            (Some(_), Some(_)) => "title and description",
+            (Some(_), None) => "title",
+            (None, Some(_)) => "description",
+            (None, None) => return Ok(t),
+        };
+        let stamp = now();
+        tx.execute(
+            "UPDATE tasks SET title=COALESCE(?2, title), description=COALESCE(?3, description), updated_at=?4
+             WHERE id=?1",
+            params![id, title, description, stamp],
+        )?;
+        tx.execute(
+            "INSERT INTO events(task_id,event,details,created_at) VALUES(?1,'edited',?2,?3)",
+            params![id, format!("{what} changed; old title: {}", t.title), stamp],
+        )?;
+        tx.commit()?;
+        self.task(&id)
+    }
+
     /// Set (Some(Some(n))) or clear (Some(None)) the scheduling priority.
     pub fn set_priority(&self, id: &str, priority: Option<i64>) -> Result<Task> {
         let t = self.task(id)?;
@@ -1361,6 +1419,37 @@ mod tests {
         assert!(s.set_parent(&b.id, None).unwrap().parent_id.is_none());
         assert_eq!(s.task(&epic.id).unwrap().derived_status.as_deref(), Some("merged"));
         assert!(s.set_depends_on(&b.id, &[]).unwrap().depends_on.is_empty());
+    }
+
+    #[test]
+    fn edits_title_and_description_of_unfinished_tasks() {
+        let d = tempfile::tempdir().unwrap();
+        let s = Store::open(&d.path().join("db.sqlite3")).unwrap();
+        let t = s.add_task("Old", "before", false).unwrap();
+        let edits =
+            || s.events(Some(&t.id), 50).unwrap().into_iter().filter(|e| e.kind == "edited").collect::<Vec<_>>();
+
+        let new = s.set_text(&t.id, Some("  New  "), None).unwrap();
+        assert_eq!((new.title.as_str(), new.description.as_str()), ("New", "before"));
+        assert_eq!(edits()[0].details, "title changed; old title: Old");
+        s.set_text(&t.id, Some("New"), Some("before")).unwrap();
+        assert_eq!(edits().len(), 1, "nothing changed, nothing recorded");
+        assert!(s.set_text(&t.id, Some(" "), Some("lost")).is_err());
+        assert_eq!(s.task(&t.id).unwrap().description, "before");
+
+        for to in ["ready", "running", "failed", "cancelled"] {
+            s.transition(&t.id, to, None).unwrap();
+            assert_eq!(s.set_text(&t.id, None, Some(to)).unwrap().description, to);
+        }
+        for to in ["completed", "integrable", "merged"] {
+            s.transition(&t.id, to, None).unwrap();
+            let err = s.set_text(&t.id, Some("Late"), None).unwrap_err().to_string();
+            assert!(err.contains("cannot be edited"), "{err}");
+        }
+        assert_eq!(s.task(&t.id).unwrap().title, "New");
+        let other = s.add_task("Solved", "", false).unwrap();
+        s.transition(&other.id, "no_change", None).unwrap();
+        assert!(s.set_text(&other.id, Some("Late"), None).is_err());
     }
 
     #[test]

@@ -1,7 +1,7 @@
 //! End-to-end tests: real git repositories, the real binary and a scripted fake agent.
 //! They run unchanged on Linux and Windows.
 
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -651,6 +651,13 @@ fn server_schedules_trains_cancels_and_recovers() {
     // Cancel a running task.
     let sleeper = add(&r.root, "SLEEP cancel me");
     wait_for("sleeper running", Duration::from_secs(30), || status_of(&r.root, &sleeper) == "running");
+    let note = ft_ok(&r.root, &["task", "edit", &sleeper, "--description", "from the CLI"]);
+    assert!(note.contains("applies to its next attempt"), "{note}");
+    let path = format!("/api/tasks/{sleeper}/edit");
+    let (code, body) = http(&url, "POST", &path, None, Some(r#"{"description":"from the dashboard"}"#));
+    assert_eq!(code, 200, "{body}");
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["description"], "from the dashboard");
+    assert_ne!(http(&url, "POST", &path, None, Some(r#"{"title":7}"#)).0, 200);
     ft_ok(&r.root, &["task", "cancel", &sleeper]);
     wait_for("cancel", Duration::from_secs(30), || status_of(&r.root, &sleeper) == "cancelled");
 
@@ -787,9 +794,54 @@ fn mcp_server_speaks_json_rpc() {
         r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"forgetrain_show_task","arguments":{"id":"zzzz"}}}"#,
     );
     assert_eq!(bad["result"]["isError"], true);
+    let id = tasks(&r.root)[0]["id"].as_str().unwrap().to_string();
+    let edit = |args: Value| {
+        json!({ "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+                "params": { "name": "forgetrain_task_action", "arguments": args } })
+        .to_string()
+    };
+    let done = rpc(&edit(json!({ "id": id, "action": "edit", "title": "Renamed over MCP" })));
+    assert_eq!(done["result"]["isError"], false, "{done}");
+    assert!(done["result"]["content"][0]["text"].as_str().unwrap().contains("Renamed over MCP"), "{done}");
+    let empty = rpc(&edit(json!({ "id": id, "action": "edit" })));
+    assert_eq!(empty["result"]["isError"], true, "{empty}");
     drop(stdin);
     let _ = child.wait();
     assert_eq!(tasks(&r.root).len(), 1);
+    assert_eq!(tasks(&r.root)[0]["title"], "Renamed over MCP");
+    assert_eq!(tasks(&r.root)[0]["description"], "x", "an omitted field is kept");
+}
+
+#[test]
+fn task_title_and_description_are_edited_from_the_cli() {
+    let r = setup(1, "");
+    let id = add(&r.root, "Draft title");
+    let file = r.root.join(".forgetrain/new-description.md");
+    std::fs::write(&file, "First line\nSecond line\n").unwrap();
+    let file = file.to_str().unwrap();
+
+    let out = ft_ok(&r.root, &["task", "edit", &id, "--title", "Final title", "--description-file", file]);
+    assert!(out.contains("title=Final title"), "{out}");
+    assert!(!out.contains("next attempt"), "{out}");
+    assert_eq!(tasks(&r.root)[0]["description"], "First line\nSecond line\n");
+    let edited = events_of(&r.root, &id, "edited");
+    assert!(edited[0].ends_with("title and description changed; old title: Draft title"), "{edited:?}");
+
+    ft_ok(&r.root, &["task", "edit", &id, "--description", "Inline"]);
+    assert_eq!(tasks(&r.root)[0]["title"], "Final title");
+    assert_eq!(tasks(&r.root)[0]["description"], "Inline");
+
+    let both = ft(&r.root, &["task", "edit", &id, "--description", "a", "--description-file", file]);
+    assert!(!both.status.success());
+    // A refused text change leaves the other options of the same command untouched.
+    let blank = ft(&r.root, &["task", "edit", &id, "--title", " ", "--priority", "1"]);
+    assert!(!blank.status.success());
+    assert!(tasks(&r.root)[0]["priority"].is_null());
+
+    ft_ok(&r.root, &["task", "resolve", &id]);
+    let late = ft(&r.root, &["task", "edit", &id, "--title", "Too late"]);
+    assert!(!late.status.success());
+    assert_eq!(tasks(&r.root)[0]["title"], "Final title");
 }
 
 #[test]
