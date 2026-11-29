@@ -1,9 +1,10 @@
 @echo off
-rem Fake logins of the agent CLIs, installed in tests as "claude", "codex" and "grok".
+rem Fake logins of the agent CLIs, installed in tests as "claude", "codex", "grok" and "copilot".
 rem %FAKE_LOGIN_STATE%\approve plays the user approving a device code in the browser.
 if "%~n0 %1 %2"=="codex login --device-auth" goto codex
 if "%~n0 %1 %2 %3"=="claude auth login --claudeai" goto claude
 if "%~n0 %1 %2"=="grok login --device-auth" goto grok
+if "%~n0 %1 %2"=="copilot login --device-code" goto copilot
 echo unexpected arguments: %* 1>&2
 exit /b 2
 
@@ -36,6 +37,19 @@ echo To sign in, open this URL in your browser:
 echo   https://accounts.example/oauth2/device?user_code=WXYZ-9876
 call :wait_for_approval
 exit /b %errorlevel%
+
+:copilot
+rem As on a computer without a system keychain.
+echo To authenticate, visit https://github.com/login/device and enter code 4DB9-2745
+echo Waiting for authorization...
+call :wait_for_approval || exit /b 1
+echo System keychain unavailable. Store token in plaintext config file? (y/N)
+set "answer="
+set /p answer=
+if not "%answer%"=="y" exit /b 1
+echo {"lastLoggedInUser":{"host":"https://github.com","login":"octo"}}> "%COPILOT_HOME%\config.json"
+echo Signed in successfully as octo.
+exit /b 0
 
 :wait_for_approval
 for /l %%i in (1,1,60) do (

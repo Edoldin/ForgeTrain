@@ -1015,6 +1015,7 @@ impl Engine {
         let mut spec = agent::spec(cfg, &self.root, ws, task, prompt, prompt_file, log, &limits)?;
         spec.env.extend(self.cfg.project.env.iter().map(|(k, v)| (k.clone(), v.clone())));
         if let Some((a, u)) = &account {
+            spec.env_remove.extend(accounts::env_remove_for(a));
             spec.env.extend(accounts::env_for(a));
             spec.args.splice(0..0, accounts::args_for(a).into_iter().map(Into::into));
             procs::log_line(
@@ -1026,6 +1027,9 @@ impl Engine {
                     u.remaining_pct.map(|r| format!(", {r:.0}% of its usage left")).unwrap_or_default()
                 ),
             );
+        }
+        if account.is_none() {
+            spec.env_remove.extend(accounts::env_remove_default(&cfg.provider));
         }
         procs::log_line(
             log,
@@ -1041,8 +1045,13 @@ impl Engine {
         let outcome = procs::run(spec, stop)?;
         let output = read_from(log, offset);
         let result = agent::parse_result(&output);
+        let report = agent::take_usage_report(&cfg.provider, log);
+        if let Some(note) = agent::copilot_usage_note(&output).filter(|_| cfg.provider == "copilot") {
+            procs::log_line(log, &format!("--- {note}"));
+        }
         if let Some((a, _)) = &account {
-            let tokens = agent::parse_tokens(&output).unwrap_or(0);
+            let tokens = report.as_deref().and_then(agent::parse_tokens).or_else(|| agent::parse_tokens(&output));
+            let tokens = tokens.unwrap_or(0);
             let cost = result.as_ref().and_then(|r| r.cost_usd).unwrap_or(0.0);
             let project = self.root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             let model = limits.model.as_deref().unwrap_or("");

@@ -22,10 +22,10 @@ trait Isolated {
 impl Isolated for Command {
     fn isolated(&mut self, ft_home: &Path) -> &mut Self {
         let user = ft_home.join("user");
-        for var in ["CLAUDE_CONFIG_DIR", "CODEX_HOME", "GEMINI_CLI_HOME", "GROK_HOME"] {
+        for var in ["CLAUDE_CONFIG_DIR", "CODEX_HOME", "GEMINI_CLI_HOME", "GROK_HOME", "COPILOT_HOME"] {
             self.env_remove(var);
         }
-        for var in ["ANTHROPIC_API_KEY", "GEMINI_API_KEY", "XAI_API_KEY"] {
+        for var in ["ANTHROPIC_API_KEY", "GEMINI_API_KEY", "XAI_API_KEY", "COPILOT_GITHUB_TOKEN"] {
             self.env_remove(var);
         }
         for var in ["FORGETRAIN_TOKEN", "FORGETRAIN_SUPERVISED"] {
@@ -36,6 +36,8 @@ impl Isolated for Command {
             .env("USERPROFILE", &user)
             .env("FORGETRAIN_CODEX", ft_home.join("no-codex"))
             .env("FORGETRAIN_TAILSCALE", ft_home.join("no-tailscale"))
+            .env("GH_CONFIG_DIR", ft_home.join("no-gh-config"))
+            .env("FORGETRAIN_COPILOT_API", "http://127.0.0.1:9/no-usage-checks-in-tests")
     }
 }
 
@@ -2774,7 +2776,7 @@ fn server_logs_agent_accounts_in_from_the_dashboard_api() {
     let bin = state.path().join("bin");
     std::fs::create_dir_all(&bin).unwrap();
     let fixture = if cfg!(windows) { "fake-login.cmd" } else { "fake-login.sh" };
-    for cli in ["claude", "codex", "grok"] {
+    for cli in ["claude", "codex", "grok", "copilot"] {
         let name = if cfg!(windows) { format!("{cli}.cmd") } else { cli.to_string() };
         // fs::copy keeps the executable bit.
         std::fs::copy(fixture_agent().with_file_name(fixture), bin.join(name)).unwrap();
@@ -2865,6 +2867,20 @@ fn server_logs_agent_accounts_in_from_the_dashboard_api() {
     assert_eq!(finished("gk")["status"], "timed_out");
     assert_eq!(account("gk")["usage"]["status"], "needs login");
 
+    // Copilot: a device code, then its question about storing the token, which is answered.
+    std::fs::remove_file(state.path().join("approve")).ok();
+    add("cp", "copilot");
+    assert_eq!(account("cp")["usage"]["status"], "needs login");
+    assert_eq!(call("POST", "/api/accounts/cp/login", Some("{}")).0, 200);
+    wait_for("the one-time code", Duration::from_secs(10), || {
+        let l = call("GET", "/api/accounts/cp/login", None).1;
+        l["url"] == "https://github.com/login/device" && l["code"] == "4DB9-2745"
+    });
+    std::fs::write(state.path().join("approve"), "").unwrap();
+    let l = finished("cp");
+    assert_eq!(l["status"], "succeeded", "{l}");
+    assert_eq!(account("cp")["usage"]["status"], "available");
+
     // API key accounts have nothing to log in.
     let body = r#"{"name": "key", "provider": "antigravity", "mode": "api_key", "api_key": "AIza-test-key"}"#;
     let (code, a) = call("POST", "/api/accounts", Some(body));
@@ -2874,6 +2890,56 @@ fn server_logs_agent_accounts_in_from_the_dashboard_api() {
     let providers = call("GET", "/api/providers", None).1;
     let agy = providers.as_array().unwrap().iter().find(|p| p["id"] == "antigravity").unwrap();
     assert!(agy["install_command"].as_str().unwrap().contains("antigravity.google/cli/install"), "{agy}");
+}
+
+#[test]
+fn copilot_runs_report_usage_no_change_and_usage_limits() {
+    let r = setup(1, "");
+    let config = r.root.join("ForgeTrain.toml");
+    let toml = std::fs::read_to_string(&config).unwrap();
+    let toml = toml.replace("provider = \"custom\"", "provider = \"copilot\"").replace("fake-agent.", "fake-copilot.");
+    std::fs::write(&config, toml).unwrap();
+    // A login of its own (kept in the keychain: no token to read), while a GitHub token is linked.
+    let home = r.root.parent().unwrap().join("copilot-a");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(home.join("config.json"), r#"{"lastLoggedInUser":{"host":"https://github.com","login":"octo"}}"#)
+        .unwrap();
+    std::fs::create_dir_all(home_for(&r.root)).unwrap();
+    std::fs::write(home_for(&r.root).join("github-token"), "gho_linked").unwrap();
+    ft_ok(&r.root, &["account", "add", "cp", "--provider", "copilot", "--home", home.to_str().unwrap()]);
+
+    let t = add(&r.root, "Copilot change");
+    ft_ok(&r.root, &["run"]);
+    assert_eq!(status_of(&r.root, &t), "completed");
+    let file = git(&r.root, &["show", &format!("forgetrain/task-{t}:task-{t}.txt")]);
+    assert!(file.contains("--output-format json") && file.contains("--allow-tool"), "{file}");
+    assert!(file.contains("account=cp") && file.contains("copilot-a"), "{file}");
+    assert!(!file.contains("gho_linked"), "the account's own login is not replaced: {file}");
+    assert!(file.contains("Copilot change"), "the prompt arrives on stdin: {file}");
+    let task = task_of(&r.root, &t);
+    assert_eq!((task["account"].as_str(), task["cost_usd"].as_f64()), (Some("cp"), Some(0.25)), "{task}");
+    let list: Value = serde_json::from_str(&ft_ok(&r.root, &["account", "list", "--json"])).unwrap();
+    let cp = list.as_array().unwrap().iter().find(|x| x["name"] == "cp").unwrap();
+    assert_eq!(cp["usage"]["tokens_7d"], 120, "tokens from the usage report: {cp}");
+    let log = std::fs::read_to_string(r.root.join(".forgetrain/logs").join(format!("{t}.log"))).unwrap();
+    assert!(log.contains("Copilot used 1 premium request(s), 25 AI credit(s)"), "{log}");
+    assert!(!r.root.join(".forgetrain/logs").join(format!("{t}.usage.json")).exists());
+
+    let n = add(&r.root, "ALREADY done");
+    ft_ok(&r.root, &["run"]);
+    let task = task_of(&r.root, &n);
+    assert_eq!(task["status"], "no_change", "{task}");
+    assert!(task.to_string().contains("solved by abc1234"), "{task}");
+
+    let l = add(&r.root, "LIMIT reached");
+    ft_ok(&r.root, &["run"]);
+    let task = task_of(&r.root, &l);
+    assert_eq!(task["status"], "ready", "{task}");
+    assert!(task["last_error"].as_str().unwrap().contains("hit its usage limit"), "{task}");
+    let out = ft_ok(&r.root, &["account", "list"]);
+    assert!(out.contains("limit reached until"), "{out}");
+    let out = ft(&r.root, &["doctor"]);
+    assert!(text(&out).contains("GitHub Copilot CLI 1.0.117"), "{}", text(&out));
 }
 
 #[test]

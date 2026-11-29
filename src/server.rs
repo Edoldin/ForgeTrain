@@ -729,8 +729,13 @@ fn install_state(hub: &Hub, id: &str) -> Value {
 
 async fn install_status(State(hub): State<Arc<Hub>>, UrlPath(id): UrlPath<String>) -> ApiResult {
     let mut v = install_state(&hub, &id);
-    v["installed"] = json!(crate::accounts::providers().iter().find(|p| p.id == id).and_then(|p| p.installed.clone()));
-    Ok(Json(v))
+    // The catalog may run an installed CLI to ask its version.
+    blocking(move || {
+        let installed = crate::accounts::providers().into_iter().find(|p| p.id == id).and_then(|p| p.installed);
+        v["installed"] = json!(installed);
+        Ok(Json(v))
+    })
+    .await
 }
 
 // The GitHub POSTs take a JSON body, so that another web page cannot send them without a CORS preflight.

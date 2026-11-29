@@ -382,16 +382,16 @@ button.help { flex: none; width: 18px; height: 18px; padding: 0; border-radius: 
         <form class="acct-form" id="acctForm">
           <div class="row">
             <label class="field">Provider
-              <select id="aProvider"><option value="claude">Claude Code</option><option value="codex">Codex</option><option value="gemini">Gemini CLI</option><option value="antigravity">Antigravity CLI</option><option value="grok">Grok Build</option></select>
+              <select id="aProvider"><option value="claude">Claude Code</option><option value="codex">Codex</option><option value="gemini">Gemini CLI</option><option value="antigravity">Antigravity CLI</option><option value="grok">Grok Build</option><option value="copilot">GitHub Copilot CLI</option></select>
             </label>
             <label class="field">Name <input type="text" id="aName" placeholder="e.g. work" required pattern="[A-Za-z0-9._-]+"></label>
           </div>
           <div class="seg" role="radiogroup" aria-label="Login">
             <label><input type="radio" name="aMode" value="login" checked> New login (through the web)</label>
             <label><input type="radio" name="aMode" value="default"> Current login of this computer</label>
-            <label><input type="radio" name="aMode" value="api_key"> API key</label>
+            <label><input type="radio" name="aMode" value="api_key"> <span id="aKeyMode">API key</span></label>
           </div>
-          <label class="field" id="aKeyWrap" hidden>API key <input type="text" id="aKey" autocomplete="off" spellcheck="false"></label>
+          <label class="field" id="aKeyWrap" hidden><span id="aKeyLabel">API key</span> <input type="text" id="aKey" autocomplete="off" spellcheck="false"></label>
           <label class="field">Weekly token allowance <input type="text" id="aLimit" inputmode="numeric" placeholder="only for providers that do not report usage"></label>
           <div class="row" style="align-items:center"><span class="small" id="aHint">Log in through the web right after adding the account.</span><div class="spacer"></div><button class="primary" type="submit">Add account</button></div>
         </form>
@@ -1096,7 +1096,7 @@ function selectProject(name) {
 }
 
 // ---------------------------------------------------------------- accounts and providers
-const PROVIDER_NAMES = { claude: "Claude Code", codex: "Codex", gemini: "Gemini CLI", antigravity: "Antigravity CLI", grok: "Grok Build", opencode: "OpenCode" };
+const PROVIDER_NAMES = { claude: "Claude Code", codex: "Codex", gemini: "Gemini CLI", antigravity: "Antigravity CLI", grok: "Grok Build", opencode: "OpenCode", copilot: "GitHub Copilot CLI" };
 function until(ts) {
   if (!ts) return "";
   const s = (new Date(ts).getTime() - Date.now()) / 1000;
@@ -1218,7 +1218,7 @@ async function loadProviders(force) {
       free_account: (id) => chip("tier", "freeTier", id, "free tier"), paid: (id) => chip("", "paid", id, "paid") };
     render("providers", list.map(p => `<div class="prov">
       <span><b>${esc(p.name)}</b> ${access[p.access]?.(p.id) || ""}</span>
-      ${p.installed ? `<span class="small">installed</span>`
+      ${p.installed ? `<span class="small">installed${p.version ? " " + esc(p.version) : ""}</span>`
         : p.installing ? `<span class="small">installing…</span>`
         : p.install_command ? `<button data-install="${p.id}" data-cmd="${esc(p.install_command)}">Install</button>` : ""}
       <span class="small">${esc(p.access_note)}${p.id === "opencode" ? " · set <code class=\"cmd\">provider = \"opencode\"</code> to use them" : ""}</span>
@@ -2011,6 +2011,12 @@ document.querySelectorAll('input[name="aMode"]').forEach(r => r.addEventListener
   $("aKeyWrap").hidden = mode !== "api_key";
   $("aHint").textContent = mode === "login" ? "Log in through the web right after adding the account." : "";
 }));
+// Copilot's key is a GitHub token.
+$("aProvider").addEventListener("change", () => {
+  const token = $("aProvider").value === "copilot";
+  $("aKeyMode").textContent = token ? "GitHub token" : "API key";
+  $("aKeyLabel").textContent = token ? 'GitHub token (fine-grained, with the "Copilot Requests" permission)' : "API key";
+});
 $("loginForm").addEventListener("submit", async (ev) => {
   ev.preventDefault();
   const id = loginId;

@@ -6,7 +6,7 @@ description: Queue coding tasks for autonomous agents with ForgeTrain, which run
 # ForgeTrain
 
 ForgeTrain is a local server that executes coding tasks with an agent CLI (Claude Code, Codex, Gemini
-CLI, Antigravity CLI, Grok Build, OpenCode or a custom one), one git worktree per task, validates each result with the project's test commands and merges
+CLI, Antigravity CLI, Grok Build, OpenCode, GitHub Copilot CLI or a custom one), one git worktree per task, validates each result with the project's test commands and merges
 passing tasks into a candidate branch (`forgetrain/train-*`). It modifies the target branch only when
 `integration.land` is `push` or `pr` (see Results); the default is `manual`.
 
@@ -64,7 +64,7 @@ forgetrain stop                # stop serving this repository; --all stops the s
 forgetrain projects            # repositories served by the running server
 forgetrain account list        # agent accounts and how much weekly usage each has left
 forgetrain account add NAME --provider claude   # then: forgetrain account login NAME
-                               # providers: claude, codex, antigravity (agy), gemini, grok
+                               # providers: claude, codex, antigravity (agy), gemini, grok, copilot
 forgetrain provider list       # agent CLIs (opencode has free models, no account needed)
 forgetrain provider install opencode
 forgetrain update --check      # newer release? without --check: install it (the server restarts)
@@ -80,7 +80,7 @@ Options tab, `forgetrain github login` (they enter a one-time code in the browse
 ## Logging accounts in
 
 If an account `needs login`, the user can do it from any device: *Options* tab, *Agent accounts*, *Log in
-through the web* (claude, codex, grok, antigravity). `forgetrain account login NAME` does it in a terminal
+through the web* (claude, codex, grok, antigravity, copilot). `forgetrain account login NAME` does it in a terminal
 on the server. Logins and API keys are the user's: never ask them to paste codes, tokens or keys into the
 chat. Gemini CLI no longer serves free personal Google accounts; use the `antigravity` provider.
 

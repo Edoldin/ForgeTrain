@@ -15,12 +15,13 @@ pub fn default_executable(cfg: &AgentConfig) -> String {
         "grok" => "grok".into(),
         "antigravity" => "agy".into(),
         "opencode" => "opencode".into(),
+        "copilot" => "copilot".into(),
         _ => "claude".into(),
     }
 }
 
 /// Providers with built-in defaults. "custom" runs any program.
-pub const PROVIDERS: &[&str] = &["claude", "codex", "gemini", "antigravity", "grok", "opencode"];
+pub const PROVIDERS: &[&str] = &["claude", "codex", "gemini", "antigravity", "grok", "opencode", "copilot"];
 
 /// Placeholder in agent arguments replaced by the prompt text (for CLIs that do not read stdin).
 pub const PROMPT_ARG: &str = "{prompt}";
@@ -57,6 +58,17 @@ pub fn default_args(provider: &str, permissions: &str) -> Vec<String> {
         }
         // OpenCode: `run` reads the prompt from stdin and runs tools without asking.
         ("opencode", _) => vec!["run", "--format", "json"],
+        // GitHub Copilot CLI: a prompt piped on stdin runs headless (no command-line length limit), and
+        // requests nothing allows are denied there. edit: file changes only; auto: every tool, inside
+        // the worktree and the temporary directory; full: also any path and URL.
+        ("copilot", p) => {
+            let allow = match p {
+                "full" => "--allow-all",
+                "auto" => "--allow-all-tools",
+                _ => "--allow-tool=write",
+            };
+            vec!["--output-format", "json", "--no-auto-update", "--no-ask-user", allow]
+        }
         _ => vec![],
     };
     v.into_iter().map(String::from).collect()
@@ -73,7 +85,7 @@ pub struct RunLimits {
 fn model_flags(provider: &str) -> &'static [&'static str] {
     match provider {
         "codex" | "gemini" | "grok" | "opencode" => &["-m", "--model"],
-        "claude" | "antigravity" => &["--model"],
+        "claude" | "antigravity" | "copilot" => &["--model"],
         _ => &[],
     }
 }
@@ -155,6 +167,8 @@ pub fn cheap_model(provider: &str) -> Option<&'static str> {
         "codex" => Some("gpt-5.1-codex-mini"),
         "gemini" => Some("gemini-2.5-flash"),
         "antigravity" => Some("gemini-4-hydrogen-low"),
+        // Copilot picks the model; the Free plan accepts no other.
+        "copilot" => Some("auto"),
         _ => None,
     }
 }
@@ -198,7 +212,8 @@ pub fn no_change_reason(output: &str) -> Option<String> {
 }
 
 /// Tokens an agent run consumed, read from its JSON output: Claude Code (`usage`), Codex
-/// (`token_count` events), Gemini CLI (`stats.models.*.tokens`) or any `usage`-like object.
+/// (`token_count` events), Gemini CLI (`stats.models.*.tokens`), Copilot CLI's usage report
+/// (`modelMetrics`) or any `usage`-like object.
 pub fn parse_tokens(output: &str) -> Option<u64> {
     use serde_json::Value;
     fn num(v: &Value, keys: &[&str]) -> u64 {
@@ -231,6 +246,20 @@ pub fn parse_tokens(output: &str) -> Option<u64> {
                 .map(|m| {
                     let t = &m["tokens"];
                     t.get("total").and_then(Value::as_u64).unwrap_or_else(|| num(t, &["prompt", "candidates"]))
+                })
+                .sum();
+            if n > 0 {
+                return Some(n);
+            }
+        }
+        // Copilot CLI --usage-output-file: {"modelMetrics":{"<model>":{"usage":{"inputTokens":..,
+        // "outputTokens":..,"cacheReadTokens":..}}}}; input includes what the cache served.
+        if let Some(models) = v.get("modelMetrics").and_then(Value::as_object) {
+            let n: u64 = models
+                .values()
+                .map(|m| {
+                    let u = &m["usage"];
+                    num(u, &["inputTokens", "outputTokens"]).saturating_sub(num(u, &["cacheReadTokens"]))
                 })
                 .sum();
             if n > 0 {
@@ -272,8 +301,122 @@ pub fn is_usage_limit(text: &str) -> bool {
 }
 
 pub fn parse_result(output: &str) -> Option<AgentResult> {
-    // Antigravity first: its answer may quote the field the Claude-style lines are recognized by.
-    parse_antigravity(output).or_else(|| parse_claude_style(output)).or_else(|| parse_events(output))
+    // Antigravity and Copilot first: their answers may quote the field the Claude-style lines are
+    // recognized by.
+    parse_antigravity(output)
+        .or_else(|| parse_copilot(output))
+        .or_else(|| parse_claude_style(output))
+        .or_else(|| parse_events(output))
+}
+
+/// USD value of one GitHub AI credit.
+const USD_PER_AI_CREDIT: f64 = 0.01;
+
+/// The session events in the output of GitHub Copilot CLI `--output-format json`: one per line,
+/// `{"type":"assistant.message","data":{..},"id":..,"timestamp":..}`, ending with
+/// `{"type":"result","sessionId":..,"exitCode":..,"usage":{"premiumRequests":..}}`.
+fn copilot_events(output: &str) -> Vec<serde_json::Value> {
+    output
+        .lines()
+        .map(str::trim)
+        .filter(|l| l.starts_with("{\"type\":"))
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .filter(|v| match v["type"].as_str() {
+            Some("result") => v["exitCode"].is_i64() && v["sessionId"].is_string(),
+            Some(t) => {
+                (t.starts_with("session.") || t.starts_with("assistant."))
+                    && v["data"].is_object()
+                    && v["timestamp"].is_string()
+            }
+            None => false,
+        })
+        .collect()
+}
+
+/// AI credits the session used so far (0 on plans billed by premium requests).
+fn copilot_credits(events: &[serde_json::Value]) -> f64 {
+    events.iter().rev().find_map(|e| e["data"]["totalNanoAiu"].as_f64()).unwrap_or(0.0) / 1e9
+}
+
+fn parse_copilot(output: &str) -> Option<AgentResult> {
+    let events = copilot_events(output);
+    if events.is_empty() {
+        return None;
+    }
+    let exit = events.iter().rev().find(|e| e["type"] == "result").and_then(|e| e["exitCode"].as_i64());
+    let error = events.iter().rev().find(|e| e["type"] == "session.error").map(|e| &e["data"]);
+    // A session that recovered from an error ends with exit code 0.
+    let is_error = exit.map_or(error.is_some(), |code| code != 0);
+    let text = if is_error {
+        Some(match error {
+            Some(e) => {
+                let message = e["message"].as_str().unwrap_or("the session failed");
+                let kind = e["errorType"].as_str().unwrap_or("error");
+                if matches!(kind, "rate_limit" | "quota") || matches!(e["statusCode"].as_i64(), Some(402 | 429)) {
+                    format!("Copilot usage limit reached ({kind}): {message}")
+                } else {
+                    message.to_string()
+                }
+            }
+            // Failures before the session starts (such as no login) are plain text.
+            None => {
+                let lines: Vec<&str> = output.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+                match lines.iter().rposition(|l| l.starts_with("Error:")) {
+                    Some(at) => lines[at..]
+                        .iter()
+                        .take_while(|l| !l.starts_with('{'))
+                        .take(3)
+                        .copied()
+                        .collect::<Vec<_>>()
+                        .join(" "),
+                    None => format!("copilot exited with code {}", exit.unwrap_or_default()),
+                }
+            }
+        })
+    } else {
+        // The last message of the main agent (subagents carry an agent or parent tool call id).
+        events
+            .iter()
+            .rev()
+            .filter(|e| e["type"] == "assistant.message" && e["agentId"].is_null())
+            .filter(|e| e["data"]["parentToolCallId"].is_null())
+            .find_map(|e| e["data"]["content"].as_str().filter(|c| !c.trim().is_empty()))
+            .map(str::to_string)
+    };
+    let credits = copilot_credits(&events);
+    Some(AgentResult {
+        cost_usd: (credits > 0.0).then_some(credits * USD_PER_AI_CREDIT),
+        text,
+        is_error,
+        subtype: error.and_then(|e| e["errorType"].as_str()).map(str::to_string),
+    })
+}
+
+/// What a Copilot run took from the plan, as the CLI reports it.
+pub fn copilot_usage_note(output: &str) -> Option<String> {
+    let events = copilot_events(output);
+    let requests = events.iter().rev().find_map(|e| e["usage"]["premiumRequests"].as_f64()).unwrap_or(0.0);
+    let credits = copilot_credits(&events);
+    let parts: Vec<String> = [(requests, "premium request(s)"), (credits, "AI credit(s)")]
+        .into_iter()
+        .filter(|(n, _)| *n > 0.0)
+        .map(|(n, what)| format!("{} {what}", (n * 100.0).round() / 100.0))
+        .collect();
+    (!parts.is_empty()).then(|| format!("Copilot used {}", parts.join(", ")))
+}
+
+/// Where a run's token report goes, for the CLI that only writes it to a file (Copilot's
+/// `--usage-output-file`; its JSON output carries no token counts).
+pub fn usage_file(provider: &str, log: &Path) -> Option<PathBuf> {
+    (provider == "copilot").then(|| log.with_extension("usage.json"))
+}
+
+/// The token report of the run that just ended, removing its file.
+pub fn take_usage_report(provider: &str, log: &Path) -> Option<String> {
+    let file = usage_file(provider, log)?;
+    let report = std::fs::read_to_string(&file).ok();
+    let _ = std::fs::remove_file(file);
+    report
 }
 
 /// Antigravity CLI `--output-format json`:
@@ -399,6 +542,16 @@ pub fn spec(
     ];
     // Avoid nested-session detection when the server was started from inside an agent session.
     s.env_remove = vec!["CLAUDECODE".into(), "CLAUDE_CODE_ENTRYPOINT".into()];
+    if cfg.provider == "copilot" {
+        // It would approve every tool whatever agent.permissions says.
+        s.env_remove.push("COPILOT_ALLOW_ALL".into());
+    }
+    if let Some(file) = usage_file(&cfg.provider, log)
+        && !s.args.iter().any(|a| a.to_string_lossy().starts_with("--usage-output-file"))
+    {
+        let _ = std::fs::remove_file(&file); // never count a previous run's report
+        s.args.extend(["--usage-output-file".into(), file.into()]);
+    }
     if cfg.timeout_minutes > 0 {
         s.timeout = Some(Duration::from_secs(cfg.timeout_minutes * 60));
     }
@@ -565,6 +718,66 @@ mod tests {
         let cfg = AgentConfig { provider: "gemini".into(), ..Default::default() };
         let args = effective_args(&cfg, &RunLimits { model: Some("gemini-2.5-pro".into()), budget_usd: Some(1.0) });
         assert!(args.join(" ").ends_with("-m gemini-2.5-pro"), "{args:?}");
+    }
+
+    #[test]
+    fn copilot_arguments_and_output() {
+        let a = |perm: &str| default_args("copilot", perm).join(" ");
+        assert!(a("edit").ends_with("--allow-tool=write") && !a("edit").contains("--allow-all"));
+        assert!(a("auto").ends_with("--allow-all-tools"));
+        assert!(a("full").ends_with("--allow-all"));
+        assert!(a("full").contains("--output-format json") && !a("full").contains(PROMPT_ARG));
+        let cfg =
+            AgentConfig { provider: "copilot".into(), extra_args: vec!["--model=old".into()], ..Default::default() };
+        let limits = RunLimits { model: Some("claude-sonnet-5.5".into()), budget_usd: Some(1.0) };
+        let args = effective_args(&cfg, &limits).join(" ");
+        assert!(args.ends_with("--model claude-sonnet-5.5") && !args.contains("old"), "{args}");
+
+        // Lines as the CLI prints them, shortened.
+        let event = |kind: &str, data: &str| {
+            format!("{{\"type\":\"{kind}\",\"data\":{data},\"id\":\"i\",\"timestamp\":\"t\"}}\n")
+        };
+        let end = |code: i32| {
+            format!(
+                "{{\"type\":\"result\",\"timestamp\":\"t\",\"sessionId\":\"s\",\"exitCode\":{code},\
+                 \"usage\":{{\"premiumRequests\":1.5}}}}\n"
+            )
+        };
+        let ok = event("assistant.message", r#"{"content":"Looking at \"total_cost_usd\""}"#)
+            + &event("assistant.message", r#"{"content":"Done.\nFORGETRAIN: NO_CHANGE solved by abc1234"}"#)
+            + &event("assistant.message", r#"{"content":"subagent","parentToolCallId":"c"}"#)
+            + &event("assistant.message", r#"{"content":""}"#)
+            + &event("session.usage_checkpoint", r#"{"totalNanoAiu":2500000000,"totalPremiumRequests":1.5}"#)
+            + &end(0);
+        let r = parse_result(&ok).unwrap();
+        assert!(!r.is_error);
+        assert!((r.cost_usd.unwrap() - 0.025).abs() < 1e-9, "2.5 AI credits: {r:?}");
+        assert_eq!(no_change_reason(r.text.as_deref().unwrap()).as_deref(), Some("solved by abc1234"));
+        assert_eq!(copilot_usage_note(&ok).unwrap(), "Copilot used 1.5 premium request(s), 2.5 AI credit(s)");
+
+        for (kind, status) in [("query", 402), ("rate_limit", 429), ("quota", 0)] {
+            let data =
+                format!("{{\"errorType\":\"{kind}\",\"message\":\"You have no quota\",\"statusCode\":{status}}}");
+            let r = parse_result(&(event("session.error", &data) + &end(1))).unwrap();
+            let said = r.text.unwrap();
+            assert!(r.is_error && r.cost_usd.is_none() && is_usage_limit(&said), "{said}");
+        }
+        // An error the session recovered from.
+        let recovered = event("session.error", r#"{"errorType":"query","message":"x"}"#) + &end(0);
+        assert!(!parse_result(&recovered).unwrap().is_error);
+        // No login: plain text, then the result line.
+        let r = parse_result(&format!("Error: No authentication information found.\n\n{}", end(1))).unwrap();
+        let said = r.text.unwrap();
+        assert!(r.is_error && said.starts_with("Error: No authentication") && !is_usage_limit(&said), "{said}");
+
+        let report = r#"{"totalPremiumRequestCost":1,"modelMetrics":{"a":{"usage":{"inputTokens":900,"outputTokens":40,"cacheReadTokens":800}},"b":{"usage":{"inputTokens":5,"outputTokens":5}}}}"#;
+        assert_eq!(parse_tokens(report), Some(150));
+        assert_eq!(
+            parse_tokens(
+                &serde_json::to_string_pretty(&serde_json::from_str::<serde_json::Value>(report).unwrap()).unwrap()
+            ),
+            Some(150)
+        );
     }
 
     #[test]

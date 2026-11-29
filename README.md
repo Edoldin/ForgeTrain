@@ -2,7 +2,7 @@
 
 **From backlog to integrated software, autonomously.**
 
-ForgeTrain is a local server that runs AI coding agents (Claude Code, Codex, Antigravity CLI, or any CLI) on a queue of
+ForgeTrain is a local server that runs AI coding agents (Claude Code, Codex, Antigravity CLI, GitHub Copilot CLI, or any CLI) on a queue of
 tasks. Each task gets its own git worktree, the result is validated with your project's own test
 commands, and passing work is combined into a validated **candidate branch** by an *integration train*.
 Tasks that break the build are isolated and rejected one by one. By default your target branch is never
@@ -141,10 +141,27 @@ An optional agent skill describing the workflow is in [`skills/forgetrain/SKILL.
 | `antigravity` | Antigravity CLI (`agy`) | free Individual plan with a Google account (weekly limits), or a Gemini API key | tokens counted by ForgeTrain |
 | `grok` | Grok Build (xAI) | free tier with an account, or API key | live plan limit when `grok usage` reports it, else tokens counted by ForgeTrain |
 | `opencode` | OpenCode | **free models, no account needed** | tokens counted by ForgeTrain |
+| `copilot` | GitHub Copilot CLI (`copilot`) | Copilot subscription; Copilot Free works with a small monthly allowance | live monthly quota when the token can be read, else tokens counted by ForgeTrain |
 
 `forgetrain provider list` shows which are installed. `forgetrain provider install opencode` (or the
 **Install** button under *Agent CLIs* in the dashboard's *Options* tab) installs one. With `provider = "opencode"` and no
 `model`, ForgeTrain picks one of OpenCode's free models.
+
+**GitHub Copilot CLI** (`provider = "copilot"`). The *Install* button uses `winget install GitHub.Copilot`
+on Windows or `brew install copilot-cli` on macOS when that package manager is there, else
+`npm install -g @github/copilot`, and on Linux or macOS without npm GitHub's script
+(`curl -fsSL https://gh.io/copilot-install | bash`). `forgetrain doctor` shows the version found (the `copilot` command that VS Code puts on
+the `PATH` only works once VS Code has set it up). The Free plan includes the CLI, but only a small monthly
+allowance of AI credits and automatic model selection: leave `model` empty or set it to `"auto"` there.
+`model`, `[[agent.route]]` and `--model` take Copilot's model ids (`claude-sonnet-5.5`, `gpt-5.3-codex`,
+`auto`...; `copilot help config` lists them); conflict repairs use `auto` unless `repair_model` says
+otherwise. The run's AI credits are recorded as its cost (1 credit = $0.01) and its premium requests are
+noted in the task log; plans billed by premium requests report no cost.
+
+Copilot uses your GitHub account. Its current login on this computer is its own (`copilot login`), else the
+GitHub account [linked in ForgeTrain](#github-account), a token in `COPILOT_GITHUB_TOKEN` / `GH_TOKEN` /
+`GITHUB_TOKEN` or the `gh` login, which is what the CLI falls back to. Classic tokens (`ghp_`) are not
+accepted by Copilot: use a fine-grained token with the *Copilot Requests* permission, or an OAuth login.
 
 **Current logins.** Every installed CLI that is already logged in on this computer is an account without
 adding anything: `current-claude`, `current-codex`... (*Current login* in the dashboard). It shows its
@@ -162,6 +179,8 @@ forgetrain account add main --provider claude --current   # optional: name the c
 forgetrain account add keyed --provider grok --api-key-env XAI_API_KEY --weekly-limit 2000000
 forgetrain account add google --provider antigravity      # own agy configuration directory
 forgetrain account add gkey --provider antigravity --api-key-env GEMINI_API_KEY
+forgetrain account add hub --provider copilot             # own COPILOT_HOME, log it in once
+forgetrain account add pat --provider copilot --api-key-env MY_COPILOT_TOKEN   # a GitHub token
 forgetrain account list                            # 5-hour / weekly usage of each account
 ```
 
@@ -182,9 +201,12 @@ local files, asks the CLIs' own status interfaces and calls usage endpoints.
 | `codex` | `codex app-server` (JSON-RPC over stdio), method `account/rateLimits/read`, what `/status` shows: primary and secondary windows, plus the limits of single models | the rate limits in the newest `sessions/**/*.jsonl`, shown as *from last session 3h ago* |
 | `grok` | `grok usage --json`, when the CLI can report the plan limit | the ledger |
 | `antigravity`, `gemini` | nothing: their CLIs only show quota inside the interactive screen | the ledger |
+| `copilot` | `api.github.com/copilot_internal/user`, the (undocumented) endpoint the CLI reads its quota from, with the account's GitHub token: monthly premium requests / AI credits, or the Free plan's chat quota | the ledger, also when the CLI keeps its login in the system keychain, which ForgeTrain does not read |
 
 The *ledger* is ForgeTrain's own count of tokens per run and model over 7 days, compared with the weekly
-allowance if there is one; it does not see usage outside ForgeTrain. API key accounts always use it.
+allowance if there is one; it does not see usage outside ForgeTrain. API key accounts always use it, except
+Copilot ones (their key is a GitHub token of the subscription). A Copilot account with extra paid usage
+allowed is never shown as exhausted.
 The server checks every account in the background (`accounts.usage_refresh_minutes`, default 5; 0 turns
 it off) and again after each of its runs. Answers are cached for about 2 minutes; *refresh* on an account
 (or `forgetrain account list --refresh`) checks at once. `FORGETRAIN_CODEX` overrides the Codex CLI used
@@ -205,13 +227,21 @@ a fallback.
 | `codex` | `codex login --device-auth` | open the link, enter the one-time code (device code sign-in may need enabling in your ChatGPT security settings) |
 | `grok` | `grok login --device-auth` | open the link, confirm the code |
 | `antigravity` | `agy` in a pseudo-terminal, choosing *Google OAuth* | open the link, paste the code back (Linux and macOS servers; on Windows log in on the server) |
+| `copilot` | `copilot login --device-code` | open `github.com/login/device`, enter the one-time code |
+
+On a computer without a system keychain, Copilot asks after the authorization whether it may keep the
+token in a plain text file. ForgeTrain answers *yes* for logins started from the dashboard, as declining
+cancels the login: the token is then in `config.json` of the account's directory.
 
 Separate logins live in per-account directories (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `GEMINI_CLI_HOME`,
-`GROK_HOME`). Antigravity has no such variable: ForgeTrain passes `agy --gemini_dir=DIR` (a flag of `agy`
+`GROK_HOME`, `COPILOT_HOME`). Runs on a Copilot account with its own directory do not get
+`COPILOT_GITHUB_TOKEN`, `GH_TOKEN` or `GITHUB_TOKEN` (also not the linked GitHub account's), which would
+replace its login. Antigravity has no such variable: ForgeTrain passes `agy --gemini_dir=DIR` (a flag of `agy`
 that its documentation does not list) and sets `SSH_CONNECTION`, which makes `agy` keep the login in a
 file in that directory instead of the system keyring shared by all of them.
 
-API keys of `grok` (`XAI_API_KEY`) and `antigravity` (`GEMINI_API_KEY`) accounts are kept in one file per
+API keys of `grok` (`XAI_API_KEY`), `antigravity` (`GEMINI_API_KEY`) and `copilot`
+(`COPILOT_GITHUB_TOKEN`) accounts are kept in one file per
 account in the per-user ForgeTrain folder, readable only by you, and given only to that account's runs.
 Each of those accounts also gets its own configuration directory, so that a stored Grok login does not
 take precedence over the key, and so that `agy` is set to use it (`modelProvider = "gemini"`).
@@ -477,7 +507,8 @@ What remains is handled according to what the task conflicts with:
     integration tip, runs `git merge --no-ff` of the previous work leaving zdiff3 conflict markers, and
     gives the agent a short prompt: the task title, the conflicted files, resolve only the markers keeping
     the intent of both sides, run the task checks and commit. It uses `repair_model` (empty = `haiku` for
-    claude, `gpt-5.1-codex-mini` for codex, `gemini-2.5-flash` for gemini, `gemini-4-hydrogen-low` for antigravity, a free model for opencode,
+    claude, `gpt-5.1-codex-mini` for codex, `gemini-2.5-flash` for gemini, `gemini-4-hydrogen-low` for antigravity, `auto` for copilot, a free
+    model for opencode,
     otherwise the task's model) and at most `repair_budget_usd` (0.5; 0 = no limit), within the task's own
     budget. The task history records the cost, e.g. "repaired conflict ($0.12)". A task gets at most
     `conflict_retries` + 1 repairs.
@@ -577,7 +608,7 @@ keep_worktrees = "failed"            # worktrees kept once a task is done: faile
 env = { CARGO_TARGET_DIR = "/home/me/.cache/ft-target" }  # extra env for agents and checks
 
 [agent]
-provider = "claude"                  # claude | codex | gemini | antigravity | grok | opencode | custom
+provider = "claude"                  # claude | codex | gemini | antigravity | grok | opencode | copilot | custom
 executable = ""                      # default: the provider's CLI from PATH
 permissions = "auto"                 # edit | auto | full (see below)
 args = []                            # explicit args override `permissions`
@@ -692,7 +723,11 @@ and `yolo` otherwise; Grok Build adds `--always-approve` except with `edit`; Ant
 `-p PROMPT --output-format json` with `--mode accept-edits` for `edit` and
 `--dangerously-skip-permissions` otherwise; OpenCode runs `run --format json` with every preset. Headless
 `agy` cannot ask: with `edit` a command it wants to run is denied and ends the attempt with that error,
-unless `agy`'s `settings.json` allows it.
+unless `agy`'s `settings.json` allows it. GitHub Copilot CLI gets the prompt on stdin and runs with
+`--output-format json --no-auto-update --no-ask-user` plus `--allow-tool=write` for `edit` (file changes
+only: commands that are not read-only are denied), `--allow-all-tools` for `auto` (every tool, with file
+access limited to the worktree and the temporary directory) or `--allow-all` for `full`; ForgeTrain unsets
+`COPILOT_ALLOW_ALL` and adds `--usage-output-file` to count its tokens.
 
 `custom` agents use `executable` + `args` and receive `FORGETRAIN_TASK_ID`, `FORGETRAIN_TASK_TITLE`,
 `FORGETRAIN_PROMPT_FILE` and `FORGETRAIN_WORKSPACE`. Use `full` only on a machine and repository where
