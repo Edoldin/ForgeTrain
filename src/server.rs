@@ -207,6 +207,8 @@ pub fn status_json(e: &Engine) -> Result<Value> {
         "reports": { "pending": reports.0, "failed": reports.1 },
         "spend": { "last_24h": e.store.spend(Some(24))?, "total": e.store.spend(None)?, "daily_budget": e.cfg.agent.daily_budget_usd },
         "budget_paused": e.daily_budget_reached()?,
+        "budget_banner": e.cfg.agent.budget_banner,
+        "unlanded": e.unlanded_pause()?,
         "accounts_exhausted": e.accounts_exhausted(true),
         "counts": counts,
         "active": e.active_tasks(),
@@ -219,8 +221,14 @@ fn settings_json(cfg: &Config) -> Value {
     json!({ "values": cfg.settings(), "options": Config::setting_options(), "help": Config::setting_help() })
 }
 
-async fn get_settings(Extension(st): Extension<Arc<Project>>) -> Json<Value> {
-    Json(settings_json(&st.engine.cfg))
+async fn get_settings(Extension(st): Extension<Arc<Project>>) -> ApiResult {
+    let e = Arc::clone(&st.engine);
+    blocking(move || {
+        let mut v = settings_json(&e.cfg);
+        v["union_suggestions"] = json!(e.union_suggestions()?);
+        Ok(Json(v))
+    })
+    .await
 }
 
 /// Write the changed settings to ForgeTrain.toml and reload the project to apply them.

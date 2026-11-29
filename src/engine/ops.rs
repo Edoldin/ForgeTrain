@@ -16,7 +16,7 @@ pub(super) const MERGE_CONFLICT: &str = "merge conflict with the base";
 /// The best way to retry a task, and what else is possible.
 #[derive(Debug, Clone, Serialize)]
 pub struct RetryAdvice {
-    /// The suggested task action: `reintegrate` or `retry` (keeps the branch).
+    /// The suggested task action: `reintegrate`, `retry` (keeps the branch) or `retry-fresh`.
     pub action: &'static str,
     pub reason: String,
     /// It was rejected for a merge conflict.
@@ -33,6 +33,26 @@ pub struct BulkResult {
     /// The action taken (or tried).
     pub action: String,
     pub message: String,
+}
+
+/// Work waiting to land, when there is so much that no new agent run starts.
+#[derive(Debug, Clone, Serialize)]
+pub struct Unlanded {
+    /// Tasks that are integrable but not landed.
+    pub count: usize,
+    pub max: usize,
+    /// The newest candidate holding some of them; landing it by hand lands those below it too.
+    pub train: Option<String>,
+    /// Why no new run starts.
+    pub reason: String,
+}
+
+/// A file worth adding to `integration.union_files`.
+#[derive(Debug, Clone, Serialize)]
+pub struct UnionSuggestion {
+    pub path: String,
+    /// Conflicts it caused, all with both sides only adding lines.
+    pub conflicts: i64,
 }
 
 /// Merged ForgeTrain branches and worktrees: those that would be removed, or those that were.
@@ -117,7 +137,151 @@ fn remote_branches(root: &Path, remote: &str) -> Result<Vec<(String, String)>> {
 }
 
 impl Engine {
+    // ---------------------------------------------------------------- automatic savers
+
+    /// Set while `integration.max_unlanded` stops new agent runs.
+    pub fn unlanded_pause(&self) -> Result<Option<Unlanded>> {
+        let max = self.cfg.integration.max_unlanded;
+        let count = self.store.count("integrable")? as usize;
+        if max == 0 || count <= max {
+            return Ok(None);
+        }
+        let waiting: Vec<Train> = self.store.trains(200)?.into_iter().filter(|t| self.awaits_landing(t)).collect();
+        let lands = self.cfg.integration.lands();
+        if lands {
+            let mut failing = false;
+            for t in &waiting {
+                for kind in ["land_failed", "auto_merge_failed"] {
+                    failing |= self.store.last_train_event(&t.id, kind)?.is_some();
+                }
+            }
+            if !failing {
+                return Ok(None);
+            }
+        }
+        let why = if lands { "automatic landing is failing" } else { "land them to continue" };
+        Ok(Some(Unlanded {
+            count,
+            max,
+            train: waiting.first().map(|t| t.id.clone()),
+            reason: format!("{count} tasks waiting to land (integration.max_unlanded = {max}); {why}"),
+        }))
+    }
+
+    /// Files to suggest for `integration.union_files` (see `integration.suggest_union_files`): not
+    /// merged that way already, by that setting or by git attributes.
+    pub fn union_suggestions(&self) -> Result<Vec<UnionSuggestion>> {
+        if !self.cfg.integration.suggest_union_files {
+            return Ok(vec![]);
+        }
+        // Paths that would not mean themselves as patterns are left out.
+        let mut hot = self.store.additive_conflicts(2)?;
+        hot.retain(|(p, _)| !p.starts_with(['!', '[']) && !p.contains(['*', '?', '[', '\\', '\n', '\r']));
+        if hot.is_empty() {
+            return Ok(vec![]);
+        }
+        self.write_union_attributes()?;
+        let paths: Vec<&str> = hot.iter().map(|(p, _)| p.as_str()).collect();
+        let union = gitops::union_merged(&self.root, &self.merge_options(), &paths)?;
+        Ok(hot
+            .into_iter()
+            .filter(|(p, _)| !union.contains(p))
+            .map(|(path, conflicts)| UnionSuggestion { path, conflicts })
+            .collect())
+    }
+
+    /// With `scheduler.skip_blocked`, move the ready tasks that cannot start because of a dependency
+    /// (only task `only`, if given) back to the backlog.
+    pub(super) fn skip_blocked(&self, only: Option<&str>) -> Result<()> {
+        // A train changes several statuses in turn: a task it is about to requeue looks failed.
+        if !self.cfg.scheduler.skip_blocked || self.train_running() {
+            return Ok(());
+        }
+        for (id, deps) in self.store.blocked_ready()? {
+            if only.is_some_and(|o| o != id) {
+                continue;
+            }
+            self.store.transition(&id, "backlog", None)?;
+            let why = format!(
+                "moved back to the backlog: it cannot start, as {} failed, was cancelled or is blocked",
+                deps.join(", ")
+            );
+            self.store.event(Some(&id), None, "skipped", &why)?;
+        }
+        Ok(())
+    }
+
+    /// Move the work of a task a train is rejecting (`why`) to the integration tip (or `onto`)
+    /// without an agent, so that the next train takes it again. False if that is not possible.
+    pub(super) fn auto_reintegrate(&self, tid: &str, t: &Task, onto: Option<&str>, why: &str) -> Result<bool> {
+        let moved = self.write_union_attributes().and_then(|_| {
+            let _g = self.git_lock.lock().unwrap();
+            self.move_to_tip(&self.store.task(&t.id)?, onto)
+        });
+        match moved {
+            Ok(note) => {
+                self.store.update_recovery(&t.id, |r| r.reintegrated_run = Some(t.attempts))?;
+                let note = format!("{why}; re-integrated without an agent: {note}");
+                self.store.event(Some(&t.id), Some(tid), "reintegrated", &note)?;
+                self.record_files(&t.id)?;
+                Ok(true)
+            }
+            Err(e) => {
+                self.store.event(Some(&t.id), Some(tid), "auto_reintegrate_failed", &format!("{e:#}"))?;
+                Ok(false)
+            }
+        }
+    }
+
     // ---------------------------------------------------------------- retry
+
+    /// The dependencies whose work the branch of `t` was started without, although a run starting now
+    /// would have it.
+    fn stale_dependencies(&self, t: &Task) -> Result<Vec<String>> {
+        let (Some(branch), Some(start)) = (&t.branch, &t.start_commit) else { return Ok(vec![]) };
+        if !self.cfg.scheduler.fresh_on_stale_start
+            || t.depends_on.is_empty()
+            || !gitops::branch_exists(&self.root, branch)
+        {
+            return Ok(vec![]);
+        }
+        let all = self.store.tasks(None)?;
+        let head = gitops::rev(&self.root, &format!("refs/heads/{branch}"))?;
+        let missing = self.missing_dependencies(t, &all, &[start, &head]);
+        if missing.is_empty() {
+            return Ok(vec![]);
+        }
+        let (tip, _) = self.integration_tip()?;
+        let unavailable = self.missing_dependencies(t, &all, &[&tip]);
+        Ok(missing.into_iter().filter(|m| !unavailable.contains(m)).map(|(id, _)| id).collect())
+    }
+
+    /// For a retry that keeps the branch: if it is stale, keep its work aside and say that the retry
+    /// has to start from scratch. Not when that would lose uncommitted changes.
+    pub(super) fn set_aside_stale_branch(&self, t: &Task) -> Result<bool> {
+        let missing = self.stale_dependencies(t)?;
+        let (false, Some(branch), Some(start)) = (missing.is_empty(), &t.branch, &t.start_commit) else {
+            return Ok(false);
+        };
+        if let Some(ws) = t.workspace.as_deref().map(Path::new)
+            && gitops::is_worktree(ws)
+            && gitops::is_dirty(ws)?
+        {
+            if !self.cfg.agent.auto_commit {
+                return Ok(false);
+            }
+            gitops::commit_all(ws, "WIP: unfinished work of an earlier ForgeTrain attempt")?;
+        }
+        let head = gitops::rev(&self.root, &format!("refs/heads/{branch}"))?;
+        let mut note =
+            format!("retrying from scratch: its branch was started without the work of {}", missing.join(", "));
+        if gitops::commits_ahead(&self.root, start, &head)? > 0 {
+            let kept = self.keep_work(&t.id, &head)?;
+            note.push_str(&format!("; the previous work is kept in branch {kept}"));
+        }
+        self.store.event(Some(&t.id), None, "fresh_start", &note)?;
+        Ok(true)
+    }
 
     /// Dependencies of `t` (the subtasks, for an epic) whose work is in none of `commits`, as
     /// (id, status).
@@ -227,8 +391,12 @@ impl Engine {
         let unfinished = t.status != "no_change" && t.progress.is_none();
         let can_reintegrate = unfinished && t.branch.is_some() && t.head_commit.is_some();
         let conflict = unfinished && t.last_error.as_deref().is_some_and(|e| e.contains(MERGE_CONFLICT));
+        // If staleness cannot be checked now, the retry checks again.
+        let stale = unfinished && self.stale_dependencies(t).is_ok_and(|m| !m.is_empty());
         let (action, reason) = if conflict && can_reintegrate {
             ("reintegrate", "re-integrate: it was rejected for a merge conflict; no agent is needed to try".into())
+        } else if stale {
+            ("retry-fresh", "from scratch: its branch was started without the work of its dependencies".into())
         } else if t.branch.is_some() {
             ("retry", "keeping the branch: the agent continues from its previous work".into())
         } else {
@@ -245,7 +413,8 @@ impl Engine {
         };
         let t = match advice.action {
             "reintegrate" => self.reintegrate(&t.id)?,
-            action => self.retry(&t.id, action == "retry-fresh")?,
+            // Also for `retry-fresh`: the retry itself sets the stale branch aside, keeping its work.
+            _ => self.retry(&t.id, false)?,
         };
         Ok((t, advice))
     }
@@ -311,6 +480,14 @@ impl Engine {
         if t.progress.is_some() || self.store.is_splitting(&t.id) {
             bail!("it has (or is getting) subtasks");
         }
+        let note = self.move_to_tip(&t, None)?;
+        self.store.transition(&t.id, "completed", Some("re-integrated"))?;
+        Ok(note)
+    }
+
+    /// Rebase the checked work of `t` onto the integration tip (or `onto`) and record it as the
+    /// task's. The caller holds the git lock and has written the union attributes.
+    fn move_to_tip(&self, t: &Task, onto: Option<&str>) -> Result<String> {
         let (Some(branch), Some(head)) = (&t.branch, &t.head_commit) else {
             bail!("it has no branch with work that passed the task checks; retry it instead");
         };
@@ -322,7 +499,10 @@ impl Engine {
             bail!("{branch} has commits that never passed the task checks; retry it keeping the branch");
         }
         let base = self.base_commit(false)?;
-        let (tip, _) = self.integration_tip()?;
+        let tip = match onto {
+            Some(c) => c.to_string(),
+            None => self.integration_tip()?.0,
+        };
         let start = match &t.start_commit {
             Some(s) => {
                 if !gitops::already_contains(&self.root, &tip, s) && !gitops::already_contains(&self.root, &base, s) {
@@ -381,7 +561,6 @@ impl Engine {
         self.store.set_start(&t.id, &tip)?;
         self.store.set_head(&t.id, &new)?;
         self.store.set_repair(&t.id, None)?;
-        self.store.transition(&t.id, "completed", Some("re-integrated"))?;
         Ok(format!("{branch} is on the integration tip {}; waiting for the next train", short(&tip)))
     }
 

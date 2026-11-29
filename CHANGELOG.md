@@ -8,6 +8,15 @@ configuration keys but existing `ForgeTrain.toml` files keep working.
 Makes the pipeline work for large projects (slow test suites, remote-first workflows) without workarounds.
 
 ### Token savers
+- Automatic savers, each a setting that is on by default: no new agent runs while more than
+  `integration.max_unlanded` (10) tasks wait to land (dashboard banner with **Land**); rejections for a merge
+  conflict only, or for a check that passes with the task alone, are **re-integrated** without an agent
+  before any review (`integration.auto_reintegrate`); files that keep conflicting by additions only are
+  suggested for `union_files` in `doctor` and Options, with **Add** (`suggest_union_files`); a dashboard
+  banner at the daily budget raises or removes the cap (`agent.budget_banner`); a retry of a branch started
+  without its dependencies' work starts from scratch, keeping the commits in `forgetrain/prev-<id>`
+  (`scheduler.fresh_on_stale_start`); ready tasks behind a failed or cancelled dependency go back to the
+  backlog (`scheduler.skip_blocked`).
 - The scheduler now **holds** a task overlapping a running or unlanded one instead of only reordering it,
   until that one fails or lands or for `scheduler.overlap_max_wait_minutes` (120), and shows why it waits.
 - A failed conflict repair gets a **second one** with a mid-tier model (`integration.mid_model`,
@@ -17,7 +26,7 @@ Makes the pipeline work for large projects (slow test suites, remote-first workf
 - Prompts ask only for guidance the agent CLI does not load itself (README only if needed) and for quiet,
   single check runs. Task logs record each attempt's prompt size and tokens.
 - No agent starts without the work of its dependencies: its branch is rebased or started again from the
-  integration tip, or the task waits (this replaces `retry --smart` starting such tasks from scratch).
+  integration tip, or the task waits.
 - Trains start as soon as a task is completed and take the whole queue, up to `integration.max_batch` (10;
   `batch_size`, its former name, is still read).
 

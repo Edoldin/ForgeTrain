@@ -72,6 +72,23 @@ pub fn changed_files(cwd: &Path, from: &str, to: &str) -> Result<Vec<String>> {
     Ok(out.split('\0').filter(|p| !p.is_empty()).map(str::to_string).collect())
 }
 
+/// Whether `a` and `b` both changed `path` since their merge base by adding lines only.
+pub fn both_only_add(cwd: &Path, a: &str, b: &str, path: &str) -> Result<bool> {
+    let base = git(cwd, &["merge-base", a, b])?;
+    for side in [a, b] {
+        let args =
+            ["--literal-pathspecs", "diff", "--numstat", "--no-renames", "--no-ext-diff", &base, side, "--", path];
+        let stat = git(cwd, &args)?;
+        let mut fields = stat.split('\t');
+        // Binary files report "-" for both counts.
+        let added = fields.next().and_then(|n| n.parse::<u64>().ok());
+        if added.is_none_or(|n| n == 0) || fields.next() != Some("0") {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// The paths among `paths` whose `merge` attribute is `union`, with extra git `options`.
 pub fn union_merged(cwd: &Path, options: &[String], paths: &[&str]) -> Result<HashSet<String>> {
     let mut args: Vec<&str> = options.iter().map(String::as_str).collect();

@@ -271,7 +271,7 @@ fn init_detects_and_doctor_passes() {
 
 #[test]
 fn run_then_train_isolates_failing_task() {
-    let r = setup(3, "[integration]\nbatch_size = 10\n");
+    let r = setup(3, "[integration]\nbatch_size = 10\nauto_reintegrate = false\n");
     let normal = add(&r.root, "Normal change");
     let fa = add(&r.root, "FLAG-A change");
     let fb = add(&r.root, "FLAG-B change");
@@ -794,7 +794,8 @@ fn a_task_waits_until_its_start_has_the_work_of_its_dependencies() {
 #[test]
 fn a_branch_started_without_a_dependency_is_rebased_or_ported() {
     for conflicting in [false, true] {
-        let r = setup(1, "[integration]\nreview = false\n");
+        // What the check before a run does when a retry kept the stale branch.
+        let r = setup(1, "[integration]\nreview = false\n\n[scheduler]\nfresh_on_stale_start = false\n");
         let late = add(&r.root, "PARTIAL KEEP change");
         ft(&r.root, &["run"]);
         assert_eq!(status_of(&r.root, &late), "failed");
@@ -1196,7 +1197,7 @@ fn task_and_train_checks_are_separate() {
         cmds(&[stage_is("task")]),
         cmds(&[stage_is("train"), flag_check().to_string()])
     );
-    write_config(&r.root, 3, &validation, "[integration]\nbatch_size = 10\n");
+    write_config(&r.root, 3, &validation, "[integration]\nbatch_size = 10\nauto_reintegrate = false\n");
     let a = add(&r.root, "FLAG-A change");
     let b = add(&r.root, "FLAG-B change");
     ft_ok(&r.root, &["run", "--limit", "5"]);
@@ -1213,7 +1214,9 @@ fn task_and_train_checks_are_separate() {
 fn culprit_batch(isolation: &str, extra_integration: &str) -> (Repo, Vec<String>, String) {
     let r = setup(4, "");
     let validation = format!("commands = []\ntask = []\ntrain = {}", cmds(&[no_file("b.flag")]));
-    let integration = format!("[integration]\nbatch_size = 10\nisolation = \"{isolation}\"\n{extra_integration}");
+    let integration = format!(
+        "[integration]\nbatch_size = 10\nauto_reintegrate = false\nisolation = \"{isolation}\"\n{extra_integration}"
+    );
     write_config(&r.root, 4, &validation, &integration);
     let ids = vec![add(&r.root, "One"), add(&r.root, "Two"), add(&r.root, "Three"), add(&r.root, "FLAG-B culprit")];
     ft_ok(&r.root, &["run", "--limit", "10"]);
@@ -2871,7 +2874,7 @@ fn work_of(root: &Path, id: &str) -> (String, u64, String) {
 #[test]
 fn reintegrate_rebases_a_rejected_task_without_an_agent() {
     // FLAG-A and FLAG-B only fail together: the train rejects the second one.
-    let r = setup(1, "");
+    let r = setup(1, "[integration]\nauto_reintegrate = false\n");
     let a = add(&r.root, "FLAG-A change");
     let b = add(&r.root, "FLAG-B change");
     ft_ok(&r.root, &["run", "--limit", "2"]);
@@ -2936,7 +2939,7 @@ fn reintegrate_reports_conflicts_and_succeeds_once_they_are_gone() {
 
 #[test]
 fn a_retried_branch_without_commits_starts_from_its_dependencies() {
-    let r = setup(1, "");
+    let r = setup(1, "[scheduler]\nfresh_on_stale_start = false\n");
     let b = add(&r.root, "FAIL on purpose");
     ft(&r.root, &["run"]);
     let a = add(&r.root, "Needed first");
@@ -2951,6 +2954,154 @@ fn a_retried_branch_without_commits_starts_from_its_dependencies() {
     assert_eq!(events_of(&r.root, &b, "fresh_start").len(), 1);
     let candidate_has = git(&r.root, &["ls-tree", "--name-only", &format!("forgetrain/task-{b}")]);
     assert!(candidate_has.contains(&format!("task-{a}.txt")), "{candidate_has}");
+}
+
+#[test]
+fn too_much_unlanded_work_stops_new_agent_runs() {
+    let r = setup(2, "[integration]\nmax_unlanded = 1\n");
+    let (a, b) = (add(&r.root, "First change"), add(&r.root, "Second change"));
+    ft_ok(&r.root, &["run", "--limit", "5"]);
+    let out = ft_ok(&r.root, &["train"]);
+    let train = out.split_whitespace().nth(1).unwrap().to_string();
+    assert_eq!((status_of(&r.root, &a).as_str(), status_of(&r.root, &b).as_str()), ("integrable", "integrable"));
+
+    let c = add(&r.root, "Third change");
+    let out = ft_ok(&r.root, &["run"]);
+    assert!(out.contains("not starting more tasks: 2 tasks waiting to land"), "{out}");
+    assert_eq!(status_of(&r.root, &c), "ready");
+    assert_eq!(field(&r.root, &c, "attempts"), 0);
+
+    ft_ok(&r.root, &["train", "land", &train]);
+    ft_ok(&r.root, &["run"]);
+    assert_eq!(status_of(&r.root, &c), "completed");
+
+    // 0 turns the limit off.
+    let r = setup(2, "[integration]\nmax_unlanded = 0\n");
+    add(&r.root, "First change");
+    add(&r.root, "Second change");
+    ft_ok(&r.root, &["run", "--limit", "5"]);
+    ft_ok(&r.root, &["train"]);
+    let c = add(&r.root, "Third change");
+    ft_ok(&r.root, &["run"]);
+    assert_eq!(status_of(&r.root, &c), "completed");
+}
+
+#[test]
+fn a_rejection_that_disappears_alone_is_reintegrated_without_an_agent() {
+    // FLAG-A and FLAG-B only fail together: the train rejects the second one, which passes alone.
+    let r = setup(1, "");
+    let a = add(&r.root, "FLAG-A change");
+    let b = add(&r.root, "FLAG-B change");
+    ft_ok(&r.root, &["run", "--limit", "2"]);
+    let (_, attempts, before) = work_of(&r.root, &b);
+    let cost = field(&r.root, &b, "cost_usd");
+    let out = ft_ok(&r.root, &["train"]);
+    assert!(out.contains("1 accepted, 1 rejected, 1 re-integrated"), "{out}");
+    assert!(train_log(&r.root, &out).contains(&format!("{b}: the failure disappears alone")));
+    assert_eq!(status_of(&r.root, &a), "integrable");
+    let (status, runs, after) = work_of(&r.root, &b);
+    assert_eq!((status.as_str(), runs), ("completed", attempts), "no agent ran");
+    assert_eq!(field(&r.root, &b, "cost_usd"), cost, "no review either");
+    assert_ne!(after, before);
+    let files = git(&r.root, &["ls-tree", "--name-only", &after]);
+    assert!(files.contains("a.flag") && files.contains("b.flag"), "rebased on the candidate: {files}");
+    assert_eq!(events_of(&r.root, &b, "reintegrated").len(), 1);
+    assert!(events_of(&r.root, &b, "review").is_empty() && events_of(&r.root, &b, "review_failed").is_empty());
+
+    // Rejected again without a new agent run: now it is reviewed.
+    ft_ok(&r.root, &["train"]);
+    assert_eq!(status_of(&r.root, &b), "failed");
+    assert_eq!(events_of(&r.root, &b, "reintegrated").len(), 1);
+    assert_eq!(events_of(&r.root, &b, "review_failed").len(), 1);
+}
+
+#[test]
+fn a_task_failing_alone_or_still_conflicting_is_not_reintegrated() {
+    let r = broken_check("train", "");
+    let id = add(&r.root, "REVIEW-FIX change");
+    add(&r.root, "Normal change");
+    ft_ok(&r.root, &["run", "--limit", "5"]);
+    let out = ft_ok(&r.root, &["train"]);
+    assert!(out.contains("1 requeued by a review") && !out.contains("re-integrated"), "{out}");
+    assert!(events_of(&r.root, &id, "auto_reintegrate_failed").is_empty());
+
+    // A conflict is tried first; the repair follows only because that fails.
+    let r = setup(2, "");
+    let (_, loser) = conflict_with_the_candidate(&r.root, "");
+    assert_eq!(events_of(&r.root, &loser, "auto_reintegrate_failed").len(), 1);
+    assert!(!field(&r.root, &loser, "repair").is_null());
+}
+
+#[test]
+fn a_retry_of_a_stale_start_begins_from_scratch() {
+    for fresh in [true, false] {
+        let extra = format!("[integration]\nreview = false\n\n[scheduler]\nfresh_on_stale_start = {fresh}\n");
+        let r = setup(1, &extra);
+        let late = add(&r.root, "PARTIAL change");
+        ft(&r.root, &["run"]);
+        assert_eq!(status_of(&r.root, &late), "failed");
+        let branch = format!("forgetrain/task-{late}");
+        let work = git(&r.root, &["rev-parse", &branch]);
+        let dep = add(&r.root, "Needed first");
+        ft_ok(&r.root, &["run"]);
+        ft_ok(&r.root, &["train"]);
+        ft_ok(&r.root, &["task", "edit", &late, "--depends-on", &dep]);
+
+        let out = ft_ok(&r.root, &["task", "retry", &late, "--smart"]);
+        assert_eq!(status_of(&r.root, &late), "ready");
+        let kept = forgetrain_branches(&r.root);
+        if fresh {
+            assert!(out.contains("from scratch"), "{out}");
+            assert!(!kept.contains(&branch), "{kept:?}");
+            assert_eq!(git(&r.root, &["rev-parse", &format!("forgetrain/prev-{late}")]), work);
+            assert!(events_of(&r.root, &late, "fresh_start")[0].contains(&dep));
+            ft(&r.root, &["run"]);
+            let files = git(&r.root, &["ls-tree", "--name-only", &branch]);
+            assert!(files.contains(&format!("task-{dep}.txt")), "{files}");
+        } else {
+            assert!(out.contains("keeping the branch"), "{out}");
+            assert!(kept.contains(&branch), "{kept:?}");
+            assert!(events_of(&r.root, &late, "fresh_start").is_empty());
+        }
+    }
+}
+
+#[test]
+fn a_queued_task_behind_a_failed_dependency_goes_back_to_the_backlog() {
+    for skip in [true, false] {
+        let r = setup(1, &format!("[scheduler]\nskip_blocked = {skip}\n"));
+        let bad = add(&r.root, "FAIL on purpose");
+        ft(&r.root, &["run"]);
+        let out = ft_ok(&r.root, &["task", "add", "Behind it", "--ready", "--depends-on", &bad]);
+        let behind = out.split_whitespace().nth(2).unwrap().to_string();
+        ft_ok(&r.root, &["run"]);
+        assert_eq!(status_of(&r.root, &behind), if skip { "backlog" } else { "ready" });
+        assert_eq!(field(&r.root, &behind, "attempts"), 0);
+        assert_eq!(events_of(&r.root, &behind, "skipped").len(), usize::from(skip));
+    }
+}
+
+#[test]
+fn files_that_keep_conflicting_by_additions_are_suggested_as_union_files() {
+    let r = setup(3, "");
+    std::fs::write(r.root.join("CHANGELOG.md"), "# Entries\n").unwrap();
+    std::fs::create_dir_all(r.root.join("docs")).unwrap();
+    std::fs::write(r.root.join("docs/11-backlog-sim.md"), "# Entries\n").unwrap();
+    git(&r.root, &["add", "CHANGELOG.md", "docs"]);
+    git(&r.root, &["commit", "-q", "-m", "append-only files"]);
+    for title in ["APPEND one", "APPEND two", "APPEND three"] {
+        add(&r.root, title);
+    }
+    ft_ok(&r.root, &["run", "--limit", "5"]);
+    assert!(!ft_ok(&r.root, &["doctor"]).contains("conflicted"));
+    let out = ft_ok(&r.root, &["train"]);
+    assert!(out.contains("2 deferred"), "{out}");
+    let doctor = ft_ok(&r.root, &["doctor"]);
+    assert!(doctor.contains("CHANGELOG.md conflicted 2 times"), "{doctor}");
+    append_config(&r.root, "[integration]\nunion_files = [\"CHANGELOG.md\"]\n");
+    let doctor = ft_ok(&r.root, &["doctor"]);
+    assert!(!doctor.contains("CHANGELOG.md conflicted"), "{doctor}");
+    assert!(doctor.contains("docs/11-backlog-sim.md conflicted 2 times"), "{doctor}");
 }
 
 #[test]

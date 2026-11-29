@@ -1710,6 +1710,27 @@ fn doctor(root: &Path) -> Result<()> {
             format!("unavailable, tasks run locally: {why}"),
         ),
     }
+    // Without a state file no train ran yet (and doctor must not create one).
+    let found = match engine::state_dir(root).join("state.sqlite3").exists() {
+        true => Engine::with_config(root, cfg.clone()).and_then(|e| e.union_suggestions()),
+        false => Ok(vec![]),
+    };
+    match found {
+        Ok(found) => {
+            for s in found {
+                line(
+                    None,
+                    "union files",
+                    format!(
+                        "{} conflicted {} times with both sides only adding lines; consider adding it to \
+                         integration.union_files (one click in the dashboard's Options)",
+                        s.path, s.conflicts
+                    ),
+                );
+            }
+        }
+        Err(e) => line(None, "union files", format!("could not check for conflicting files: {e:#}")),
+    }
     let worktrees = std::fs::read_dir(cfg.work_root(root)).map(|d| d.count()).unwrap_or(0);
     line(
         Some(true),

@@ -216,6 +216,18 @@ struct Assembly {
     failures: HashMap<String, CheckFailure>,
     /// Tasks left for a later train, with the earlier tasks of this batch they conflict with.
     deferred: Vec<(Task, Vec<String>)>,
+    /// Rejected tasks whose failed check passes when they are tested alone.
+    passing_alone: HashSet<String>,
+}
+
+/// What became of the tasks a train did not accept, as counted in its details.
+struct Settled {
+    /// Requeued after a merge conflict.
+    requeued: usize,
+    /// Requeued by a review.
+    reviewed: usize,
+    /// Back to `completed` without an agent.
+    reintegrated: usize,
 }
 
 /// State for culprit search during a failed train.
@@ -256,6 +268,7 @@ pub struct Engine {
     last_sync: Mutex<Option<Instant>>,
     last_import: Mutex<HashMap<String, Instant>>,
     last_pause_note: Mutex<Option<Instant>>,
+    last_unlanded_note: Mutex<Option<Instant>>,
     importing: AtomicBool,
     reporting: AtomicBool,
     /// Held while importing and while creating sub-tickets, so an import never picks up a new
@@ -305,6 +318,7 @@ impl Engine {
             last_sync: Mutex::new(None),
             last_import: Mutex::new(HashMap::new()),
             last_pause_note: Mutex::new(None),
+            last_unlanded_note: Mutex::new(None),
             importing: AtomicBool::new(false),
             reporting: AtomicBool::new(false),
             tickets: Mutex::new(()),
@@ -867,6 +881,7 @@ impl Engine {
 
     /// Execute one ready task to completion. Returns the final status.
     pub fn run_task(&self, id: &str) -> Result<String> {
+        self.skip_blocked(Some(id))?;
         if !self.store.claim(id)? {
             return Ok(self.store.task(id)?.status);
         }
@@ -2319,6 +2334,7 @@ impl Engine {
     /// Retry on request of the user: the task gets its full allowance of reviews again.
     pub fn retry(&self, id: &str, fresh: bool) -> Result<Task> {
         let t = self.retryable(id)?;
+        let fresh = fresh || self.set_aside_stale_branch(&t)?;
         self.store.update_recovery(&t.id, |r| {
             (r.reviews, r.flaky_used, r.second_repair) = (0, false, false);
             if fresh {
@@ -2565,7 +2581,8 @@ impl Engine {
             }
         };
 
-        let (requeued, reviewed) = self.settle(&tid, &assembly, head.as_deref().unwrap_or(&start))?;
+        let Settled { requeued, reviewed, reintegrated } =
+            self.settle(&tid, &assembly, head.as_deref().unwrap_or(&start))?;
         let Assembly { accepted, rejected, redundant, deferred, .. } = assembly;
         for t in &accepted {
             self.store.set_train(&t.id, &tid)?;
@@ -2589,6 +2606,9 @@ impl Engine {
         }
         if reviewed > 0 {
             details.push_str(&format!(", {reviewed} requeued by a review"));
+        }
+        if reintegrated > 0 {
+            details.push_str(&format!(", {reintegrated} re-integrated"));
         }
         if let Some(p) = &parent {
             details.push_str(&format!("; stacked on train {}", p.id));
@@ -2617,15 +2637,24 @@ impl Engine {
     }
 
     /// Apply what an assembly decided about the tasks it did not accept: reject (and maybe requeue,
-    /// as a review of the failure on top of `tip` says), defer, or mark as already merged. Returns how
-    /// many were requeued after a merge conflict, and how many for another reason.
-    fn settle(&self, tid: &str, out: &Assembly, tip: &str) -> Result<(usize, usize)> {
-        let (mut requeued, mut reviewed) = (0, 0);
+    /// as a review of the failure on top of `tip` says), re-integrate, defer, or mark as already
+    /// merged.
+    fn settle(&self, tid: &str, out: &Assembly, tip: &str) -> Result<Settled> {
+        let (mut requeued, mut reviewed, mut reintegrated) = (0, 0, 0);
+        // The candidate is the integration tip once the train is recorded, if new work stacks on it.
+        let onto = (self.cfg.integration.chain && !out.accepted.is_empty()).then_some(tip);
         let others: Vec<String> = out.accepted.iter().map(|t| format!("{} {}", t.id, t.title)).collect();
         let others = others.join("\n");
         for (t, why) in &out.rejected {
             let mut why = format!("rejected by train {tid}: {why}");
             let conflict = out.conflicted.contains_key(&t.id);
+            if self.may_reintegrate(t)
+                && (conflict || out.passing_alone.contains(&t.id))
+                && self.auto_reintegrate(tid, t, onto, &why)?
+            {
+                reintegrated += 1;
+                continue;
+            }
             let check = out.failures.get(&t.id);
             let failure = Failure {
                 why: why.clone(),
@@ -2723,7 +2752,50 @@ impl Engine {
                 self.retire_merged(t, &base);
             }
         }
-        Ok((requeued, reviewed))
+        Ok(Settled { requeued, reviewed, reintegrated })
+    }
+
+    /// `integration.auto_reintegrate` applies to `t`: its latest agent run was not re-integrated yet.
+    fn may_reintegrate(&self, t: &Task) -> bool {
+        self.cfg.integration.auto_reintegrate && t.recovery.reintegrated_run != Some(t.attempts)
+    }
+
+    /// Among the rejected tasks of `out` that broke a check, those that pass that check alone on top
+    /// of `floor` (only tasks that could then be re-integrated are tried; `failing` are known not to).
+    /// The worktree is left where it was. Returns true if stopped by shutdown.
+    fn test_alone(
+        &self,
+        ws: &Path,
+        floor: &str,
+        out: &mut Assembly,
+        failing: &HashSet<String>,
+        stage: Stage,
+        log: &Path,
+    ) -> Result<bool> {
+        let end = gitops::rev(ws, "HEAD")?;
+        let train_checks = self.cfg.validation.train_checks();
+        for (t, _) in &out.rejected {
+            let Some(failure) = out.failures.get(&t.id) else { continue };
+            if !self.may_reintegrate(t) || failing.contains(&t.id) || failure.command.is_empty() {
+                continue;
+            }
+            if self.build(ws, floor, std::slice::from_ref(t))?.is_some() {
+                continue;
+            }
+            procs::log_line(log, &format!("--- testing {} alone", t.id));
+            let stage = if train_checks.contains(&failure.command) { Stage::Train } else { stage };
+            let check = std::slice::from_ref(&failure.command);
+            match self.validate(ws, log, &|| self.stopping(), check, stage)? {
+                Check::Pass => {
+                    procs::log_line(log, &format!("--- {}: the failure disappears alone", t.id));
+                    out.passing_alone.insert(t.id.clone());
+                }
+                Check::Fail(_) => {}
+                Check::Stopped => return Ok(true),
+            }
+        }
+        gitops::git(ws, &["reset", "--hard", "-q", &end])?;
+        Ok(false)
     }
 
     /// Returns None when interrupted by shutdown.
@@ -2737,6 +2809,7 @@ impl Engine {
             conflicted: HashMap::new(),
             failures: HashMap::new(),
             deferred: vec![],
+            passing_alone: HashSet::new(),
         };
 
         // 1. Merge everything. Conflicts are deterministic and need no tests to attribute.
@@ -2746,6 +2819,9 @@ impl Engine {
             match self.merge(ws, t) {
                 Err(conflict) => {
                     gitops::git(ws, &["reset", "--hard", "-q", &prev])?;
+                    if let Err(e) = self.record_conflicts(ws, &prev, t, &conflict.files) {
+                        procs::log_line(log, &format!("--- could not record the conflicting files: {e:#}"));
+                    }
                     // Only a task that also conflicts without the rest of the batch is to blame.
                     let found = if merged.is_empty() {
                         Err(conflict)
@@ -2802,7 +2878,11 @@ impl Engine {
             let reason =
                 if merged.len() == 1 { why.clone() } else { format!("batch failed ({why}); isolation = none") };
             out.failures.extend(merged.iter().map(|t| (t.id.clone(), failure.clone())));
+            let alone = merged.len() == 1;
             out.rejected.extend(merged.into_iter().map(|t| (t, reason.clone())));
+            if !alone && self.test_alone(ws, &floor, &mut out, &HashSet::new(), Stage::Train, log)? {
+                return Ok(None);
+            }
             gitops::git(ws, &["reset", "--hard", "-q", &floor])?;
             return Ok(Some(out));
         }
@@ -2893,7 +2973,24 @@ impl Engine {
         }
         out.rejected.extend(rejected);
         out.failures = st.failures;
+        let failing: HashSet<String> = st.memo.iter().filter(|(_, ok)| !**ok).map(|(key, _)| key.clone()).collect();
+        // A batch of one was tested alone already.
+        if st.order.len() > 1 && self.test_alone(st.ws, &floor, &mut out, &failing, st.stage, log)? {
+            return Ok(None);
+        }
         Ok(Some(out))
+    }
+
+    /// Remember which files `t` conflicted on when merged into `ours` (see
+    /// [`Engine::union_suggestions`]).
+    fn record_conflicts(&self, ws: &Path, ours: &str, t: &Task, files: &[String]) -> Result<()> {
+        let Some(branch) = &t.branch else { return Ok(()) };
+        let head = gitops::rev(ws, &format!("refs/heads/{branch}"))?;
+        for file in files {
+            let additive = gitops::both_only_add(ws, ours, &head, file)?;
+            self.store.add_conflict(file, &head, &t.id, additive)?;
+        }
+        Ok(())
     }
 
     /// Why `t` did not merge after `earlier`: the conflict it has with `floor` alone (Err), or the
@@ -3008,6 +3105,7 @@ impl Engine {
                 Some(Ok(())) => passing.push(t),
                 Some(Err(f)) => {
                     procs::log_line(st.log, &format!("--- reject {}: {}", t.id, f.why));
+                    st.memo.insert(t.id.clone(), false);
                     st.rejected.push((t.clone(), f.why.clone()));
                     st.failures.insert(t.id, f);
                 }
@@ -3575,6 +3673,7 @@ impl Engine {
         if self.stopping() {
             return Ok(());
         }
+        self.skip_blocked(None)?;
         let running = self.active.lock().unwrap().len();
         let mut free = self.cfg.project.max_parallel.saturating_sub(running);
         if free > 0
@@ -3586,6 +3685,18 @@ impl Engine {
                 *last = Some(Instant::now());
                 eprintln!("[forgetrain] not starting new tasks: {why}");
                 let _ = self.store.event(None, None, "budget_paused", &why);
+            }
+        }
+        if free > 0
+            && !self.store.runnable()?.is_empty()
+            && let Some(pause) = self.unlanded_pause()?
+        {
+            free = 0;
+            let mut last = self.last_unlanded_note.lock().unwrap();
+            if last.is_none_or(|t| t.elapsed() >= Duration::from_secs(1800)) {
+                *last = Some(Instant::now());
+                eprintln!("[forgetrain] not starting new tasks: {}", pause.reason);
+                let _ = self.store.event(None, None, "unlanded_paused", &pause.reason);
             }
         }
         if free > 0
@@ -3801,6 +3912,11 @@ impl Engine {
     /// CLI one-shot: run up to `limit` of the tasks that are ready now, with the configured
     /// parallelism. A task waiting for dependencies runs if they get satisfied during the batch.
     pub fn run_batch(self: &Arc<Self>, limit: usize) -> Result<Vec<(String, String)>> {
+        self.skip_blocked(None)?;
+        // Work merged by hand since the last look no longer waits to land.
+        if self.unlanded_pause()?.is_some() {
+            self.sync_landed(false)?;
+        }
         let pending: Vec<String> = self.store.tasks(Some("ready"))?.into_iter().map(|t| t.id).collect();
         let workers = self.cfg.project.max_parallel.min(limit).min(pending.len());
         let queue = Arc::new(Mutex::new(BatchQueue { pending, started: vec![], running: 0 }));
@@ -3815,6 +3931,10 @@ impl Engine {
                         }
                         if let Ok(Some(why)) = me.daily_budget_reached() {
                             println!("[forgetrain] not starting more tasks: {why}");
+                            break;
+                        }
+                        if let Ok(Some(pause)) = me.unlanded_pause() {
+                            println!("[forgetrain] not starting more tasks: {}", pause.reason);
                             break;
                         }
                         let id = {
