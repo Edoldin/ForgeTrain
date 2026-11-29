@@ -42,7 +42,7 @@ Requirements: `git`, and an agent CLI that is installed and logged in, for examp
 [Claude Code](https://docs.anthropic.com/en/docs/claude-code) (`npm install -g @anthropic-ai/claude-code`)
 or [Codex](https://github.com/openai/codex).
 
-From source, pinned to a release: `cargo install --git https://github.com/Edoldin/ForgeTrain --tag v0.2.0`.
+From source, pinned to a release: `cargo install --git https://github.com/Edoldin/ForgeTrain --tag v0.3.0`.
 
 **Updating.** `forgetrain update` installs the latest release (`--check` only reports whether there is
 one); the dashboard shows an *Update to vX* button. The archive is verified against the release's
@@ -90,6 +90,11 @@ Settings saved there apply to the running project at once (parallel agents, budg
 integration, usage...) without touching its agents. Only a change of provider or permissions (or, if you
 edited the file, of the base, target branch or `work_dir`) reloads the project; the dashboard asks first
 while agents run.
+
+**Any screen size.** The dashboard adapts to phones (600px and narrower), tablets, desktops and wide screens
+(1600px and up) without scrolling the page sideways. Phones get a header menu, task cards, row menus as bottom
+sheets, full-screen dialogs and 44px touch targets; on phones and tablets the chat's conversation list is a
+drawer. To open it from a phone, set up [remote access](#remote-access).
 
 **Why isn't it running?** The dashboard row, `task list`, `task show` and the MCP tools say it for every
 task: a dependency that is not done, or failed (the task shows as **blocked**, with *Retry dependency*), an
@@ -847,7 +852,7 @@ Task and train ids can be shortened to any unique prefix. All commands accept `-
 ## Configuration
 
 `ForgeTrain.toml` in the repository root (see [`ForgeTrain.toml.example`](ForgeTrain.toml.example)).
-Every key is optional; v0.1 files keep working unchanged.
+Every key is optional; v0.1 and v0.2 files keep working.
 
 ```toml
 [project]

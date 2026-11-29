@@ -3,41 +3,115 @@
 ForgeTrain follows [semantic versioning](https://semver.org). Within 0.x, minor versions may add
 configuration keys but existing `ForgeTrain.toml` files keep working.
 
-## 0.3.0 (unreleased)
+## 0.3.0 - 2026-11-29
 
-### Dashboard on any screen
-- **Responsive layouts** for phones (600px and narrower, e.g. over Tailscale), tablets (601-1024px), desktops
-  and wide screens (1600px and up), without horizontal page scrolling on any tab.
-- Phones get a compact header with a menu, task cards with wrapped actions, row menus as bottom sheets,
-  full-screen dialogs and primary buttons that stay in reach; the chat's conversation list is a drawer on
-  phones and tablets, and the composer stays above the keyboard.
-- Usage, accounts, agent CLIs and server resources flow into columns; wide screens show project settings in
-  two columns; tablets show the task id beside its title.
-- Touch: 44px targets, no zoom when typing on iOS, and tooltips open only from their info icon and close with
-  a tap outside; reduced motion is respected and notched screens keep their safe areas.
+Less supervision and fewer tokens: validated work can land by itself, failures are reviewed and resumed
+instead of redone, and the dashboard gains Chat and Projects, working from a phone as well as a desktop.
 
-## 0.2.0 - 2026-11-28
+### Agents, accounts and usage
+- **GitHub Copilot CLI provider** (`provider = "copilot"`): install button, version in `doctor`, headless
+  runs with tool permissions from `agent.permissions`, model selection, AI credits as cost, token counts,
+  premium requests in the task log, requeue on another account when the quota runs out, several accounts
+  (own `COPILOT_HOME` or a GitHub token), reuse of the GitHub login, device-code login from the dashboard
+  and the monthly quota read without spending tokens.
+- **Antigravity CLI** (`provider = "antigravity"`, binary `agy`), the replacement of Gemini CLI for personal
+  Google accounts: headless runs with JSON output, token counting, usage-limit and no-change handling,
+  several accounts, API key accounts (`GEMINI_API_KEY`) and an *Install* button.
+- **Web login of agent accounts**: log `claude`, `codex`, `grok` and `antigravity` accounts in from the
+  dashboard, also from a phone: it shows the login link and one-time code and takes a pasted code back.
+  It is the default for new logins; the command to run on the server remains as a fallback.
+- Grok accounts can have their own login (`GROK_HOME`). API keys of new `grok` and `antigravity` accounts
+  are stored in owner-only files. The current Grok login now needs `~/.grok/auth.json` (or `XAI_API_KEY`)
+  to count as logged in.
+- **Live usage without spending tokens**: Codex limits come from `codex app-server`
+  (`account/rateLimits/read`, what `/status` shows), falling back to the last session's figures with their
+  age; Grok's from `grok usage --json` when available. The logins the installed CLIs already have appear as
+  *Current login* accounts (`current-<provider>`) and are used in account picking without
+  `forgetrain account add`. Usage bars per model (provider windows, else ForgeTrain's ledger), a periodic
+  background check (`accounts.usage_refresh_minutes`, default 5) and after every run, a *refresh* button
+  per account, and a **Usage** button in the top bar showing the fullest window.
 
-Makes the pipeline work for large projects (slow test suites, remote-first workflows) without workarounds.
+### Landing, reviews and failure recovery
+- **Automatic landing**: `integration.land = "push"` fast-forwards the target branch with each accepted
+  train (never forced; a train whose target moved is rebuilt and checked again), `"pr"` opens a pull
+  request and waits until it is merged or closed (`integration.auto_merge` merges it once checks pass).
+  Trains go `passed`/`partial` → `landing` → `landed`, tasks become `merged` only then, and landed branches
+  are deleted by default. The default, `"manual"`, behaves as before;
+  `push_candidates = true` only ever pushes the candidate branches, and `doctor` says so.
+- **Reviews before redoing** (`integration.review`, on by default): when a task fails or a train rejects it,
+  a cheap read-only agent (`integration.review_model`, `integration.review_budget_usd`, 0.3) decides to fix
+  the existing work with a short targeted prompt, repair the conflict, redo it with notes, run the failed
+  check again, give up or close it as `no_change`. At most 2 reviews per task, within its budget; without
+  a usable answer nothing changes. `task show` and the dashboard show the cost of reviews and fixes.
+- **Warm retries**: when the task checks fail at the end of a run, the same agent session is resumed with the
+  failing check's output, up to `agent.fix_rounds` (2) times per attempt within the task budget, while the
+  prompt cache is warm; a run stopped by the time limit or its budget is continued instead of started cold,
+  also by the next attempt once the budget is raised (Claude Code, Codex, Grok, Antigravity, OpenCode). The
+  cost a resumed Claude session reports again is counted once.
+- **Integration repairs**: a train check that fails only when a task is combined with other work is repaired by
+  an agent on the integration tip, with the failing output, and validated with that check
+  (`integration.combined_repair`; the review chooses it, and it is automatic with reviews off).
+- A failed conflict repair gets a **second one** with a mid-tier model (`integration.mid_model`,
+  `second_repair_budget_usd` = 2); a redo after it **ports** the previous work's diff instead of starting
+  again. Repair prompts no longer ask to run the checks.
+- **Dashboard buttons for maintenance**: *Retry* picks the way that fits the failure (with a menu for
+  keeping the branch, from scratch or re-integrating), *Retry all failed* and *Re-integrate all conflicts*
+  act on the listed tasks, trains get a *Land* button with manual landing, and Settings can *Clean merged
+  branches* after saying how many. A task with unmet dependencies shows what it is waiting for instead of a
+  *Queue* button. New: `forgetrain task reintegrate` (no agent: rebases a branch that failed for an
+  external reason, such as a merge conflict), `task retry --all-failed`,
+  `forgetrain train land <id>`, `forgetrain clean --merged-branches [--dry-run]` and the matching API
+  endpoints.
+- **Edit a task's title and description** after creating it: `forgetrain task edit ID --title ...
+  --description ...` (or `--description-file FILE`), the `edit` action of the MCP
+  `forgetrain_task_action` tool and an **Edit** button on the task in the dashboard. Allowed for backlog,
+  ready, failed, cancelled and running tasks (a running task uses the change in its next attempt); the
+  history records the old title.
 
-### Chat (server side)
+### Token savers and scheduling
+- Automatic savers, each a setting that is on by default: no new agent runs while more than
+  `integration.max_unlanded` (10) tasks wait to land (dashboard banner with **Land**); rejections for a merge
+  conflict only, or for a check that passes with the task alone, are **re-integrated** without an agent
+  before any review (`integration.auto_reintegrate`); files that keep conflicting by additions only are
+  suggested for `union_files` in `doctor` and Settings, with **Add** (`suggest_union_files`); a dashboard
+  banner at the daily budget raises or removes the cap (`agent.budget_banner`); a retry of a branch started
+  without its dependencies' work starts from scratch, keeping the commits in `forgetrain/prev-<id>`
+  (`scheduler.fresh_on_stale_start`); ready tasks behind a failed or cancelled dependency go back to the
+  backlog (`scheduler.skip_blocked`).
+- The scheduler now **holds** a task overlapping a running or unlanded one instead of only reordering it,
+  until that one fails or lands or for `scheduler.overlap_max_wait_minutes` (120), and shows why it waits.
+- The next attempt, repair or review gets the last 120 lines of the failing check's output.
+- Prompts ask only for guidance the agent CLI does not load itself (README only if needed) and for quiet,
+  single check runs. Task logs record each attempt's prompt size and tokens.
+- No agent starts without the work of its dependencies: its branch is rebased or started again from the
+  integration tip, or the task waits.
+- Trains start as soon as a task is completed and take the whole queue, up to `integration.max_batch` (10;
+  `batch_size`, its former name, is still read).
+- **Models by attempt type**: `[[agent.route]]` rules take `attempts` (`first`, `warm_fix`, `repair`, `port`,
+  `redo`) to choose the model of each kind of run.
+
+### Automatic model choice
+- **`agent.model = "auto"`** picks a simple, standard or hard model (`[agent.tiers.<provider>]`, with
+  defaults) from the task's complexity: from labels and length, from the split triage, or from the same cheap
+  call that classifies where it runs. Complexity is editable (`task edit --complexity`, dashboard, MCP).
+- It follows the usage left (`agent.auto_low_quota_pct`, `agent.auto_surplus_pct`; hard tasks wait below
+  `agent.auto_floor_pct`), goes a tier up after failed checks or a review's `redo`, and records success and
+  cost per complexity and model (`doctor`, Settings), with suggestions for tiers that keep failing.
+
+### Chat
 - **Conversations** with an agent about a project, stored in its database: create, rename, pin, archive,
   delete, fork from a message, regenerate and stop. Each continues its CLI session (Claude Code, Codex and
   others where possible), also after a restart; answers stream to the browser as Server-Sent Events.
 - Read-only in the project root with the ForgeTrain MCP tools (Claude Code, Codex); **allow edits** moves a
   conversation to its own worktree and branch. New setting `chat.max_budget_usd`; chat spending counts in the
   daily budget. API: `/api/chats` and below.
-
-### Chat tab
 - A **Chat** tab next to Work: conversations grouped by date with search, pin, rename, archive and delete
-  (a drawer on phones); answers stream in as markdown (code with copy, tables, lists; no external
+  (a drawer on phones and tablets); answers stream in as markdown (code with copy, tables, lists; no external
   libraries), with collapsible tool calls linking to the tasks they touched, and model and cost per answer.
 - Stop, regenerate, edit and resend the last message, fork from any message; a model picker, **Plan mode**
   (read-only, default) or **Allow edits** with a warning, and files attached by path. Links:
   `#chat/<id>` and `#work/task/<id>`. Drafts and scroll position survive reloads.
 - API: `GET /api/files?q=` suggests project files; `regenerate` takes `{content}` to change the message first.
-
-### Chat artifacts and project actions
 - **Artifacts**: the agent writes versioned documents, plans, specs, HTML previews, Mermaid/SVG diagrams and
   snippets (`artifact_write`), shown in a side panel with history, copy and download. Previews run no script and
   load nothing from the network. **Save to repo** writes one through a task, without an agent.
@@ -48,7 +122,7 @@ Makes the pipeline work for large projects (slow test suites, remote-first workf
 - API: `/api/chats/plan`, `/api/chats/{id}/artifacts/...`, `/api/chats/{id}/actions/...`;
   `forgetrain mcp --chat <id>`.
 
-### Projects in the dashboard
+### Projects
 - A **Projects** tab lists the repositories and opens, **detaches**, re-attaches or removes them (files are
   never deleted); a **New project** wizard takes an existing folder, clones a git URL or creates an empty
   repository, proposes `ForgeTrain.toml` like `init` in the settings form, optionally ignores
@@ -56,41 +130,34 @@ Makes the pipeline work for large projects (slow test suites, remote-first workf
 - API: `POST /api/projects` with `source` or `name`, `DELETE /api/projects/{name}`, `GET /api/fs/dirs`.
   A project stopped with `forgetrain stop` stays listed as detached.
 
-### Automatic model choice
-- **`agent.model = "auto"`** picks a simple, standard or hard model (`[agent.tiers.<provider>]`, with
-  defaults) from the task's complexity: from labels and length, from the split triage, or from the same cheap
-  call that classifies where it runs. Complexity is editable (`task edit --complexity`, dashboard, MCP).
-- It follows the usage left (`agent.auto_low_quota_pct`, `agent.auto_surplus_pct`; hard tasks wait below
-  `agent.auto_floor_pct`), goes a tier up after failed checks or a review's `redo`, and records success and
-  cost per complexity and model (`doctor`, Settings), with suggestions for tiers that keep failing.
-
-### Names and dashboard settings
-- **One set of names** in the dashboard, CLI output and docs: `completed` reads *checked*, `integrable`
-  *validated (not landed)*, `merged` *landed*, `no_change` *nothing to do*, a `partial` train *passed, N
-  rejected*; the actions are *Re-validate without agent*, *Close as not needed* and (failed tasks) *Close*;
-  *epic*, *attempts*, *Runs on*, *target branch*, and the *Options* tab is now **Settings**. API, database,
-  connector values and command names are unchanged (`task revalidate` is also accepted).
-- `integration.push` is now **`push_candidates`** (the old name is still read).
-- The dashboard edits the **task and train check lists**, target branch and base, `conflict_retries`,
-  `agent.instructions`, the **`[[agent.route]]` rules** and a new **Connectors** card (GitHub issues import,
-  labels, `import_as`, reported events, Test), keeping the file's comments and applying without a restart
-  (a new base or target branch reloads the project).
-
-### Easier to operate
+### Remote access and server
+- **Remote access from the Settings tab**: listen on this computer only, all interfaces, the detected
+  Tailscale address or a custom one, and generate or rotate the API token, with the access addresses, QR
+  codes drawn locally and a *Copy token* button. The token is stored in the per-user ForgeTrain directory
+  (owner-only) and used by the CLI and the server when neither `server.token` nor `FORGETRAIN_TOKEN` is
+  set. A **Restart server** button applies the changes: restarting now reads the configuration, listen
+  address and token anew instead of reusing the old address (and falls back to it if the new one fails).
+- `forgetrain remote enable [--tailscale|--all]` and `forgetrain token show|rotate` set up headless
+  servers, printing the address and a terminal QR code.
+- `forgetrain serve` detaches by itself when no server runs and its output is not a terminal, printing the
+  log path; `--foreground` keeps it attached. Re-run `forgetrain service install` to update an installed
+  systemd unit (older units keep working).
 - Saved settings **apply to the running project** without stopping its agents. Only a new provider or
   permissions (or base, target or `work_dir`) reload it, which `POST /api/settings` refuses while work runs
   unless `?confirm=true`; the dashboard asks.
-- **`task retry` chooses by the failure** (CLI, MCP, API) and prints `chosen: ...`; the former plain retry
-  is `--keep-branch` / `retry-keep-branch` (`--smart` is still accepted).
-- Every task says **why it is not running** (dashboard, `task list`/`show`, MCP, `status` with `PAUSED:`
-  lines and resume times); tasks behind a failed dependency show as **blocked** with *Retry dependency*.
-- **Failures explained**: their kind, a one-line cause, the end of the failing check and the recommended
-  action in the task row; the Activity feed has readable labels.
-- `forgetrain init` asks **how to land** (`--land`); the dashboard keeps a "N tasks validated, not on main"
-  strip with **Land now** / **Always land**, and lists integrable tasks by default.
-- `task add` now **queues** the task, like MCP and the dashboard; `--backlog` holds it (use it for epics).
-- `forgetrain remote enable [--tailscale|--all]` and `forgetrain token show|rotate` set up headless
-  servers, printing the address and a terminal QR code.
+
+### Dashboard
+- **Responsive layouts** for phones (600px and narrower, e.g. over Tailscale), tablets (601-1024px), desktops
+  and wide screens (1600px and up), without horizontal page scrolling on any tab.
+- Phones get a compact header with a menu, task cards with wrapped actions, row menus as bottom sheets,
+  full-screen dialogs and primary buttons that stay in reach; the chat's conversation list is a drawer on
+  phones and tablets, and the composer stays above the keyboard.
+- Usage, accounts, agent CLIs and server resources flow into columns; wide screens show project settings in
+  two columns; tablets show the task id beside its title.
+- Touch: 44px targets, no zoom when typing on iOS, and tooltips open only from their info icon and close with
+  a tap outside; reduced motion is respected and notched screens keep their safe areas.
+- On phones, Tasks, Trains and Activity are separate views. The status count tiles are gone: **the status
+  filters show the counts**.
 - Dashboard: **one token dialog** instead of a prompt per request, with polling paused meanwhile;
   actions (Queue, Retry, Cancel, Land, Re-integrate, Run train) show a **pending** button that cannot post
   twice; a **notice stack** where errors stay until dismissed, with a banner when every account is out of
@@ -98,103 +165,67 @@ Makes the pipeline work for large projects (slow test suites, remote-first workf
 - Dashboard: **Edit** changes priority, dependencies, model, budget, labels and parent too, asking before
   changes are discarded; the new-task form has a priority; the account providers come from the server.
   `POST /api/tasks/{id}/edit` takes those fields, applied all together or not at all.
-- Dashboard on phones: the header scrolls away, Tasks, Trains and Activity are separate views, the project
-  switcher is a list in the header, touch targets are at least 44px and tapping a button no longer opens its
-  tooltip. The status count tiles are gone: **the status filters show the counts**.
 - Dashboard: polls update only the table cells that changed (selection and focus stay), rows have fewer tab
   stops, control borders have more contrast and screen readers hear changes of state only.
 - Lighter polling: unchanged API answers are an empty `304` (`ETag`), logs are fetched incrementally
   (`?offset=`) and the settings every 15 seconds.
+- Every task says **why it is not running** (dashboard, `task list`/`show`, MCP, `status` with `PAUSED:`
+  lines and resume times); tasks behind a failed dependency show as **blocked** with *Retry dependency*.
+- **Failures explained**: their kind, a one-line cause, the end of the failing check and the recommended
+  action in the task row; the Activity feed has readable labels.
+- `forgetrain init` asks **how to land** (`--land`); the dashboard keeps a "N tasks validated, not on main"
+  strip with **Land now** / **Always land**, and lists integrable tasks by default.
+- The dashboard edits the **task and train check lists**, target branch and base, `conflict_retries`,
+  `agent.instructions`, the **`[[agent.route]]` rules** and a new **Connectors** card (GitHub issues import,
+  labels, `import_as`, reported events, Test), keeping the file's comments and applying without a restart
+  (a new base or target branch reloads the project).
 
-### Token savers
-- **Warm retries**: when the task checks fail at the end of a run, the same agent session is resumed with the
-  failing check's output, up to `agent.fix_rounds` (2) times per attempt within the task budget, while the
-  prompt cache is warm; a run stopped by the time limit or its budget is continued instead of started cold,
-  also by the next attempt once the budget is raised (Claude Code, Codex, Grok, Antigravity, OpenCode). The
-  cost a resumed Claude session reports again is counted once.
-- **Integration repairs**: a train check that fails only when a task is combined with other work is repaired by
-  an agent on the integration tip, with the failing output, and validated with that check
-  (`integration.combined_repair`; the review chooses it, and it is automatic with reviews off).
-- **Models by attempt type**: `[[agent.route]]` rules take `attempts` (`first`, `warm_fix`, `repair`, `port`,
-  `redo`) to choose the model of each kind of run.
-- Automatic savers, each a setting that is on by default: no new agent runs while more than
-  `integration.max_unlanded` (10) tasks wait to land (dashboard banner with **Land**); rejections for a merge
-  conflict only, or for a check that passes with the task alone, are **re-integrated** without an agent
-  before any review (`integration.auto_reintegrate`); files that keep conflicting by additions only are
-  suggested for `union_files` in `doctor` and Options, with **Add** (`suggest_union_files`); a dashboard
-  banner at the daily budget raises or removes the cap (`agent.budget_banner`); a retry of a branch started
-  without its dependencies' work starts from scratch, keeping the commits in `forgetrain/prev-<id>`
-  (`scheduler.fresh_on_stale_start`); ready tasks behind a failed or cancelled dependency go back to the
-  backlog (`scheduler.skip_blocked`).
-- The scheduler now **holds** a task overlapping a running or unlanded one instead of only reordering it,
-  until that one fails or lands or for `scheduler.overlap_max_wait_minutes` (120), and shows why it waits.
-- A failed conflict repair gets a **second one** with a mid-tier model (`integration.mid_model`,
-  `second_repair_budget_usd` = 2); a redo after it **ports** the previous work's diff instead of starting
-  again. Repair prompts no longer ask to run the checks.
-- The next attempt, repair or review gets the last 120 lines of the failing check's output.
-- Prompts ask only for guidance the agent CLI does not load itself (README only if needed) and for quiet,
-  single check runs. Task logs record each attempt's prompt size and tokens.
-- No agent starts without the work of its dependencies: its branch is rebased or started again from the
-  integration tip, or the task waits.
-- Trains start as soon as a task is completed and take the whole queue, up to `integration.max_batch` (10;
-  `batch_size`, its former name, is still read).
+### Changed
+- **One set of names** in the dashboard, CLI output and docs: `completed` reads *checked*, `integrable`
+  *validated (not landed)*, `merged` *landed*, `no_change` *nothing to do*, a `partial` train *passed, N
+  rejected*; the actions are *Re-validate without agent*, *Close as not needed* and (failed tasks) *Close*;
+  *epic*, *attempts*, *Runs on*, *target branch*, and the *Options* tab is now **Settings**. API, database,
+  connector values and command names are unchanged (`task revalidate` is also accepted).
+- `integration.push` is now **`push_candidates`** (the old name is still read).
+- `task add` now **queues** the task, like MCP and the dashboard; `--backlog` holds it (use it for epics).
+- **`task retry` chooses by the failure** (CLI, MCP, API) and prints `chosen: ...`; the former plain retry
+  is `--keep-branch` / `retry-keep-branch` (`--smart` is still accepted).
+
+### Fixed
+- Dashboard: the *Land*, *Retry all failed* and *Re-integrate all conflicts* buttons work.
+- Usage limits are recognized only in the agent CLI's own errors, with each provider's wording: a failing
+  test that prints "429", "quota" or "rate limit" no longer parks the account and requeues the task.
+- Deferred and interrupted runs (no account available, usage limit, shutdown, restart) no longer count as
+  attempts or conflict repairs, and their reason is no longer given to the next attempt as how the previous
+  one ended.
+- Claude runs that are killed or time out are charged an estimated cost, so task and daily budgets count
+  them. Claude now runs with `--output-format stream-json --verbose`, which also streams its progress to the
+  task log.
+- What a failed, timed-out or out-of-budget run left uncommitted is committed (as work in progress) also
+  with reviews off, so the next attempt can continue from it.
+- A retry or targeted fix that changes nothing no longer completes on the earlier commits and goes back to
+  the train to be rejected again: the attempt must change something or answer `FORGETRAIN: NO_CHANGE`.
+- Conflict repairs are no longer held back by `scheduler.avoid_overlap`.
+- ForgeTrain is no longer killed (`SIGPIPE`) when an agent or `gh` exits without reading its input.
+- The end-to-end tests kill every server they started, also when a test fails.
+
+### Upgrading from 0.2
+- Existing `ForgeTrain.toml` files keep working; `integration.push` and `batch_size` are still read.
+- `forgetrain task add` queues the task: add `--backlog` to hold it.
+- `forgetrain task retry` chooses how to retry; use `--keep-branch` for the former behaviour.
+- Reviews and the automatic token savers are on by default. Reviews and integration repairs run extra,
+  budgeted agents; with more than `integration.max_unlanded` (10) tasks waiting to land, no new agent starts.
+- Logins of installed agent CLIs are now used as *Current login* accounts, and usage is checked
+  periodically. The current Grok login needs `~/.grok/auth.json` (or `XAI_API_KEY`).
+- `forgetrain serve` detaches when its output is not a terminal: process supervisors need `--foreground`.
+  Re-run `forgetrain service install` to update an installed systemd unit.
+- Landing stays `manual` unless you set `integration.land`.
+
+## 0.2.0 - 2026-11-28
+
+Makes the pipeline work for large projects (slow test suites, remote-first workflows) without workarounds.
 
 ### Added
-- **GitHub Copilot CLI provider** (`provider = "copilot"`): install button, version in `doctor`, headless
-  runs with tool permissions from `agent.permissions`, model selection, AI credits as cost, token counts,
-  premium requests in the task log, requeue on another account when the quota runs out, several accounts
-  (own `COPILOT_HOME` or a GitHub token), reuse of the GitHub login, device-code login from the dashboard
-  and the monthly quota read without spending tokens.
-- **Remote access from the Options tab**: listen on this computer only, all interfaces, the detected
-  Tailscale address or a custom one, and generate or rotate the API token, with the access addresses, QR
-  codes drawn locally and a *Copy token* button. The token is stored in the per-user ForgeTrain directory
-  (owner-only) and used by the CLI and the server when neither `server.token` nor `FORGETRAIN_TOKEN` is
-  set. A **Restart server** button applies the changes: restarting now reads the configuration, listen
-  address and token anew instead of reusing the old address (and falls back to it if the new one fails).
-- `forgetrain serve` detaches by itself when no server runs and its output is not a terminal, printing the
-  log path; `--foreground` keeps it attached. Re-run `forgetrain service install` to update an installed
-  systemd unit (older units keep working).
-- The end-to-end tests kill every server they started, also when a test fails.
-- **Edit a task's title and description** after creating it: `forgetrain task edit ID --title ...
-  --description ...` (or `--description-file FILE`), the `edit` action of the MCP
-  `forgetrain_task_action` tool and an **Edit** button on the task in the dashboard. Allowed for backlog,
-  ready, failed, cancelled and running tasks (a running task uses the change in its next attempt); the
-  history records the old title.
-- **Live usage without spending tokens**: Codex limits come from `codex app-server`
-  (`account/rateLimits/read`, what `/status` shows), falling back to the last session's figures with their
-  age; Grok's from `grok usage --json` when available. The logins the installed CLIs already have appear as
-  *Current login* accounts (`current-<provider>`) and are used in account picking without
-  `forgetrain account add`. Usage bars per model (provider windows, else ForgeTrain's ledger), a periodic
-  background check (`accounts.usage_refresh_minutes`, default 5) and after every run, a *refresh* button
-  per account, and a **Usage** button in the top bar showing the fullest window.
-- **Antigravity CLI** (`provider = "antigravity"`, binary `agy`), the replacement of Gemini CLI for personal
-  Google accounts: headless runs with JSON output, token counting, usage-limit and no-change handling,
-  several accounts, API key accounts (`GEMINI_API_KEY`) and an *Install* button.
-- **Web login of agent accounts**: log `claude`, `codex`, `grok` and `antigravity` accounts in from the
-  dashboard, also from a phone: it shows the login link and one-time code and takes a pasted code back.
-  It is the default for new logins; the command to run on the server remains as a fallback.
-- Grok accounts can have their own login (`GROK_HOME`). API keys of new `grok` and `antigravity` accounts
-  are stored in owner-only files. The current Grok login now needs `~/.grok/auth.json` (or `XAI_API_KEY`)
-  to count as logged in.
-- **Dashboard buttons for maintenance**: *Retry* picks the way that fits the failure (with a menu for
-  keeping the branch, from scratch or re-integrating), *Retry all failed* and *Re-integrate all conflicts*
-  act on the listed tasks, trains get a *Land* button with manual landing, and Options can *Clean merged
-  branches* after saying how many. A task with unmet dependencies shows what it is waiting for instead of a
-  *Queue* button. New: `forgetrain task reintegrate` (no agent: rebases a branch that failed for an
-  external reason, such as a merge conflict), `task retry --smart|--all-failed`,
-  `forgetrain train land <id>`, `forgetrain clean --merged-branches [--dry-run]` and the matching API
-  endpoints.
-- **Reviews before redoing** (`integration.review`, on by default): when a task fails or a train rejects it,
-  a cheap read-only agent (`integration.review_model`, `integration.review_budget_usd`, 0.3) decides to fix
-  the existing work with a short targeted prompt, repair the conflict, redo it with notes, run the failed
-  check again, give up or close it as `no_change`. At most 2 reviews per task, within its budget; without
-  a usable answer nothing changes. `task show` and the dashboard show the cost of reviews and fixes.
-- **Automatic landing**: `integration.land = "push"` fast-forwards the target branch with each accepted
-  train (never forced; a train whose target moved is rebuilt and checked again), `"pr"` opens a pull
-  request and waits until it is merged or closed (`integration.auto_merge` merges it once checks pass).
-  Trains go `passed`/`partial` → `landing` → `landed`, tasks become `merged` only then, and landed branches
-  are deleted by default. The default, `"manual"`, behaves as before; `push = true` only ever pushes the
-  candidate branches, and `doctor` says so.
 - **Ticket connectors** (`[[connectors]]`): import tickets as tasks, report progress back, and deliver
   candidates as pull/merge requests (`integration.delivery`). There is one small language-agnostic protocol
   (JSON over stdin/stdout, [docs/connectors.md](docs/connectors.md)) and several connectors can be active
@@ -350,24 +381,9 @@ Makes the pipeline work for large projects (slow test suites, remote-first workf
   reachable.
 
 ### Fixed
-- Dashboard: the *Land*, *Retry all failed* and *Re-integrate all conflicts* buttons work.
-- Usage limits are recognized only in the agent CLI's own errors, with each provider's wording: a failing
-  test that prints "429", "quota" or "rate limit" no longer parks the account and requeues the task.
-- Deferred and interrupted runs (no account available, usage limit, shutdown, restart) no longer count as
-  attempts or conflict repairs, and their reason is no longer given to the next attempt as how the previous
-  one ended.
-- Claude runs that are killed or time out are charged an estimated cost, so task and daily budgets count
-  them. Claude now runs with `--output-format stream-json --verbose`, which also streams its progress to the
-  task log.
-- What a failed, timed-out or out-of-budget run left uncommitted is committed (as work in progress) also
-  with reviews off, so the next attempt can continue from it.
-- A retry or targeted fix that changes nothing no longer completes on the earlier commits and goes back to
-  the train to be rejected again: the attempt must change something or answer `FORGETRAIN: NO_CHANGE`.
-- Conflict repairs are no longer held back by `scheduler.avoid_overlap`.
 - Dashboard: auto-refresh can no longer stall (requests time out after 8 s, never pile up, and API
   responses are `no-store`), and it recovers on its own.
 - Dashboard: a refresh only re-renders what changed, so focus and open menus survive it.
-- ForgeTrain is no longer killed (`SIGPIPE`) when an agent or `gh` exits without reading its input.
 
 ### Upgrading from 0.1
 No change is required. To replace common 0.1 workarounds:

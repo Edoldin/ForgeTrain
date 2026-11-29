@@ -1220,7 +1220,7 @@ skip_blocked = true
 [server]
 bind = "127.0.0.1:7878"
 token = ""
-#   required for non-loopback binds; leave empty and generate one in the dashboard (Options > Remote
+#   required for non-loopback binds; leave empty and generate one in the dashboard (Settings > Remote
 #   access), which also chooses the listen address, or set FORGETRAIN_TOKEN
 poll_seconds = 5
 
