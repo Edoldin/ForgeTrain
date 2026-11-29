@@ -181,6 +181,34 @@ For other MCP clients, run `forgetrain mcp` (stdio) with the repository as worki
 An optional agent skill describing the workflow is in [`skills/forgetrain/SKILL.md`](skills/forgetrain/SKILL.md)
 (also shipped in each release archive).
 
+## Chat
+
+Talk to an agent about a project: ask what the queue is doing, have it write and queue tasks and epics, or
+read task logs and trains. This is the server side ([HTTP API](#http-api)); each project keeps its own
+conversations, with their messages, tool calls, cost and tokens, in its database.
+
+- Each message runs the provider's CLI once and **continues its session**, also after a server restart:
+  Claude Code with `-p --input-format stream-json --output-format stream-json` and `--resume`, Codex with
+  `exec --json` and `exec resume`. When a session cannot be resumed (after *regenerate* or a fork, another
+  account or directory, a lost session) a new one is told the earlier messages.
+- It runs **read-only in the project root** by default. Claude Code gets only the `Read`, `Glob` and `Grep`
+  tools and no MCP server but ForgeTrain's, in `dontAsk` permission mode (plan mode would also refuse the
+  tools that create tasks); Codex runs in its read-only sandbox. Other CLIs have no such switch: they run in
+  a throwaway copy of the root's `HEAD`, whose changes are discarded.
+- Claude Code and Codex get the [ForgeTrain MCP server](#use-it-from-your-agent-mcp), so they can create,
+  edit, split and queue tasks even while read-only. Other providers can only answer.
+- **Allow edits** (per conversation) runs it in the conversation's own worktree on branch
+  `forgetrain/chat-<id>`, with `agent.permissions`; ForgeTrain commits what each answer changed there. The
+  target branch is never touched. Deleting the conversation removes the worktree and keeps a branch that
+  has commits.
+- The agent is told the project's name, a summary of `ForgeTrain.toml`, the open tasks and epics, the latest
+  trains and `agent.instructions` / `agent.prompt_file`.
+- The model is the conversation's own, else `agent.model` (`auto`: as for a standard task). Accounts are
+  picked as for tasks; one that hits its usage limit before answering is paused and another one answers.
+- `chat.max_budget_usd` limits each conversation, and chat spending counts in `agent.daily_budget_usd`
+  (providers that report no cost cannot be limited this way). A new conversation is titled after its first
+  message by the provider's cheap model (the *simple* tier of `[agent.tiers]`).
+
 ## Agents and accounts
 
 | provider | CLI | cost | usage shown |
@@ -1010,7 +1038,7 @@ All endpoints are JSON. Send `Authorization: Bearer <token>` when a token is con
 | `GET /api/connectors` | The `github` issues connector (`import`, `labels`, `import_as`, `report`; `name` is null while there is none), the report `events` and the `others` |
 | `POST /api/connectors/github` `{import, labels, import_as, report}` | Save the GitHub issues connector to `ForgeTrain.toml` and apply it |
 | `POST /api/connectors/test[?name=N]` | Test a connector without side effects (`ok`, `checks`); without `name`, the body may hold unsaved GitHub settings |
-| `GET /api/settings` | Editable settings of the project (`values`, keyed `table.key`: `project.max_parallel`, `project.keep_worktrees`, `agent.provider`, `agent.model`, `agent.tiers` (`{provider: {simple, standard, hard}}`), `agent.auto_low_quota_pct`, `agent.auto_surplus_pct`, `agent.auto_floor_pct`, `agent.permissions`, `agent.timeout_minutes`, `agent.max_budget_usd`, `agent.daily_budget_usd`, `agent.budget_banner`, `agent.fix_rounds`, `agent.default_execution`, `agent.cloud_environment`, `agent.instructions`, `agent.route` (a list of `{labels, attempts, model, max_budget_usd}`), `project.target_branch`, `project.base`, `validation.task`, `validation.train` (lists of commands), `integration.conflict_retries`, `integration.max_batch`, `integration.auto_train`, `integration.isolation`, `integration.chain`, `integration.land`, `integration.auto_merge`, `integration.union_files` (a list), `integration.suggest_union_files`, `integration.max_unlanded`, `integration.auto_reintegrate`, `integration.conflict_repair`, `integration.combined_repair`, `integration.repair_model`, `integration.repair_budget_usd`, `integration.mid_model`, `integration.second_repair_budget_usd`, `integration.review`, `integration.review_model`, `integration.review_budget_usd`, `validation.flaky_retries`, `scheduler.avoid_overlap`, `scheduler.overlap_max_wait_minutes`, `scheduler.fresh_on_stale_start`, `scheduler.skip_blocked`, `server.poll_seconds`, `accounts.usage_refresh_minutes`) and the allowed `options` of enumerations; `union_suggestions` lists `{path, conflicts}` worth adding to `integration.union_files`; `auto` has the `stats` of automatic model choices and `suggestions` |
+| `GET /api/settings` | Editable settings of the project (`values`, keyed `table.key`: `project.max_parallel`, `project.keep_worktrees`, `agent.provider`, `agent.model`, `agent.tiers` (`{provider: {simple, standard, hard}}`), `agent.auto_low_quota_pct`, `agent.auto_surplus_pct`, `agent.auto_floor_pct`, `agent.permissions`, `agent.timeout_minutes`, `agent.max_budget_usd`, `agent.daily_budget_usd`, `agent.budget_banner`, `agent.fix_rounds`, `agent.default_execution`, `agent.cloud_environment`, `agent.instructions`, `agent.route` (a list of `{labels, attempts, model, max_budget_usd}`), `project.target_branch`, `project.base`, `validation.task`, `validation.train` (lists of commands), `integration.conflict_retries`, `integration.max_batch`, `integration.auto_train`, `integration.isolation`, `integration.chain`, `integration.land`, `integration.auto_merge`, `integration.union_files` (a list), `integration.suggest_union_files`, `integration.max_unlanded`, `integration.auto_reintegrate`, `integration.conflict_repair`, `integration.combined_repair`, `integration.repair_model`, `integration.repair_budget_usd`, `integration.mid_model`, `integration.second_repair_budget_usd`, `integration.review`, `integration.review_model`, `integration.review_budget_usd`, `validation.flaky_retries`, `scheduler.avoid_overlap`, `scheduler.overlap_max_wait_minutes`, `scheduler.fresh_on_stale_start`, `scheduler.skip_blocked`, `server.poll_seconds`, `accounts.usage_refresh_minutes`, `chat.max_budget_usd`) and the allowed `options` of enumerations; `union_suggestions` lists `{path, conflicts}` worth adding to `integration.union_files`; `auto` has the `stats` of automatic model choices and `suggestions` |
 | `POST /api/settings` `{"project.max_parallel": 3, ...}` | Change any of those settings: validated (400 if invalid), written to `ForgeTrain.toml` keeping comments, and applied to the running project. A new `agent.provider` or `agent.permissions` reloads it instead (`reloaded: true`), requeueing its running tasks: 409 while any runs, unless `?confirm=true` |
 | `GET /api/tasks[?status=S]`, `POST /api/tasks` `{title, description, ready, parent_id?, depends_on?, execution?}` | List (with `parent_id`, `depends_on`, `execution`, `execution_reason`, `ran_on`, `ran_reason`; epics add `derived_status`, `progress`; waiting tasks `waiting_reason`, `waiting_kind`, `waiting_until`, `blocked_by`; failed ones `failure`: `{kind, label, cause, output, action, action_label}`) / add |
 | `GET /api/tasks/{id}`, `GET /api/tasks/{id}/log[?offset=N]` | Details + events / log text (its last 256 KiB). With `offset`, only what was written since that byte: continue from the `X-Log-Offset` header, and replace what you have when `X-Log-Reset` is `1` |
@@ -1022,6 +1050,12 @@ All endpoints are JSON. Send `Authorization: Bearer <token>` when a token is con
 | `POST /api/trains/{id}/land` `{}` | With `land = "manual"`, land a candidate in the background; failures show in the events |
 | `GET /api/clean/merged-branches`, `POST /api/clean/merged-branches` `{}` | List / delete merged branches and worktrees (`local_branches`, `remote_branches`, `worktrees`, `warnings`, `total`) |
 | `POST /api/import` | Import new tickets from the connectors |
+| `GET /api/chats[?archived=true]`, `POST /api/chats` `{title?, model?, allow_edits?}` | [Chat](#chat) conversations, pinned and latest first (or the archived ones) / create one: `id`, `title`, `provider`, `model`, `run_model`, `account`, `session_id`, `cost_usd`, `tokens`, `max_budget_usd`, `archived`, `pinned`, `allow_edits`, `branch`, `workspace`, `forked_from`, `forked_message`, `messages` (count), `running`, `created_at`, `updated_at` |
+| `GET /api/chats/{id}`, `POST /api/chats/{id}` `{title?, model?, archived?, pinned?, allow_edits?}`, `DELETE /api/chats/{id}` | `{conversation, messages}`, each message with `role`, `content`, `tool_events` (`{id, name, input, result, is_error}`), `status` (`running`, `done`, `stopped`, `error`), `error`, `model`, `account`, `cost_usd`, `tokens`, times / change (`model: null` follows `agent.model`) / delete. 409 while it answers, for delete and `allow_edits` |
+| `POST /api/chats/{id}/messages` `{content}` | Send a message: answers at once with `{message, answer}` and writes the answer in the background. 409 while one is being written; 400 when a budget is spent |
+| `GET /api/chats/{id}/stream` | Server-Sent Events of the answer being written, from its start: `start` `{conversation_id, message_id}`, `delta` `{text}`, `tool_call` `{id, name, input}`, `tool_result` `{id, content, is_error}`, then `done` `{message}` (also when stopped) or `error` `{error, message}`, and the stream ends. Every `data` also has the event name as `type`. Without one running, only the end of the latest answer. With a token, read it with `fetch` (`EventSource` cannot send headers) |
+| `POST /api/chats/{id}/stop` `{}`, `POST /api/chats/{id}/regenerate` `{}` | Stop the answer being written (`stopping`), keeping what arrived / replace the last answer (`{answer}`) |
+| `POST /api/chats/{id}/fork` `{message_id}` | A new, read-only conversation with the messages up to that one |
 | `GET /api/events?limit=N` (each with a human `label`), `GET /api/health`, `POST /api/shutdown` | Misc (`health`, which needs no token, has an `instance` that changes with every server start) |
 | `GET /api/projects[?all=true]`, `POST /api/hub/shutdown` | Repositories served by the server (`name`, `repo`, `provider`, `last_activity`, `counts`, `active`, `train_running`); with `all`, also the detached ones (`served: false`, `missing`) / stop it |
 | `POST /api/projects` `{path}` or `{name}` | Serve an initialized repository / a detached project again |
@@ -1049,6 +1083,8 @@ Project-specific endpoints take `?project=NAME` (or `X-ForgeTrain-Project`); def
 ## Security
 
 - Agents run with your user's permissions. ForgeTrain isolates work in git worktrees; it is not a sandbox.
+- Whoever can use the API can chat with an agent that reads the project and manages its tasks, and, in a
+  conversation that allows edits, changes files with `agent.permissions`.
 - Validation commands are trusted configuration and run through the shell.
 - Whoever holds the API token controls the server. Setting up projects and browsing folders
   (`/api/projects` with a `source`, `/api/fs/dirs`) is limited to the home directory, following links.

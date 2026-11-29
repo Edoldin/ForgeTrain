@@ -4331,3 +4331,320 @@ fn dashboard_api_adds_detaches_and_removes_projects() {
     assert_eq!(names(&call("GET", "/api/projects?all=true", None).1), ["project"]);
     assert_eq!(call("POST", "/api/hub/shutdown", Some(json!({}))).0, 200);
 }
+
+// ------------------------------------------------------------------ chat
+
+/// A served repository whose agent is the fake chat agent, run as the claude provider.
+struct Chats {
+    repo: Repo,
+    url: String,
+}
+
+impl Chats {
+    fn new(extra: &str) -> Self {
+        let extra = format!("{extra}\n[server]\nbind = \"127.0.0.1:0\"\n");
+        let repo = setup(1, &extra);
+        let name = if cfg!(windows) { "fake-chat.cmd" } else { "fake-chat.sh" };
+        let agent = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests").join("fixtures").join(name);
+        let toml = std::fs::read_to_string(repo.root.join("ForgeTrain.toml")).unwrap();
+        let toml = toml
+            .replace("provider = \"custom\"", "provider = \"claude\"\nmodel = \"base-model\"")
+            .replace(&toml_str(&fixture_agent()), &toml_str(&agent));
+        std::fs::write(repo.root.join("ForgeTrain.toml"), toml).unwrap();
+        let mut chats = Chats { repo, url: String::new() };
+        chats.serve();
+        chats
+    }
+
+    fn serve(&mut self) {
+        ft_ok(&self.repo.root, &["serve", "--detach", "--no-scheduler"]);
+        self.url = server_url(&self.repo.root);
+    }
+
+    fn request(&self, method: &str, path: &str, body: Option<Value>) -> (u16, Value) {
+        let body = body.map(|b| b.to_string());
+        let (code, text) = http(&self.url, method, path, None, body.as_deref());
+        (code, serde_json::from_str(&text).unwrap_or(Value::String(text)))
+    }
+
+    fn ok(&self, method: &str, path: &str, body: Option<Value>) -> Value {
+        let (code, v) = self.request(method, path, body);
+        assert_eq!(code, 200, "{method} {path}: {v}");
+        v
+    }
+
+    fn create(&self, body: Value) -> String {
+        self.ok("POST", "/api/chats", Some(body))["id"].as_str().unwrap().to_string()
+    }
+
+    fn send(&self, id: &str, content: &str) -> Value {
+        self.ok("POST", &format!("/api/chats/{id}/messages"), Some(json!({ "content": content })))
+    }
+
+    fn show(&self, id: &str) -> Value {
+        self.ok("GET", &format!("/api/chats/{id}"), None)
+    }
+
+    fn last_message(&self, id: &str) -> Value {
+        self.show(id)["messages"].as_array().unwrap().last().unwrap().clone()
+    }
+
+    /// Wait until the conversation is no longer answering; returns the answer.
+    fn answered(&self, id: &str) -> Value {
+        wait_for("the chat answer", Duration::from_secs(60), || self.show(id)["conversation"]["running"] == false);
+        self.last_message(id)
+    }
+
+    /// The events of the stream: `(name, data)`, read until the server ends it.
+    fn stream(url: &str, id: &str) -> Vec<(String, Value)> {
+        let (code, body) = http(url, "GET", &format!("/api/chats/{id}/stream"), None, None);
+        assert_eq!(code, 200, "{body}");
+        let mut name = String::new();
+        let mut events = vec![];
+        for line in body.lines() {
+            if let Some(n) = line.strip_prefix("event: ") {
+                name = n.to_string();
+            } else if let Some(data) = line.strip_prefix("data: ") {
+                events.push((name.clone(), serde_json::from_str(data).unwrap()));
+            }
+        }
+        events
+    }
+
+    /// What the fake agent received in the runs of a conversation.
+    fn received(&self, id: &str) -> String {
+        std::fs::read_to_string(home_for(&self.repo.root).join(format!("chat-{id}.txt"))).unwrap_or_default()
+    }
+
+    fn last_run(&self, id: &str) -> String {
+        let all = self.received(id);
+        all[all.rfind("run resumed=").unwrap()..].to_string()
+    }
+}
+
+impl Drop for Chats {
+    fn drop(&mut self) {
+        let _ = ft(&self.repo.root, &["stop"]);
+    }
+}
+
+fn cost_of(v: &Value) -> f64 {
+    (v["cost_usd"].as_f64().unwrap() * 100.0).round() / 100.0
+}
+
+#[test]
+fn chat_streams_answers_resumes_after_a_restart_and_forks() {
+    let mut s = Chats::new("");
+    add_backlog(&s.repo.root, "An open chore");
+    let id = s.create(json!({}));
+    assert_eq!(s.show(&id)["conversation"]["title"], "New conversation");
+
+    let sent = s.send(&id, "WAIT and say hello");
+    assert_eq!(sent["message"]["role"], "user");
+    assert_eq!(sent["answer"]["status"], "running");
+    // One answer at a time; nothing changes the conversation's directory meanwhile.
+    let messages = format!("/api/chats/{id}/messages");
+    assert_eq!(s.request("POST", &messages, Some(json!({ "content": "again" }))).0, 409);
+    assert_eq!(s.request("DELETE", &format!("/api/chats/{id}"), None).0, 409);
+    assert_eq!(s.request("POST", &format!("/api/chats/{id}"), Some(json!({ "allow_edits": true }))).0, 409);
+
+    let (url, chat) = (s.url.clone(), id.clone());
+    let reader = std::thread::spawn(move || Chats::stream(&url, &chat));
+    std::fs::write(home_for(&s.repo.root).join("go"), "").unwrap();
+    let events = reader.join().unwrap();
+    let names: Vec<&str> = events.iter().map(|e| e.0.as_str()).collect();
+    assert_eq!(names, ["start", "delta", "delta", "tool_call", "tool_result", "done"], "{events:?}");
+    assert_eq!((events[1].1["text"].as_str(), events[2].1["text"].as_str()), (Some("Hello "), Some("there")));
+    assert_eq!(events[3].1["name"], "mcp__forgetrain__forgetrain_status");
+    assert_eq!(events[4].1["content"], "queue is empty");
+
+    let answer = s.answered(&id);
+    assert_eq!((answer["status"].as_str(), answer["content"].as_str()), (Some("done"), Some("Hello there")));
+    assert_eq!(answer["tool_events"][0]["result"], "queue is empty");
+    assert_eq!(
+        (cost_of(&answer), answer["tokens"].as_i64(), answer["model"].as_str()),
+        (0.25, Some(120), Some("base-model"))
+    );
+    // Without an answer being written, the stream is the end of the latest one.
+    let again = Chats::stream(&s.url, &id);
+    assert_eq!((again.len(), again[0].0.as_str()), (1, "done"));
+
+    // Read-only in the project root, with the tools and the project's state.
+    let run = s.last_run(&id);
+    assert!(run.starts_with("run resumed= mode=dontAsk model=base-model"), "{run}");
+    let cwd = run.lines().next().unwrap().split("cwd=").nth(1).unwrap().trim();
+    assert_eq!(std::fs::canonicalize(cwd).unwrap(), std::fs::canonicalize(&s.repo.root).unwrap());
+    for expected in [
+        "--mcp-config",
+        "--allowedTools mcp__forgetrain",
+        "--input-format stream-json",
+        "--session-id",
+        "--tools Read,Glob,Grep --strict-mcp-config",
+    ] {
+        // Windows quotes some arguments of a batch file.
+        assert!(run.replace('"', "").contains(expected), "{expected}: {run}");
+    }
+    assert!(run.contains("READ-ONLY") && run.contains("An open chore") && run.contains("project \"project\""), "{run}");
+    let mcp = std::fs::read_to_string(s.repo.root.join(format!(".forgetrain/logs/chat-{id}.mcp.json"))).unwrap();
+    assert!(mcp.contains("\"forgetrain\"") && mcp.contains("\"mcp\""), "{mcp}");
+
+    // The title comes from the cheap model, and its cost counts too.
+    wait_for("the title", Duration::from_secs(30), || s.show(&id)["conversation"]["title"] == "Fake title");
+    wait_for("the title's cost", Duration::from_secs(30), || cost_of(&s.show(&id)["conversation"]) == 0.26);
+    let session = s.show(&id)["conversation"]["session_id"].as_str().unwrap().to_string();
+
+    // The session is resumed by a new server.
+    ft_ok(&s.repo.root, &["stop"]);
+    s.serve();
+    s.send(&id, "and again");
+    assert_eq!(s.answered(&id)["status"], "done");
+    let run = s.last_run(&id);
+    assert!(run.starts_with(&format!("run resumed={session} mode=dontAsk")), "{run}");
+    assert!(run.contains("and again") && !run.contains("Transcript"), "{run}");
+    // The resumed run reports the cost of the whole session: it is counted once.
+    assert_eq!(cost_of(&s.last_message(&id)), 0.25);
+    assert_eq!(cost_of(&s.show(&id)["conversation"]), 0.51);
+    let status = s.ok("GET", "/api/status", None);
+    assert_eq!((status["spend"]["last_24h"].as_f64().unwrap() * 100.0).round(), 51.0);
+
+    // A fork continues from a message in a new session, which is told what came before.
+    let first_answer = s.show(&id)["messages"][1]["id"].as_i64().unwrap();
+    let fork = s.ok("POST", &format!("/api/chats/{id}/fork"), Some(json!({ "message_id": first_answer })));
+    let fork_id = fork["id"].as_str().unwrap().to_string();
+    assert_eq!((fork["messages"].as_i64(), fork["forked_from"].as_str()), (Some(2), Some(id.as_str())));
+    assert!(fork["session_id"].is_null() && cost_of(&fork) == 0.0, "{fork}");
+    s.send(&fork_id, "a different question");
+    assert_eq!(s.answered(&fork_id)["status"], "done");
+    let run = s.last_run(&fork_id);
+    assert!(run.starts_with("run resumed= ") && run.contains("Transcript"), "{run}");
+    assert!(run.contains("WAIT and say hello") && !run.contains("and again"), "{run}");
+    let foreign = Some(json!({ "message_id": first_answer }));
+    assert_eq!(s.request("POST", &format!("/api/chats/{fork_id}/fork"), foreign).0, 404);
+
+    // Regenerating replaces the last answer, in a new session.
+    let before = s.last_message(&id)["id"].as_i64().unwrap();
+    s.ok("POST", &format!("/api/chats/{id}/regenerate"), Some(json!({})));
+    let new = s.answered(&id);
+    assert!(new["id"].as_i64().unwrap() > before && new["status"] == "done", "{new}");
+    assert_eq!(s.show(&id)["messages"].as_array().unwrap().len(), 4);
+    let run = s.last_run(&id);
+    assert!(run.starts_with("run resumed= ") && run.contains("Transcript"), "{run}");
+    assert_ne!(s.show(&id)["conversation"]["session_id"], session.as_str());
+
+    // Rename, pin, choose a model, archive and delete.
+    let change = json!({ "title": "Mine", "pinned": true, "model": "other-model" });
+    let c = s.ok("POST", &format!("/api/chats/{fork_id}"), Some(change));
+    assert_eq!(
+        (c["title"].as_str(), c["pinned"].as_bool(), c["model"].as_str()),
+        (Some("Mine"), Some(true), Some("other-model"))
+    );
+    s.send(&fork_id, "with it");
+    s.answered(&fork_id);
+    assert!(s.last_run(&fork_id).contains("model=other-model"));
+    assert_eq!(s.ok("GET", "/api/chats", None)[0]["id"], fork_id.as_str());
+    s.ok("POST", &format!("/api/chats/{fork_id}"), Some(json!({ "archived": true, "model": null })));
+    assert!(s.show(&fork_id)["conversation"]["model"].is_null());
+    assert_eq!(s.ok("GET", "/api/chats", None).as_array().unwrap().len(), 1);
+    assert_eq!(s.ok("GET", "/api/chats?archived=true", None)[0]["id"], fork_id.as_str());
+    s.ok("DELETE", &format!("/api/chats/{fork_id}"), None);
+    assert_eq!(s.request("GET", &format!("/api/chats/{fork_id}"), None).0, 404);
+    assert_eq!(s.request("GET", &format!("/api/chats/{fork_id}/stream"), None).0, 404);
+}
+
+#[test]
+fn chat_answers_are_stopped_and_survive_a_killed_server() {
+    let mut s = Chats::new("");
+    let id = s.create(json!({ "title": "Slow one" }));
+    s.send(&id, "SLOW question");
+    // What arrived is saved while the agent is still working.
+    wait_for("the partial answer", Duration::from_secs(30), || s.last_message(&id)["content"] == "Hello ");
+    let (url, chat) = (s.url.clone(), id.clone());
+    let reader = std::thread::spawn(move || Chats::stream(&url, &chat));
+    std::thread::sleep(Duration::from_millis(500));
+    let stop = format!("/api/chats/{id}/stop");
+    assert_eq!(s.ok("POST", &stop, Some(json!({})))["stopping"], true);
+    let events = reader.join().unwrap();
+    assert_eq!(events.last().unwrap().0, "done");
+    assert_eq!(events.last().unwrap().1["message"]["status"], "stopped");
+    let answer = s.answered(&id);
+    assert_eq!((answer["status"].as_str(), answer["content"].as_str()), (Some("stopped"), Some("Hello ")));
+    // A killed run reports no cost: it is estimated from what it streamed.
+    assert!(answer["cost_usd"].as_f64().unwrap() > 0.0, "{answer}");
+    assert_eq!(s.ok("POST", &stop, Some(json!({})))["stopping"], false);
+    assert_eq!(s.show(&id)["conversation"]["title"], "Slow one");
+
+    // The server dies in the middle of an answer.
+    s.send(&id, "SLOW again");
+    wait_for("the second partial answer", Duration::from_secs(30), || s.last_message(&id)["content"] == "Hello ");
+    let session = s.show(&id)["conversation"]["session_id"].as_str().unwrap().to_string();
+    let dir = s.repo._dir.path().to_path_buf();
+    wait_for("the server to die", Duration::from_secs(10), || kill_processes_of(&dir) == 0);
+    s.serve();
+    let answer = s.last_message(&id);
+    assert_eq!((answer["status"].as_str(), answer["content"].as_str()), (Some("stopped"), Some("Hello ")));
+    assert!(answer["error"].as_str().unwrap().contains("restart"), "{answer}");
+    s.send(&id, "carry on");
+    assert_eq!(s.answered(&id)["status"], "done");
+    assert!(s.last_run(&id).starts_with(&format!("run resumed={session} ")), "{}", s.last_run(&id));
+}
+
+#[test]
+fn chat_budgets_stop_new_messages() {
+    let s = Chats::new("[chat]\nmax_budget_usd = 0.3\n");
+    let id = s.create(json!({ "title": "Costly" }));
+    s.send(&id, "one");
+    assert_eq!(s.answered(&id)["status"], "done");
+    assert!(s.last_run(&id).contains("budget=0.3000") && s.last_run(&id).contains("--max-budget-usd 0.3000"));
+    s.send(&id, "two");
+    assert_eq!(s.answered(&id)["status"], "done");
+    assert!(s.last_run(&id).contains("budget=0.0500"), "{}", s.last_run(&id));
+    let messages = format!("/api/chats/{id}/messages");
+    for (path, body) in
+        [(messages.clone(), json!({ "content": "three" })), (format!("/api/chats/{id}/regenerate"), json!({}))]
+    {
+        let (code, v) = s.request("POST", &path, Some(body));
+        assert!(code == 400 && v["error"].as_str().unwrap().contains("chat budget exhausted"), "{code} {v}");
+    }
+    // A refused regeneration removes nothing.
+    assert_eq!(s.show(&id)["messages"].as_array().unwrap().len(), 4);
+
+    // What chats spend counts in the daily budget.
+    s.ok("POST", "/api/settings", Some(json!({ "agent.daily_budget_usd": 0.5, "chat.max_budget_usd": 0 })));
+    let other = s.create(json!({ "title": "Another" }));
+    let (code, v) = s.request("POST", &format!("/api/chats/{other}/messages"), Some(json!({ "content": "hi" })));
+    assert!(code == 400 && v["error"].as_str().unwrap().contains("daily budget reached"), "{code} {v}");
+}
+
+#[test]
+fn chat_edits_only_its_own_worktree() {
+    let s = Chats::new("");
+    let main = git(&s.repo.root, &["rev-parse", "main"]);
+    let id = s.create(json!({ "title": "Edits", "allow_edits": true }));
+    s.send(&id, "EDIT a file");
+    assert_eq!(s.answered(&id)["status"], "done");
+    let run = s.last_run(&id);
+    assert!(run.contains("mode=acceptEdits") && run.contains("You may change files"), "{run}");
+    let conversation = s.show(&id)["conversation"].clone();
+    let branch = format!("forgetrain/chat-{id}");
+    assert_eq!(conversation["branch"], branch.as_str());
+    let ws = PathBuf::from(conversation["workspace"].as_str().unwrap());
+    assert!(ws.join("chat-edit.txt").exists() && !s.repo.root.join("chat-edit.txt").exists());
+    assert!(git(&s.repo.root, &["ls-tree", "--name-only", &branch]).contains("chat-edit.txt"));
+    assert_eq!(git(&s.repo.root, &["rev-parse", "main"]), main);
+
+    // Back to reading: another directory, so another session.
+    s.ok("POST", &format!("/api/chats/{id}"), Some(json!({ "allow_edits": false })));
+    s.send(&id, "what did you change?");
+    assert_eq!(s.answered(&id)["status"], "done");
+    let run = s.last_run(&id);
+    assert!(run.starts_with("run resumed= mode=dontAsk") && run.contains("Transcript"), "{run}");
+
+    // Deleting removes the worktree and keeps the branch with its work.
+    s.ok("DELETE", &format!("/api/chats/{id}"), None);
+    assert!(!ws.exists());
+    assert!(git(&s.repo.root, &["branch", "--list", &branch]).contains(&id));
+}
+
+fn add_backlog(root: &Path, title: &str) {
+    ft_ok(root, &["task", "add", title]);
+}

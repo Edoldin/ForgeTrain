@@ -1,6 +1,7 @@
 mod accounts;
 mod agent;
 mod automodel;
+mod chat;
 mod cli;
 mod cloud;
 mod config;

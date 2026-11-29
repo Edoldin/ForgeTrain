@@ -1,5 +1,8 @@
 //! Long-running server: scheduler + HTTP API + embedded dashboard.
 
+mod chat;
+
+use crate::chat::ChatError;
 use crate::config::{Config, ConnectorConfig, EVENTS, GithubImport};
 use crate::connectors::{self, Connector};
 use crate::engine::{self, Engine, RunnerLock, SHUTDOWN};
@@ -85,9 +88,11 @@ impl IntoResponse for ApiError {
 
 impl From<anyhow::Error> for ApiError {
     fn from(e: anyhow::Error) -> Self {
-        let status = match e.downcast_ref::<OutsideHome>() {
-            Some(_) => StatusCode::FORBIDDEN,
-            None => StatusCode::BAD_REQUEST,
+        let status = match (e.downcast_ref::<OutsideHome>(), e.downcast_ref::<ChatError>()) {
+            (Some(_), _) => StatusCode::FORBIDDEN,
+            (_, Some(ChatError::NotFound(_))) => StatusCode::NOT_FOUND,
+            (_, Some(ChatError::Busy(_))) => StatusCode::CONFLICT,
+            _ => StatusCode::BAD_REQUEST,
         };
         ApiError(status, format!("{e:#}"))
     }
@@ -185,6 +190,10 @@ async fn auth(State(hub): State<Arc<Hub>>, headers: HeaderMap, mut req: Request,
 /// Tag an answer with a hash of its body; a client that already has that body gets a 304 instead, so
 /// the dashboard's polling downloads only what changed.
 async fn with_etag(resp: Response, known: Option<header::HeaderValue>) -> Response {
+    // A stream of events is sent as it happens.
+    if resp.headers().get(header::CONTENT_TYPE).is_some_and(|t| t.as_bytes().starts_with(b"text/event-stream")) {
+        return resp;
+    }
     let (mut parts, body) = resp.into_parts();
     let bytes = match axum::body::to_bytes(body, usize::MAX).await {
         Ok(b) => b,
@@ -1323,6 +1332,7 @@ fn router(hub: Arc<Hub>) -> Router {
         .route("/api/sync", post(sync))
         .route("/api/import", post(import))
         .route("/api/events", get(events))
+        .merge(chat::routes())
         .route("/api/shutdown", post(shutdown))
         .layer(middleware::from_fn_with_state(Arc::clone(&hub), auth))
         .with_state(hub)
@@ -1530,6 +1540,8 @@ impl Hub {
                 println!("[{}] recovered {n} interrupted task(s)", root.display());
             }
         }
+        // Only a server answers chats, one per user: answers left unfinished have nobody writing them.
+        engine.store.recover_chats()?;
         let engine = Arc::new(engine);
         let (wake, wake_rx) = mpsc::channel::<()>();
         let sched = self.scheduler.then(|| {
@@ -1625,13 +1637,17 @@ impl Hub {
         let reload = changed && p.engine.cfg.needs_reload(&cfg);
         let agents = p.engine.active_tasks().len();
         let train = p.engine.train_running();
-        if reload && !confirm && (agents > 0 || train) {
-            let running =
-                [(agents > 0).then(|| format!("{agents} running agent(s)")), train.then(|| "the running train".into())]
-                    .into_iter()
-                    .flatten()
-                    .collect::<Vec<String>>()
-                    .join(" and ");
+        let chats = p.engine.chats.running();
+        if reload && !confirm && (agents > 0 || train || chats > 0) {
+            let running = [
+                (agents > 0).then(|| format!("{agents} running agent(s)")),
+                train.then(|| "the running train".into()),
+                (chats > 0).then(|| format!("{chats} chat answer(s) being written")),
+            ]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<String>>()
+            .join(" and ");
             let msg = format!(
                 "not saved: applying this reloads the project, which stops {running} (unfinished tasks are \
                  requeued); to do it anyway, repeat with ?confirm=true"
@@ -1791,7 +1807,9 @@ impl Hub {
                     "this is the only project served; add another first, or stop the server ('forgetrain stop --all')",
                 ));
             }
-            if !confirm && (!p.engine.active_tasks().is_empty() || p.engine.train_running()) {
+            if !confirm
+                && (!p.engine.active_tasks().is_empty() || p.engine.train_running() || p.engine.chats.running() > 0)
+            {
                 return Err(conflict(
                     "work is running: detaching stops it (unfinished tasks are requeued); to do it anyway, \
                      repeat with ?confirm=true",
