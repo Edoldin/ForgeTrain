@@ -7,6 +7,7 @@
 //! - Codex cloud: `codex cloud exec --env <id> --branch <b>`, `status <task>` and `diff <task>`. It
 //!   pushes no branch (the diff is applied to the task branch) and has no cancel or cost command.
 
+use crate::automodel::Tier;
 use crate::config::Config;
 use crate::gitops;
 use crate::store::Task;
@@ -27,6 +28,19 @@ pub const NEEDS_LOCAL_RULE: &str = "A task needs this machine (needs_local = tru
     fresh cloud checkout of the repository does not have: running or inspecting local binaries or game files, \
     Windows, a GPU or other hardware, local MCP tools (e.g. reverse-engineering tools), files outside the \
     repository, local services or local credentials. Ordinary code, test and documentation changes do not.";
+
+/// How hard a task is, for the classification and triage prompts.
+pub const COMPLEXITY_RULE: &str = "Complexity is \"simple\" for mechanical, documentation or small isolated \
+    changes, \"hard\" for design work across many parts, subtle bugs (concurrency, data loss) or large \
+    refactors, and \"standard\" otherwise.";
+
+/// The complexity in the last JSON object of the agent's answer that has one, and its reason.
+pub fn parse_complexity(text: &str) -> Option<(Tier, Option<String>)> {
+    text.match_indices('{')
+        .filter_map(|(i, _)| serde_json::Deserializer::from_str(&text[i..]).into_iter::<Value>().next()?.ok())
+        .filter_map(|v| Some((Tier::parse(v["complexity"].as_str()?)?, v["reason"].as_str().map(str::to_string))))
+        .next_back()
+}
 
 /// A user's choice of execution: `None` is automatic.
 pub fn choice(value: &str) -> Result<Option<&'static str>> {
@@ -67,9 +81,11 @@ pub fn classify_prompt(task: &Task) -> String {
     format!(
         "You are a classification step of ForgeTrain. Decide whether the task below can be done by a coding agent \
          in the cloud. Do not implement it and do not modify any file; a quick look at the repository is enough.\n\n\
-         Task {id}: {title}\n\n{desc}\n\n{NEEDS_LOCAL_RULE}\n\n\
+         Also estimate how complex it is.\n\n\
+         Task {id}: {title}\n\n{desc}\n\n{NEEDS_LOCAL_RULE}\n\n{COMPLEXITY_RULE}\n\n\
          Your final message must be ONLY this JSON object:\n\
-         {{\"needs_local\": <true or false>, \"reason\": <one short sentence>}}\n",
+         {{\"needs_local\": <true or false>, \"complexity\": <\"simple\", \"standard\" or \"hard\">, \
+         \"reason\": <one short sentence>}}\n",
         id = task.id,
         title = task.title,
     )

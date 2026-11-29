@@ -4017,3 +4017,137 @@ fn dashboard_api_polls_lightly_and_edits_whole_tasks() {
     assert_eq!(header(&from(99).0, "x-log-reset").as_deref(), Some("1"));
     assert_eq!(get(&format!("/api/tasks/{first}/log"), None).1, "one\ntwo\n");
 }
+
+/// `agent.model = "auto"` with the custom provider and a model name per tier.
+fn auto_repo() -> Repo {
+    let r = setup(
+        1,
+        "[integration]\nauto_train = false\nreview = false\n\n\
+         [agent.tiers.custom]\nsimple = \"m-simple\"\nstandard = \"m-standard\"\nhard = \"m-hard\"\n",
+    );
+    let path = r.root.join("ForgeTrain.toml");
+    let cfg = std::fs::read_to_string(&path)
+        .unwrap()
+        .replace("timeout_minutes = 5\n", "timeout_minutes = 5\nmodel = \"auto\"\n")
+        .replace(&format!("commands = [{:?}]", flag_check()), &format!("commands = [{:?}]", no_file("broken.flag")));
+    std::fs::write(path, cfg).unwrap();
+    r
+}
+
+/// Long enough not to count as a very short description.
+const LONG: &str = "with a description long enough that only an agent can say how complex this really is";
+
+fn add_with(root: &Path, title: &str, extra: &[&str]) -> String {
+    let out = ft_ok(root, &[&["task", "add", title, "--ready"], extra].concat());
+    out.split_whitespace().nth(2).unwrap().to_string()
+}
+
+#[test]
+fn auto_model_follows_complexity_and_explicit_models_win() {
+    let r = auto_repo();
+    let root = &r.root;
+    let docs = add_with(root, "Describe it", &["--description", LONG, "--label", "docs"]);
+    let hard = add_with(root, "HARD change", &["--description", LONG]);
+    let own = add_with(root, "Own choice", &["--description", LONG, "--model", "mine"]);
+    let edited = add_with(root, "Edited one", &["--description", LONG]);
+    ft_ok(root, &["task", "edit", &edited, "--complexity", "simple"]);
+    ft_ok(root, &["run", "--limit", "10"]);
+    let model = |id: &str| field(root, id, "recovery")["auto"]["model"].clone();
+    let log = |id: &str| std::fs::read_to_string(root.join(format!(".forgetrain/logs/{id}.log"))).unwrap();
+
+    // A label says enough: no agent is asked.
+    assert_eq!(model(&docs), "m-simple");
+    assert!(events_of(root, &docs, "rated").is_empty());
+    // Otherwise the classification estimates it, once, and the answer is cached.
+    assert_eq!((model(&hard), field(root, &hard, "complexity")), (json!("m-hard"), json!("hard")));
+    assert!(field(root, &hard, "complexity_reason").as_str().unwrap().contains("fake estimate"));
+    assert_eq!(events_of(root, &hard, "rated").len(), 1);
+    // The task's own model wins, and nothing is estimated for it.
+    assert!(model(&own).is_null() && log(&own).contains("[model mine]"), "{}", log(&own));
+    assert!(field(root, &own, "complexity").is_null());
+    // The user's estimate is used.
+    assert_eq!(model(&edited), "m-simple");
+    assert!(events_of(root, &edited, "rated").is_empty());
+    let label = field(root, &edited, "auto")["label"].as_str().unwrap().to_string();
+    assert_eq!(label, "auto: m-simple (simple)");
+}
+
+#[test]
+fn auto_model_goes_a_tier_up_after_failed_checks() {
+    let r = auto_repo();
+    let root = &r.root;
+    let id = add_with(root, "ESCALATE me", &["--description", LONG, "--label", "mechanical"]);
+    ft(root, &["run"]);
+    assert_eq!(status_of(root, &id), "failed");
+    assert_eq!(field(root, &id, "recovery")["auto"]["model"], "m-simple");
+    ft_ok(root, &["task", "retry", &id, "--fresh"]);
+    ft_ok(root, &["run"]);
+    assert_eq!(status_of(root, &id), "completed");
+    let auto = field(root, &id, "recovery")["auto"].clone();
+    assert_eq!((auto["model"].as_str(), auto["tier"].as_str()), (Some("m-standard"), Some("standard")), "{auto}");
+    assert!(auto["label"].as_str().unwrap().contains("escalated after a failed attempt"), "{auto}");
+    // What happened is remembered by complexity and model.
+    let doctor = text(&ft(root, &["doctor"]));
+    assert!(doctor.contains("simple on m-simple: 0 of 1 attempt(s) succeeded"), "{doctor}");
+    assert!(doctor.contains("simple on m-standard: 1 of 1 attempt(s) succeeded"), "{doctor}");
+}
+
+#[test]
+fn auto_model_follows_the_usage_left() {
+    let r = setup(1, "");
+    let root = &r.root;
+    let home = home_for(root);
+    let codex = home.join("user").join(".codex");
+    std::fs::create_dir_all(&codex).unwrap();
+    std::fs::write(codex.join("auth.json"), "{}").unwrap();
+    let cfg = std::fs::read_to_string(root.join("ForgeTrain.toml")).unwrap().replace(
+        "provider = \"custom\"",
+        "provider = \"codex\"\nmodel = \"auto\"\ntiers.codex = { simple = \"c-simple\", standard = \"c-standard\", hard = \"c-hard\" }",
+    );
+    std::fs::write(root.join("ForgeTrain.toml"), cfg).unwrap();
+    let app_server = fixture_agent().with_file_name(if cfg!(windows) { "fake-codex.cmd" } else { "fake-codex.sh" });
+    let run = |args: &[&str]| {
+        let out = Command::new(BIN)
+            .current_dir(root)
+            .args(args)
+            .env_remove("FORGETRAIN_TOKEN")
+            .isolated(&home)
+            .env("FORGETRAIN_CODEX", &app_server)
+            .env("FORGETRAIN_UPDATE_API", "http://127.0.0.1:9/no-update-checks-in-tests")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}: {}", text(&out));
+    };
+    // The week has `used` percent spent and resets in `days` days.
+    let week = |used: u32, days: i64| {
+        let resets = chrono::Utc::now().timestamp() + days * 86400;
+        std::fs::write(
+            codex.join("fake-limits.json"),
+            format!(
+                "{{\"id\":2,\"result\":{{\"rateLimits\":{{\"limitId\":\"codex\",\
+                 \"secondary\":{{\"usedPercent\":{used},\"windowDurationMins\":10080,\"resetsAt\":{resets}}}}}}}}}\n"
+            ),
+        )
+        .unwrap();
+        run(&["account", "list", "--refresh"]);
+    };
+    let chosen = |id: &str| field(root, id, "recovery")["auto"].clone();
+
+    week(85, 6);
+    let low = add_with(root, "Low quota", &["--description", LONG]);
+    run(&["run"]);
+    assert_eq!(chosen(&low)["model"], "c-simple", "{}", chosen(&low));
+    assert!(chosen(&low)["label"].as_str().unwrap().contains("weekly 15% left"), "{}", chosen(&low));
+
+    week(20, 1);
+    let surplus = add_with(root, "Surplus quota", &["--description", LONG]);
+    run(&["run"]);
+    assert_eq!(chosen(&surplus)["model"], "c-hard", "{}", chosen(&surplus));
+
+    // A hard task waits rather than run on a weaker model.
+    week(98, 6);
+    let hard = add_with(root, "HARD with no quota", &["--description", LONG]);
+    run(&["run"]);
+    assert_eq!(status_of(root, &hard), "ready");
+    assert!(events_of(root, &hard, "deferred")[0].contains("waits for quota"));
+}

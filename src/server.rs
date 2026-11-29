@@ -262,6 +262,9 @@ async fn get_settings(Extension(st): Extension<Arc<Project>>) -> ApiResult {
     blocking(move || {
         let mut v = settings_json(&e.cfg);
         v["union_suggestions"] = json!(e.union_suggestions()?);
+        let stats = e.store.model_stats()?;
+        let advice = crate::automodel::suggestions(&e.cfg.agent, &stats);
+        v["auto"] = json!({ "stats": stats, "suggestions": advice });
         Ok(Json(v))
     })
     .await
@@ -479,7 +482,8 @@ async fn task_log(
 }
 
 /// Apply a user's action to a task. `args` holds what some actions take: `reason` (resolve), `title`,
-/// `description`, `priority`, `model`, `max_budget_usd`, `labels`, `parent_id` and `depends_on` (edit),
+/// `description`, `priority`, `model`, `max_budget_usd`, `labels`, `parent_id`, `depends_on` and
+/// `complexity` (edit),
 /// `max_budget_usd` (budget). Also returns what a retry chose to do.
 pub fn task_action(e: &Engine, id: &str, action: &str, args: &Value) -> Result<(crate::store::Task, Option<String>)> {
     let text = |key: &str| match args.get(key) {
@@ -529,11 +533,12 @@ pub fn task_action(e: &Engine, id: &str, action: &str, args: &Value) -> Result<(
                     _ => text("parent_id")?.map(Some),
                 },
                 depends_on: list("depends_on")?,
+                complexity: text("complexity")?,
             };
             if change == TaskEdit::default() {
                 bail!(
                     "nothing to change; pass title, description, priority, model, max_budget_usd, labels, \
-                     parent_id and/or depends_on"
+                     parent_id, depends_on and/or complexity"
                 );
             }
             e.store.edit(id, &change)

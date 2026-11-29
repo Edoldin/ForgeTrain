@@ -179,7 +179,11 @@ impl Engine {
                 w.until = p.until.clone();
                 w
             } else if let Some(why) = &t.waiting {
-                let kind = if why.starts_with("overlaps") { "overlap" } else { "dependency" };
+                let kind = match why {
+                    w if w.starts_with("overlaps") => "overlap",
+                    w if w.starts_with(crate::automodel::WAIT_PREFIX) => "accounts",
+                    _ => "dependency",
+                };
                 Waiting::new(kind, why.clone())
             } else {
                 match startable.iter().position(|id| id == &t.id) {
@@ -201,10 +205,21 @@ impl Engine {
     /// `waiting_kind`, `waiting_until` and `blocked_by`) and `failure` (see [`failure::explain`]).
     pub fn describe_tasks(&self, tasks: &[Task]) -> Result<Vec<Value>> {
         let mut waiting = self.waiting_reasons(tasks)?;
+        // Usage is only looked up if a queued task needs a prediction.
+        let mut quota = None;
         Ok(tasks
             .iter()
             .map(|t| {
                 let mut v = json!(t);
+                // The model the next attempt would get, or the one the latest attempt got.
+                if !matches!(t.status.as_str(), "backlog" | "ready") {
+                    if let Some(run) = &t.recovery.auto {
+                        v["auto"] = json!(run);
+                    }
+                } else if self.auto_applies(t, None) {
+                    let c = self.choice_with(t, quota.get_or_insert_with(|| self.quota(false)));
+                    v["auto"] = json!({ "tier": c.tier, "model": c.model, "label": c.label(), "predicted": true });
+                }
                 let advice = self.retry_advice(t);
                 if let Some(why) = failure::explain(t, advice.as_ref()) {
                     v["failure"] = json!(why);

@@ -7,6 +7,14 @@ configuration keys but existing `ForgeTrain.toml` files keep working.
 
 Makes the pipeline work for large projects (slow test suites, remote-first workflows) without workarounds.
 
+### Automatic model choice
+- **`agent.model = "auto"`** picks a simple, standard or hard model (`[agent.tiers.<provider>]`, with
+  defaults) from the task's complexity: from labels and length, from the split triage, or from the same cheap
+  call that classifies where it runs. Complexity is editable (`task edit --complexity`, dashboard, MCP).
+- It follows the usage left (`agent.auto_low_quota_pct`, `agent.auto_surplus_pct`; hard tasks wait below
+  `agent.auto_floor_pct`), goes a tier up after failed checks or a review's `redo`, and records success and
+  cost per complexity and model (`doctor`, Settings), with suggestions for tiers that keep failing.
+
 ### Names and dashboard settings
 - **One set of names** in the dashboard, CLI output and docs: `completed` reads *checked*, `integrable`
   *validated (not landed)*, `merged` *landed*, `no_change` *nothing to do*, a `partial` train *passed, N

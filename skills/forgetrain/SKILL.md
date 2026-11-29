@@ -102,6 +102,14 @@ reads the stored token by itself. On a headless server the user can run `forgetr
 `forgetrain token show|rotate` instead. Exposing the server and rotating the token are the user's decisions; never
 read the token file or ask them to paste the token into the chat.
 
+## Automatic model choice
+
+With `agent.model = "auto"` ForgeTrain picks each task's model from its complexity (simple | standard | hard),
+the usage left and earlier failures; the task's `--model` and `[[agent.route]]` rules still win. If you know a
+task is harder or easier than it reads, set it with `forgetrain task edit ID --complexity hard` (MCP: action
+`edit`, `complexity`). A ready hard task showing `waits for quota` starts when the account's usage resets; do
+not downgrade it without asking. `forgetrain doctor` shows success and cost per complexity and model.
+
 ## Settings
 
 The dashboard's Settings tab (`#options`) manages agent accounts and CLIs, GitHub, updates, connectors (GitHub

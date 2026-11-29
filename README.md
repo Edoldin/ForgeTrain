@@ -716,7 +716,7 @@ environment, push or session start), the task runs local with a `cloud_fallback`
 | `forgetrain stop [--all]` / `forgetrain open` | Stop serving this repository (or everything) / open its dashboard |
 | `forgetrain projects [--json]` | Repositories served by the running server |
 | `forgetrain task add TITLE [-d TEXT] [--backlog] [--model M] [--budget USD] [--label L] [--priority N] [--parent ID] [--depends-on ID] [--execution local\|cloud\|auto]` | Add a task (queued unless `--backlog`), optionally as a subtask and after other tasks |
-| `forgetrain task edit ID [--title T] [--description TEXT\|--description-file FILE] [--model M] [--budget USD] [--label L] [--priority N] [--parent ID] [--depends-on ID] [--execution local\|cloud\|auto]` | Change title, description (backlog, ready, failed, cancelled and running tasks; a running one uses it in its next attempt), model, budget, labels, priority, epic, dependencies (`""` clears) or where it runs |
+| `forgetrain task edit ID [--title T] [--description TEXT\|--description-file FILE] [--model M] [--budget USD] [--label L] [--priority N] [--parent ID] [--depends-on ID] [--execution local\|cloud\|auto] [--complexity simple\|standard\|hard\|auto]` | Change title, description (backlog, ready, failed, cancelled and running tasks; a running one uses it in its next attempt), model, budget, labels, priority, epic, dependencies (`""` clears) or where it runs |
 | `forgetrain task split ID [--ready]` | Break a task into subtasks with a read-only agent |
 | `forgetrain task list [--status S] [--json]` | List tasks, subtasks indented under their epic |
 | `forgetrain task show ID` / `task log ID` | Details, dependencies, subtasks with progress, history / full log |
@@ -871,7 +871,8 @@ reject the batch and retry the tasks individually later.
 
 **Models and budgets.** The model for an attempt comes from the task (`task add/edit --model`), else the
 first `[[agent.route]]` whose labels match (labels come from `--label` or from imported tickets), else
-`agent.model`. A model chosen this way replaces any `--model` in `extra_args`.
+`agent.model`. A model chosen this way replaces any `--model` in `extra_args`. With `"auto"` the model
+follows the [automatic choice](#automatic-model-choice).
 
 A route with `attempts` chooses the model by kind of run (its `labels` are then optional, and it takes no
 `max_budget_usd`):
@@ -927,6 +928,58 @@ access limited to the worktree and the temporary directory) or `--allow-all` for
 `FORGETRAIN_PROMPT_FILE` and `FORGETRAIN_WORKSPACE`. Use `full` only on a machine and repository where
 unattended command execution is acceptable.
 
+### Automatic model choice
+
+`agent.model = "auto"` (or `--model auto`, or a route with `model = "auto"`) lets ForgeTrain pick the model
+of each full attempt from how complex the task is and how much usage is left. A task's own model and a
+route naming a model still win.
+
+```toml
+[agent]
+model = "auto"
+auto_low_quota_pct = 25              # low usage: below this percent left (and behind the time left)
+auto_surplus_pct = 30                # surplus: percent left minus percent of the week to go (0 = never)
+auto_floor_pct = 5                   # hard tasks wait below this percent left (0 = never)
+
+[agent.tiers.claude]                 # optional, per provider; these are the defaults
+simple = "haiku"
+standard = "sonnet"
+hard = "opus"
+```
+
+| Provider | simple | standard | hard |
+|---|---|---|---|
+| claude | `haiku` | `sonnet` | `opus` |
+| codex | `gpt-6-luna` | `gpt-6.2-sol` | `gpt-6.2-astra` |
+| gemini | `gemini-3.1-flash-lite` | `gemini-3.5-flash` | `gemini-3.1-pro-preview` |
+| grok | `grok-4.5` | `grok-4.6` | `grok-4.6` |
+| antigravity | `gemini-4-hydrogen-low` | CLI default | CLI default |
+| copilot | `auto` | `auto` | `auto` |
+| opencode, custom | a free model (opencode) or the CLI default | | |
+
+Model ids change over time; set `[agent.tiers.<provider>]` to what your CLI offers.
+
+- **Complexity** (`simple`, `standard` or `hard`) needs no agent for tasks labelled `mechanical`, `docs`
+  or `documentation`, or whose title and description are very short (under 60 characters together): they
+  are simple. Subtasks get the estimate of the split triage. Otherwise one cheap read-only call, the same
+  one that classifies [where a task runs](#local-or-cloud), estimates it. The result is kept on the task
+  and shown by `task show`; change it with `task edit --complexity`, the dashboard's Edit dialog or MCP
+  (`auto` estimates it again, as does editing the title, description or labels unless you set it).
+- **Usage** is that of the provider's best account (5-hour and weekly windows, or a `--weekly-limit`
+  ledger) and the daily budget. When a window is below `auto_low_quota_pct` and below the share of it
+  still to go, or the daily budget left is below it, simple and standard tasks go one tier down (never
+  below simple). Hard tasks keep their tier, and wait while a window is below `auto_floor_pct`. When the
+  week's percent left exceeds the percent of the week still to go by `auto_surplus_pct`, it would be lost
+  at the reset, so standard tasks go one tier up.
+- **Escalation.** The attempt after a failed task check, or after a review says `redo` (which may name a
+  tier), goes one tier up. Conflict repairs, targeted fixes and reviews keep using the cheap models.
+- **Learning.** ForgeTrain records the success rate and average cost per complexity and model, shown by
+  `forgetrain doctor` and in Settings, and suggests another model for a tier that keeps failing (under
+  half of at least 5 attempts). It never changes the settings by itself.
+
+The dashboard shows the choice on each task, e.g. `auto: sonnet (standard; weekly 62% left)`; for a queued
+task it is a prediction from the usage known now. Cloud runs choose their own model.
+
 ## HTTP API
 
 All endpoints are JSON. Send `Authorization: Bearer <token>` when a token is configured.
@@ -937,7 +990,7 @@ All endpoints are JSON. Send `Authorization: Bearer <token>` when a token is con
 | `GET /api/connectors` | The `github` issues connector (`import`, `labels`, `import_as`, `report`; `name` is null while there is none), the report `events` and the `others` |
 | `POST /api/connectors/github` `{import, labels, import_as, report}` | Save the GitHub issues connector to `ForgeTrain.toml` and apply it |
 | `POST /api/connectors/test[?name=N]` | Test a connector without side effects (`ok`, `checks`); without `name`, the body may hold unsaved GitHub settings |
-| `GET /api/settings` | Editable settings of the project (`values`, keyed `table.key`: `project.max_parallel`, `project.keep_worktrees`, `agent.provider`, `agent.model`, `agent.permissions`, `agent.timeout_minutes`, `agent.max_budget_usd`, `agent.daily_budget_usd`, `agent.budget_banner`, `agent.fix_rounds`, `agent.default_execution`, `agent.cloud_environment`, `agent.instructions`, `agent.route` (a list of `{labels, attempts, model, max_budget_usd}`), `project.target_branch`, `project.base`, `validation.task`, `validation.train` (lists of commands), `integration.conflict_retries`, `integration.max_batch`, `integration.auto_train`, `integration.isolation`, `integration.chain`, `integration.land`, `integration.auto_merge`, `integration.union_files` (a list), `integration.suggest_union_files`, `integration.max_unlanded`, `integration.auto_reintegrate`, `integration.conflict_repair`, `integration.combined_repair`, `integration.repair_model`, `integration.repair_budget_usd`, `integration.mid_model`, `integration.second_repair_budget_usd`, `integration.review`, `integration.review_model`, `integration.review_budget_usd`, `validation.flaky_retries`, `scheduler.avoid_overlap`, `scheduler.overlap_max_wait_minutes`, `scheduler.fresh_on_stale_start`, `scheduler.skip_blocked`, `server.poll_seconds`, `accounts.usage_refresh_minutes`) and the allowed `options` of enumerations; `union_suggestions` lists `{path, conflicts}` worth adding to `integration.union_files` |
+| `GET /api/settings` | Editable settings of the project (`values`, keyed `table.key`: `project.max_parallel`, `project.keep_worktrees`, `agent.provider`, `agent.model`, `agent.tiers` (`{provider: {simple, standard, hard}}`), `agent.auto_low_quota_pct`, `agent.auto_surplus_pct`, `agent.auto_floor_pct`, `agent.permissions`, `agent.timeout_minutes`, `agent.max_budget_usd`, `agent.daily_budget_usd`, `agent.budget_banner`, `agent.fix_rounds`, `agent.default_execution`, `agent.cloud_environment`, `agent.instructions`, `agent.route` (a list of `{labels, attempts, model, max_budget_usd}`), `project.target_branch`, `project.base`, `validation.task`, `validation.train` (lists of commands), `integration.conflict_retries`, `integration.max_batch`, `integration.auto_train`, `integration.isolation`, `integration.chain`, `integration.land`, `integration.auto_merge`, `integration.union_files` (a list), `integration.suggest_union_files`, `integration.max_unlanded`, `integration.auto_reintegrate`, `integration.conflict_repair`, `integration.combined_repair`, `integration.repair_model`, `integration.repair_budget_usd`, `integration.mid_model`, `integration.second_repair_budget_usd`, `integration.review`, `integration.review_model`, `integration.review_budget_usd`, `validation.flaky_retries`, `scheduler.avoid_overlap`, `scheduler.overlap_max_wait_minutes`, `scheduler.fresh_on_stale_start`, `scheduler.skip_blocked`, `server.poll_seconds`, `accounts.usage_refresh_minutes`) and the allowed `options` of enumerations; `union_suggestions` lists `{path, conflicts}` worth adding to `integration.union_files`; `auto` has the `stats` of automatic model choices and `suggestions` |
 | `POST /api/settings` `{"project.max_parallel": 3, ...}` | Change any of those settings: validated (400 if invalid), written to `ForgeTrain.toml` keeping comments, and applied to the running project. A new `agent.provider` or `agent.permissions` reloads it instead (`reloaded: true`), requeueing its running tasks: 409 while any runs, unless `?confirm=true` |
 | `GET /api/tasks[?status=S]`, `POST /api/tasks` `{title, description, ready, parent_id?, depends_on?, execution?}` | List (with `parent_id`, `depends_on`, `execution`, `execution_reason`, `ran_on`, `ran_reason`; epics add `derived_status`, `progress`; waiting tasks `waiting_reason`, `waiting_kind`, `waiting_until`, `blocked_by`; failed ones `failure`: `{kind, label, cause, output, action, action_label}`) / add |
 | `GET /api/tasks/{id}`, `GET /api/tasks/{id}/log[?offset=N]` | Details + events / log text (its last 256 KiB). With `offset`, only what was written since that byte: continue from the `X-Log-Offset` header, and replace what you have when `X-Log-Reset` is `1` |

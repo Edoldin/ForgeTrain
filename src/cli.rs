@@ -1,5 +1,7 @@
+use crate::automodel::{self, AUTO, Tier};
 use crate::config::{self, Config};
 use crate::engine::{self, Engine};
+use crate::store::TaskEdit;
 use crate::store::{self, Store, Task};
 use crate::{failure, gitops, mcp, procs, remote, server};
 use anyhow::{Context, Result, bail};
@@ -263,6 +265,9 @@ pub enum TaskCommands {
         /// Runs on: local | cloud | auto (follow agent.default_execution)
         #[arg(long, value_name = "WHERE", value_parser = ["local", "cloud", "auto"])]
         execution: Option<String>,
+        /// How complex it is, for agent.model = "auto": simple | standard | hard | auto (estimate again)
+        #[arg(long, value_name = "LEVEL", value_parser = ["simple", "standard", "hard", "auto"])]
+        complexity: Option<String>,
     },
     /// Break a task into subtasks with a read-only triage agent
     Split {
@@ -1037,6 +1042,7 @@ fn task(root: &Path, command: TaskCommands) -> Result<()> {
             parent,
             depends_on,
             execution,
+            complexity,
         } => {
             let description = match description_file {
                 Some(f) => Some(std::fs::read_to_string(&f).with_context(|| format!("reading {}", f.display()))?),
@@ -1044,11 +1050,11 @@ fn task(root: &Path, command: TaskCommands) -> Result<()> {
             };
             let text = title.is_some() || description.is_some();
             let links = parent.is_some() || depends_on.is_some();
-            let other = priority.is_none() && execution.is_none() && !links && !text;
+            let other = priority.is_none() && execution.is_none() && complexity.is_none() && !links && !text;
             if model.is_none() && budget.is_none() && labels.is_none() && other {
                 bail!(
                     "nothing to change; pass --title, --description, --description-file, --model, --budget, \
-                     --label, --priority, --parent, --depends-on or --execution"
+                     --label, --priority, --parent, --depends-on, --execution or --complexity"
                 );
             }
             // Checked before anything changes; written last.
@@ -1077,6 +1083,11 @@ fn task(root: &Path, command: TaskCommands) -> Result<()> {
                 if t.status == "running" {
                     println!("{}", store::RUNNING_EDIT_NOTE);
                 }
+            }
+            // Last, so that the user's word outlives the other changes.
+            if let Some(c) = complexity.as_deref() {
+                t = e.store.edit(&id, &TaskEdit { complexity: Some(c), ..Default::default() })?;
+                println!("Task {}: complexity={}", t.id, t.complexity.as_deref().unwrap_or("auto"));
             }
             let (limits, total) = e.limits_for(&t);
             println!(
@@ -1170,6 +1181,15 @@ fn task(root: &Path, command: TaskCommands) -> Result<()> {
                 t.cost_usd,
                 total.map(|b| format!(" of {} budget", engine::usd(b))).unwrap_or_default()
             );
+            if let Some(c) = &t.complexity {
+                let why = t.complexity_reason.as_deref().map(|r| format!(" ({r})")).unwrap_or_default();
+                println!("Complexity: {c}{why}");
+            }
+            if matches!(t.status.as_str(), "backlog" | "ready") && e.auto_applies(&t, None) {
+                println!("Next model: {}", e.auto_choice(&t, false).label());
+            } else if let Some(run) = &t.recovery.auto {
+                println!("Chosen:    {}", run.label);
+            }
             let r = &t.recovery;
             if r.reviews > 0 || r.review_cost_usd > 0.0 || r.fix_cost_usd > 0.0 {
                 println!(
@@ -1916,8 +1936,12 @@ fn doctor(root: &Path) -> Result<()> {
         }
         Err(e) => line(Some(false), "agent", format!("{e:#}")),
     }
+    let auto = cfg.agent.model == AUTO;
     let default_limits = crate::agent::RunLimits {
-        model: Some(cfg.agent.model.clone()).filter(|m| !m.trim().is_empty()),
+        model: match auto {
+            true => automodel::tier_model(&cfg.agent, Tier::Standard),
+            false => Some(cfg.agent.model.clone()).filter(|m| !m.trim().is_empty()),
+        },
         budget_usd: Some(cfg.agent.max_budget_usd).filter(|b| *b > 0.0),
         resume: None,
     };
@@ -1995,6 +2019,41 @@ fn doctor(root: &Path) -> Result<()> {
         );
     } else if any_budget {
         line(Some(true), "budget", if budgets.is_empty() { "per route".into() } else { budgets.join(", ") });
+    }
+    if auto {
+        let tiers: Vec<String> = Tier::ALL
+            .into_iter()
+            .map(|t| {
+                let model = automodel::tier_model(&cfg.agent, t).unwrap_or_else(|| "agent default".into());
+                format!("{} = {model}", t.name())
+            })
+            .collect();
+        line(Some(true), "auto model", tiers.join(", "));
+    }
+    // What the automatic choices learned, if a state file exists.
+    if engine::state_dir(root).join("state.sqlite3").exists() {
+        match Engine::with_config(root, cfg.clone()).and_then(|e| e.store.model_stats()) {
+            Ok(stats) => {
+                for s in &stats {
+                    line(
+                        Some(true),
+                        "auto model",
+                        format!(
+                            "{} on {}: {} of {} attempt(s) succeeded, {} on average",
+                            s.complexity,
+                            if s.model.is_empty() { "agent default" } else { &s.model },
+                            s.successes,
+                            s.runs,
+                            engine::usd(s.avg_cost)
+                        ),
+                    );
+                }
+                for advice in automodel::suggestions(&cfg.agent, &stats) {
+                    line(None, "auto model", advice);
+                }
+            }
+            Err(e) => line(None, "auto model", format!("could not read what it learned: {e:#}")),
+        }
     }
     match crate::cloud::Cloud::detect(&cfg, root) {
         Ok(c) => line(

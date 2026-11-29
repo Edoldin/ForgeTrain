@@ -1360,6 +1360,8 @@ mod tests {
             execution_reason: None,
             ran_on: None,
             ran_reason: None,
+            complexity: None,
+            complexity_reason: None,
             waiting: None,
             waiting_since: None,
             derived_status: None,
