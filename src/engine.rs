@@ -1,14 +1,15 @@
 //! Orchestration core: task execution, validation, integration trains, recovery and scheduling.
 
 use crate::cloud::{self, Cloud, Poll, Work};
-use crate::config::{AgentConfig, Config, ConnectorConfig};
+use crate::config::{AgentConfig, Config, ConnectorConfig, RouteConfig};
 use crate::connectors::Connector;
 use crate::epics::Progress;
 use crate::gitops::Conflict;
 use crate::overlap::{self, FileRef};
 use crate::review::{self, Action, Case, Decision, Failure, REVIEW_LIMIT};
-use crate::store::{FixStep, NewSubtask, OutboxItem, Store, Task, Train, short_id};
+use crate::store::{FixStep, NewSubtask, OutboxItem, Session, Store, Task, Train, short_id};
 use crate::{accounts, agent, gitops, procs, split};
+use agent::AttemptType;
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -124,9 +125,23 @@ struct AgentOutput {
     reported_error: Option<String>,
     /// Where its output starts in the log.
     offset: u64,
+    /// The session it ran in, if the CLI reported one that can be resumed.
+    session: Option<Session>,
 }
 
 impl AgentOutput {
+    /// Why the run was stopped before it finished, if its session can go on: a timeout or the budget.
+    fn stopped_by_limit(&self, timeout_minutes: u64) -> Option<String> {
+        let budget = self.result.as_ref().and_then(|r| r.subtype.as_deref()) == Some("error_max_budget_usd");
+        match self.outcome {
+            procs::Outcome::TimedOut => Some(format!("it reached the time limit of {timeout_minutes} minutes")),
+            procs::Outcome::Exited(_) if budget && self.reported_error.is_some() => {
+                Some("its spending limit was reached".into())
+            }
+            _ => None,
+        }
+    }
+
     /// An error unless the agent finished successfully; false if it was stopped.
     fn check(&self, log: &Path, timeout_minutes: u64) -> Result<bool> {
         match self.outcome {
@@ -139,6 +154,34 @@ impl AgentOutput {
             procs::Outcome::Cancelled => Ok(false),
         }
     }
+}
+
+/// The warm rounds of one attempt: its agent session is resumed while the prompt cache is warm.
+struct Warm<'a> {
+    task: &'a Task,
+    ws: &'a Path,
+    log: &'a Path,
+    stop: &'a dyn Fn() -> bool,
+    /// Rounds left.
+    left: u32,
+    /// Spending limit of this attempt (repairs and fixes have one), counted from the task's cost
+    /// when it started.
+    cap: Option<f64>,
+    session: Option<Session>,
+}
+
+/// How an agent run ended, after resuming it as far as possible.
+enum Finished {
+    Done(Box<AgentOutput>),
+    /// Cancelled, or shutting down.
+    Stopped,
+    Failed {
+        error: anyhow::Error,
+        /// Where the output of the last run starts in the log.
+        offset: u64,
+        /// Why it was stopped, if a timeout or the budget did it.
+        limit: Option<String>,
+    },
 }
 
 /// A split about to run; the task stays locked until it is dropped.
@@ -218,6 +261,10 @@ struct Assembly {
     deferred: Vec<(Task, Vec<String>)>,
     /// Rejected tasks whose failed check passes when they are tested alone.
     passing_alone: HashSet<String>,
+    /// Rejected tasks whose failed check is known to fail alone on top of `floor`.
+    failing_alone: HashSet<String>,
+    /// Commit the train started from.
+    floor: String,
 }
 
 /// What became of the tasks a train did not accept, as counted in its details.
@@ -228,6 +275,8 @@ struct Settled {
     reviewed: usize,
     /// Back to `completed` without an agent.
     reintegrated: usize,
+    /// Queued for an integration repair without a review.
+    combined: usize,
 }
 
 /// State for culprit search during a failed train.
@@ -898,9 +947,9 @@ impl Engine {
             Ok(End::Failed(failure)) => self.handle_failure(id, *failure),
             other => other,
         };
-        // The task is done: nothing is left to tell a next attempt, or to port.
+        // The task is done: nothing is left to tell a next attempt, to port or to resume.
         if matches!(result, Ok(End::Completed(_) | End::NoChange(_))) {
-            self.store.update_recovery(id, |r| (r.output, r.port) = (String::new(), None))?;
+            self.store.update_recovery(id, |r| (r.output, r.port, r.session) = (String::new(), None, None))?;
         }
         let final_status = match result {
             Ok(End::Completed(head)) => {
@@ -971,11 +1020,11 @@ impl Engine {
     }
 
     /// Model and budget for the next attempt of `task`: task settings, then the first
-    /// `[[agent.route]]` whose labels match, then the agent defaults. Returns the limits for this
-    /// attempt and the task's total budget.
+    /// `[[agent.route]]` (without `attempts`) whose labels match, then the agent defaults. Returns the
+    /// limits for this attempt and the task's total budget.
     pub fn limits_for(&self, task: &Task) -> (agent::RunLimits, Option<f64>) {
         let a = &self.cfg.agent;
-        let route = a.route.iter().find(|r| r.labels.iter().any(|l| task.labels.contains(l)));
+        let route = self.route(task, None);
         let model = task
             .model
             .clone()
@@ -986,7 +1035,48 @@ impl Engine {
             .or_else(|| route.map(|r| r.max_budget_usd).filter(|b| *b > 0.0))
             .or_else(|| Some(a.max_budget_usd).filter(|b| *b > 0.0));
         let left = total.map(|t| (t - task.cost_usd).max(0.0));
-        (agent::RunLimits { model, budget_usd: left }, total)
+        (agent::RunLimits { model, budget_usd: left, resume: None }, total)
+    }
+
+    /// The first `[[agent.route]]` matching `task` for a run of type `kind`. Rules naming `attempts`
+    /// only match those; with `kind` None, only rules for any type match.
+    fn route(&self, task: &Task, kind: Option<AttemptType>) -> Option<&RouteConfig> {
+        self.cfg.agent.route.iter().find(|r| {
+            (r.labels.is_empty() || r.labels.iter().any(|l| task.labels.contains(l)))
+                && (r.attempts.is_empty() || kind.is_some_and(|k| r.attempts.iter().any(|a| a == k.name())))
+        })
+    }
+
+    /// The model a route naming the attempt type `kind` chooses for `task`.
+    fn typed_model(&self, task: &Task, kind: AttemptType) -> Option<String> {
+        // Rules for any type are not for cheap rounds, so an earlier one does not hide a typed rule.
+        self.cfg
+            .agent
+            .route
+            .iter()
+            .filter(|r| r.attempts.iter().any(|a| a == kind.name()))
+            .find(|r| r.labels.is_empty() || r.labels.iter().any(|l| task.labels.contains(l)))
+            .map(|r| r.model.clone())
+            .filter(|m| !m.is_empty())
+    }
+
+    /// Limits of a full attempt of type `kind`: as [`Engine::limits_for`], with the model of the
+    /// first route matching that type.
+    fn full_limits(&self, task: &Task, kind: AttemptType) -> (agent::RunLimits, Option<f64>) {
+        let (mut limits, total) = self.limits_for(task);
+        if task.model.is_none()
+            && let Some(model) = self.route(task, Some(kind)).map(|r| r.model.clone()).filter(|m| !m.is_empty())
+        {
+            limits.model = Some(model);
+        }
+        (limits, total)
+    }
+
+    /// Model of a resumed session: its own, as changing it would lose the prompt cache, unless a
+    /// `warm_fix` route chooses one (a model set on the task wins).
+    fn warm_model(&self, task: &Task, session: &Session) -> Option<String> {
+        let routed = task.model.is_none().then(|| self.typed_model(task, AttemptType::WarmFix)).flatten();
+        routed.or_else(|| session.model.clone())
     }
 
     /// Why new attempts are paused, if `agent.daily_budget_usd` is reached.
@@ -1052,16 +1142,26 @@ impl Engine {
         prompt_file: &Path,
         log: &Path,
         limits: agent::RunLimits,
+        resume: Option<&Session>,
         stop: &dyn Fn() -> bool,
     ) -> Result<AgentRun> {
         let mut limits = limits;
+        limits.resume = resume.map(|s| s.id.clone());
         if limits.model.is_none() && cfg.provider == "opencode" {
             // OpenCode without a configured model: use one of its free models (no account needed).
             limits.model = accounts::opencode_free_model();
         }
         // Agent account: the one of this provider with the most usage left.
         let mut account: Option<(accounts::Account, accounts::Usage)> = None;
-        if accounts::ACCOUNT_PROVIDERS.contains(&cfg.provider.as_str()) {
+        if let Some(session) = resume {
+            // A session only exists for the account it was started with.
+            if let Some(id) = &session.account {
+                match accounts::Accounts::open_default()?.available(&cfg.provider, id)? {
+                    Some(c) => account = Some(c),
+                    None => return Ok(AgentRun::Deferred("the account of the session is not available".into())),
+                }
+            }
+        } else if accounts::ACCOUNT_PROVIDERS.contains(&cfg.provider.as_str()) {
             match accounts::Accounts::open_default()?.pick(&cfg.provider)? {
                 accounts::Pick::Default => {}
                 accounts::Pick::Chosen(c) => account = Some(*c),
@@ -1105,7 +1205,28 @@ impl Engine {
         let offset = log_len(log);
         let outcome = procs::run(spec, stop)?;
         let output = read_from(log, offset);
-        let result = agent::parse_result(&output);
+        let mut result = agent::parse_result(&output);
+        let mut session = agent::session_id(&cfg.provider, &output).map(|id| Session {
+            id,
+            provider: cfg.provider.clone(),
+            account: account.as_ref().map(|(a, _)| a.id.clone()),
+            model: limits.model.clone(),
+            reported_usd: resume.map_or(0.0, |s| s.reported_usd),
+            ..Default::default()
+        });
+        // A resumed Claude session reports the cost of all of it: only what this run added counts. An
+        // estimate (the run was killed) covers this run alone.
+        if cfg.provider == "claude"
+            && let Some(r) = result.as_mut().filter(|r| r.subtype.as_deref() != Some(agent::INCOMPLETE))
+            && let Some(total) = r.cost_usd
+        {
+            if let Some(before) = resume.map(|s| s.reported_usd).filter(|before| total >= *before) {
+                r.cost_usd = Some(total - before);
+            }
+            if let Some(s) = &mut session {
+                s.reported_usd = total;
+            }
+        }
         let report = agent::take_usage_report(&cfg.provider, log);
         if let Some(note) = agent::copilot_usage_note(&output).filter(|_| cfg.provider == "copilot") {
             procs::log_line(log, &format!("--- {note}"));
@@ -1180,7 +1301,111 @@ impl Engine {
                 )));
             }
         }
-        Ok(AgentRun::Ran(Box::new(AgentOutput { outcome, result, reported_error, offset })))
+        Ok(AgentRun::Ran(Box::new(AgentOutput { outcome, result, reported_error, offset, session })))
+    }
+
+    // ---------------------------------------------------------------- warm retries
+
+    /// A later run can still resume `session`.
+    fn can_resume(&self, session: &Session) -> Result<bool> {
+        let provider = self.cfg.agent.provider.as_str();
+        if self.cfg.agent.fix_rounds == 0 || !agent::resumable(provider) || session.provider != provider {
+            return Ok(false);
+        }
+        Ok(match &session.account {
+            Some(id) => accounts::Accounts::open_default()?.available(provider, id)?.is_some(),
+            None => true,
+        })
+    }
+
+    /// Resume the session of an attempt with `prompt` (`why`: what it is about). None if that is not
+    /// possible: no session, no rounds or budget left, or no usable account.
+    fn warm_round(&self, w: &mut Warm, prompt: &str, why: &str) -> Result<Option<Box<AgentOutput>>> {
+        if w.left == 0 || (w.stop)() {
+            return Ok(None);
+        }
+        let Some(session) = w.session.clone() else { return Ok(None) };
+        if !self.can_resume(&session)? {
+            return Ok(None);
+        }
+        let task = self.store.task(&w.task.id)?;
+        let (task_limits, _) = self.limits_for(&task);
+        let spent = task.cost_usd - w.task.cost_usd;
+        let cap = w.cap.map(|c| (c - spent).max(0.0));
+        let budget_usd = [cap, task_limits.budget_usd].into_iter().flatten().reduce(f64::min);
+        let skip = match budget_usd {
+            Some(left) if left <= 0.0 => Some("the budget is spent".to_string()),
+            _ => self.daily_budget_reached()?,
+        };
+        if let Some(skip) = skip {
+            procs::log_line(w.log, &format!("--- no warm retry: {skip}"));
+            return Ok(None);
+        }
+        w.left -= 1;
+        let note = format!("resuming session {} ({} left after this): {why}", session.id, w.left);
+        procs::log_line(w.log, &format!("--- warm retry: {note}"));
+        self.store.event(Some(&task.id), None, "warm_retry", &note)?;
+        let prompt_file = state_dir(&self.root).join("logs").join(format!("{}.warm.prompt.md", task.id));
+        std::fs::write(&prompt_file, prompt)?;
+        let limits = agent::RunLimits { model: self.warm_model(&task, &session), budget_usd, resume: None };
+        let cfg = &self.cfg.agent;
+        let run = self.run_agent(cfg, &task, w.ws, prompt, &prompt_file, w.log, limits, Some(&session), w.stop)?;
+        match run {
+            AgentRun::Deferred(why) | AgentRun::LimitHit(why) => {
+                procs::log_line(w.log, &format!("--- warm retry not possible: {why}"));
+                Ok(None)
+            }
+            AgentRun::Ran(run) => {
+                // A run killed early may not have named its session: it is still the same one.
+                w.session = run.session.clone().or(Some(session));
+                Ok(Some(run))
+            }
+        }
+    }
+
+    /// See `run` to its end: while a timeout or the budget stops it, continue its session.
+    fn finish_run(&self, w: &mut Warm, mut run: Box<AgentOutput>) -> Result<Finished> {
+        let minutes = self.cfg.agent.timeout_minutes;
+        loop {
+            let error = match run.check(w.log, minutes) {
+                Ok(true) => return Ok(Finished::Done(run)),
+                Ok(false) => return Ok(Finished::Stopped),
+                Err(e) => e,
+            };
+            let limit = run.stopped_by_limit(minutes);
+            if let Some(why) = &limit {
+                let prompt = agent::continue_prompt(why, self.cfg.validation.task_checks(), self.cfg.agent.auto_commit);
+                if let Some(next) = self.warm_round(w, &prompt, why)? {
+                    run = next;
+                    continue;
+                }
+            }
+            if (w.stop)() {
+                return Ok(Finished::Stopped);
+            }
+            return Ok(Finished::Failed { error, offset: run.offset, limit });
+        }
+    }
+
+    /// Keep the session of a full attempt stopped by `limit`, so that the next one continues it.
+    fn keep_session(&self, w: &Warm, limit: Option<String>) -> Result<()> {
+        if let (Some(why), Some(session)) = (limit, &w.session) {
+            let session = Session { stopped: why, text: task_text(w.task), ..session.clone() };
+            self.store.update_recovery(&w.task.id, |r| r.session = Some(session))?;
+        }
+        Ok(())
+    }
+
+    /// Commit what an agent left uncommitted, an unfinished merge included.
+    fn commit_leftovers(&self, ws: &Path, message: &str, what: &str, log: &Path) -> Result<()> {
+        if gitops::merging(ws) || gitops::is_dirty(ws)? {
+            if !self.cfg.agent.auto_commit {
+                bail!("agent left uncommitted changes (auto_commit = false)");
+            }
+            gitops::commit_all(ws, message)?;
+            procs::log_line(log, &format!("--- forgetrain: committed {what}"));
+        }
+        Ok(())
     }
 
     fn execute(&self, id: &str) -> Result<End> {
@@ -1241,34 +1466,59 @@ impl Engine {
         self.store.set_ran(id, place, &why)?;
         let task = self.store.task(id)?;
         let port = task.recovery.port.as_deref().and_then(|work| review::port_notes(&self.root, id, &start, work));
-        let mut prompt = agent::prompt(
-            &task,
-            &agent::PromptContext {
-                provider: &self.cfg.agent.provider,
-                port: port.as_deref(),
-                target: &self.cfg.project.target_branch,
-                task_checks: self.cfg.validation.task_checks(),
-                train_checks: self.cfg.validation.train_checks(),
-                auto_commit: self.cfg.agent.auto_commit,
-                extra: &extra,
-                fresh,
-                retriage: self.cfg.agent.retriage && task.parent_id.is_some(),
-            },
+        let ctx = agent::PromptContext {
+            provider: &self.cfg.agent.provider,
+            port: port.as_deref(),
+            target: &self.cfg.project.target_branch,
+            task_checks: self.cfg.validation.task_checks(),
+            train_checks: self.cfg.validation.train_checks(),
+            auto_commit: self.cfg.agent.auto_commit,
+            extra: &extra,
+            fresh,
+            retriage: self.cfg.agent.retriage && task.parent_id.is_some(),
+        };
+        let ahead_before = gitops::commits_ahead(&ws, &start, "HEAD")? > 0;
+        let kept_work_rule = format!(
+            "\nThis branch already has commits of an earlier attempt, and an attempt that changes nothing fails. \
+             If that work is complete and correct as it is, say so with one line `{} <reason>`.\n",
+            agent::NO_CHANGE_MARKER
         );
-        if gitops::commits_ahead(&ws, &start, "HEAD")? > 0 {
-            prompt.push_str(&format!(
-                "\nThis branch already has commits of an earlier attempt, and an attempt that changes nothing \
-                 fails. If that work is complete and correct as it is, say so with one line \
-                 `{} <reason>`.\n",
-                agent::NO_CHANGE_MARKER
-            ));
+        let mut cold = agent::prompt(&task, &ctx);
+        if ahead_before {
+            cold.push_str(&kept_work_rule);
         }
+        // A session stopped by a timeout or the budget goes on instead of starting cold.
+        let mut resume = None;
+        if let Some(s) = &task.recovery.session
+            && place == cloud::LOCAL
+            && !fresh
+            && port.is_none()
+            && s.text == task_text(&task)
+            && self.can_resume(s)?
+        {
+            resume = Some(s.clone());
+        }
+        let prompt = match &resume {
+            Some(s) => {
+                let mut p = agent::continue_prompt(&s.stopped, ctx.task_checks, ctx.auto_commit);
+                if ahead_before {
+                    p.push_str(&kept_work_rule);
+                }
+                p
+            }
+            None => cold.clone(),
+        };
         let prompt_file = state_dir(&self.root).join("logs").join(format!("{}.prompt.md", task.id));
         std::fs::write(&prompt_file, &prompt)?;
-        let (mut limits, total_budget) = self.limits_for(&task);
+        let kind = match task.full_runs() {
+            _ if port.is_some() => AttemptType::Port,
+            ..=1 => AttemptType::First,
+            _ => AttemptType::Redo,
+        };
+        let (mut limits, total_budget) = self.full_limits(&task, kind);
         // Re-applying finished work does not need the task's model.
-        if port.is_some() {
-            limits.model = self.mid_model(&task);
+        if kind == AttemptType::Port {
+            limits.model = self.typed_model(&task, kind).or_else(|| self.mid_model(&task));
         }
         if let Some(total) = total_budget
             && task.cost_usd >= total
@@ -1302,35 +1552,77 @@ impl Engine {
                 }
             }
         }
+        let mut warm = Warm {
+            task: &task,
+            ws: &ws,
+            log: &log,
+            stop: &stop,
+            left: self.cfg.agent.fix_rounds,
+            cap: None,
+            session: None,
+        };
         // What the agent answered, and where its output starts in the log.
         let (said, offset) = match in_cloud {
             Some(said) => (Some(said), 0),
             None => {
-                let run =
-                    match self.run_agent(&self.cfg.agent, &task, &ws, &prompt, &prompt_file, &log, limits, &stop)? {
+                let cfg = &self.cfg.agent;
+                let mut run = None;
+                if let Some(session) = &resume {
+                    let note = format!("continuing session {}: {}", session.id, session.stopped);
+                    procs::log_line(&log, &format!("--- {note}"));
+                    self.store.event(Some(id), None, "resumed", &note)?;
+                    let limits = agent::RunLimits { model: self.warm_model(&task, session), ..limits.clone() };
+                    let resumed =
+                        self.run_agent(cfg, &task, &ws, &prompt, &prompt_file, &log, limits, Some(session), &stop)?;
+                    let r = match resumed {
+                        AgentRun::Deferred(why) => return Ok(End::Deferred(why)),
+                        AgentRun::LimitHit(why) => {
+                            return Ok(End::Deferred(format!("{why}; requeued for another account")));
+                        }
+                        AgentRun::Ran(r) => r,
+                    };
+                    // It failed at once, without cost or changes: the session is gone.
+                    let gone = matches!(r.outcome, procs::Outcome::Exited(code) if code != Some(0))
+                        && r.stopped_by_limit(cfg.timeout_minutes).is_none()
+                        && r.result.as_ref().and_then(|r| r.cost_usd).unwrap_or(0.0) <= 0.0
+                        && !gitops::is_dirty(&ws)?
+                        && gitops::tree(&ws, "HEAD")? == before;
+                    if gone {
+                        procs::log_line(&log, "--- could not resume the session; starting a new one");
+                        std::fs::write(&prompt_file, &cold)?;
+                    } else {
+                        run = Some(r);
+                    }
+                }
+                let run = match run {
+                    Some(mut r) => {
+                        r.session = r.session.take().or_else(|| resume.clone());
+                        r
+                    }
+                    None => match self.run_agent(cfg, &task, &ws, &cold, &prompt_file, &log, limits, None, &stop)? {
                         AgentRun::Deferred(why) => return Ok(End::Deferred(why)),
                         AgentRun::LimitHit(why) => {
                             return Ok(End::Deferred(format!("{why}; requeued for another account")));
                         }
                         AgentRun::Ran(run) => run,
-                    };
-                match run.check(&log, self.cfg.agent.timeout_minutes) {
-                    Ok(true) => {}
-                    Ok(false) => return Ok(self.stop_reason()),
-                    Err(e) => return Ok(self.agent_failed(&ws, &start, &log, run.offset, e)),
+                    },
+                };
+                // This run supersedes the session kept by an earlier one.
+                self.store.update_recovery(id, |r| r.session = None)?;
+                warm.session = run.session.clone();
+                match self.finish_run(&mut warm, run)? {
+                    Finished::Done(run) => (run.result.and_then(|r| r.text), run.offset),
+                    Finished::Stopped => return Ok(self.stop_reason()),
+                    Finished::Failed { error, offset, limit } => {
+                        self.keep_session(&warm, limit)?;
+                        return Ok(self.agent_failed(&ws, &start, &log, offset, error));
+                    }
                 }
-                (run.result.and_then(|r| r.text), run.offset)
             }
         };
 
-        if gitops::is_dirty(&ws)? {
-            if self.cfg.agent.auto_commit {
-                gitops::commit_all(&ws, &format!("{}\n\nForgeTrain task {}", task.title, task.id))?;
-                procs::log_line(&log, "--- forgetrain: committed changes left in the worktree");
-            } else {
-                bail!("agent left uncommitted changes (auto_commit = false)");
-            }
-        }
+        let message = format!("{}\n\nForgeTrain task {}", task.title, task.id);
+        self.commit_leftovers(&ws, &message, "changes left in the worktree", &log)?;
         let ahead = gitops::commits_ahead(&ws, &start, "HEAD")?;
         if ahead > 0 && gitops::tree(&ws, "HEAD")? == before {
             let answer = said.clone().unwrap_or_else(|| read_from(&log, offset));
@@ -1365,19 +1657,38 @@ impl Engine {
             };
             return Ok(End::Failed(Box::new(Failure { why, output: review::tail(&answer), ..Default::default() })));
         }
-        match self.validate(&ws, &log, &stop, self.cfg.validation.task_checks(), Stage::Task)? {
-            Check::Pass => {}
-            Check::Fail(f) => {
-                return Ok(End::Failed(Box::new(Failure {
-                    why: f.why,
-                    check: Some(f.command),
-                    output: f.output,
-                    work: Some(gitops::rev(&ws, "HEAD")?),
-                    rerun: true,
-                    ..Default::default()
-                })));
+        loop {
+            let checks = self.cfg.validation.task_checks();
+            let f = match self.validate(&ws, &log, &stop, checks, Stage::Task)? {
+                Check::Pass => break,
+                Check::Fail(f) => f,
+                Check::Stopped => return Ok(self.stop_reason()),
+            };
+            let mut failure = Failure {
+                why: f.why.clone(),
+                check: Some(f.command.clone()),
+                output: f.output.clone(),
+                work: Some(gitops::rev(&ws, "HEAD")?),
+                rerun: true,
+                ..Default::default()
+            };
+            let prompt = agent::resume_prompt(&failure.describe(), checks, self.cfg.agent.auto_commit);
+            let Some(run) = self.warm_round(&mut warm, &prompt, &f.why)? else {
+                return Ok(End::Failed(Box::new(failure)));
+            };
+            match self.finish_run(&mut warm, run)? {
+                Finished::Done(_) => self.commit_leftovers(&ws, &message, "the warm retry", &log)?,
+                Finished::Stopped => return Ok(self.stop_reason()),
+                Finished::Failed { error, offset, limit } => {
+                    self.keep_session(&warm, limit)?;
+                    // Commits what the retry left.
+                    if let End::Failed(retry) = self.agent_failed(&ws, &start, &log, offset, error) {
+                        failure.why = format!("{}; warm retry failed: {}", failure.why, retry.why);
+                        (failure.work, failure.rerun) = (retry.work, false);
+                    }
+                    return Ok(End::Failed(Box::new(failure)));
+                }
             }
-            Check::Stopped => return Ok(self.stop_reason()),
         }
         Ok(End::Completed(gitops::rev(&ws, "HEAD")?))
     }
@@ -1439,7 +1750,7 @@ impl Engine {
         if let Some(model) = agent::cheap_model(&cfg.provider) {
             limits.model = Some(model.to_string());
         }
-        let run = self.run_agent(&cfg, task, &ws, &prompt, &prompt_file, log, limits, stop);
+        let run = self.run_agent(&cfg, task, &ws, &prompt, &prompt_file, log, limits, None, stop);
         {
             let _g = self.git_lock.lock().unwrap();
             if let Err(e) = gitops::remove_worktree(&self.root, &ws) {
@@ -1635,6 +1946,13 @@ impl Engine {
         };
         let (what, done, done_note, stopped, failed) = match fix {
             None => ("conflict repair", "repaired", "repaired conflict", "repair_stopped", "repair_failed"),
+            Some(f) if f.check.is_some() => (
+                "integration repair",
+                "integration_repaired",
+                "repaired the combined failure",
+                "integration_repair_stopped",
+                "integration_repair_failed",
+            ),
             Some(_) => ("targeted fix", "fixed", "applied the targeted fix", "fix_stopped", "fix_failed"),
         };
         let failure = match result {
@@ -1707,8 +2025,13 @@ impl Engine {
         fix: Option<&FixStep>,
     ) -> Result<End> {
         let id = &task.id;
+        // An integration repair is validated with the train check that failed on the combination.
+        let combined = fix.and_then(|f| f.check.as_deref());
         let (kind, message) = match fix {
             None => ("repair", format!("{}\n\nRepair the merge conflict of ForgeTrain task {id}", task.title)),
+            Some(_) if combined.is_some() => {
+                ("integration", format!("{}\n\nIntegration repair of ForgeTrain task {id}", task.title))
+            }
             Some(_) => ("fix", format!("{}\n\nFix of ForgeTrain task {id}", task.title)),
         };
         self.write_union_attributes()?;
@@ -1747,6 +2070,23 @@ impl Engine {
             Some(f) if files.is_empty() && !f.conflict => Some(gitops::snapshot(ws)?),
             _ => None,
         };
+        let mut warm = Warm { task, ws, log, stop: &stop, left: self.cfg.agent.fix_rounds, cap: None, session: None };
+        // Markers left in the conflicted files, and spending over the cap of a CLI that ignores it.
+        let verify = |cap: Option<f64>| -> Result<()> {
+            let spent = self.store.task(id)?.cost_usd - task.cost_usd;
+            if let Some(b) = cap
+                && !agent::enforces_budget(&self.cfg.agent.provider)
+                && spent > b + 1e-9
+            {
+                bail!("the agent spent {}, over the {kind} budget of {}", usd(spent), usd(b));
+            }
+            let left: Vec<&str> =
+                files.iter().filter(|f| gitops::has_conflict_markers(ws, f, &parents)).map(String::as_str).collect();
+            if !left.is_empty() {
+                bail!("conflict markers left in: {}", left.join(", "));
+            }
+            Ok(())
+        };
         let mut said = None;
         // A merge without conflicts needs no repair agent.
         if fix.is_some() || !files.is_empty() {
@@ -1762,9 +2102,10 @@ impl Engine {
                 fresh: false,
                 retriage: false,
             };
-            let prompt = match fix {
-                None => agent::repair_prompt(task, &files, &ctx),
-                Some(fix) => agent::fix_prompt(task, fix, &files, &ctx),
+            let prompt = match (fix, combined) {
+                (None, _) => agent::repair_prompt(task, &files, &ctx),
+                (Some(fix), Some(check)) => agent::integration_prompt(task, fix, check, &files, &ctx),
+                (Some(fix), None) => agent::fix_prompt(task, fix, &files, &ctx),
             };
             let prompt_file = state_dir(&self.root).join("logs").join(format!("{id}.{kind}.prompt.md"));
             std::fs::write(&prompt_file, &prompt)?;
@@ -1774,62 +2115,76 @@ impl Engine {
                 }
                 _ => self.repair_limits(task)?,
             };
-            let budget = limits.budget_usd;
-            let run = match self.run_agent(&self.cfg.agent, task, ws, &prompt, &prompt_file, log, limits, &stop)? {
+            warm.cap = limits.budget_usd;
+            let cfg = &self.cfg.agent;
+            let run = match self.run_agent(cfg, task, ws, &prompt, &prompt_file, log, limits, None, &stop)? {
                 AgentRun::Deferred(why) => return Ok(End::Deferred(why)),
                 AgentRun::LimitHit(why) => {
                     return Ok(End::Deferred(format!("{why}; requeued for another account")));
                 }
                 AgentRun::Ran(run) => run,
             };
-            if !run.check(log, self.cfg.agent.timeout_minutes)? {
-                return Ok(self.stop_reason());
-            }
-            let spent = run.result.as_ref().and_then(|r| r.cost_usd).unwrap_or(0.0);
-            if let Some(b) = budget
-                && !agent::enforces_budget(&self.cfg.agent.provider)
-                && spent > b
-            {
-                bail!("the agent spent {}, over the {kind} budget of {}", usd(spent), usd(b));
-            }
-            let left: Vec<&str> =
-                files.iter().filter(|f| gitops::has_conflict_markers(ws, f, &parents)).map(String::as_str).collect();
-            if !left.is_empty() {
-                bail!("conflict markers left in: {}", left.join(", "));
-            }
+            warm.session = run.session.clone();
+            let run = match self.finish_run(&mut warm, run)? {
+                Finished::Done(run) => run,
+                Finished::Stopped => return Ok(self.stop_reason()),
+                Finished::Failed { error, .. } => return Err(error),
+            };
+            verify(warm.cap)?;
             let answer = run.result.and_then(|r| r.text);
             said = Some(answer.unwrap_or_else(|| read_from(log, run.offset)));
         }
-        if gitops::merging(ws) || gitops::is_dirty(ws)? {
-            if !self.cfg.agent.auto_commit {
-                bail!("agent left uncommitted changes (auto_commit = false)");
+        let what = format!("the {kind}");
+        self.commit_leftovers(ws, &message, &what, log)?;
+        let merged = || -> Result<()> {
+            if !gitops::is_ancestor(ws, work, "HEAD") || !gitops::is_ancestor(ws, &tip, "HEAD") {
+                bail!("the merge of the task's work was not committed");
             }
-            gitops::commit_all(ws, &message)?;
-            procs::log_line(log, &format!("--- forgetrain: committed the {kind}"));
-        }
-        if !gitops::is_ancestor(ws, work, "HEAD") || !gitops::is_ancestor(ws, &tip, "HEAD") {
-            bail!("the merge of the task's work was not committed");
-        }
-        if fix.is_some() && gitops::tree(ws, "HEAD")? == gitops::tree(ws, &tip)? {
-            bail!("nothing is left of the task's change");
-        }
+            if fix.is_some() && gitops::tree(ws, "HEAD")? == gitops::tree(ws, &tip)? {
+                bail!("nothing is left of the task's change");
+            }
+            Ok(())
+        };
+        merged()?;
         if let Some(before) = unfixed
             && gitops::tree(ws, "HEAD")? == before
             && said.as_deref().and_then(agent::no_change_reason).is_none()
         {
             bail!("the agent changed nothing");
         }
-        match self.validate(ws, log, &stop, self.cfg.validation.task_checks(), Stage::Task)? {
-            Check::Pass => {}
-            Check::Fail(f) => {
-                return Ok(End::Failed(Box::new(Failure {
-                    why: f.why,
-                    check: Some(f.command),
-                    output: f.output,
-                    ..Default::default()
-                })));
+        let checks = self.cfg.validation.task_checks();
+        // What a warm retry is asked to make pass.
+        let mut wanted = checks.to_vec();
+        if let Some(check) = combined.filter(|c| !checks.iter().any(|t| t == c)) {
+            wanted.push(check.to_string());
+        }
+        loop {
+            let mut result = self.validate(ws, log, &stop, checks, Stage::Task)?;
+            if let (Check::Pass, Some(check)) = (&result, combined) {
+                let command = [check.to_string()];
+                result = self.validate(ws, log, &stop, &command, self.stage_of(check))?;
             }
-            Check::Stopped => return Ok(self.stop_reason()),
+            let f = match result {
+                Check::Pass => break,
+                Check::Fail(f) => f,
+                Check::Stopped => return Ok(self.stop_reason()),
+            };
+            let failure =
+                Failure { why: f.why.clone(), check: Some(f.command), output: f.output, ..Default::default() };
+            let prompt = agent::resume_prompt(&failure.describe(), &wanted, self.cfg.agent.auto_commit);
+            let Some(run) = self.warm_round(&mut warm, &prompt, &f.why)? else {
+                return Ok(End::Failed(Box::new(failure)));
+            };
+            match self.finish_run(&mut warm, run)? {
+                Finished::Done(_) => {}
+                Finished::Stopped => return Ok(self.stop_reason()),
+                Finished::Failed { error, .. } => {
+                    bail!("{}; warm retry failed: {error:#}", failure.why);
+                }
+            }
+            verify(warm.cap)?;
+            self.commit_leftovers(ws, &message, &what, log)?;
+            merged()?;
         }
         Ok(End::Completed(gitops::rev(ws, "HEAD")?))
     }
@@ -1849,14 +2204,15 @@ impl Engine {
         }
         let cap = Some(cap).filter(|b| *b > 0.0);
         let budget_usd = [cap, task_limits.budget_usd].into_iter().flatten().reduce(f64::min);
-        Ok(agent::RunLimits { model, budget_usd })
+        Ok(agent::RunLimits { model, budget_usd, resume: None })
     }
 
-    /// Limits of a conflict repair or targeted fix: `integration.repair_model` and
-    /// `integration.repair_budget_usd`.
+    /// Limits of a conflict repair, integration repair or targeted fix: the model of a `repair`
+    /// route, else `integration.repair_model`; at most `integration.repair_budget_usd`.
     fn repair_limits(&self, task: &Task) -> Result<agent::RunLimits> {
         let i = &self.cfg.integration;
-        self.small_limits(task, &i.repair_model, i.repair_budget_usd)
+        let model = self.typed_model(task, AttemptType::Repair).unwrap_or_else(|| i.repair_model.clone());
+        self.small_limits(task, &model, i.repair_budget_usd)
     }
 
     /// `integration.mid_model`, else the mid-tier model of the provider, else the task's.
@@ -1999,7 +2355,9 @@ impl Engine {
         let actions: Vec<Action> = Action::ALL
             .into_iter()
             .filter(|a| match a {
-                Action::Fix => has_work,
+                // The branch alone cannot reproduce a combined failure.
+                Action::Fix => has_work && !failure.combined,
+                Action::IntegrationRepair => has_work && failure.combined,
                 Action::RepairConflict => {
                     has_work && failure.conflict && i.conflict_repair && task.repairs <= i.conflict_retries as i64
                 }
@@ -2036,7 +2394,7 @@ impl Engine {
             self.store.update_recovery(id, |r| r.reviews += 1)?;
             let cfg = agent::read_only(&self.cfg.agent);
             let stop = || self.stopping() || self.store.cancel_requested(id);
-            let run = match self.run_agent(&cfg, task, &ws, &prompt, &prompt_file, &log, limits, &stop)? {
+            let run = match self.run_agent(&cfg, task, &ws, &prompt, &prompt_file, &log, limits, None, &stop)? {
                 AgentRun::Deferred(why) | AgentRun::LimitHit(why) => bail!("{why}"),
                 AgentRun::Ran(run) => run,
             };
@@ -2047,7 +2405,10 @@ impl Engine {
                 let output = read_from(&log, run.offset);
                 split::unwrap_message(&output).unwrap_or(output)
             });
-            let decision = review::parse(&said).context("the reviewer's answer has no usable JSON decision")?;
+            let mut decision = review::parse(&said).context("the reviewer's answer has no usable JSON decision")?;
+            if failure.combined && decision.action == Action::Fix {
+                decision.action = Action::IntegrationRepair;
+            }
             if !actions.contains(&decision.action) {
                 bail!("'{}' is not possible for this failure", decision.action.name());
             }
@@ -2062,8 +2423,10 @@ impl Engine {
         result
     }
 
-    /// Prepare what a review decided; the caller changes the task's status accordingly.
+    /// Prepare what a review decided (or what follows without one, if reviews are off); the caller
+    /// changes the task's status accordingly.
     fn apply(&self, id: &str, failure: &Failure, d: &Decision) -> Result<Verdict> {
+        let by = if self.cfg.integration.review { "review: " } else { "" };
         let task = self.store.task(id)?;
         let why = &failure.why;
         let reason = if d.reason.is_empty() { "(no reason given)" } else { &d.reason };
@@ -2075,21 +2438,23 @@ impl Engine {
                 self.store.update_recovery(id, |r| r.flaky_used = true)?;
                 return Ok(Verdict::RunChecks);
             }
-            Action::Fix => (format!("targeted fix: {notes}"), "review: applying a targeted fix"),
-            Action::RepairConflict => ("repair the conflict".to_string(), "review: repairing the merge conflict"),
+            Action::Fix => (format!("targeted fix: {notes}"), "applying a targeted fix"),
+            Action::RepairConflict => ("repair the conflict".to_string(), "repairing the merge conflict"),
+            Action::IntegrationRepair => (
+                format!("integration repair on the current code: {notes}"),
+                "repairing the combined failure on the integration tip",
+            ),
             Action::Redo if failure.repair_failed && failure.work.is_some() => (
                 format!("port the work to the current code. Reviewer notes: {notes}"),
-                "review: porting the work to the current code",
+                "porting the work to the current code",
             ),
-            Action::Redo => {
-                (format!("redo from scratch. Reviewer notes: {notes}"), "review: redoing it from the current code")
-            }
+            Action::Redo => (format!("redo from scratch. Reviewer notes: {notes}"), "redoing it from the current code"),
         };
         if self.limits_for(&task).0.budget_usd.is_some_and(|left| left <= 0.0) {
             let name = d.action.name();
-            return Ok(Verdict::Fail(format!("{why}; review: {name}, but the task's budget is exhausted")));
+            return Ok(Verdict::Fail(format!("{why}; {by}{name}, but the task's budget is exhausted")));
         }
-        let mut why = format!("{why}; review: {next}");
+        let mut why = format!("{why}; {by}{next}");
         // The branch is discarded, so another ref keeps the work reachable.
         if let Some(work) = &failure.work {
             let kept = self.keep_work(id, work)?;
@@ -2104,8 +2469,19 @@ impl Engine {
                     instruction: d.instruction.clone(),
                     failure: failure.describe(),
                     conflict: failure.conflict,
+                    check: None,
                 };
                 self.store.update_recovery(id, |r| r.fix = Some(step))?;
+            }
+            (Action::IntegrationRepair, Some(work)) => {
+                let step = FixStep {
+                    work: work.clone(),
+                    instruction: d.instruction.clone(),
+                    failure: failure.describe(),
+                    conflict: failure.conflict,
+                    check: failure.check.clone(),
+                };
+                self.store.update_recovery(id, |r| (r.fix, r.combined_used) = (Some(step), true))?;
             }
             (Action::RepairConflict, Some(work)) => self.store.set_repair(id, Some(work))?,
             (Action::Redo, work) => {
@@ -2114,7 +2490,7 @@ impl Engine {
             }
             _ => {}
         }
-        Ok(Verdict::Requeue(why, note.to_string()))
+        Ok(Verdict::Requeue(why, format!("{by}{note}")))
     }
 
     // ---------------------------------------------------------------- split
@@ -2207,7 +2583,7 @@ impl Engine {
         let stop = || self.stopping() || closed();
         let cfg = agent::read_only(&self.cfg.agent);
         let (limits, _) = self.limits_for(task);
-        let run = match self.run_agent(&cfg, task, ws, &prompt, &prompt_file, log, limits, &stop)? {
+        let run = match self.run_agent(&cfg, task, ws, &prompt, &prompt_file, log, limits, None, &stop)? {
             AgentRun::Deferred(why) | AgentRun::LimitHit(why) => bail!("{why}"),
             AgentRun::Ran(run) => run,
         };
@@ -2336,7 +2712,7 @@ impl Engine {
         let t = self.retryable(id)?;
         let fresh = fresh || self.set_aside_stale_branch(&t)?;
         self.store.update_recovery(&t.id, |r| {
-            (r.reviews, r.flaky_used, r.second_repair) = (0, false, false);
+            (r.reviews, r.flaky_used, r.second_repair, r.combined_used) = (0, false, false, false);
             if fresh {
                 r.port = None;
             }
@@ -2581,7 +2957,7 @@ impl Engine {
             }
         };
 
-        let Settled { requeued, reviewed, reintegrated } =
+        let Settled { requeued, reviewed, reintegrated, combined } =
             self.settle(&tid, &assembly, head.as_deref().unwrap_or(&start))?;
         let Assembly { accepted, rejected, redundant, deferred, .. } = assembly;
         for t in &accepted {
@@ -2609,6 +2985,9 @@ impl Engine {
         }
         if reintegrated > 0 {
             details.push_str(&format!(", {reintegrated} re-integrated"));
+        }
+        if combined > 0 {
+            details.push_str(&format!(", {combined} queued for an integration repair"));
         }
         if let Some(p) = &parent {
             details.push_str(&format!("; stacked on train {}", p.id));
@@ -2640,7 +3019,7 @@ impl Engine {
     /// as a review of the failure on top of `tip` says), re-integrate, defer, or mark as already
     /// merged.
     fn settle(&self, tid: &str, out: &Assembly, tip: &str) -> Result<Settled> {
-        let (mut requeued, mut reviewed, mut reintegrated) = (0, 0, 0);
+        let (mut requeued, mut reviewed, mut reintegrated, mut combined) = (0, 0, 0, 0);
         // The candidate is the integration tip once the train is recorded, if new work stacks on it.
         let onto = (self.cfg.integration.chain && !out.accepted.is_empty()).then_some(tip);
         let others: Vec<String> = out.accepted.iter().map(|t| format!("{} {}", t.id, t.title)).collect();
@@ -2648,14 +3027,17 @@ impl Engine {
         for (t, why) in &out.rejected {
             let mut why = format!("rejected by train {tid}: {why}");
             let conflict = out.conflicted.contains_key(&t.id);
+            let check = out.failures.get(&t.id);
             if self.may_reintegrate(t)
                 && (conflict || out.passing_alone.contains(&t.id))
                 && self.auto_reintegrate(tid, t, onto, &why)?
             {
+                // Rebased, the branch holds the other work too: remember that it passed without it.
+                let alone = check.filter(|_| out.passing_alone.contains(&t.id)).map(|f| f.command.clone());
+                self.store.update_recovery(&t.id, |r| r.alone_check = alone)?;
                 reintegrated += 1;
                 continue;
             }
-            let check = out.failures.get(&t.id);
             let failure = Failure {
                 why: why.clone(),
                 check: check.map(|f| f.command.clone()).filter(|c| !c.is_empty()),
@@ -2665,9 +3047,25 @@ impl Engine {
                 work: t.head_commit.clone(),
                 rerun: check.is_some(),
                 repair_failed: false,
+                combined: !conflict
+                    && self.fails_only_combined(t, check, out).unwrap_or_else(|e| {
+                        let note = format!("--- forgetrain: could not check the task's branch alone: {e:#}");
+                        procs::log_line(&self.log_path(&t.id), &note);
+                        false
+                    }),
             };
             self.keep_output(&t.id, Some(&failure))?;
-            if let Some(decision) = self.review(&t.id, &failure, Some(tip), &others) {
+            let mut decision = self.review(&t.id, &failure, Some(tip), &others);
+            let reviews = self.cfg.integration.review;
+            // Without reviews, a combined failure is repaired like a conflict is.
+            if !reviews && failure.combined {
+                decision = Some(Decision {
+                    action: Action::IntegrationRepair,
+                    reason: "the check fails only combined with other work".into(),
+                    instruction: String::new(),
+                });
+            }
+            if let Some(decision) = decision {
                 let verdict = self.apply(&t.id, &failure, &decision).unwrap_or_else(|e| {
                     Verdict::Fail(format!("{why}; the review's decision could not be applied: {e:#}"))
                 });
@@ -2691,7 +3089,9 @@ impl Engine {
                         self.store.transition_requeuing(&t.id, "failed", Some(&why))?;
                         self.store.transition(&t.id, "ready", Some(&next))?;
                         self.store.event(Some(&t.id), Some(tid), "requeued", &note)?;
-                        if conflict {
+                        if !reviews {
+                            combined += 1;
+                        } else if conflict {
                             requeued += 1;
                         } else {
                             reviewed += 1;
@@ -2752,7 +3152,54 @@ impl Engine {
                 self.retire_merged(t, &base);
             }
         }
-        Ok(Settled { requeued, reviewed, reintegrated })
+        Ok(Settled { requeued, reviewed, reintegrated, combined })
+    }
+
+    /// The stage a train check or isolation check runs as.
+    fn stage_of(&self, check: &str) -> Stage {
+        match self.cfg.validation.train_checks().iter().any(|c| c == check) {
+            true => Stage::Train,
+            false => Stage::Isolation,
+        }
+    }
+
+    /// Did a train reject `t` for a check that fails only combined with other work, as the task passes
+    /// it alone? Only asked when an integration repair could follow.
+    fn fails_only_combined(&self, t: &Task, failure: Option<&CheckFailure>, out: &Assembly) -> Result<bool> {
+        let i = &self.cfg.integration;
+        let (Some(command), Some(head)) = (failure.map(|f| &f.command).filter(|c| !c.is_empty()), &t.head_commit)
+        else {
+            return Ok(false);
+        };
+        if !i.combined_repair || t.recovery.combined_used || (i.review && t.recovery.reviews >= REVIEW_LIMIT) {
+            return Ok(false);
+        }
+        let passed_before =
+            t.recovery.reintegrated_run == Some(t.attempts) && t.recovery.alone_check.as_ref() == Some(command);
+        if passed_before || out.passing_alone.contains(&t.id) {
+            return Ok(true);
+        }
+        // Its branch holds all the train started from and fails alone on top of that.
+        if out.failing_alone.contains(&t.id) && gitops::is_ancestor(&self.root, &out.floor, head) {
+            return Ok(false);
+        }
+        let ws = self.cfg.work_root(&self.root).join(format!("alone-{}", t.id));
+        {
+            let _g = self.git_lock.lock().unwrap();
+            gitops::remove_worktree(&self.root, &ws)?;
+            gitops::add_detached_worktree(&self.root, &ws, head).context("creating a worktree of the task alone")?;
+        }
+        let log = self.log_path(&t.id);
+        procs::log_line(&log, "--- forgetrain: running the failed train check on the task's branch alone");
+        let result =
+            self.validate(&ws, &log, &|| self.stopping(), std::slice::from_ref(command), self.stage_of(command));
+        {
+            let _g = self.git_lock.lock().unwrap();
+            if let Err(e) = gitops::remove_worktree(&self.root, &ws) {
+                procs::log_line(&log, &format!("--- forgetrain: could not remove that worktree: {e:#}"));
+            }
+        }
+        Ok(matches!(result?, Check::Pass))
     }
 
     /// `integration.auto_reintegrate` applies to `t`: its latest agent run was not re-integrated yet.
@@ -2790,7 +3237,9 @@ impl Engine {
                     procs::log_line(log, &format!("--- {}: the failure disappears alone", t.id));
                     out.passing_alone.insert(t.id.clone());
                 }
-                Check::Fail(_) => {}
+                Check::Fail(_) => {
+                    out.failing_alone.insert(t.id.clone());
+                }
                 Check::Stopped => return Ok(true),
             }
         }
@@ -2810,6 +3259,8 @@ impl Engine {
             failures: HashMap::new(),
             deferred: vec![],
             passing_alone: HashSet::new(),
+            failing_alone: HashSet::new(),
+            floor: floor.clone(),
         };
 
         // 1. Merge everything. Conflicts are deterministic and need no tests to attribute.
@@ -2879,6 +3330,9 @@ impl Engine {
                 if merged.len() == 1 { why.clone() } else { format!("batch failed ({why}); isolation = none") };
             out.failures.extend(merged.iter().map(|t| (t.id.clone(), failure.clone())));
             let alone = merged.len() == 1;
+            if alone {
+                out.failing_alone.extend(merged.iter().map(|t| t.id.clone()));
+            }
             out.rejected.extend(merged.into_iter().map(|t| (t, reason.clone())));
             if !alone && self.test_alone(ws, &floor, &mut out, &HashSet::new(), Stage::Train, log)? {
                 return Ok(None);
@@ -2974,6 +3428,7 @@ impl Engine {
         out.rejected.extend(rejected);
         out.failures = st.failures;
         let failing: HashSet<String> = st.memo.iter().filter(|(_, ok)| !**ok).map(|(key, _)| key.clone()).collect();
+        out.failing_alone.extend(out.rejected.iter().map(|(t, _)| t.id.clone()).filter(|id| failing.contains(id)));
         // A batch of one was tested alone already.
         if st.order.len() > 1 && self.test_alone(st.ws, &floor, &mut out, &failing, st.stage, log)? {
             return Ok(None);
@@ -4014,6 +4469,11 @@ fn needs_work_of(ids: &[String]) -> String {
 
 /// Files `task` is expected to change: those its text names, those its earlier runs changed, and
 /// those changed by the other subtasks of its epic.
+/// What an agent session was told the task is: it is not resumed once that was edited.
+fn task_text(task: &Task) -> String {
+    format!("{}\n{}", task.title, task.description)
+}
+
 fn predicted_files(task: &Task, tasks: &[Task]) -> Vec<FileRef> {
     let siblings =
         tasks.iter().filter(|s| s.id != task.id && task.parent_id.is_some() && s.parent_id == task.parent_id);

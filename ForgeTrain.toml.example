@@ -45,6 +45,9 @@ daily_budget_usd = 0
 #   stop starting attempts once this was spent in the last 24 hours, 0 = none
 budget_banner = true
 #   dashboard banner while that cap is reached, with buttons to raise or remove it
+fix_rounds = 2
+#   resume the agent session up to this many times per attempt to fix failing checks, or to go on after
+#   a timeout or budget stop, while the prompt cache is warm (0 = never; not copilot, gemini or custom)
 default_execution = "local"
 #   local | cloud: where tasks that do not need this machine run (cloud needs a GitHub remote)
 cloud_environment = ""
@@ -55,6 +58,10 @@ cloud_poll_seconds = 30
 # model = "haiku"
 # max_budget_usd = 1.0
 #   first rule whose labels match the task wins; task-level --model / --budget override it
+# [[agent.route]]
+# attempts = ["repair", "port"]
+# model = "sonnet"
+#   model by kind of run: first | warm_fix | repair | port | redo (labels optional; no budget here)
 
 [validation]
 commands = ["cargo test"]
@@ -86,6 +93,9 @@ conflict_retries = 1
 #   requeue a task rejected for a merge conflict, from scratch on top of the current code
 conflict_repair = true
 #   first let an agent resolve only the conflict markers; redo the task if that fails
+combined_repair = true
+#   a train check failing only on the combination of tasks: an agent repairs it on top of the
+#   integration tip, validated with that check (the review picks this)
 repair_model = ""
 #   empty = the cheapest model of the agent provider, e.g. "haiku" for claude
 repair_budget_usd = 0.5

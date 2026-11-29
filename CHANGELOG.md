@@ -8,6 +8,16 @@ configuration keys but existing `ForgeTrain.toml` files keep working.
 Makes the pipeline work for large projects (slow test suites, remote-first workflows) without workarounds.
 
 ### Token savers
+- **Warm retries**: when the task checks fail at the end of a run, the same agent session is resumed with the
+  failing check's output, up to `agent.fix_rounds` (2) times per attempt within the task budget, while the
+  prompt cache is warm; a run stopped by the time limit or its budget is continued instead of started cold,
+  also by the next attempt once the budget is raised (Claude Code, Codex, Grok, Antigravity, OpenCode). The
+  cost a resumed Claude session reports again is counted once.
+- **Integration repairs**: a train check that fails only when a task is combined with other work is repaired by
+  an agent on the integration tip, with the failing output, and validated with that check
+  (`integration.combined_repair`; the review chooses it, and it is automatic with reviews off).
+- **Models by attempt type**: `[[agent.route]]` rules take `attempts` (`first`, `warm_fix`, `repair`, `port`,
+  `redo`) to choose the model of each kind of run.
 - Automatic savers, each a setting that is on by default: no new agent runs while more than
   `integration.max_unlanded` (10) tasks wait to land (dashboard banner with **Land**); rejections for a merge
   conflict only, or for a check that passes with the task alone, are **re-integrated** without an agent

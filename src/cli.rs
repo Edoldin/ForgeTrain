@@ -912,7 +912,10 @@ fn task(root: &Path, command: TaskCommands) -> Result<()> {
                 );
             }
             if let Some(fix) = &r.fix {
-                println!("Next run:  targeted fix: {}", fix.instruction);
+                match &fix.check {
+                    Some(check) => println!("Next run:  integration repair of '{check}'"),
+                    None => println!("Next run:  targeted fix: {}", fix.instruction),
+                }
             }
             if !t.labels.is_empty() {
                 println!("Labels:    {}", t.labels.join(", "));
@@ -1617,6 +1620,7 @@ fn doctor(root: &Path) -> Result<()> {
     let default_limits = crate::agent::RunLimits {
         model: Some(cfg.agent.model.clone()).filter(|m| !m.trim().is_empty()),
         budget_usd: Some(cfg.agent.max_budget_usd).filter(|b| *b > 0.0),
+        resume: None,
     };
     let args = crate::agent::effective_args(&cfg.agent, &default_limits).join(" ");
     if cfg.agent.args.is_empty() {
@@ -1641,7 +1645,8 @@ fn doctor(root: &Path) -> Result<()> {
         if r.max_budget_usd > 0.0 {
             what.push(engine::usd(r.max_budget_usd));
         }
-        models.push(format!("[{}] -> {}", r.labels.join(", "), what.join(" ")));
+        let kinds = if r.attempts.is_empty() { String::new() } else { format!(" on {}", r.attempts.join(", ")) };
+        models.push(format!("[{}]{kinds} -> {}", r.labels.join(", "), what.join(" ")));
     }
     line(Some(true), "models", models.join("; "));
     if crate::accounts::ACCOUNT_PROVIDERS.contains(&cfg.agent.provider.as_str())

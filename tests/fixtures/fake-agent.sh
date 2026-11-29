@@ -12,9 +12,17 @@ if head -n 1 prompt-received.txt | grep -q 'You are reviewing a failed ForgeTrai
     *REVIEW-FIX*) result false '{\"action\": \"fix\", \"reason\": \"mostly right\", \"instruction\": \"REVIEWER-NOTES: delete broken.flag\"}' ;;
     *REVIEW-REDO*) result false '{\"action\": \"redo\", \"reason\": \"wrong approach\", \"instruction\": \"REVIEWER-NOTES: do not create broken.flag\"}' ;;
     *REVIEW-GIVEUP*) result false '{\"action\": \"give_up\", \"reason\": \"REVIEWER-SAYS the task contradicts itself\"}' ;;
+    *REVIEW-COMBINED*) result false '{\"action\": \"integration_repair\", \"reason\": \"combined\", \"instruction\": \"REVIEWER-NOTES: rename your flag\"}' ;;
     *REVIEW-FLAKY*) result false '{\"action\": \"flaky\", \"reason\": \"timing\"}' ;;
   esac
   exit 0
+fi
+# Integration repair: echo the prompt and make both tasks' flags compatible.
+if head -n 1 prompt-received.txt | grep -q 'You are repairing an integration failure'; then
+  cat prompt-received.txt; rm -f prompt-received.txt
+  mv b.flag b-repaired.txt
+  printf '\nmodel=%s budget=%s\n' "$FORGETRAIN_MODEL" "$FORGETRAIN_BUDGET_USD"
+  result false "fake integration repair"; exit 0
 fi
 # Targeted fix: echo the prompt and remove what breaks the check (unless STILLBROKEN).
 if head -n 1 prompt-received.txt | grep -q 'You are fixing a failed ForgeTrain task'; then
@@ -36,6 +44,34 @@ if grep -q 'You are resolving a merge conflict' prompt-received.txt; then
   printf '\nmodel=%s budget=%s\n' "$FORGETRAIN_MODEL" "$FORGETRAIN_BUDGET_USD"
   result false "fake repair"; exit 0
 fi
+# Warm retries (run as the claude provider): every result names the session, and a resumed run
+# reports the cost of the whole session.
+case "$FORGETRAIN_TASK_TITLE" in
+  *WARM*)
+    resumed=; previous=
+    for a in "$@"; do
+      if [ "$previous" = --resume ]; then resumed=$a; fi
+      previous=$a
+    done
+    cat prompt-received.txt; rm -f prompt-received.txt
+    printf '\nresumed=%s model=%s budget=%s\n' "$resumed" "$FORGETRAIN_MODEL" "$FORGETRAIN_BUDGET_USD"
+    session() { printf '{"type":"result","subtype":"%s","session_id":"sess-1","total_cost_usd":%s,"is_error":%s,"result":"fake warm"}\n' "$1" "$2" "$3"; }
+    case "$FORGETRAIN_TASK_TITLE" in
+      # Stopped by its budget until resumed.
+      *WARM-STOP*)
+        if [ -z "$resumed" ]; then echo half > partial.txt; session error_max_budget_usd 0.5 true; exit 1; fi
+        echo done > done.txt; session success 0.75 false ;;
+      # Breaks the check until resumed (NEVER: even then).
+      *)
+        if [ -z "$resumed" ]; then echo x > broken.flag; echo done > work.txt; session success 0.25 false; exit 0; fi
+        case "$FORGETRAIN_TASK_TITLE" in
+          *NEVER*) echo tried >> attempt.txt ;;
+          *) rm -f broken.flag ;;
+        esac
+        session success 0.4 false ;;
+    esac
+    exit 0 ;;
+esac
 case "$FORGETRAIN_TASK_TITLE" in
   *SPLIT-BAD*) rm -f prompt-received.txt; result false 'I could not split this task.'; exit 0 ;;
   *SPLIT*) rm -f prompt-received.txt; echo changed > README.md
