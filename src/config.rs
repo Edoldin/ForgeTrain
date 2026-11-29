@@ -123,6 +123,7 @@ pub const SETTINGS: &[(&str, SettingKind)] = &[
     ("scheduler.skip_blocked", SettingKind::Flag),
     ("server.poll_seconds", SettingKind::Count),
     ("accounts.usage_refresh_minutes", SettingKind::Count),
+    ("chat.max_budget_usd", SettingKind::Amount),
 ];
 
 fn string_array(list: &[String]) -> toml_edit::Value {
@@ -247,6 +248,7 @@ pub struct Config {
     pub scheduler: SchedulerConfig,
     pub server: ServerConfig,
     pub accounts: AccountsConfig,
+    pub chat: ChatConfig,
     /// Ticket sources and delivery targets (`[[connectors]]` tables).
     pub connectors: Vec<ConnectorConfig>,
 }
@@ -576,6 +578,14 @@ pub struct ServerConfig {
     pub poll_seconds: u64,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ChatConfig {
+    /// Spending limit of each chat conversation (USD, where the agent reports its cost; Claude Code
+    /// also stops an answer there), 0 = none. Chat spending counts in the daily budget too.
+    pub max_budget_usd: f64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AccountsConfig {
@@ -784,7 +794,7 @@ impl Config {
         if !KEEP_WORKTREES.contains(&self.project.keep_worktrees.as_str()) {
             bail!("project.keep_worktrees must be \"failed\", \"all\" or \"none\"");
         }
-        let budgets = [self.agent.max_budget_usd, self.agent.daily_budget_usd]
+        let budgets = [self.agent.max_budget_usd, self.agent.daily_budget_usd, self.chat.max_budget_usd]
             .into_iter()
             .chain([
                 self.integration.repair_budget_usd,
@@ -1213,6 +1223,10 @@ token = ""
 #   required for non-loopback binds; leave empty and generate one in the dashboard (Options > Remote
 #   access), which also chooses the listen address, or set FORGETRAIN_TOKEN
 poll_seconds = 5
+
+[chat]
+max_budget_usd = 0
+#   USD each chat conversation may spend (also counted in agent.daily_budget_usd), 0 = none
 
 [accounts]
 usage_refresh_minutes = 5

@@ -423,6 +423,7 @@ dependencies = [
  "chrono",
  "clap",
  "ctrlc",
+ "futures-util",
  "libc",
  "qrcodegen",
  "rusqlite",

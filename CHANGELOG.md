@@ -7,6 +7,14 @@ configuration keys but existing `ForgeTrain.toml` files keep working.
 
 Makes the pipeline work for large projects (slow test suites, remote-first workflows) without workarounds.
 
+### Chat (server side)
+- **Conversations** with an agent about a project, stored in its database: create, rename, pin, archive,
+  delete, fork from a message, regenerate and stop. Each continues its CLI session (Claude Code, Codex and
+  others where possible), also after a restart; answers stream to the browser as Server-Sent Events.
+- Read-only in the project root with the ForgeTrain MCP tools (Claude Code, Codex); **allow edits** moves a
+  conversation to its own worktree and branch. New setting `chat.max_budget_usd`; chat spending counts in the
+  daily budget. API: `/api/chats` and below.
+
 ### Projects in the dashboard
 - A **Projects** tab lists the repositories and opens, **detaches**, re-attaches or removes them (files are
   never deleted); a **New project** wizard takes an existing folder, clones a git URL or creates an empty

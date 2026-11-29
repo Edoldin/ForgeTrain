@@ -170,6 +170,10 @@ token = ""
 #   access), which also chooses the listen address, or set FORGETRAIN_TOKEN
 poll_seconds = 5
 
+[chat]
+max_budget_usd = 0
+#   USD each chat conversation may spend (also counted in agent.daily_budget_usd), 0 = none
+
 [accounts]
 usage_refresh_minutes = 5
 #   server: how often agent usage is checked in the background, without spending tokens (0 = off)

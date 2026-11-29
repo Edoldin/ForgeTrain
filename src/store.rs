@@ -669,7 +669,20 @@ impl Store {
                 success INTEGER NOT NULL, cost_usd REAL NOT NULL, created_at TEXT NOT NULL,
                 PRIMARY KEY(task_id, attempt));
              CREATE TABLE IF NOT EXISTS task_deps (
-                task_id TEXT NOT NULL, depends_on TEXT NOT NULL, PRIMARY KEY(task_id, depends_on));",
+                task_id TEXT NOT NULL, depends_on TEXT NOT NULL, PRIMARY KEY(task_id, depends_on));
+             CREATE TABLE IF NOT EXISTS conversations (
+                id TEXT PRIMARY KEY, title TEXT NOT NULL, title_auto INTEGER NOT NULL DEFAULT 1, provider TEXT,
+                run_model TEXT, account TEXT, model TEXT, session_id TEXT, session_provider TEXT, session_account TEXT,
+                session_cwd TEXT, session_reported_usd REAL NOT NULL DEFAULT 0, cost_usd REAL NOT NULL DEFAULT 0,
+                tokens INTEGER NOT NULL DEFAULT 0, archived INTEGER NOT NULL DEFAULT 0,
+                pinned INTEGER NOT NULL DEFAULT 0, allow_edits INTEGER NOT NULL DEFAULT 0, branch TEXT, workspace TEXT,
+                start_commit TEXT, forked_from TEXT, forked_message INTEGER, created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL);
+             CREATE TABLE IF NOT EXISTS messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, conversation_id TEXT NOT NULL, role TEXT NOT NULL,
+                content TEXT NOT NULL DEFAULT '', tool_events TEXT, status TEXT NOT NULL DEFAULT 'done', error TEXT,
+                model TEXT, account TEXT, cost_usd REAL, tokens INTEGER, created_at TEXT NOT NULL, finished_at TEXT);
+             CREATE INDEX IF NOT EXISTS idx_messages_conversation ON messages(conversation_id);",
         )?;
         Ok(())
     }

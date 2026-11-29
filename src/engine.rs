@@ -313,7 +313,9 @@ pub struct Engine {
     /// Replaced in place when settings are saved (see [`LiveConfig`]).
     pub cfg: LiveConfig,
     pub store: Store,
-    git_lock: Mutex<()>,
+    pub(crate) git_lock: Mutex<()>,
+    /// Conversations being answered (see [`crate::chat`]).
+    pub chats: crate::chat::Live,
     active: Mutex<HashSet<String>>,
     train_busy: AtomicBool,
     last_fetch: Mutex<Option<Instant>>,
@@ -364,6 +366,7 @@ impl Engine {
             cfg: LiveConfig::new(cfg),
             store,
             git_lock: Mutex::new(()),
+            chats: Default::default(),
             active: Mutex::new(HashSet::new()),
             train_busy: AtomicBool::new(false),
             last_fetch: Mutex::new(None),
@@ -1211,7 +1214,7 @@ impl Engine {
         }
     }
 
-    fn prompt_extra(&self) -> String {
+    pub(crate) fn prompt_extra(&self) -> String {
         let mut extra = self.cfg.agent.instructions.trim().to_string();
         let file = self.cfg.agent.prompt_file.trim();
         if !file.is_empty() {
@@ -4681,7 +4684,9 @@ impl Engine {
 
     pub fn wait_idle(&self, max: Duration) {
         let start = std::time::Instant::now();
-        while start.elapsed() < max && (!self.active.lock().unwrap().is_empty() || self.train_running()) {
+        while start.elapsed() < max
+            && (!self.active.lock().unwrap().is_empty() || self.train_running() || self.chats.busy())
+        {
             std::thread::sleep(Duration::from_millis(100));
         }
     }
