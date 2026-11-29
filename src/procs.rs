@@ -233,6 +233,79 @@ pub fn tail(path: &Path, max: u64) -> String {
     String::from_utf8_lossy(&buf).into_owned()
 }
 
+/// A piece of a log, for a reader that follows it.
+pub struct Chunk {
+    pub text: String,
+    /// The byte to continue from.
+    pub next: u64,
+    /// `text` does not continue what was read before: it replaces it.
+    pub reset: bool,
+}
+
+/// What a log gained since byte `offset`, at most its last `max` bytes. A character still being
+/// written is left for the next read.
+pub fn read_from(path: &Path, offset: u64, max: u64) -> Chunk {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut buf = Vec::new();
+    let mut f = File::open(path).ok();
+    let len = f.as_ref().and_then(|f| f.metadata().ok()).map(|m| m.len()).unwrap_or(0);
+    // A shorter log is another one; one that grew too much is read from its tail.
+    let reset = offset > len || len - offset > max;
+    let start = if reset { len.saturating_sub(max) } else { offset };
+    if let Some(f) = f.as_mut()
+        && f.seek(SeekFrom::Start(start)).is_ok()
+    {
+        let _ = f.take(len - start).read_to_end(&mut buf);
+    }
+    let end = complete_utf8(&buf);
+    Chunk { text: String::from_utf8_lossy(&buf[..end]).into_owned(), next: start + end as u64, reset }
+}
+
+/// Length of `buf` without a UTF-8 character cut short at its end.
+fn complete_utf8(buf: &[u8]) -> usize {
+    for back in 1..=buf.len().min(3) {
+        let b = buf[buf.len() - back];
+        // The first byte of the last character tells how long it is.
+        if b & 0xC0 != 0x80 {
+            let need = match b {
+                0xF0.. => 4,
+                0xE0.. => 3,
+                0xC0.. => 2,
+                _ => 1,
+            };
+            return if need > back { buf.len() - back } else { buf.len() };
+        }
+    }
+    buf.len()
+}
+
+#[cfg(test)]
+mod read_tests {
+    use super::read_from;
+
+    #[test]
+    fn a_log_is_read_from_where_the_reader_left_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("a.log");
+        let missing = read_from(&log, 0, 100);
+        assert_eq!((missing.text.as_str(), missing.next, missing.reset), ("", 0, false));
+        // The last character is only half written.
+        std::fs::write(&log, [b'a', b'b', 0xC3]).unwrap();
+        let first = read_from(&log, 0, 100);
+        assert_eq!((first.text.as_str(), first.next, first.reset), ("ab", 2, false));
+        std::fs::write(&log, "abü€\n").unwrap();
+        let more = read_from(&log, first.next, 100);
+        assert_eq!((more.text.as_str(), more.next, more.reset), ("ü€\n", 8, false));
+        assert_eq!(read_from(&log, 8, 100).text, "");
+        // Too much to continue, or a shorter log: the tail replaces what was read.
+        let tail = read_from(&log, 0, 4);
+        assert_eq!((tail.text.as_str(), tail.next, tail.reset), ("€\n", 8, true));
+        std::fs::write(&log, "new").unwrap();
+        let again = read_from(&log, 8, 100);
+        assert_eq!((again.text.as_str(), again.next, again.reset), ("new", 3, true));
+    }
+}
+
 #[cfg(unix)]
 pub(crate) mod platform {
     use std::os::unix::process::CommandExt;

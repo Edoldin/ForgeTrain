@@ -22,6 +22,20 @@ Makes the pipeline work for large projects (slow test suites, remote-first workf
 - `task add` now **queues** the task, like MCP and the dashboard; `--backlog` holds it (use it for epics).
 - `forgetrain remote enable [--tailscale|--all]` and `forgetrain token show|rotate` set up headless
   servers, printing the address and a terminal QR code.
+- Dashboard: **one token dialog** instead of a prompt per request, with polling paused meanwhile;
+  actions (Queue, Retry, Cancel, Land, Re-integrate, Run train) show a **pending** button that cannot post
+  twice; a **notice stack** where errors stay until dismissed, with a banner when every account is out of
+  usage; each section shows its own loading and error state with **Retry**.
+- Dashboard: **Edit** changes priority, dependencies, model, budget, labels and parent too, asking before
+  changes are discarded; the new-task form has a priority; the account providers come from the server.
+  `POST /api/tasks/{id}/edit` takes those fields, applied all together or not at all.
+- Dashboard on phones: the header scrolls away, Tasks, Trains and Activity are separate views, the project
+  switcher is a list in the header, touch targets are at least 44px and tapping a button no longer opens its
+  tooltip. The status count tiles are gone: **the status filters show the counts**.
+- Dashboard: polls update only the table cells that changed (selection and focus stay), rows have fewer tab
+  stops, control borders have more contrast and screen readers hear changes of state only.
+- Lighter polling: unchanged API answers are an empty `304` (`ETag`), logs are fetched incrementally
+  (`?offset=`) and the settings every 15 seconds.
 
 ### Token savers
 - **Warm retries**: when the task checks fail at the end of a run, the same agent session is resumed with the
