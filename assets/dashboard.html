@@ -803,6 +803,7 @@ function taskRow(t, tree) {
   const desc = t.description ? `<div class="desc">${esc(t.description.slice(0, 180))}${t.description.length > 180 ? "…" : ""}</div>` : "";
   const why = !t.last_error ? "" : t.status === "no_change" ? `<div class="note">${esc(t.last_error)}</div>`
     : ["failed","cancelled","ready"].includes(t.status) ? `<div class="err">${esc(t.last_error)}</div>` : "";
+  const held = t.status === "ready" && t.waiting ? `<div class="small">waiting: ${esc(t.waiting)}</div>` : "";
   const files = t.files || [];
   const changed = files.length ? `<span class="small"${tip("files", `task-${t.id}-files`, files.join("\n"))}>${files.length} ${files.length === 1 ? "file" : "files"} changed</span>` : "";
   const sub = [ticket, t.branch ? `<span class="mono small">${esc(t.branch)}</span>` : "", changed,
@@ -819,7 +820,7 @@ function taskRow(t, tree) {
   const state = stateOf(t);
   return `<tr${tree.depth ? ` class="nested" style="--depth:${Math.min(tree.depth, 4)}"` : ""}>
     <td class="id">${t.id}</td>
-    <td class="main"><div class="tree"><div class="title">${esc(t.title)}</div>${desc}${why}${waits}${sub ? `<div class="sub">${sub}</div>` : ""}${epic}</div></td>
+    <td class="main"><div class="tree"><div class="title">${esc(t.title)}</div>${desc}${why}${held}${waits}${sub ? `<div class="sub">${sub}</div>` : ""}${epic}</div></td>
     <td class="st">${statusChip(state, state === "running", `task-${t.id}-status`, state === "failed" && t.last_error ? `Last error: ${t.last_error.slice(0, 400)}${t.last_error.length > 400 ? "…" : ""}` : "")}${t.priority != null ? ` <span class="chip"${tip("priority", `task-${t.id}-priority`)}>P${t.priority}</span>` : ""}${t.repair && ["ready","running"].includes(state) ? ` <span class="chip"${tip("repair", `task-${t.id}-repair`)}>repair</span>` : ""}${fix && ["ready","running"].includes(state) ? ` <span class="chip"${tip("fix", `task-${t.id}-fix`, fix.instruction)}>fix</span>` : ""}${executionChip(t)}${t.cancel_requested ? `<div class="small"${tip("cancelling", `task-${t.id}-cancelling`)}>cancelling…</div>` : ""}<div class="small">${ago(t.updated_at)}</div></td>
     <td class="num small">${t.progress && !t.attempts ? "" : `<div${tip("tries", `task-${t.id}-tries`)}>${t.attempts} ${t.attempts === 1 ? "try" : "tries"}</div>`}${cost}${recovery}${t.model ? `<div class="mono"${tip("model", `task-${t.id}-model`)}>${esc(t.model)}</div>` : ""}${t.account ? `<div${tip("account", `task-${t.id}-account`)}>${esc(t.account)}</div>` : ""}</td>
     <td class="act"><div class="actions">${actionsFor(t, tree.waits)}</div></td></tr>`;
@@ -934,14 +935,14 @@ function renderBulk(rows) {
   bulkTargets = { "retry-smart": failed, reintegrate: failed.filter(t => t.retry?.action === "reintegrate") };
   const button = (action, text, why) => bulkTargets[action].length
     ? `<button type="button" data-bulk="${action}"${bulkBusy ? " disabled" : ""}${tip("", `bulk-${action}`, why)}>${text} (${bulkTargets[action].length})</button>` : "";
-  render("bulk", button("retry-smart", "Retry all failed", "Retry each failed task listed the way that fits its failure: re-integrate, keep the branch, or from scratch.") +
+  render("bulk", button("retry-smart", "Retry all failed", "Retry each failed task listed the way that fits its failure: re-integrate or keep the branch.") +
     button("reintegrate", "Re-integrate all conflicts", "No agent: rebase the branches rejected for a merge conflict onto the integration tip. Those that still conflict stay failed."));
 }
 async function runBulk(action) {
   const tasks = bulkTargets[action];
   const count = (a) => tasks.filter(t => t.retry?.action === a).length;
   const plan = action === "reintegrate" ? `Re-integrate ${tasks.length} task(s) rejected for a merge conflict? No agent runs.`
-    : `Retry ${tasks.length} failed task(s)?\n\n${count("reintegrate")} re-integrated (no agent)\n${count("retry")} retried keeping the branch\n${count("retry-fresh")} retried from scratch (their branches are discarded)`;
+    : `Retry ${tasks.length} failed task(s)?\n\n${count("reintegrate")} re-integrated (no agent)\n${count("retry")} retried keeping the branch`;
   if (!tasks.length || !confirm(plan)) return;
   bulkBusy = true; renderTasks();
   try {
@@ -1621,7 +1622,7 @@ const SETTING_GROUPS = [
     ["validation.flaky_retries", "Retries of a failing check", 0],
   ]],
   ["Integration", [
-    ["integration.batch_size", "Tasks per train", 1],
+    ["integration.max_batch", "Most tasks per train", 1],
     ["integration.chain", "Chain trains"],
     ["integration.land", "Landing in the target branch"],
     ["integration.auto_merge", "Auto-merge pull requests"],
@@ -1630,12 +1631,15 @@ const SETTING_GROUPS = [
     ["integration.conflict_repair", "Repair conflicts"],
     ["integration.repair_model", "Repair model"],
     ["integration.repair_budget_usd", "Budget per repair (USD)", 0],
+    ["integration.mid_model", "Mid-tier model"],
+    ["integration.second_repair_budget_usd", "Budget of a second repair (USD)", 0],
     ["integration.review", "Review failures"],
     ["integration.review_model", "Review model"],
     ["integration.review_budget_usd", "Budget per review (USD)", 0],
   ]],
   ["Scheduler", [
     ["scheduler.avoid_overlap", "Avoid overlapping tasks"],
+    ["scheduler.overlap_max_wait_minutes", "Longest overlap wait (minutes, 0 = no limit)", 0],
     ["project.max_parallel", "Agents at the same time", 1],
     ["integration.auto_train", "Start trains automatically"],
   ]],

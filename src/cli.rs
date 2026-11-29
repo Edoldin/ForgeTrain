@@ -247,7 +247,7 @@ pub enum TaskCommands {
         /// Discard the previous branch and worktree
         #[arg(long)]
         fresh: bool,
-        /// Choose by the failure: re-integrate, keep the branch, or start from scratch
+        /// Choose by the failure: re-integrate or keep the branch
         #[arg(long, conflicts_with = "fresh")]
         smart: bool,
         /// Retry every failed task, each as --smart would
@@ -856,6 +856,9 @@ fn task(root: &Path, command: TaskCommands) -> Result<()> {
                     if let Some(p) = t.parent_id.as_ref().filter(|_| depth == 0) {
                         note.push_str(&format!("  [subtask of {p}]"));
                     }
+                    if let Some(why) = &t.waiting {
+                        note.push_str(&format!("  [waiting: {why}]"));
+                    }
                     println!(
                         "{:<9} {:<11} {:>3} {:>8}  {indent}{}{note}",
                         t.id,
@@ -928,6 +931,9 @@ fn task(root: &Path, command: TaskCommands) -> Result<()> {
             if let Some(err) = &t.last_error {
                 println!("{}{err}", if t.status == "no_change" { "Reason:    " } else { "Error:     " });
             }
+            if let Some(why) = &t.waiting {
+                println!("Waiting:   {why}");
+            }
             if !t.files.is_empty() {
                 println!("Files:     {}", t.files.join("\n           "));
             }
@@ -975,9 +981,8 @@ fn task(root: &Path, command: TaskCommands) -> Result<()> {
         TaskCommands::Reintegrate { id, all_conflicts } => {
             if all_conflicts {
                 let all = e.store.tasks(None)?;
-                let conflict = |t: &&Task| {
-                    t.status == "failed" && e.retry_advice(t, &all).is_some_and(|a| a.action == "reintegrate")
-                };
+                let conflict =
+                    |t: &&Task| t.status == "failed" && e.retry_advice(t).is_some_and(|a| a.action == "reintegrate");
                 let ids: Vec<String> = all.iter().filter(conflict).map(|t| t.id.clone()).collect();
                 return bulk(&e, "reintegrate", &ids);
             }
@@ -1745,8 +1750,8 @@ fn doctor(root: &Path) -> Result<()> {
                     Some(true),
                     "integration",
                     format!(
-                        "batch_size={} isolation={} chain={} flaky_retries={} auto_train={}",
-                        cfg.integration.batch_size,
+                        "max_batch={} isolation={} chain={} flaky_retries={} auto_train={}",
+                        cfg.integration.max_batch,
                         cfg.integration.isolation,
                         cfg.integration.chain,
                         v.flaky_retries,

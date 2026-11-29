@@ -430,17 +430,34 @@ fn conflicting_task_is_repaired_and_lands() {
 }
 
 #[test]
-fn failed_repair_falls_back_to_a_redo() {
-    let r = setup(2, "");
+fn failed_repairs_escalate_then_port_the_work() {
+    let r = setup(2, "[integration]\nmid_model = \"mid-x\"\n");
     let (_, loser) = conflict_with_the_candidate(&r.root, " KEEPMARKERS");
+    let old = git(&r.root, &["rev-parse", &format!("forgetrain/prev-{loser}")]);
     ft_ok(&r.root, &["run"]);
-    assert_eq!(status_of(&r.root, &loser), "ready", "requeued for a redo");
+    assert_eq!(status_of(&r.root, &loser), "ready", "a second repair is queued");
+    assert!(!field(&r.root, &loser, "repair").is_null());
     let shown = ft_ok(&r.root, &["task", "show", &loser]);
     assert!(shown.contains("conflict repair failed ($0.25): conflict markers left in: shared.txt"), "{shown}");
+    assert!(shown.contains("trying again with a stronger model"), "{shown}");
+
+    ft_ok(&r.root, &["run"]);
+    assert_eq!(status_of(&r.root, &loser), "ready", "requeued for a redo");
+    assert!(field(&r.root, &loser, "repair").is_null());
+    let log = ft_ok(&r.root, &["task", "log", &loser]);
+    let second = log.split("attempt 3 started").nth(1).unwrap();
+    assert!(second.contains("model=mid-x budget=2.0000"), "{second}");
+    assert!(second.contains("An earlier repair of this conflict failed"), "{second}");
+
     ft_ok(&r.root, &["run"]);
     assert_eq!(status_of(&r.root, &loser), "completed");
-    let prompt = std::fs::read_to_string(r.root.join(format!(".forgetrain/logs/{loser}.prompt.md"))).unwrap();
-    assert!(prompt.contains("FULL-DESCRIPTION") && prompt.contains("previous attempt was discarded"), "{prompt}");
+    let prompt = prompt_of(&r.root, &loser);
+    assert!(prompt.contains("FULL-DESCRIPTION") && !prompt.contains("start again"), "{prompt}");
+    assert!(prompt.contains("Port the previous work") && prompt.contains(&old), "{prompt}");
+    assert!(prompt.contains(&format!("+{loser}")), "the diff of the previous work: {prompt}");
+    let log = ft_ok(&r.root, &["task", "log", &loser]);
+    assert!(log.split("attempt 4 started").nth(1).unwrap().contains("[model mid-x]"), "{log}");
+    assert!(field(&r.root, &loser, "recovery")["port"].is_null());
 }
 
 #[test]
@@ -693,7 +710,7 @@ fn events_of(root: &Path, id: &str, kind: &str) -> Vec<String> {
 }
 
 #[test]
-fn overlapping_tasks_wait_for_others_but_never_starve() {
+fn overlapping_tasks_are_held_until_the_blocker_is_integrated() {
     let r = setup(1, "[integration]\nauto_train = false\n\n[server]\nbind = \"127.0.0.1:0\"\npoll_seconds = 1\n");
     let done = add(&r.root, "CONFLICT one");
     ft_ok(&r.root, &["run"]);
@@ -713,16 +730,117 @@ fn overlapping_tasks_wait_for_others_but_never_starve() {
         }
     }
     let _guard = Guard(r.root.clone());
-    // With nothing else left to run, the overlapping task starts all the same.
-    wait_for("both tasks", Duration::from_secs(60), || {
-        status_of(&r.root, &overlapping) == "completed" && status_of(&r.root, &other) == "completed"
-    });
-    let started = |id: &str| field(&r.root, id, "started_at").as_str().unwrap().to_string();
-    assert!(started(&other) < started(&overlapping), "the task without overlap goes first");
+    wait_for("the other task", Duration::from_secs(60), || status_of(&r.root, &other) == "completed");
+    // A free slot and nothing else to run: it is held all the same.
+    std::thread::sleep(Duration::from_secs(3));
+    assert_eq!(status_of(&r.root, &overlapping), "ready");
+    let why = format!("overlaps {done} on shared.txt");
+    assert_eq!(field(&r.root, &overlapping, "waiting"), why.as_str());
+    let shown = ft_ok(&r.root, &["task", "show", &overlapping]);
+    assert!(shown.contains(&format!("Waiting:   {why}")), "{shown}");
+    let listed = ft_ok(&r.root, &["task", "list"]);
+    assert!(listed.contains(&format!("[waiting: {why}]")), "{listed}");
     let waiting = events_of(&r.root, &overlapping, "waiting");
     assert_eq!(waiting.len(), 1, "{waiting:?}");
-    assert!(waiting[0].contains(&format!("overlaps {done} on shared.txt")), "{waiting:?}");
+    assert!(waiting[0].contains(&why), "{waiting:?}");
     assert!(events_of(&r.root, &other, "waiting").is_empty());
+    // Once the blocker is in a candidate, new work starts on top of it.
+    ft_ok(&r.root, &["stop"]);
+    ft_ok(&r.root, &["train"]);
+    ft_ok(&r.root, &["serve", "--detach"]);
+    wait_for("the held task", Duration::from_secs(60), || status_of(&r.root, &overlapping) == "completed");
+    assert!(field(&r.root, &overlapping, "waiting").is_null());
+}
+
+#[test]
+fn a_train_starts_as_soon_as_a_task_is_completed() {
+    let r = setup(2, "[server]\nbind = \"127.0.0.1:0\"\npoll_seconds = 1\n");
+    let slow = add(&r.root, "SLEEP forever");
+    let quick = add(&r.root, "Quick change");
+    ft_ok(&r.root, &["serve", "--detach"]);
+    struct Guard(PathBuf);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let _ = ft(&self.0, &["stop"]);
+        }
+    }
+    let _guard = Guard(r.root.clone());
+    wait_for("a train of one", Duration::from_secs(60), || status_of(&r.root, &quick) == "integrable");
+    assert_eq!(status_of(&r.root, &slow), "running");
+}
+
+#[test]
+fn a_task_waits_until_its_start_has_the_work_of_its_dependencies() {
+    let r = setup(1, "[integration]\nchain = false\n");
+    let first = add(&r.root, "First change");
+    ft_ok(&r.root, &["run"]);
+    let out = ft_ok(&r.root, &["train"]);
+    let candidate = out.lines().find(|l| l.starts_with("Candidate branch:")).unwrap();
+    let candidate = candidate.split_whitespace().nth(2).unwrap().to_string();
+    let out = ft_ok(&r.root, &["task", "add", "Second change", "--ready", "--depends-on", &first]);
+    let second = out.split_whitespace().nth(2).unwrap().to_string();
+    ft(&r.root, &["run"]);
+    assert_eq!(status_of(&r.root, &second), "ready", "no agent without the work it depends on");
+    assert_eq!(field(&r.root, &second, "attempts"), 0);
+    assert_eq!(field(&r.root, &second, "cost_usd"), 0.0);
+    let deferred = events_of(&r.root, &second, "deferred");
+    assert!(deferred[0].contains(&format!("needs the work of {first}")), "{deferred:?}");
+    git(&r.root, &["merge", "-q", "--no-ff", "--no-edit", &candidate]);
+    ft_ok(&r.root, &["sync"]);
+    ft_ok(&r.root, &["run"]);
+    assert_eq!(status_of(&r.root, &second), "completed");
+}
+
+#[test]
+fn a_branch_started_without_a_dependency_is_rebased_or_ported() {
+    for conflicting in [false, true] {
+        let r = setup(1, "[integration]\nreview = false\n");
+        let late = add(&r.root, "PARTIAL KEEP change");
+        ft(&r.root, &["run"]);
+        assert_eq!(status_of(&r.root, &late), "failed");
+        if conflicting {
+            let ws = r.root.join(".forgetrain/worktrees").join(&late);
+            std::fs::write(ws.join("shared.txt"), "mine\n").unwrap();
+            git(&ws, &["add", "shared.txt"]);
+            git(&ws, &["commit", "-q", "-m", "mine"]);
+        }
+        let dep = add(&r.root, "CONFLICT dependency");
+        ft_ok(&r.root, &["run"]);
+        ft_ok(&r.root, &["train"]);
+        ft_ok(&r.root, &["task", "edit", &late, "--depends-on", &dep]);
+        let out = ft_ok(&r.root, &["task", "retry", &late, "--smart"]);
+        assert!(out.contains("keeping the branch"), "{out}");
+        ft(&r.root, &["run"]);
+        if conflicting {
+            assert_eq!(events_of(&r.root, &late, "fresh_start").len(), 1);
+            let prompt = prompt_of(&r.root, &late);
+            assert!(prompt.contains("Port the previous work") && prompt.contains("+mine"), "{prompt}");
+        } else {
+            assert_eq!(status_of(&r.root, &late), "completed");
+            assert_eq!(events_of(&r.root, &late, "rebased").len(), 1);
+            let files = git(&r.root, &["ls-tree", "--name-only", &format!("forgetrain/task-{late}")]);
+            assert!(files.contains("shared.txt") && files.contains("partial.txt"), "{files}");
+        }
+    }
+}
+
+#[test]
+fn the_next_attempt_gets_the_output_of_the_failing_check() {
+    let r = setup(1, "");
+    let fail = if cfg!(windows) { "exit 1" } else { "false" };
+    let check = cmds(&[format!("echo CHECK-OUTPUT&& {fail}")]);
+    write_config(&r.root, 1, &format!("task = {check}\ntrain = []"), "[integration]\nreview = false\n");
+    let id = add(&r.root, "Normal change");
+    ft(&r.root, &["run"]);
+    assert_eq!(status_of(&r.root, &id), "failed");
+    ft_ok(&r.root, &["task", "retry", &id, "--fresh"]);
+    ft(&r.root, &["run"]);
+    let prompt = prompt_of(&r.root, &id);
+    assert!(prompt.contains("Last lines of the failing check's output:\n| CHECK-OUTPUT"), "{prompt}");
+    // Each attempt logs how large its prompt was and the tokens it used.
+    let log = ft_ok(&r.root, &["task", "log", &id]);
+    assert_eq!(log.matches("--- prompt: ").count(), 2, "{log}");
+    assert!(log.contains("--- tokens used by attempt 2: 120"), "{log}");
 }
 
 #[test]
@@ -2817,7 +2935,7 @@ fn reintegrate_reports_conflicts_and_succeeds_once_they_are_gone() {
 }
 
 #[test]
-fn smart_retry_starts_over_without_the_work_of_dependencies() {
+fn a_retried_branch_without_commits_starts_from_its_dependencies() {
     let r = setup(1, "");
     let b = add(&r.root, "FAIL on purpose");
     ft(&r.root, &["run"]);
@@ -2826,9 +2944,13 @@ fn smart_retry_starts_over_without_the_work_of_dependencies() {
     ft_ok(&r.root, &["train"]);
     ft_ok(&r.root, &["task", "edit", &b, "--depends-on", &a]);
     let out = ft_ok(&r.root, &["task", "retry", &b, "--smart"]);
-    assert!(out.contains("from scratch") && out.contains(&a), "{out}");
+    assert!(out.contains("keeping the branch"), "{out}");
     assert_eq!(status_of(&r.root, &b), "ready");
-    assert!(!forgetrain_branches(&r.root).contains(&format!("forgetrain/task-{b}")));
+    // Checked before the agent starts: there is nothing to rebase, so the branch starts over.
+    ft(&r.root, &["run"]);
+    assert_eq!(events_of(&r.root, &b, "fresh_start").len(), 1);
+    let candidate_has = git(&r.root, &["ls-tree", "--name-only", &format!("forgetrain/task-{b}")]);
+    assert!(candidate_has.contains(&format!("task-{a}.txt")), "{candidate_has}");
 }
 
 #[test]

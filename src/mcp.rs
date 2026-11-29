@@ -50,7 +50,7 @@ fn tools() -> Value {
         },
         {
             "name": "forgetrain_task_action",
-            "description": "Change a task: ready (queue it), backlog, retry (keep previous work), retry-fresh (discard branch), retry-smart (whichever of retry, retry-fresh or reintegrate fits the failure), reintegrate (no agent: rebase a branch that failed for an external reason, such as a merge conflict, and mark it completed), cancel (also closes a failed task), resolve (close it as needing no change, e.g. already solved; optional reason), execution-local / execution-cloud / execution-auto (where it runs), edit (change title and/or description of a backlog, ready, running, failed or cancelled task; on a running task it applies to the next attempt).",
+            "description": "Change a task: ready (queue it), backlog, retry (keep previous work), retry-fresh (discard branch), retry-smart (whichever of retry or reintegrate fits the failure), reintegrate (no agent: rebase a branch that failed for an external reason, such as a merge conflict, and mark it completed), cancel (also closes a failed task), resolve (close it as needing no change, e.g. already solved; optional reason), execution-local / execution-cloud / execution-auto (where it runs), edit (change title and/or description of a backlog, ready, running, failed or cancelled task; on a running task it applies to the next attempt).",
             "inputSchema": {
                 "type": "object",
                 "properties": {

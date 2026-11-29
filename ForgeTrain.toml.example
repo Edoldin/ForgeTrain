@@ -68,7 +68,8 @@ flaky_retries = 0
 #   re-run a failing command this many times before blaming a task
 
 [integration]
-batch_size = 3
+max_batch = 10
+#   a train takes every completed task up to this, as soon as no other train is running
 auto_train = true
 chain = true
 #   stack new trains (and new tasks) on the previous accepted candidate until it lands in `base`
@@ -87,6 +88,10 @@ repair_model = ""
 #   empty = the cheapest model of the agent provider, e.g. "haiku" for claude
 repair_budget_usd = 0.5
 #   spending limit of one conflict repair, 0 = none
+mid_model = ""
+#   model of a second repair and of porting unrepaired work; empty = "sonnet" for claude, else the task's
+second_repair_budget_usd = 2.0
+#   spending limit of the second repair, tried before redoing a task, 0 = none
 review = true
 #   when a task fails or a train rejects it, a cheap read-only agent first decides what to do:
 #   a targeted fix, a conflict repair, a redo, running the checks again or giving up
@@ -117,7 +122,9 @@ delivery = ""
 
 [scheduler]
 avoid_overlap = true
-#   start other tasks before one expected to touch the same files as a running or unlanded task
+#   hold a task expected to touch the same files as a running or unlanded task; start others meanwhile
+overlap_max_wait_minutes = 120
+#   start a held task anyway after this long, 0 = no limit
 
 [server]
 bind = "127.0.0.1:7878"

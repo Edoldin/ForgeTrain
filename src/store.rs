@@ -55,6 +55,12 @@ pub struct Recovery {
     pub put_off: bool,
     /// While `put_off`: how the last run that counted ended, if one did.
     pub failure_before: Option<String>,
+    /// Last lines of the check the latest run failed on, for the next one.
+    pub output: String,
+    /// The next conflict repair is the second one, with a stronger model.
+    pub second_repair: bool,
+    /// Commit holding work that could not be repaired or rebased: the next full attempts port it.
+    pub port: Option<String>,
 }
 
 /// A targeted fix a review asked for.
@@ -114,6 +120,11 @@ pub struct Task {
     /// Runs of the task that were conflict repairs (they are counted in `attempts` too).
     pub repairs: i64,
     pub recovery: Recovery,
+    /// Why the scheduler is holding this ready task back.
+    pub waiting: Option<String>,
+    /// Since when the scheduler has been holding it for overlapping another task.
+    #[serde(skip)]
+    pub waiting_since: Option<String>,
     /// Files its branch changed, as of the latest run that changed any.
     pub files: Vec<String>,
     /// Files changed by any of its runs, to predict what the next one touches.
@@ -247,7 +258,7 @@ pub struct Store {
     path: PathBuf,
 }
 
-const TASK_COLS: &str = "id,title,description,status,branch,workspace,head_commit,train_id,attempts,last_error,cancel_requested,created_at,updated_at,started_at,finished_at,start_commit,source,ext_id,ext_url,model,max_budget_usd,labels,cost_usd,account,priority,parent_id,(SELECT json_group_array(depends_on) FROM task_deps WHERE task_id=tasks.id),repair,repairs,files,touched_files,execution,execution_reason,ran_on,ran_reason,recovery";
+const TASK_COLS: &str = "id,title,description,status,branch,workspace,head_commit,train_id,attempts,last_error,cancel_requested,created_at,updated_at,started_at,finished_at,start_commit,source,ext_id,ext_url,model,max_budget_usd,labels,cost_usd,account,priority,parent_id,(SELECT json_group_array(depends_on) FROM task_deps WHERE task_id=tasks.id),repair,repairs,files,touched_files,execution,execution_reason,ran_on,ran_reason,recovery,waiting,waiting_since";
 
 fn map_task(r: &Row<'_>) -> rusqlite::Result<Task> {
     Ok(Task {
@@ -287,6 +298,8 @@ fn map_task(r: &Row<'_>) -> rusqlite::Result<Task> {
         ran_on: r.get(33)?,
         ran_reason: r.get(34)?,
         recovery: r.get::<_, Option<String>>(35)?.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default(),
+        waiting: r.get(36)?,
+        waiting_since: r.get(37)?,
         derived_status: None,
         progress: None,
     })
@@ -497,6 +510,8 @@ impl Store {
             ("tasks", "ran_on", "TEXT"),
             ("tasks", "ran_reason", "TEXT"),
             ("tasks", "recovery", "TEXT"),
+            ("tasks", "waiting", "TEXT"),
+            ("tasks", "waiting_since", "TEXT"),
             ("events", "train_id", "TEXT"),
             ("trains", "parent", "TEXT"),
         ];
@@ -818,7 +833,7 @@ impl Store {
         let changed = c.execute(
             "UPDATE tasks SET status=?2, updated_at=?3,
                 last_error = CASE WHEN ?2 IN ('failed','cancelled','no_change') THEN ?4 WHEN ?2='ready' THEN COALESCE(?4, last_error) ELSE NULL END,
-                cancel_requested = 0, deferred_on = NULL,
+                cancel_requested = 0, deferred_on = NULL, waiting = NULL, waiting_since = NULL,
                 attempts = CASE WHEN ?6 THEN MAX(attempts - 1, 0) ELSE attempts END,
                 recovery = CASE
                     WHEN ?6 THEN json_set(COALESCE(recovery, '{}'), '$.put_off', json('true'), '$.failure_before', ?7)
@@ -854,6 +869,18 @@ impl Store {
         Ok(list.unwrap_or_default().split(',').filter(|s| !s.is_empty()).map(str::to_string).collect())
     }
 
+    /// Note why the scheduler holds a ready task back (None: it no longer does). With `timed`, the
+    /// wait counts towards `scheduler.overlap_max_wait_minutes`; the count lasts until the task's
+    /// status changes.
+    pub fn set_waiting(&self, id: &str, why: Option<&str>, timed: bool) -> Result<()> {
+        self.conn()?.execute(
+            "UPDATE tasks SET waiting=?2, waiting_since = CASE WHEN ?3 THEN COALESCE(waiting_since, ?4) ELSE waiting_since END
+             WHERE id=?1 AND status='ready'",
+            params![id, why, timed, now()],
+        )?;
+        Ok(())
+    }
+
     /// Atomically claim a ready task for execution.
     pub fn claim(&self, id: &str) -> Result<bool> {
         if self.is_splitting(id) {
@@ -861,7 +888,7 @@ impl Store {
         }
         let stamp = now();
         let n = self.conn()?.execute(
-            "UPDATE tasks SET status='running', attempts=attempts+1, started_at=?2, updated_at=?2, finished_at=NULL, cancel_requested=0
+            "UPDATE tasks SET status='running', attempts=attempts+1, started_at=?2, updated_at=?2, finished_at=NULL, cancel_requested=0, waiting=NULL, waiting_since=NULL
              WHERE id=?1 AND status='ready' AND NOT EXISTS (SELECT 1 FROM tasks c WHERE c.parent_id=?1)",
             params![id, stamp],
         )?;
@@ -1243,11 +1270,6 @@ impl Store {
             params![id, start, head, now()],
         )?;
         Ok(n == 1)
-    }
-
-    /// Whether the history of task `id` has an event of this kind.
-    pub fn has_event(&self, id: &str, kind: &str) -> Result<bool> {
-        Ok(self.conn()?.prepare("SELECT 1 FROM events WHERE task_id=?1 AND event=?2")?.exists([id, kind])?)
     }
 
     pub fn set_train(&self, id: &str, train: &str) -> Result<()> {

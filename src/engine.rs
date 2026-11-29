@@ -876,10 +876,17 @@ impl Engine {
         if let Err(e) = self.record_files(id) {
             procs::log_line(&log, &format!("--- forgetrain: could not record the changed files: {e:#}"));
         }
+        if result.is_err() {
+            self.keep_output(id, None)?;
+        }
         let result = match result {
             Ok(End::Failed(failure)) => self.handle_failure(id, *failure),
             other => other,
         };
+        // The task is done: nothing is left to tell a next attempt, or to port.
+        if matches!(result, Ok(End::Completed(_) | End::NoChange(_))) {
+            self.store.update_recovery(id, |r| (r.output, r.port) = (String::new(), None))?;
+        }
         let final_status = match result {
             Ok(End::Completed(head)) => {
                 self.store.set_head(id, &head)?;
@@ -926,6 +933,12 @@ impl Engine {
             self.retire_worktree(id, final_status);
         }
         Ok(final_status.to_string())
+    }
+
+    /// Remember the output of the check `failure` failed on, for the next run of task `id`.
+    fn keep_output(&self, id: &str, failure: Option<&Failure>) -> Result<()> {
+        let output = failure.filter(|f| f.check.is_some()).map(|f| f.output.clone()).unwrap_or_default();
+        self.store.update_recovery(id, |r| r.output = output)
     }
 
     /// Store the files the task's branch changes since it was created.
@@ -1071,6 +1084,9 @@ impl Engine {
                 limits.budget_usd.map(|b| format!(" [budget left {}]", usd(b))).unwrap_or_default()
             ),
         );
+        // About four characters per token: enough to compare prompts.
+        let size = prompt.chars().count();
+        procs::log_line(log, &format!("--- prompt: {size} characters (about {} tokens)", size.div_ceil(4)));
         let offset = log_len(log);
         let outcome = procs::run(spec, stop)?;
         let output = read_from(log, offset);
@@ -1079,8 +1095,11 @@ impl Engine {
         if let Some(note) = agent::copilot_usage_note(&output).filter(|_| cfg.provider == "copilot") {
             procs::log_line(log, &format!("--- {note}"));
         }
+        let tokens = report.as_deref().and_then(agent::parse_tokens).or_else(|| agent::parse_tokens(&output));
+        if let Some(tokens) = tokens {
+            procs::log_line(log, &format!("--- tokens used by attempt {}: {tokens}", task.attempts));
+        }
         if let Some((a, _)) = &account {
-            let tokens = report.as_deref().and_then(agent::parse_tokens).or_else(|| agent::parse_tokens(&output));
             let tokens = tokens.unwrap_or(0);
             let cost = result.as_ref().and_then(|r| r.cost_usd).unwrap_or(0.0);
             let project = self.root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -1167,6 +1186,11 @@ impl Engine {
             self.store.set_ran(id, cloud::LOCAL, "targeted fixes run on this machine")?;
             return self.merge_run(id, &fix.work, &branch, &ws, &log, Some(fix));
         }
+        if !task.depends_on.is_empty()
+            && let Some(why) = self.preflight(&task, &branch, &ws, &log)?
+        {
+            return Ok(End::Deferred(why));
+        }
         let fresh = !gitops::branch_exists(&self.root, &branch);
         let start = {
             let _g = self.git_lock.lock().unwrap();
@@ -1201,9 +1225,12 @@ impl Engine {
         };
         self.store.set_ran(id, place, &why)?;
         let task = self.store.task(id)?;
+        let port = task.recovery.port.as_deref().and_then(|work| review::port_notes(&self.root, id, &start, work));
         let mut prompt = agent::prompt(
             &task,
             &agent::PromptContext {
+                provider: &self.cfg.agent.provider,
+                port: port.as_deref(),
                 target: &self.cfg.project.target_branch,
                 task_checks: self.cfg.validation.task_checks(),
                 train_checks: self.cfg.validation.train_checks(),
@@ -1223,7 +1250,11 @@ impl Engine {
         }
         let prompt_file = state_dir(&self.root).join("logs").join(format!("{}.prompt.md", task.id));
         std::fs::write(&prompt_file, &prompt)?;
-        let (limits, total_budget) = self.limits_for(&task);
+        let (mut limits, total_budget) = self.limits_for(&task);
+        // Re-applying finished work does not need the task's model.
+        if port.is_some() {
+            limits.model = self.mid_model(&task);
+        }
         if let Some(total) = total_budget
             && task.cost_usd >= total
         {
@@ -1596,7 +1627,7 @@ impl Engine {
             Ok(end) => {
                 if matches!(end, End::Completed(_)) {
                     self.store.set_repair(id, None)?;
-                    self.store.update_recovery(id, |r| r.fix = None)?;
+                    self.store.update_recovery(id, |r| (r.fix, r.second_repair) = (None, false))?;
                     record(done, format!("{done_note}{cost}"))?;
                 } else if spent > 0.0 {
                     record(stopped, format!("{what} stopped{cost}"))?;
@@ -1613,6 +1644,15 @@ impl Engine {
             Some(before) => format!("{before}; {what} failed: {error}"),
             None => format!("{what} failed: {error}"),
         };
+        // A stronger model gets one go at the conflict before anything is redone.
+        let escalate = fix.is_none()
+            && !task.recovery.second_repair
+            && self.cfg.integration.conflict_retries > 0
+            && !self.store.cancel_requested(id)
+            && self.limits_for(&self.store.task(id)?).0.budget_usd.is_none_or(|left| left > 0.0);
+        if fix.is_none() {
+            self.store.update_recovery(id, |r| r.second_repair = escalate)?;
+        }
         {
             let _g = self.git_lock.lock().unwrap();
             gitops::remove_worktree(&self.root, ws)?;
@@ -1620,6 +1660,12 @@ impl Engine {
         }
         self.store.reset_branch(id)?;
         self.store.clear_workspace(id)?;
+        if escalate {
+            self.keep_work(id, work)?;
+            self.keep_output(id, Some(&failure))?;
+            self.store.set_repair(id, Some(work))?;
+            return Ok(End::Requeue(why, "conflict repair failed; trying again with a stronger model".into()));
+        }
         {
             let _g = self.git_lock.lock().unwrap();
             gitops::git(&self.root, &["update-ref", &format!("refs/heads/{branch}"), work])?;
@@ -1630,6 +1676,7 @@ impl Engine {
             conflict: fix.is_none_or(|f| f.conflict),
             work: Some(work.to_string()),
             rerun: false,
+            repair_failed: fix.is_none(),
             ..failure
         })))
     }
@@ -1653,13 +1700,18 @@ impl Engine {
         // An interrupted run starts over: the tip may have moved.
         let (tip, files) = {
             let _g = self.git_lock.lock().unwrap();
-            gitops::remove_worktree(&self.root, ws)?;
-            gitops::delete_branch(&self.root, branch)?;
             let (tip, from) = self.integration_tip()?;
+            let missing = self.unavailable_dependencies(task, &self.store.tasks(None)?, &[&tip, work]);
+            if !missing.is_empty() {
+                return Ok(End::Deferred(needs_work_of(&missing)));
+            }
             let what = match &from {
                 Some(t) => format!("candidate of train {t} (not landed yet)"),
                 None => self.cfg.project.base_ref().to_string(),
             };
+            // The worktree of an interrupted run is in the way.
+            gitops::remove_worktree(&self.root, ws)?;
+            gitops::delete_branch(&self.root, branch)?;
             procs::log_line(log, &format!("--- {kind}: worktree from {what} @ {}", short(&tip)));
             self.store.set_start(id, &tip)?;
             gitops::add_worktree(&self.root, ws, branch, &tip).context(format!("creating {kind} worktree"))?;
@@ -1685,6 +1737,8 @@ impl Engine {
         if fix.is_some() || !files.is_empty() {
             let extra = self.prompt_extra();
             let ctx = agent::PromptContext {
+                provider: &self.cfg.agent.provider,
+                port: None,
                 target: &self.cfg.project.target_branch,
                 task_checks: self.cfg.validation.task_checks(),
                 train_checks: self.cfg.validation.train_checks(),
@@ -1699,7 +1753,12 @@ impl Engine {
             };
             let prompt_file = state_dir(&self.root).join("logs").join(format!("{id}.{kind}.prompt.md"));
             std::fs::write(&prompt_file, &prompt)?;
-            let limits = self.repair_limits(task)?;
+            let limits = match fix {
+                None if task.recovery.second_repair => {
+                    self.mid_limits(task, self.cfg.integration.second_repair_budget_usd)?
+                }
+                _ => self.repair_limits(task)?,
+            };
             let budget = limits.budget_usd;
             let run = match self.run_agent(&self.cfg.agent, task, ws, &prompt, &prompt_file, log, limits, &stop)? {
                 AgentRun::Deferred(why) => return Ok(End::Deferred(why)),
@@ -1785,6 +1844,20 @@ impl Engine {
         self.small_limits(task, &i.repair_model, i.repair_budget_usd)
     }
 
+    /// `integration.mid_model`, else the mid-tier model of the provider, else the task's.
+    fn mid_model(&self, task: &Task) -> Option<String> {
+        Some(self.cfg.integration.mid_model.trim().to_string())
+            .filter(|m| !m.is_empty())
+            .or_else(|| agent::mid_model(&self.cfg.agent.provider).map(str::to_string))
+            .or_else(|| self.limits_for(task).0.model)
+    }
+
+    /// Like [`Engine::small_limits`], with the mid-tier model.
+    fn mid_limits(&self, task: &Task, cap: f64) -> Result<agent::RunLimits> {
+        let limits = self.small_limits(task, "", cap)?;
+        Ok(agent::RunLimits { model: self.mid_model(task), ..limits })
+    }
+
     // ---------------------------------------------------------------- reviews
 
     /// Deal with a failed run: ask a reviewer what to do and do it. Without a usable decision the
@@ -1793,6 +1866,7 @@ impl Engine {
         let log = self.log_path(id);
         let stop = || self.stopping() || self.store.cancel_requested(id);
         loop {
+            self.keep_output(id, Some(&failure))?;
             let decision = self.review(id, &failure, None, "");
             if self.store.cancel_requested(id) {
                 return Ok(End::Cancelled);
@@ -1826,9 +1900,18 @@ impl Engine {
     fn without_review(&self, id: &str, failure: Failure) -> Result<End> {
         let task = self.store.task(id)?;
         if failure.conflict && task.full_runs() <= self.cfg.integration.conflict_retries as i64 {
+            let port = failure.work.clone().filter(|_| failure.repair_failed);
+            if let Some(work) = &port {
+                self.keep_work(id, work)?;
+            }
             self.discard_workspace(&task)?;
             self.store.reset_branch(id)?;
-            return Ok(End::Requeue(failure.why, "merge conflict; retrying from the current code".into()));
+            let note = match port {
+                Some(_) => "merge conflict; porting the work to the current code",
+                None => "merge conflict; retrying from the current code",
+            };
+            self.store.update_recovery(id, |r| r.port = port)?;
+            return Ok(End::Requeue(failure.why, note.into()));
         }
         bail!("{}", failure.why)
     }
@@ -1979,6 +2062,10 @@ impl Engine {
             }
             Action::Fix => (format!("targeted fix: {notes}"), "review: applying a targeted fix"),
             Action::RepairConflict => ("repair the conflict".to_string(), "review: repairing the merge conflict"),
+            Action::Redo if failure.repair_failed && failure.work.is_some() => (
+                format!("port the work to the current code. Reviewer notes: {notes}"),
+                "review: porting the work to the current code",
+            ),
             Action::Redo => {
                 (format!("redo from scratch. Reviewer notes: {notes}"), "review: redoing it from the current code")
             }
@@ -2006,6 +2093,10 @@ impl Engine {
                 self.store.update_recovery(id, |r| r.fix = Some(step))?;
             }
             (Action::RepairConflict, Some(work)) => self.store.set_repair(id, Some(work))?,
+            (Action::Redo, work) => {
+                let port = work.clone().filter(|_| failure.repair_failed);
+                self.store.update_recovery(id, |r| r.port = port)?;
+            }
             _ => {}
         }
         Ok(Verdict::Requeue(why, note.to_string()))
@@ -2089,7 +2180,7 @@ impl Engine {
     }
 
     fn split_in(&self, task: &Task, ws: &Path, sha: &str, log: &Path, ready: bool) -> Result<SplitOutcome> {
-        let prompt = split::prompt(task, sha, &self.prompt_extra());
+        let prompt = split::prompt(task, sha, &self.cfg.agent.provider, &self.prompt_extra());
         let prompt_file = state_dir(&self.root).join("logs").join(format!("{}.split.prompt.md", task.id));
         std::fs::write(&prompt_file, &prompt)?;
         // The user closed the task while it was being split.
@@ -2228,7 +2319,12 @@ impl Engine {
     /// Retry on request of the user: the task gets its full allowance of reviews again.
     pub fn retry(&self, id: &str, fresh: bool) -> Result<Task> {
         let t = self.retryable(id)?;
-        self.store.update_recovery(&t.id, |r| (r.reviews, r.flaky_used) = (0, false))?;
+        self.store.update_recovery(&t.id, |r| {
+            (r.reviews, r.flaky_used, r.second_repair) = (0, false, false);
+            if fresh {
+                r.port = None;
+            }
+        })?;
         self.requeue(&t.id, fresh)
     }
 
@@ -2412,7 +2508,7 @@ impl Engine {
         self.write_union_attributes()?;
         let (parent, chain_note) = self.train_parent(&base, no_chain)?;
         let start = parent.as_ref().and_then(|p| p.head_commit.clone()).unwrap_or_else(|| base.clone());
-        let n = batch.unwrap_or(self.cfg.integration.batch_size).max(1);
+        let n = batch.unwrap_or(self.cfg.integration.max_batch).max(1);
         let mut tasks = self.train_queue(&start)?;
         tasks.truncate(n);
         if tasks.is_empty() {
@@ -2539,7 +2635,9 @@ impl Engine {
                 conflict,
                 work: t.head_commit.clone(),
                 rerun: check.is_some(),
+                repair_failed: false,
             };
+            self.keep_output(&t.id, Some(&failure))?;
             if let Some(decision) = self.review(&t.id, &failure, Some(tip), &others) {
                 let verdict = self.apply(&t.id, &failure, &decision).unwrap_or_else(|e| {
                     Verdict::Fail(format!("{why}; the review's decision could not be applied: {e:#}"))
@@ -3567,9 +3665,8 @@ impl Engine {
         if auto_train && !self.train_running() && self.store.count("completed")? > 0 {
             // Deferred tasks that cannot be integrated yet do not start trains.
             let completed = self.train_queue(&self.integration_tip()?.0)?.len();
-            // Ready tasks waiting for dependencies may need this very train, so they do not count.
-            let idle = self.store.runnable()?.is_empty() && self.active.lock().unwrap().is_empty();
-            if completed > 0 && (completed >= self.cfg.integration.batch_size || idle) {
+            // Waiting for more would only keep dependent and overlapping tasks waiting longer.
+            if completed > 0 {
                 let me = Arc::clone(self);
                 std::thread::spawn(move || {
                     if let Err(e) = me.train(None, false) {
@@ -3581,27 +3678,40 @@ impl Engine {
         Ok(())
     }
 
-    /// Up to `free` runnable tasks to start now, in queue order. With `scheduler.avoid_overlap`, a
-    /// task expected to touch the same files as a running or unlanded one lets the others go first;
-    /// it still starts when slots are left that nothing else can use. Conflict repairs never wait.
+    /// Up to `free` runnable tasks to start now, in queue order. A task whose dependencies' work is
+    /// not in the code it would start from is held. With `scheduler.avoid_overlap`, so is a task
+    /// expected to touch the same files as a running or unlanded one, until that one fails or lands,
+    /// or for `scheduler.overlap_max_wait_minutes`. Conflict repairs never wait for overlaps.
     fn pick_tasks(&self, free: usize) -> Result<Vec<String>> {
         let active = self.active_tasks();
         let ready: Vec<Task> = self.store.runnable()?.into_iter().filter(|t| !active.contains(&t.id)).collect();
-        if !self.cfg.scheduler.avoid_overlap || ready.is_empty() {
-            return Ok(ready.into_iter().take(free).map(|t| t.id).collect());
+        if ready.is_empty() {
+            return Ok(vec![]);
         }
         let tasks = self.store.tasks(None)?;
-        // A failing check must not stop the queue.
-        let mut blockers = self.blockers(&tasks, &active).unwrap_or_else(|e| {
-            eprintln!("[forgetrain] not checking for overlapping tasks: {e:#}");
-            vec![]
-        });
+        // Without the tip (it cannot be read now), the check before the run still applies.
+        let tip = match ready.iter().any(|t| !t.depends_on.is_empty()) {
+            true => self.integration_tip().map_err(|e| eprintln!("[forgetrain] integration tip: {e:#}")).ok(),
+            false => None,
+        };
+        let mut blockers = vec![];
+        if self.cfg.scheduler.avoid_overlap {
+            // A failing check must not stop the queue.
+            blockers = self.blockers(&tasks, &active).unwrap_or_else(|e| {
+                eprintln!("[forgetrain] not checking for overlapping tasks: {e:#}");
+                vec![]
+            });
+        }
         let mut picked = vec![];
-        // (task, task it overlaps with, file)
-        let mut skipped: Vec<(String, String, String)> = vec![];
         for t in ready {
-            if picked.len() == free {
-                break;
+            if let Some(tip) = tip.as_ref().filter(|_| !t.depends_on.is_empty()) {
+                let mut commits = vec![tip.0.as_str()];
+                commits.extend(t.pending_work().into_iter().chain(t.branch.as_deref()));
+                let missing = self.unavailable_dependencies(&t, &tasks, &commits);
+                if !missing.is_empty() {
+                    self.hold(&t, &needs_work_of(&missing), false)?;
+                    continue;
+                }
             }
             let files = predicted_files(&t, &tasks);
             // A conflict repair finishes work already paid for: holding it back only lets it fall
@@ -3610,23 +3720,37 @@ impl Engine {
             let found = blockers.iter().filter(|_| !repairs).find_map(|(id, other)| {
                 overlap::first_overlap(&files, other).map(|file| (id.clone(), file.to_string()))
             });
-            match found {
-                Some((other, file)) => skipped.push((t.id, other, file)),
-                None => {
-                    blockers.push((t.id.clone(), files));
-                    picked.push(t.id);
-                }
+            if let Some((other, file)) = &found
+                && !self.waited_too_long(&t)
+            {
+                self.hold(&t, &format!("overlaps {other} on {file}"), true)?;
+                continue;
             }
-        }
-        // Never starve.
-        let spare = (free - picked.len()).min(skipped.len());
-        picked.extend(skipped.drain(..spare).map(|(id, ..)| id));
-        for (id, other, file) in skipped {
-            if !self.store.has_event(&id, "waiting")? {
-                self.store.event(Some(&id), None, "waiting", &format!("overlaps {other} on {file}"))?;
+            if picked.len() < free {
+                blockers.push((t.id.clone(), files));
+                picked.push(t.id);
+            } else if t.waiting.is_some() {
+                self.store.set_waiting(&t.id, None, false)?;
             }
         }
         Ok(picked)
+    }
+
+    /// Show why a ready task is held back, and record it in its history when the reason changes.
+    fn hold(&self, t: &Task, why: &str, timed: bool) -> Result<()> {
+        if t.waiting.as_deref() == Some(why) {
+            return Ok(());
+        }
+        self.store.set_waiting(&t.id, Some(why), timed)?;
+        self.store.event(Some(&t.id), None, "waiting", why)
+    }
+
+    /// Whether `t` was held for overlaps as long as `scheduler.overlap_max_wait_minutes` allows.
+    fn waited_too_long(&self, t: &Task) -> bool {
+        let max = self.cfg.scheduler.overlap_max_wait_minutes;
+        let since = t.waiting_since.as_deref().and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok());
+        max > 0
+            && since.is_some_and(|s| (chrono::Utc::now() - s.with_timezone(&chrono::Utc)).num_minutes() >= max as i64)
     }
 
     /// The tasks a new one should not overlap with, each with its files: those running (predicted)
@@ -3763,6 +3887,11 @@ impl Engine {
     }
 }
 
+/// Why a task waits for the work of its dependencies `ids`.
+fn needs_work_of(ids: &[String]) -> String {
+    format!("needs the work of {}, which is not in the code it would start from", ids.join(", "))
+}
+
 /// Files `task` is expected to change: those its text names, those its earlier runs changed, and
 /// those changed by the other subtasks of its epic.
 fn predicted_files(task: &Task, tasks: &[Task]) -> Vec<FileRef> {
@@ -3868,5 +3997,46 @@ mod tests {
         assert_eq!(engine.pick_tasks(1).unwrap(), [other], "a full attempt waits");
         engine.store.set_repair(&repair, Some("HEAD")).unwrap();
         assert_eq!(engine.pick_tasks(1).unwrap(), [repair]);
+    }
+
+    #[test]
+    fn overlapping_tasks_are_held_until_the_blocker_is_gone_or_the_wait_is_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        gitops::git(root, &["init", "-q", "-b", "main"]).unwrap();
+        gitops::git(root, &["config", "user.name", "t"]).unwrap();
+        gitops::git(root, &["config", "user.email", "t@example.com"]).unwrap();
+        gitops::git(root, &["commit", "-q", "--allow-empty", "-m", "init"]).unwrap();
+        let engine = Engine::with_config(root, Config::default()).unwrap();
+        let add = |title: &str| engine.store.add_task(title, "", true).unwrap().id;
+        let blocker = add("change `shared.txt`");
+        let held = add("document `shared.txt`");
+        // Picked in the same step, the first one already holds the second, even with slots to spare.
+        assert_eq!(engine.pick_tasks(3).unwrap(), std::slice::from_ref(&blocker));
+        assert!(engine.store.claim(&blocker).unwrap());
+        assert!(engine.pick_tasks(3).unwrap().is_empty(), "held while the blocker runs");
+        let why = format!("overlaps {blocker} on shared.txt");
+        assert_eq!(engine.store.task(&held).unwrap().waiting.as_deref(), Some(why.as_str()));
+        engine.store.set_files(&blocker, &["shared.txt".to_string()]).unwrap();
+        engine.store.transition(&blocker, "completed", None).unwrap();
+        assert!(engine.pick_tasks(3).unwrap().is_empty(), "held while it has not landed");
+
+        // The default maximum wait is two hours.
+        let waited = |minutes: i64| {
+            let since = (chrono::Utc::now() - chrono::Duration::minutes(minutes)).to_rfc3339();
+            let c = engine.store.conn().unwrap();
+            c.execute("UPDATE tasks SET waiting_since=?2 WHERE id=?1", [held.as_str(), since.as_str()]).unwrap();
+        };
+        waited(119);
+        assert!(engine.pick_tasks(3).unwrap().is_empty());
+        waited(121);
+        assert_eq!(engine.pick_tasks(3).unwrap(), std::slice::from_ref(&held));
+
+        waited(0);
+        assert!(engine.pick_tasks(3).unwrap().is_empty());
+        engine.store.transition(&blocker, "failed", Some("rejected")).unwrap();
+        assert_eq!(engine.pick_tasks(3).unwrap(), std::slice::from_ref(&held), "released when the blocker fails");
+        assert!(engine.store.claim(&held).unwrap());
+        assert!(engine.store.task(&held).unwrap().waiting.is_none());
     }
 }

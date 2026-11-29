@@ -10,8 +10,9 @@ use std::path::Path;
 pub const REVIEW_LIMIT: u32 = 2;
 
 /// Limits of what the reviewer is shown, to keep it cheap.
-const OUTPUT_LINES: usize = 40;
-const OUTPUT_CHARS: usize = 4000;
+const OUTPUT_LINES: usize = 120;
+const OUTPUT_CHARS: usize = 12000;
+const PORT_DIFF_CHARS: usize = 30000;
 const FILE_LINES: usize = 40;
 const DIFF_CHARS: usize = 12000;
 const LINE_CHARS: usize = 300;
@@ -34,6 +35,8 @@ pub struct Failure {
     pub work: Option<String>,
     /// The failed check can be run again on exactly what it failed on.
     pub rerun: bool,
+    /// It is a conflict repair that failed: a redo ports the work instead of starting over.
+    pub repair_failed: bool,
 }
 
 impl Failure {
@@ -224,6 +227,26 @@ pub fn diff_summary(repo: &Path, base: &str, work: Option<&str>) -> String {
     out
 }
 
+/// What an agent porting `work` (finished work of task `id`) onto `start` is told: its diff, cut to
+/// a limit. None if the work cannot be read.
+pub fn port_notes(repo: &Path, id: &str, start: &str, work: &str) -> Option<String> {
+    let fork = gitops::git(repo, &["merge-base", start, work]).ok()?;
+    let diff = gitops::git(repo, &["diff", "--no-color", "--no-ext-diff", &fork, work]).ok()?;
+    if diff.is_empty() {
+        return None;
+    }
+    let mut shown: String = diff.chars().take(PORT_DIFF_CHARS).collect();
+    if shown.len() < diff.len() {
+        shown.push_str(&format!("\n[... cut; see the rest with `git diff {fork} {work} -- <file>`]"));
+    }
+    Some(format!(
+        "Port the previous work: an earlier run already did this task (commit {work}, branch \
+         forgetrain/prev-{id}), but it no longer applies to the current code. Do not design it again: re-apply \
+         its change on the current code, adapting it to what changed since and keeping the intent of both.\n\n\
+         Diff of the previous work (`git diff {fork} {work}`):\n{shown}"
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -273,9 +296,9 @@ mod tests {
 
     #[test]
     fn output_is_cut_to_its_end() {
-        let long: String = (0..100).map(|i| format!("line {i}\n")).collect();
+        let long: String = (0..200).map(|i| format!("line {i}\n")).collect();
         let kept = tail(&long);
-        assert!(kept.starts_with("| line 60\n") && kept.ends_with("| line 99"), "{kept}");
+        assert!(kept.starts_with("| line 80\n") && kept.ends_with("| line 199"), "{kept}");
         assert_eq!(tail(&"é".repeat(OUTPUT_CHARS + 5)).chars().count(), OUTPUT_CHARS + 2);
         let result = r#"{"total_cost_usd": 1, "result": "earlier run"}"#;
         assert!(crate::agent::parse_result(&tail(result)).is_none());

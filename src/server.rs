@@ -243,11 +243,9 @@ async fn list_tasks(Extension(st): Extension<Arc<Project>>, Query(q): Query<List
     let e = Arc::clone(&st.engine);
     blocking(move || {
         let tasks = e.store.tasks(q.status.as_deref())?;
-        // Retry advice looks at dependencies, which the status filter may leave out.
-        let all = if q.status.is_some() { e.store.tasks(None)? } else { tasks.clone() };
         let list = tasks.iter().map(|t| {
             let mut v = json!(t);
-            if let Some(advice) = e.retry_advice(t, &all) {
+            if let Some(advice) = e.retry_advice(t) {
                 v["retry"] = json!(advice);
             }
             v

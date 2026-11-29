@@ -114,10 +114,11 @@ with `forgetrain connector test -- python3 my_connector.py`.
 - To break a large task into subtasks automatically: `forgetrain task split <id>` (MCP
   `forgetrain_split_task`). A read-only agent creates them in the backlog (`--ready` queues them).
 - The agent only sees the title and description: include file paths, expected behaviour and how to verify it.
-- The scheduler (`scheduler.avoid_overlap`) delays tasks expected to touch the same files as unlanded work,
-  so name the file paths in the description. A task that still conflicts in a train is deferred to a later
+- The scheduler (`scheduler.avoid_overlap`) holds tasks expected to touch the same files as running or
+  unlanded work (up to `scheduler.overlap_max_wait_minutes`), so name the file paths in the description. A task that still conflicts in a train is deferred to a later
   train (conflict with the same batch) or rejected and requeued: an agent first repairs only the conflict
-  markers (`integration.conflict_repair`), else the task is redone (`integration.conflict_retries`).
+  markers (`integration.conflict_repair`, then once more with a stronger model), else the task's work is
+  ported to the current code (`integration.conflict_retries`).
 
 ## Local or cloud
 
