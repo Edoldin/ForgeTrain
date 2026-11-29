@@ -368,6 +368,154 @@ fn failed_repair_without_retries_keeps_the_work() {
     assert_eq!(git(&r.root, &["rev-parse", &format!("forgetrain/task-{loser}")]), old);
 }
 
+/// A repository whose `stage` check fails while a task leaves broken.flag behind.
+fn broken_check(stage: &str, extra: &str) -> Repo {
+    let r = setup(2, "");
+    let check = cmds(&[no_file("broken.flag")]);
+    let validation = match stage {
+        "task" => format!("task = {check}\ntrain = []"),
+        _ => format!("task = []\ntrain = {check}"),
+    };
+    write_config(&r.root, 2, &validation, extra);
+    r
+}
+
+fn prompt_of(root: &Path, name: &str) -> String {
+    std::fs::read_to_string(root.join(format!(".forgetrain/logs/{name}.prompt.md"))).unwrap()
+}
+
+#[test]
+fn reviewed_check_failure_gets_a_targeted_fix() {
+    let r = broken_check("task", "");
+    let out = ft_ok(
+        &r.root,
+        &["task", "add", "REVIEW-FIX change", "--description", "FULL-DESCRIPTION", "--ready", "--budget", "2"],
+    );
+    let id = out.split_whitespace().nth(2).unwrap().to_string();
+    ft_ok(&r.root, &["run"]);
+    assert_eq!(status_of(&r.root, &id), "ready", "a fix is queued instead of failing");
+    let broken = git(&r.root, &["rev-parse", &format!("forgetrain/prev-{id}")]);
+
+    // The reviewer saw the diff and the failure, with the review budget.
+    let review = prompt_of(&r.root, &format!("{id}.review"));
+    for part in ["REVIEW-FIX change", "Failing check:", "broken.flag", &format!("work-{id}.txt"), "\"fix\""] {
+        assert!(review.contains(part), "{part}: {review}");
+    }
+    assert!(!review.contains("FULL-DESCRIPTION") && !review.contains("\"repair_conflict\""), "{review}");
+    let review_log = std::fs::read_to_string(r.root.join(format!(".forgetrain/logs/review-{id}.log"))).unwrap();
+    assert!(review_log.contains("budget=0.3000"), "{review_log}");
+    assert!(events_of(&r.root, &id, "review")[0].contains("fix ($0.25); reason: mostly right"));
+    assert!(!r.root.join(".forgetrain/worktrees").join(format!("review-{id}")).exists());
+
+    ft_ok(&r.root, &["run"]);
+    assert_eq!(status_of(&r.root, &id), "completed");
+    // A short prompt with the instruction and the failure, on top of the previous work.
+    let fix = prompt_of(&r.root, &format!("{id}.fix"));
+    assert!(fix.contains("REVIEWER-NOTES: delete broken.flag") && fix.contains("failed with exit code"), "{fix}");
+    assert!(!fix.contains("FULL-DESCRIPTION") && !fix.contains("autonomous coding agent"), "{fix}");
+    let branch = format!("forgetrain/task-{id}");
+    git(&r.root, &["merge-base", "--is-ancestor", &broken, &branch]);
+    let files = git(&r.root, &["ls-tree", "--name-only", &branch]);
+    assert!(files.contains(&format!("work-{id}.txt")) && !files.contains("broken.flag"), "{files}");
+
+    let t = task_of(&r.root, &id);
+    assert_eq!(t["cost_usd"], 0.75);
+    assert_eq!((&t["recovery"]["review_cost_usd"], &t["recovery"]["fix_cost_usd"]), (&0.25.into(), &0.25.into()));
+    assert!(t["recovery"]["fix"].is_null(), "{t}");
+    let shown = ft_ok(&r.root, &["task", "show", &id]);
+    assert!(shown.contains("cost $0.25 reviewing, $0.25 on targeted fixes"), "{shown}");
+    assert!(shown.contains("applied the targeted fix ($0.25)"), "{shown}");
+    let out = ft_ok(&r.root, &["train"]);
+    assert!(out.contains("passed"), "{out}");
+}
+
+#[test]
+fn reviewed_train_rejection_is_fixed_on_the_existing_branch() {
+    let r = broken_check("train", "");
+    let id = add(&r.root, "REVIEW-FIX change");
+    let other = add(&r.root, "Normal change");
+    ft_ok(&r.root, &["run", "--limit", "5"]);
+    let out = ft_ok(&r.root, &["train"]);
+    assert!(out.contains("1 accepted, 1 rejected, 1 requeued by a review"), "{out}");
+    assert_eq!(status_of(&r.root, &id), "ready");
+    assert_eq!(status_of(&r.root, &other), "integrable");
+    let review = prompt_of(&r.root, &format!("{id}.review"));
+    assert!(review.contains("Other tasks integrated in the same train") && review.contains(&other), "{review}");
+
+    ft_ok(&r.root, &["run"]);
+    assert_eq!(status_of(&r.root, &id), "completed");
+    // The fix started from the candidate holding the other task.
+    let branch = format!("forgetrain/task-{id}");
+    let files = git(&r.root, &["ls-tree", "--name-only", &branch]);
+    assert!(files.contains(&format!("task-{other}.txt")) && !files.contains("broken.flag"), "{files}");
+    let out = ft_ok(&r.root, &["train"]);
+    assert!(out.contains("passed"), "{out}");
+    assert_eq!(status_of(&r.root, &id), "integrable");
+}
+
+#[test]
+fn reviewed_failure_is_redone_with_the_reviewers_notes() {
+    let r = broken_check("task", "");
+    let id = add(&r.root, "REVIEW-REDO change");
+    ft_ok(&r.root, &["run"]);
+    assert_eq!(status_of(&r.root, &id), "ready");
+    assert!(git(&r.root, &["branch", "--list", &format!("forgetrain/task-{id}")]).is_empty(), "discarded");
+    git(&r.root, &["rev-parse", &format!("forgetrain/prev-{id}")]);
+
+    ft_ok(&r.root, &["run"]);
+    assert_eq!(status_of(&r.root, &id), "completed");
+    let prompt = prompt_of(&r.root, &id);
+    assert!(prompt.contains("autonomous coding agent"), "a full attempt: {prompt}");
+    assert!(prompt.contains("Reviewer notes: REVIEWER-NOTES: do not create broken.flag"), "{prompt}");
+    assert!(prompt.contains("previous attempt was discarded"), "{prompt}");
+    assert_eq!(field(&r.root, &id, "cost_usd"), 0.75);
+}
+
+#[test]
+fn reviewer_can_give_up() {
+    let r = broken_check("task", "");
+    let id = add(&r.root, "REVIEW-GIVEUP change");
+    let out = ft(&r.root, &["run"]);
+    assert_eq!(out.status.code(), Some(2), "{}", text(&out));
+    assert_eq!(status_of(&r.root, &id), "failed");
+    let t = task_of(&r.root, &id);
+    let err = t["last_error"].as_str().unwrap();
+    assert!(err.contains("review: gave up: REVIEWER-SAYS") && err.contains("failed with exit code"), "{err}");
+    assert_eq!(t["cost_usd"], 0.5);
+    assert!(events_of(&r.root, &id, "review")[0].contains("give_up ("));
+}
+
+#[test]
+fn reviews_are_limited_and_can_be_turned_off() {
+    // A flaky verdict reruns the checks once; the next review may not use it again.
+    let r = broken_check("task", "");
+    let id = add(&r.root, "REVIEW-FLAKY change");
+    ft(&r.root, &["run"]);
+    assert_eq!(status_of(&r.root, &id), "failed");
+    let log = ft_ok(&r.root, &["task", "log", &id]);
+    assert_eq!(log.matches("--- task check:").count(), 2, "{log}");
+    assert!(events_of(&r.root, &id, "review_failed")[0].contains("'flaky' is not possible"));
+
+    // A fix that does not work is reviewed again, up to the limit; then the task fails.
+    let id = add(&r.root, "REVIEW-FIX STILLBROKEN");
+    ft_ok(&r.root, &["run"]);
+    let work = git(&r.root, &["rev-parse", &format!("forgetrain/prev-{id}")]);
+    ft_ok(&r.root, &["run"]);
+    assert_eq!(status_of(&r.root, &id), "ready", "second review");
+    ft(&r.root, &["run"]);
+    assert_eq!(status_of(&r.root, &id), "failed");
+    assert_eq!(git(&r.root, &["rev-parse", &format!("forgetrain/task-{id}")]), work, "the work is kept");
+    assert_eq!(events_of(&r.root, &id, "review").len(), 2);
+    assert!(events_of(&r.root, &id, "review_skipped")[0].contains("reviewed 2 times"));
+
+    let r = broken_check("task", "[integration]\nreview = false\n");
+    let id = add(&r.root, "REVIEW-FIX change");
+    ft(&r.root, &["run"]);
+    assert_eq!(status_of(&r.root, &id), "failed");
+    assert_eq!(field(&r.root, &id, "cost_usd"), 0.25);
+    assert!(events_of(&r.root, &id, "review").is_empty());
+}
+
 #[test]
 fn tasks_appending_to_a_union_file_both_land() {
     let r = setup(2, "[integration]\nunion_files = [\"CHANGELOG.md\", \"docs/*backlog*.md\"]\n");

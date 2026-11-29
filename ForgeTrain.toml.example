@@ -85,6 +85,13 @@ repair_model = ""
 #   empty = the cheapest model of the agent provider, e.g. "haiku" for claude
 repair_budget_usd = 0.5
 #   spending limit of one conflict repair, 0 = none
+review = true
+#   when a task fails or a train rejects it, a cheap read-only agent first decides what to do:
+#   a targeted fix, a conflict repair, a redo, running the checks again or giving up
+review_model = ""
+#   empty = the cheapest model of the agent provider
+review_budget_usd = 0.3
+#   spending limit of one review, 0 = none
 union_files = []
 #   append-only files whose conflicts trains solve by keeping both sides (merge=union),
 #   e.g. ["CHANGELOG.md", "docs/*backlog*.md"]

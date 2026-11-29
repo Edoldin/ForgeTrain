@@ -1,6 +1,6 @@
 use crate::config::AgentConfig;
 use crate::procs::Spec;
-use crate::store::Task;
+use crate::store::{FixStep, Task};
 use anyhow::{Result, anyhow};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -483,6 +483,49 @@ pub fn repair_prompt(task: &Task, files: &[String], ctx: &PromptContext) -> Stri
     p
 }
 
+/// The short prompt of a targeted fix: the worktree holds the task's work merged into the current code,
+/// with conflict markers left in `files`.
+pub fn fix_prompt(task: &Task, fix: &FixStep, files: &[String], ctx: &PromptContext) -> String {
+    let mut p = format!(
+        "You are fixing a failed ForgeTrain task in an isolated git worktree. The worktree holds the work of the \
+         task merged into the current code.\n\n\
+         Task {id}: {title}\n\n\
+         A reviewer found the work mostly right. Do this:\n{instruction}\n\n\
+         What failed:\n{failure}\n\n\
+         Rules:\n\
+         - Make only this targeted fix. Do not redo the task or make unrelated edits.\n\
+         - Never weaken, skip or delete tests or validation to make them pass.\n\
+         - Do not push, rebase, switch branches, abort a merge or change git configuration.\n\
+         - If you cannot fix it, stop and explain why.\n",
+        id = task.id,
+        title = task.title,
+        instruction = fix.instruction,
+        failure = fix.failure,
+    );
+    if !files.is_empty() {
+        p.push_str(&format!(
+            "- The merge is unfinished: resolve the conflict markers (zdiff3: current code, common ancestor, task) \
+             in these files, keeping the intent of both sides:\n{}\n",
+            bullet_list(files)
+        ));
+    }
+    if !ctx.task_checks.is_empty() {
+        p.push_str(&format!("- Run these checks and make sure they pass:\n{}\n", bullet_list(ctx.task_checks)));
+    }
+    if ctx.train_checks != ctx.task_checks && !ctx.train_checks.is_empty() {
+        p.push_str("- Do not run the full test suite; it runs later.\n");
+    }
+    if ctx.auto_commit {
+        p.push_str("- Leave your changes in the working tree or commit them; ForgeTrain commits what is left.\n");
+    } else {
+        p.push_str("- Commit all your changes (and the merge, if unfinished) before finishing.\n");
+    }
+    if !ctx.extra.trim().is_empty() {
+        p.push_str(&format!("\nProject instructions:\n{}\n", ctx.extra.trim()));
+    }
+    p
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -571,6 +614,7 @@ mod tests {
         Task {
             repair: None,
             repairs: 0,
+            recovery: Default::default(),
             files: vec![],
             touched_files: vec![],
             id: "abc12345".into(),

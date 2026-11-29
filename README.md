@@ -212,6 +212,7 @@ backlog ─► ready ─► running ─► completed ─► integrable ─► me
    **task check** fails (`validation.task`, keep it fast: build, lint, format). An agent that finds the
    task already done ends its answer with a line `FORGETRAIN: NO_CHANGE <reason>` (the prompt asks for
    it): the task becomes `no_change` with that reason, which is not a failure and is not retried.
+   Before a failed task is paid for again, a cheap [review](#reviews) decides what to do with it.
 3. **Integrate.** A train takes up to `batch_size` completed tasks in queue order and merges them onto the
    base in a fresh candidate branch. Conflicts are [resolved mechanically](#merge-conflicts) when possible.
    A task that still conflicts with the base is rejected right away, with no tests needed, and requeued
@@ -358,6 +359,7 @@ What remains is handled according to what the task conflicts with:
   that train starts from, it counts as a conflict with the base.
 - **The base** (including the candidate the train is stacked on): the task is rejected and requeued.
   The previous work stays in the branch `forgetrain/prev-<id>`.
+  - A [review](#reviews) comes first. What follows applies when it gives no decision.
   - **Repair** (`conflict_repair`, on by default). The next run creates the worktree at the current
     integration tip, runs `git merge --no-ff` of the previous work leaving zdiff3 conflict markers, and
     gives the agent a short prompt: the task title, the conflicted files, resolve only the markers keeping
@@ -370,6 +372,44 @@ What remains is handled according to what the task conflicts with:
     without markers, such as a binary or deleted file), or with `conflict_repair = false`, the task is
     redone from scratch while `conflict_retries` allows (repairs do not count), and the agent is told
     which files conflicted. Otherwise it fails and its branch keeps the previous work.
+
+### Reviews
+
+Redoing a task costs a full agent run, so before that happens ForgeTrain asks a cheap **read-only**
+reviewer what to do (`integration.review`, on by default). A review follows a failed task (task checks
+fail, agent error or timeout, nothing changed, a failed conflict repair or fix) and a train rejection
+(merge conflict, or train checks that fail, also when only in combination with other tasks).
+
+The reviewer works in a throwaway worktree of the current base and gets the task title, a summary of the
+diff (files, stat and truncated hunks), the failure (the failing check and the last lines of its output,
+the conflicted files) and the base commit. It answers with a JSON object naming one action:
+
+| Action | What ForgeTrain does |
+|---|---|
+| `fix` | The work is mostly right: the next run merges it into the integration tip and the repair model gets a short prompt (the reviewer's instruction and the failure) instead of the task prompt. The task checks run as usual. |
+| `repair_conflict` | The [conflict repair](#merge-conflicts) above (conflicts only). |
+| `redo` | The task is done again from scratch with its normal model, which is given the reviewer's notes. |
+| `flaky` | The failed check runs once more without changes: right away for a task check, in a later train for a train check. Possible once per task. |
+| `give_up` | The task fails with the reviewer's reason. |
+| `no_change` | The task becomes `no_change`. |
+
+Whatever is discarded stays in the branch `forgetrain/prev-<id>`. When a review ends with the task queued
+again, `forgetrain run` needs another call to run it (the server picks it up by itself).
+
+- **Cost.** Reviews use `review_model` (empty = the same cheap default as `repair_model`) and at most
+  `review_budget_usd` (0.3; 0 = no limit); a fix uses `repair_model` and `repair_budget_usd`. All of it
+  counts against the task's budget and the daily budget, and `task show` and the dashboard show how much
+  of a task's cost went into reviews and fixes.
+- **Limits.** A task gets at most 2 reviews until you `task retry` it. None runs once its budget or the
+  daily budget is spent.
+- **Without a decision** (reviews off, skipped, the reviewer failed, or its answer cannot be parsed or is
+  not possible for that failure), ForgeTrain does what it does without reviews: the task fails, or after a
+  merge conflict it is repaired or redone.
+
+Each decision is recorded in the task history (`review`, `review_failed`, `review_skipped`); the
+reviewer's output is in `.forgetrain/logs/review-<id>.log`. If the agent of a failed run left uncommitted
+changes, they are committed (with `auto_commit`) so that a fix can build on them. With providers other
+than Claude Code and Codex, "read-only" is only asked for, and the reviewer's changes are discarded.
 
 ## Local or cloud
 
@@ -500,6 +540,9 @@ conflict_retries = 1                 # requeue a conflicting task from scratch o
 conflict_repair = true               # first let an agent resolve only the conflict markers
 repair_model = ""                    # empty = the cheapest model of the agent provider
 repair_budget_usd = 0.5              # spending limit of one repair, 0 = none
+review = true                        # review failed and rejected tasks before paying for them again
+review_model = ""                    # empty = the cheapest model of the agent provider
+review_budget_usd = 0.3              # spending limit of one review, 0 = none
 union_files = []                     # append-only files merged keeping both sides, e.g.
                                      # ["CHANGELOG.md", "docs/*backlog*.md"]
 land = "manual"                      # manual | push (fast-forward the target) | pr (wait for the merge)
@@ -581,7 +624,7 @@ All endpoints are JSON. Send `Authorization: Bearer <token>` when a token is con
 | | |
 |---|---|
 | `GET /api/status` | Counts, running tasks, config summary |
-| `GET /api/settings` | Editable settings of the project (`values`, keyed `table.key`: `project.max_parallel`, `project.keep_worktrees`, `agent.provider`, `agent.model`, `agent.permissions`, `agent.timeout_minutes`, `agent.max_budget_usd`, `agent.daily_budget_usd`, `agent.default_execution`, `agent.cloud_environment`, `integration.batch_size`, `integration.auto_train`, `integration.isolation`, `integration.chain`, `integration.land`, `integration.auto_merge`, `integration.union_files` (a list), `integration.conflict_repair`, `integration.repair_model`, `integration.repair_budget_usd`, `validation.flaky_retries`, `scheduler.avoid_overlap`, `server.poll_seconds`) and the allowed `options` of enumerations |
+| `GET /api/settings` | Editable settings of the project (`values`, keyed `table.key`: `project.max_parallel`, `project.keep_worktrees`, `agent.provider`, `agent.model`, `agent.permissions`, `agent.timeout_minutes`, `agent.max_budget_usd`, `agent.daily_budget_usd`, `agent.default_execution`, `agent.cloud_environment`, `integration.batch_size`, `integration.auto_train`, `integration.isolation`, `integration.chain`, `integration.land`, `integration.auto_merge`, `integration.union_files` (a list), `integration.conflict_repair`, `integration.repair_model`, `integration.repair_budget_usd`, `integration.review`, `integration.review_model`, `integration.review_budget_usd`, `validation.flaky_retries`, `scheduler.avoid_overlap`, `server.poll_seconds`) and the allowed `options` of enumerations |
 | `POST /api/settings` `{"project.max_parallel": 3, ...}` | Change any of those settings: validated (400 if invalid), written to `ForgeTrain.toml` keeping comments, and applied by reloading the project; its running tasks are requeued |
 | `GET /api/tasks[?status=S]`, `POST /api/tasks` `{title, description, ready, parent_id?, depends_on?, execution?}` | List (with `parent_id`, `depends_on`, `execution`, `execution_reason`, `ran_on`, `ran_reason`; epics add `derived_status`, `progress`) / add |
 | `GET /api/tasks/{id}`, `GET /api/tasks/{id}/log` | Details + events / log text |

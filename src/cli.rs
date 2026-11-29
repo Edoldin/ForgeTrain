@@ -759,6 +759,18 @@ fn task(root: &Path, command: TaskCommands) -> Result<()> {
                 t.cost_usd,
                 total.map(|b| format!(" of {} budget", engine::usd(b))).unwrap_or_default()
             );
+            let r = &t.recovery;
+            if r.reviews > 0 || r.review_cost_usd > 0.0 || r.fix_cost_usd > 0.0 {
+                println!(
+                    "Reviews:   {} (cost {} reviewing, {} on targeted fixes)",
+                    r.reviews,
+                    engine::usd(r.review_cost_usd),
+                    engine::usd(r.fix_cost_usd)
+                );
+            }
+            if let Some(fix) = &r.fix {
+                println!("Next run:  targeted fix: {}", fix.instruction);
+            }
             if !t.labels.is_empty() {
                 println!("Labels:    {}", t.labels.join(", "));
             }

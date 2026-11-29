@@ -72,6 +72,9 @@ pub const SETTINGS: &[(&str, SettingKind)] = &[
     ("integration.conflict_repair", SettingKind::Flag),
     ("integration.repair_model", SettingKind::Text),
     ("integration.repair_budget_usd", SettingKind::Amount),
+    ("integration.review", SettingKind::Flag),
+    ("integration.review_model", SettingKind::Text),
+    ("integration.review_budget_usd", SettingKind::Amount),
     ("validation.flaky_retries", SettingKind::Count),
     ("scheduler.avoid_overlap", SettingKind::Flag),
     ("server.poll_seconds", SettingKind::Count),
@@ -243,6 +246,13 @@ pub struct IntegrationConfig {
     pub repair_model: String,
     /// Spending limit of one conflict repair (USD, 0 = none).
     pub repair_budget_usd: f64,
+    /// When a task fails or a train rejects it, first let a cheap read-only agent decide: fix it, repair the
+    /// conflict, redo it, run the checks again or give up.
+    pub review: bool,
+    /// Model of these reviews. Empty = the cheapest model of the agent provider.
+    pub review_model: String,
+    /// Spending limit of one review (USD, 0 = none).
+    pub review_budget_usd: f64,
     /// Glob patterns (gitattributes syntax) of append-only files: trains merge them with `merge=union`,
     /// keeping the lines of both sides.
     pub union_files: Vec<String>,
@@ -340,6 +350,9 @@ impl Default for IntegrationConfig {
             conflict_repair: true,
             repair_model: String::new(),
             repair_budget_usd: 0.5,
+            review: true,
+            review_model: String::new(),
+            review_budget_usd: 0.3,
             union_files: vec![],
             land: "manual".into(),
             auto_merge: false,
@@ -445,8 +458,9 @@ impl Config {
         if !KEEP_WORKTREES.contains(&self.project.keep_worktrees.as_str()) {
             bail!("project.keep_worktrees must be \"failed\", \"all\" or \"none\"");
         }
-        let budgets = [self.agent.max_budget_usd, self.agent.daily_budget_usd, self.integration.repair_budget_usd]
+        let budgets = [self.agent.max_budget_usd, self.agent.daily_budget_usd]
             .into_iter()
+            .chain([self.integration.repair_budget_usd, self.integration.review_budget_usd])
             .chain(self.agent.route.iter().map(|r| r.max_budget_usd));
         if budgets.into_iter().any(|b| !b.is_finite() || b < 0.0) {
             bail!("budgets must be zero (no limit) or positive amounts in USD");
@@ -683,6 +697,13 @@ repair_model = ""
 #   empty = the cheapest model of the agent provider, e.g. "haiku" for claude
 repair_budget_usd = 0.5
 #   spending limit of one conflict repair, 0 = none
+review = true
+#   when a task fails or a train rejects it, a cheap read-only agent first decides what to do:
+#   a targeted fix, a conflict repair, a redo, running the checks again or giving up
+review_model = ""
+#   empty = the cheapest model of the agent provider
+review_budget_usd = 0.3
+#   spending limit of one review, 0 = none
 union_files = []
 #   append-only files whose conflicts trains solve by keeping both sides (merge=union),
 #   e.g. ["CHANGELOG.md", "docs/*backlog*.md"]

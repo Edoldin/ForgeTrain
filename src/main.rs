@@ -11,6 +11,7 @@ mod gitops;
 mod mcp;
 mod overlap;
 mod procs;
+mod review;
 mod server;
 mod split;
 mod store;

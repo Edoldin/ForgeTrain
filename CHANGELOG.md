@@ -8,6 +8,11 @@ configuration keys but existing `ForgeTrain.toml` files keep working.
 Makes the pipeline work for large projects (slow test suites, remote-first workflows) without workarounds.
 
 ### Added
+- **Reviews before redoing** (`integration.review`, on by default): when a task fails or a train rejects it,
+  a cheap read-only agent (`integration.review_model`, `integration.review_budget_usd`, 0.3) decides to fix
+  the existing work with a short targeted prompt, repair the conflict, redo it with notes, run the failed
+  check again, give up or close it as `no_change`. At most 2 reviews per task, within its budget; without
+  a usable answer nothing changes. `task show` and the dashboard show the cost of reviews and fixes.
 - **Automatic landing**: `integration.land = "push"` fast-forwards the target branch with each accepted
   train (never forced; a train whose target moved is rebuilt and checked again), `"pr"` opens a pull
   request and waits until it is merged or closed (`integration.auto_merge` merges it once checks pass).
