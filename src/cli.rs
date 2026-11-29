@@ -3,7 +3,7 @@ use crate::config::{self, Config};
 use crate::engine::{self, Engine};
 use crate::store::TaskEdit;
 use crate::store::{self, Store, Task};
-use crate::{failure, gitops, mcp, procs, remote, server};
+use crate::{failure, gitops, mcp, procs, projects, remote, server};
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use serde_json::Value;
@@ -785,22 +785,17 @@ fn init(repo: Option<&Path>, force: bool, land: Option<&str>) -> Result<()> {
             println!("Nothing changed: set integration.land in it (or in the dashboard's Settings tab).");
         }
     } else {
-        let branch = gitops::current_branch(&root).unwrap_or_else(|| "main".into());
-        let validation = config::detect_validation(&root);
-        // Prefer the remote branch as base when there is one: the local branch is often behind.
-        let remote_base = format!("origin/{branch}");
-        let base = if gitops::rev(&root, &remote_base).is_ok() { remote_base } else { String::new() };
+        let found = projects::detect(&root);
         let land = match land {
             Some(l) => l,
-            None if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() => ask_land(&branch)?,
+            None if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() => ask_land(&found.branch)?,
             None => "manual",
         };
-        let how = [("integration.land".to_string(), Value::from(land))].into_iter().collect();
-        let (text, _) = Config::edit_settings(&Config::render_template(&branch, &base, &validation), &how)?;
-        std::fs::write(&path, text)?;
+        std::fs::write(&path, projects::generate(&found, land)?)?;
+        let projects::Detected { branch, base, validation } = &found;
         println!("Created {}", path.display());
         println!("  target branch: {branch}");
-        println!("  base:          {}", if base.is_empty() { &branch } else { &base });
+        println!("  base:          {}", if base.is_empty() { branch } else { base });
         println!("  landing:       {land} (integration.land)");
         if validation.is_empty() {
             println!("  validation:    none detected; add your test command to [validation].commands");

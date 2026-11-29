@@ -85,15 +85,36 @@ pub fn git_env() -> Vec<(String, String)> {
         return env;
     }
     let Some(gh) = program() else { return env };
-    let gh = gh.to_string_lossy().replace('\\', "/").replace('\'', "'\\''");
-    let first: usize = std::env::var("GIT_CONFIG_COUNT").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
     // The empty value drops the helpers configured before, which would be asked first.
-    let values = [String::new(), format!("!'{gh}' auth git-credential")];
-    env.push(("GIT_CONFIG_COUNT".into(), (first + values.len()).to_string()));
-    for (i, value) in values.into_iter().enumerate() {
+    env.extend(helper_env(&[String::new(), credential_helper(&gh)]));
+    env
+}
+
+/// The environment to clone `url` with: for github.com over HTTPS, the linked account (the stored
+/// token, else the gh login after the credential helpers git already has).
+pub fn clone_env(url: &str) -> Vec<(String, String)> {
+    if !is_github_https(url) {
+        return vec![];
+    }
+    if stored_token().is_some() {
+        return git_env();
+    }
+    program().map(|gh| helper_env(&[credential_helper(&gh)])).unwrap_or_default()
+}
+
+fn credential_helper(gh: &Path) -> String {
+    let gh = gh.to_string_lossy().replace('\\', "/").replace('\'', "'\\''");
+    format!("!'{gh}' auth git-credential")
+}
+
+/// Environment adding credential helpers for github.com to the git configuration of a child process.
+fn helper_env(values: &[String]) -> Vec<(String, String)> {
+    let first: usize = std::env::var("GIT_CONFIG_COUNT").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+    let mut env = vec![("GIT_CONFIG_COUNT".to_string(), (first + values.len()).to_string())];
+    for (i, value) in values.iter().enumerate() {
         let n = first + i;
         env.push((format!("GIT_CONFIG_KEY_{n}"), format!("credential.https://{HOST}.helper")));
-        env.push((format!("GIT_CONFIG_VALUE_{n}"), value));
+        env.push((format!("GIT_CONFIG_VALUE_{n}"), value.clone()));
     }
     env
 }
@@ -530,7 +551,7 @@ fn is_github_https(url: &str) -> bool {
         .is_some_and(|authority| authority.rsplit('@').next() == Some(HOST))
 }
 
-/// Explain a failed push to github.com over HTTPS that failed for lack of credentials.
+/// Explain a push to (or clone of) github.com over HTTPS that failed for lack of credentials.
 pub fn push_error(remote_url: &str, error: anyhow::Error) -> anyhow::Error {
     let text = format!("{error:#}");
     let auth = ["could not read Username", "could not read Password", "Authentication failed", "returned error: 401"];

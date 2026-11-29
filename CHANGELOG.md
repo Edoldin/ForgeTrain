@@ -7,6 +7,14 @@ configuration keys but existing `ForgeTrain.toml` files keep working.
 
 Makes the pipeline work for large projects (slow test suites, remote-first workflows) without workarounds.
 
+### Projects in the dashboard
+- A **Projects** tab lists the repositories and opens, **detaches**, re-attaches or removes them (files are
+  never deleted); a **New project** wizard takes an existing folder, clones a git URL or creates an empty
+  repository, proposes `ForgeTrain.toml` like `init` in the settings form, optionally ignores
+  `.forgetrain/` and sets up GitHub issues, and serves it. Folders are limited to the home directory.
+- API: `POST /api/projects` with `source` or `name`, `DELETE /api/projects/{name}`, `GET /api/fs/dirs`.
+  A project stopped with `forgetrain stop` stays listed as detached.
+
 ### Automatic model choice
 - **`agent.model = "auto"`** picks a simple, standard or hard model (`[agent.tiers.<provider>]`, with
   defaults) from the task's complexity: from labels and length, from the split triage, or from the same cheap
