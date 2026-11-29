@@ -60,6 +60,7 @@ pub const SETTINGS: &[(&str, SettingKind)] = &[
     ("agent.timeout_minutes", SettingKind::Count),
     ("agent.max_budget_usd", SettingKind::Amount),
     ("agent.daily_budget_usd", SettingKind::Amount),
+    ("agent.budget_banner", SettingKind::Flag),
     ("agent.default_execution", SettingKind::Text),
     ("agent.cloud_environment", SettingKind::Text),
     ("integration.max_batch", SettingKind::Count),
@@ -69,6 +70,9 @@ pub const SETTINGS: &[(&str, SettingKind)] = &[
     ("integration.land", SettingKind::Text),
     ("integration.auto_merge", SettingKind::Flag),
     ("integration.union_files", SettingKind::List),
+    ("integration.suggest_union_files", SettingKind::Flag),
+    ("integration.max_unlanded", SettingKind::Count),
+    ("integration.auto_reintegrate", SettingKind::Flag),
     ("integration.conflict_repair", SettingKind::Flag),
     ("integration.repair_model", SettingKind::Text),
     ("integration.repair_budget_usd", SettingKind::Amount),
@@ -80,6 +84,8 @@ pub const SETTINGS: &[(&str, SettingKind)] = &[
     ("validation.flaky_retries", SettingKind::Count),
     ("scheduler.avoid_overlap", SettingKind::Flag),
     ("scheduler.overlap_max_wait_minutes", SettingKind::Count),
+    ("scheduler.fresh_on_stale_start", SettingKind::Flag),
+    ("scheduler.skip_blocked", SettingKind::Flag),
     ("server.poll_seconds", SettingKind::Count),
     ("accounts.usage_refresh_minutes", SettingKind::Count),
 ];
@@ -191,6 +197,9 @@ pub struct AgentConfig {
     pub max_budget_usd: f64,
     /// Do not start new attempts once this much was spent in the last 24 hours (USD, 0 = none).
     pub daily_budget_usd: f64,
+    /// Dashboard: while the daily budget is reached, show a banner with the spend, what is paused and
+    /// buttons to raise or remove the cap.
+    pub budget_banner: bool,
     /// Where tasks that do not need this machine run: local | cloud (Claude Code on the web or Codex cloud;
     /// needs a GitHub remote). Tasks classified as needing this machine run local.
     pub default_execution: String,
@@ -268,6 +277,16 @@ pub struct IntegrationConfig {
     /// Glob patterns (gitattributes syntax) of append-only files: trains merge them with `merge=union`,
     /// keeping the lines of both sides.
     pub union_files: Vec<String>,
+    /// Suggest (in the doctor command and the Options tab) adding to union_files the files that
+    /// conflicted in trains 2 or more times with both sides only adding lines.
+    pub suggest_union_files: bool,
+    /// Start no new agent runs while more than this many tasks are integrable but not landed, as they
+    /// stack up and cause conflicts (0 = no limit). Ignored when landing is automatic and working.
+    pub max_unlanded: usize,
+    /// Re-integrate without an agent (rebase onto the integration tip) a task a train rejected only for
+    /// a merge conflict, or for a failure that disappears when the task is tested alone; once per
+    /// agent run. Only if that is not possible is the failure reviewed.
+    pub auto_reintegrate: bool,
     /// How accepted trains reach the target branch: manual (you merge them) | push (fast-forward the
     /// base, rebuilding and re-checking the train if the base moved; never forced) | pr (open a pull
     /// request and wait until it is merged or closed).
@@ -297,6 +316,12 @@ pub struct SchedulerConfig {
     pub avoid_overlap: bool,
     /// Longest an overlapping task is held before it starts anyway (minutes, 0 = no limit).
     pub overlap_max_wait_minutes: u64,
+    /// A retry that would keep a branch started without the work of the task's dependencies starts from
+    /// scratch instead (the old work stays in branch forgetrain/prev-<id>).
+    pub fresh_on_stale_start: bool,
+    /// Move a ready task back to the backlog, instead of leaving it queued, when it cannot start because
+    /// a dependency failed, was cancelled or is blocked.
+    pub skip_blocked: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -354,6 +379,7 @@ impl Default for AgentConfig {
             model: String::new(),
             max_budget_usd: 0.0,
             daily_budget_usd: 0.0,
+            budget_banner: true,
             default_execution: "local".into(),
             cloud_environment: String::new(),
             cloud_poll_seconds: 30,
@@ -385,6 +411,9 @@ impl Default for IntegrationConfig {
             review_model: String::new(),
             review_budget_usd: 0.3,
             union_files: vec![],
+            suggest_union_files: true,
+            max_unlanded: 10,
+            auto_reintegrate: true,
             land: "manual".into(),
             auto_merge: false,
             push: false,
@@ -397,7 +426,7 @@ impl Default for IntegrationConfig {
 }
 impl Default for SchedulerConfig {
     fn default() -> Self {
-        Self { avoid_overlap: true, overlap_max_wait_minutes: 120 }
+        Self { avoid_overlap: true, overlap_max_wait_minutes: 120, fresh_on_stale_start: true, skip_blocked: true }
     }
 }
 impl Default for ServerConfig {
@@ -694,6 +723,8 @@ max_budget_usd = 0
 #   spending limit per task over all its attempts (Claude Code only), 0 = none
 daily_budget_usd = 0
 #   stop starting attempts once this was spent in the last 24 hours, 0 = none
+budget_banner = true
+#   dashboard banner while that cap is reached, with buttons to raise or remove it
 default_execution = "local"
 #   local | cloud: where tasks that do not need this machine run (cloud needs a GitHub remote)
 cloud_environment = ""
@@ -753,6 +784,14 @@ review_budget_usd = 0.3
 union_files = []
 #   append-only files whose conflicts trains solve by keeping both sides (merge=union),
 #   e.g. ["CHANGELOG.md", "docs/*backlog*.md"]
+suggest_union_files = true
+#   suggest adding files that conflicted 2+ times with both sides only adding lines
+max_unlanded = 10
+#   no new agent runs while more tasks than this are integrable but not landed (0 = no limit);
+#   ignored while automatic landing works
+auto_reintegrate = true
+#   a task rejected only for a merge conflict, or for a failure it does not have alone, is rebased
+#   for the next train without an agent; reviewed only if that is not possible
 land = "manual"
 #   how accepted trains reach the target branch: manual (you merge them)
 #   | push (fast-forward it; a train is rebuilt and re-checked if it moved; never forced)
@@ -776,6 +815,10 @@ avoid_overlap = true
 #   hold a task expected to touch the same files as a running or unlanded task; start others meanwhile
 overlap_max_wait_minutes = 120
 #   start a held task anyway after this long, 0 = no limit
+fresh_on_stale_start = true
+#   retry from scratch a branch started without the work of the task's dependencies
+skip_blocked = true
+#   move a ready task back to the backlog when a dependency failed or was cancelled
 
 [server]
 bind = "127.0.0.1:7878"

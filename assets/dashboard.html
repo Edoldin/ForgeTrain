@@ -278,6 +278,9 @@ button.help { flex: none; width: 18px; height: 18px; padding: 0; border-radius: 
 .banner { border: 1px solid var(--s-failed); color: var(--s-failed); background: var(--panel); border-radius: 10px; padding: 10px 14px; }
 #banner { position: sticky; top: calc(var(--head-h, 56px) + 48px); z-index: 3; }
 .banner.warn { border-color: var(--s-running); color: var(--ink); background: var(--warn-bg); }
+#savers:not(:empty) { display: grid; gap: 8px; margin-bottom: 12px; }
+#savers .banner { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+#savers .banner span { flex: 1 1 260px; }
 [hidden] { display: none !important; }
 .pulse { animation: pulse 1.4s ease-in-out infinite; }
 @keyframes pulse { 50% { opacity: .35; } }
@@ -304,6 +307,7 @@ button.help { flex: none; width: 18px; height: 18px; padding: 0; border-radius: 
 <main>
   <div class="banner warn" id="offline" hidden></div>
   <div class="banner" id="banner" role="alert" hidden></div>
+  <div id="savers" role="status"></div>
   <div class="view" id="work" role="tabpanel" aria-labelledby="tab-work">
   <div class="counts" id="counts" role="group" aria-label="Filter tasks by status"></div>
   <section aria-labelledby="tasksHead">
@@ -632,6 +636,58 @@ function render(id, html) {
   if (focused) tipElement(focused)?.focus({ preventScroll: true });
 }
 
+// What the automatic token savers are holding back, with the way out.
+function saverBanners(st) {
+  const banners = [], u = st.unlanded;
+  if (u) {
+    const land = st.land === "manual" && u.train ? `<button type="button" class="primary" data-landtrain="${esc(u.train)}" data-base="${esc(st.base)}"${st.train_running ? " disabled" : ""}${tip("", "unlanded-land", `Fast-forward ${st.base} with train ${u.train} (and those it is stacked on). Never forced.`)}>Land</button>` : "";
+    banners.push(`<div class="banner warn"><span><b>${u.count} tasks waiting to land.</b> No new agent run starts while more than ${u.max} wait${st.land === "manual" ? "" : "; automatic landing is failing (see the trains)"}.</span>${land}</div>`);
+  }
+  if (st.budget_paused && st.budget_banner) {
+    banners.push(`<div class="banner warn"><span><b>Daily budget reached:</b> ${money(st.spend.last_24h)} of ${money(st.spend.daily_budget)} spent in the last 24 hours. Paused: new agent runs (${st.counts.ready || 0} ready task(s) waiting) and reviews of failures.</span>` +
+      `<button type="button" data-budget="${st.spend.daily_budget}" data-tip-id="budget-raise">Raise the cap…</button><button type="button" data-budget="remove" data-tip-id="budget-remove">Remove the cap</button></div>`);
+  }
+  return banners.join("");
+}
+
+async function changeBudget(choice) {
+  const name = project;
+  let cap = 0;
+  if (choice !== "remove") {
+    const v = prompt("New daily budget (USD)", String(Number(choice) * 2));
+    if (v === null) return;
+    cap = Number(v);
+    if (!(cap > Number(choice))) { showError(new Error(`Enter an amount above $${choice}.`)); return; }
+  } else if (!confirm("Remove the daily budget? New agent runs start again, with no daily limit.")) return;
+  try { await saveSetting(name, { "agent.daily_budget_usd": cap }); } catch (e) { showError(e); }
+}
+
+function addUnionFile(path) {
+  if (!settings) return;
+  if (changedFields().length) { settingsError("Save or discard your changes first, then add the file."); return; }
+  const list = [...new Set([...settings.values["integration.union_files"], path])];
+  saveSetting(settings.project, { "integration.union_files": list }).catch(e => settingsError(e.message));
+}
+
+// Saves a change made with a button, outside the settings form.
+async function saveSetting(name, changes) {
+  if (saving) return;
+  const query = name ? `?project=${encodeURIComponent(name)}` : "";
+  const st = await api("/api/status" + query);
+  const n = st.active.length;
+  const running = [n ? `${n} running agent(s)` : "", st.train_running ? "the running train" : ""].filter(Boolean).join(" and ");
+  if (running && !confirm(`Saving reloads the project: ${running} will be stopped, and unfinished tasks requeued. Save now?`)) return;
+  saving = true; settingsSeq++; updateSettingsButtons();
+  try {
+    const saved = await api("/api/settings" + query, { method: "POST", body: JSON.stringify(changes) }, SAVE_TIMEOUT_MS);
+    if (settings && settings.project === name && !changedFields().length) {
+      $("settingsFields")._html = null;
+      showSettings(name, saved);
+      $("settingsNote").textContent = "Changes saved to ForgeTrain.toml";
+    }
+  } finally { saving = false; updateSettingsButtons(); loadSettings(); refresh(); }
+}
+
 async function act(id, action, body = {}) {
   // Re-integrating runs git (and fetches the base), which can take a while.
   const timeout = action === "reintegrate" ? LONG_TIMEOUT_MS : TIMEOUT_MS;
@@ -642,7 +698,7 @@ async function act(id, action, body = {}) {
 
 const MENU = {
   ready: ["Queue anyway", "It starts once the tasks it waits for are done"],
-  retry: ["Retry keeping the branch", "The agent continues from its previous work; cheaper"],
+  retry: ["Retry keeping the branch", "The agent continues from its previous work; cheaper. A branch lacking a dependency's work may start over"],
   "retry-fresh": ["Retry from scratch", "Discard its branch and start again"],
   reintegrate: ["Re-integrate", "No agent: rebase the branch on the integration tip, for the next train"],
   cancel: ["Close", "Keep it in the history; it is not retried"],
@@ -663,7 +719,9 @@ function actionsFor(t, waits) {
   if (["failed","cancelled","no_change"].includes(t.status)) {
     // The main button does what the server advises for this failure; the menu has every choice.
     const advice = t.retry || { action: "retry", reason: "run it again" };
-    main.push(b(advice.action, "Retry", `Retry, ${advice.reason.replace(/^re-integrate: /, "by re-integrating: ")}`));
+    // A plain retry starts a stale branch from scratch by itself, keeping its work.
+    const action = advice.action === "retry-fresh" ? "retry" : advice.action;
+    main.push(b(action, "Retry", `Retry, ${advice.reason.replace(/^re-integrate: /, "by re-integrating: ")}`));
     more.push("retry", "retry-fresh");
     if (t.retry?.can_reintegrate) more.push("reintegrate");
   }
@@ -942,7 +1000,8 @@ async function runBulk(action) {
   const tasks = bulkTargets[action];
   const count = (a) => tasks.filter(t => t.retry?.action === a).length;
   const plan = action === "reintegrate" ? `Re-integrate ${tasks.length} task(s) rejected for a merge conflict? No agent runs.`
-    : `Retry ${tasks.length} failed task(s)?\n\n${count("reintegrate")} re-integrated (no agent)\n${count("retry")} retried keeping the branch`;
+    : `Retry ${tasks.length} failed task(s)?\n\n${count("reintegrate")} re-integrated (no agent)\n${count("retry")} retried keeping the branch` +
+      (count("retry-fresh") ? `\n${count("retry-fresh")} retried from scratch (stale branch)` : "");
   if (!tasks.length || !confirm(plan)) return;
   bulkBusy = true; renderTasks();
   try {
@@ -1015,6 +1074,7 @@ async function refresh() {
         (st.accounts_exhausted ? `<span${tip("accountsExhausted", "meta-accounts", st.accounts_exhausted)}><b>all ${esc(st.provider)} accounts are out of usage</b></span>` : "") +
         (st.reports.failed ? `<span${tip("reports", "meta-reports")}><b>${st.reports.failed} ticket report(s) failed</b></span>` : "") +
         (st.shutting_down ? `<span><b>stopping…</b></span>` : ""));
+      render("savers", saverBanners(st));
       document.title = `ForgeTrain · ${st.project || repoName}` + (st.active.length ? ` (${st.active.length} running)` : "");
       activeAgents = projects.reduce((n, p) => n + p.active, 0);
       const tb = $("trainBtn");
@@ -1095,7 +1155,8 @@ function selectProject(name) {
   for (const k of VIEW_KEYS) u.searchParams.delete(k); // the next project has its own filters
   if (name) u.searchParams.set("project", name); else u.searchParams.delete("project");
   history.replaceState(null, "", u);
-  for (const id of ["counts", "tasks", "trains", "events", "meta", "configMeta", "parent"]) $(id)._html = null;
+  for (const id of ["counts", "tasks", "trains", "events", "meta", "configMeta", "parent", "savers"]) $(id)._html = null;
+  $("savers").innerHTML = "";
   resetSettings();
   $("parent").innerHTML = `<option value="">None</option>`; $("dependsOn").value = ""; // ids of the previous project
 }
@@ -1615,6 +1676,7 @@ const SETTING_GROUPS = [
     ["agent.timeout_minutes", "Time limit per run (minutes)", 0],
     ["agent.max_budget_usd", "Budget per task (USD)", 0],
     ["agent.daily_budget_usd", "Daily budget (USD)", 0],
+    ["agent.budget_banner", "Banner when the daily budget is reached"],
     ["agent.default_execution", "Where tasks run by default"],
     ["agent.cloud_environment", "Codex cloud environment"],
   ]],
@@ -1628,6 +1690,9 @@ const SETTING_GROUPS = [
     ["integration.auto_merge", "Auto-merge pull requests"],
     ["integration.isolation", "Finding the culprit"],
     ["integration.union_files", "Append-only files"],
+    ["integration.suggest_union_files", "Suggest append-only files"],
+    ["integration.max_unlanded", "Most tasks waiting to land (0 = no limit)", 0],
+    ["integration.auto_reintegrate", "Re-integrate rejected tasks"],
     ["integration.conflict_repair", "Repair conflicts"],
     ["integration.repair_model", "Repair model"],
     ["integration.repair_budget_usd", "Budget per repair (USD)", 0],
@@ -1642,6 +1707,8 @@ const SETTING_GROUPS = [
     ["scheduler.overlap_max_wait_minutes", "Longest overlap wait (minutes, 0 = no limit)", 0],
     ["project.max_parallel", "Agents at the same time", 1],
     ["integration.auto_train", "Start trains automatically"],
+    ["scheduler.fresh_on_stale_start", "Retry stale branches from scratch"],
+    ["scheduler.skip_blocked", "Unqueue blocked tasks"],
   ]],
   ["Server", [
     ["server.poll_seconds", "Scheduler interval (seconds)", 1],
@@ -1710,10 +1777,13 @@ function updateSettingsButtons() {
 }
 
 function showSettings(name, s) {
-  settings = { project: name, values: s.values, options: s.options, help: s.help || {} };
+  const found = s.union_suggestions || [];
+  settings = { project: name, values: s.values, options: s.options, help: s.help || {}, union_suggestions: found };
+  const suggested = found.map(f => `<div class="row small" style="align-items:center"><span><span class="mono">${esc(f.path)}</span> conflicted ${f.conflicts} times, both sides only adding lines.</span><button type="button" data-union="${esc(f.path)}"${tip("", `union-add-${f.path}`, "Add it to the append-only files and save.")}>Add</button></div>`).join("");
+  const field = (f) => settingField(f, s.values[f[0]], s.options[f[0]], settings.help[f[0]]) + (f[0] === "integration.union_files" ? suggested : "");
   $("settingsTitle").textContent = name ? `Settings · ${name}` : "Settings";
   render("settingsFields", settingGroups(s.values).map(([group, fields]) =>
-    `<fieldset><legend>${group}</legend>${fields.map(f => settingField(f, s.values[f[0]], s.options[f[0]], settings.help[f[0]])).join("")}</fieldset>`).join(""));
+    `<fieldset><legend>${group}</legend>${fields.map(field).join("")}</fieldset>`).join(""));
   updateSettingsButtons();
 }
 
@@ -1911,7 +1981,7 @@ $("legendClose").onclick = () => $("legendDlg").close();
 document.addEventListener("click", (ev) => {
   // Close an open action menu when clicking elsewhere.
   document.querySelectorAll("details.menu[open]").forEach(m => { if (!m.contains(ev.target)) m.open = false; });
-  const el = ev.target.closest("[data-act],[data-log],[data-trainlog],[data-droptrain],[data-filter],[data-chip],[data-showall],[data-project],[data-acct],[data-install],[data-github],[data-copy],[data-epic],[data-edit],[data-remote],[data-landtrain],[data-bulk]");
+  const el = ev.target.closest("[data-act],[data-log],[data-trainlog],[data-droptrain],[data-filter],[data-chip],[data-showall],[data-project],[data-acct],[data-install],[data-github],[data-copy],[data-epic],[data-edit],[data-remote],[data-landtrain],[data-bulk],[data-budget],[data-union]");
   if (!el) return;
   if (el.dataset.epic) { toggleEpic(el.dataset.epic); return; }
   if (el.dataset.copy) { copyText(el.dataset.copy).then(() => { el.textContent = "copied"; setTimeout(() => el.textContent = "copy", 1500); }).catch(() => {}); return; }
@@ -1956,6 +2026,8 @@ document.addEventListener("click", (ev) => {
     return;
   }
   if (el.dataset.bulk) { runBulk(el.dataset.bulk); return; }
+  if (el.dataset.budget) { changeBudget(el.dataset.budget); return; }
+  if (el.dataset.union) { addUnionFile(el.dataset.union); return; }
   if (el.dataset.landtrain) {
     const id = el.dataset.landtrain;
     if (confirm(`Land train ${id}? ${el.dataset.base} is fast-forwarded to it (and the trains it is stacked on land first).`))

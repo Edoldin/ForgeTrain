@@ -182,6 +182,18 @@ impl Graph {
         deps.iter().all(|d| is_done(&self.status(d)) && !self.integrating(d))
     }
 
+    /// The dependencies of `id` that cannot get done as things are: failed, cancelled, blocked, or
+    /// waiting for something that is.
+    pub fn blocking_dependencies(&mut self, id: &str) -> Vec<String> {
+        let deps = self.nodes.get(id).map(|n| n.depends_on.clone()).unwrap_or_default();
+        deps.into_iter()
+            .filter(|d| {
+                let (status, stuck) = self.eval(d);
+                stuck || is_bad(&status)
+            })
+            .collect()
+    }
+
     /// Progress of a container; None for other tasks.
     pub fn progress(&mut self, id: &str) -> Option<Progress> {
         let ids = self.children.get(id)?.clone();

@@ -43,6 +43,8 @@ max_budget_usd = 0
 #   spending limit per task over all its attempts (Claude Code only), 0 = none
 daily_budget_usd = 0
 #   stop starting attempts once this was spent in the last 24 hours, 0 = none
+budget_banner = true
+#   dashboard banner while that cap is reached, with buttons to raise or remove it
 default_execution = "local"
 #   local | cloud: where tasks that do not need this machine run (cloud needs a GitHub remote)
 cloud_environment = ""
@@ -102,6 +104,14 @@ review_budget_usd = 0.3
 union_files = []
 #   append-only files whose conflicts trains solve by keeping both sides (merge=union),
 #   e.g. ["CHANGELOG.md", "docs/*backlog*.md"]
+suggest_union_files = true
+#   suggest adding files that conflicted 2+ times with both sides only adding lines
+max_unlanded = 10
+#   no new agent runs while more tasks than this are integrable but not landed (0 = no limit);
+#   ignored while automatic landing works
+auto_reintegrate = true
+#   a task rejected only for a merge conflict, or for a failure it does not have alone, is rebased
+#   for the next train without an agent; reviewed only if that is not possible
 land = "manual"
 #   how accepted trains reach the target branch: manual (you merge them)
 #   | push (fast-forward it; a train is rebuilt and re-checked if it moved; never forced)
@@ -125,6 +135,10 @@ avoid_overlap = true
 #   hold a task expected to touch the same files as a running or unlanded task; start others meanwhile
 overlap_max_wait_minutes = 120
 #   start a held task anyway after this long, 0 = no limit
+fresh_on_stale_start = true
+#   retry from scratch a branch started without the work of the task's dependencies
+skip_blocked = true
+#   move a ready task back to the backlog when a dependency failed or was cancelled
 
 [server]
 bind = "127.0.0.1:7878"

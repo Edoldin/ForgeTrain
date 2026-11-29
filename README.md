@@ -375,6 +375,11 @@ only ever fast-forwarded, and if it moved, the train is rebuilt on it and checke
 cannot land stays `passed` or `partial` and records why. Landed branches are deleted only with
 `delete_merged_branches = true`; otherwise [clean them up](#retrying-re-integrating-and-cleaning-up) later.
 
+Candidates that pile up unlanded tend to conflict. While more than `integration.max_unlanded` (10;
+0 = no limit) tasks are `integrable`, no new agent run starts, by the server or `forgetrain run`, and the
+dashboard shows "N tasks waiting to land" with a **Land** button. With `land = "push"` or `"pr"` the limit
+is ignored unless a waiting candidate failed to land (or to be set to auto-merge).
+
 Restarting is safe. If the server dies, tasks left `running` are requeued on the next start. On
 `forgetrain stop`, Ctrl+C or a service stop, running agents are stopped and their tasks go back to `ready`.
 
@@ -389,7 +394,9 @@ A failed or cancelled task can be tried again in three ways:
 | `forgetrain task retry ID --fresh` | The branch and worktree (and any work waiting to be ported) are discarded and the task starts from scratch. |
 
 `forgetrain task retry ID --smart` (the **Retry** button) chooses: re-integration for merge-conflict
-rejections, otherwise keeping the branch. `task retry --all-failed` does that for every failed task and
+rejections, otherwise keeping the branch. A retry that would keep a **stale** branch, one started without
+the work of the task's dependencies that a new run would get, starts from scratch instead
+(`scheduler.fresh_on_stale_start`, on by default); its commits stay in `forgetrain/prev-<id>`. `task retry --all-failed` does that for every failed task and
 `task reintegrate --all-conflicts` re-integrates those rejected for a conflict; the dashboard offers both
 for the failed tasks currently listed.
 
@@ -433,6 +440,10 @@ current base and answers `FORGETRAIN: NO_CHANGE` with the commit otherwise.
 
 - A ready task waits, without failing, until every task it depends on is `integrable`, `merged` or
   `no_change`. Among the tasks that can start, the order is still priority, then creation.
+- A ready task that cannot start because a dependency failed, was cancelled or is blocked goes **back to
+  the backlog** with a `skipped` event, even if you queued it by hand (`scheduler.skip_blocked`, on by
+  default). The server checks before starting tasks, `forgetrain run` when it begins. Queue it again once
+  the dependency is fixed. Tasks waiting for unfinished or backlog dependencies stay queued.
 - A task with subtasks is a **container**: no agent ever runs for it, and its stored status stays where
   you put it (normally `backlog` or `ready`). A task that is `running`, `completed`, `integrable` or
   `merged` cannot get its first subtask.
@@ -456,7 +467,7 @@ current base and answers `FORGETRAIN: NO_CHANGE` with the commit otherwise.
   `chain = false` an `integrable` dependency is not yet part of the base a dependent starts from.
 - **Checked before every run.** No agent starts on code that lacks the work of the task's dependencies. A
   task whose integration tip does not have it waits (shown as "waiting: needs the work of 1a2b3c4d…"). A
-  branch started without it is first rebased onto the tip; if it has nothing to rebase it starts again from
+  branch started without it that is still there at run time (see `fresh_on_stale_start` for retries) is first rebased onto the tip; if it has nothing to rebase it starts again from
   there, and if its commits do not rebase (conflicts, merge commits) the new attempt
   [ports them](#merge-conflicts).
 
@@ -502,6 +513,17 @@ Redoing a task costs a full agent run, so a train first tries to solve conflicts
   Only use it for files where that is always right. The rules apply to train merges only (through
   `core.attributesFile`); a `merge` attribute set for the same file in `.gitattributes` or
   `.git/info/attributes` takes precedence.
+
+  A file that conflicted in trains 2 or more times, every time with both sides only adding lines, is
+  **suggested** for this list by `forgetrain doctor` and under the setting in the dashboard's Options,
+  with a one-click **Add** (`suggest_union_files`, on by default).
+
+**Re-integration first** (`auto_reintegrate`, on by default). A task a train rejects only for a merge
+conflict, or for a check that passes when the task is tested alone on top of the train's starting point
+(an interaction with the batch, or a flaky check), is [re-integrated](#retrying-re-integrating-and-cleaning-up)
+without an agent: if its branch rebases cleanly, it is `completed` again for the next train. This happens
+once per agent run; if it is not possible, or the task is rejected again, what follows applies. Testing a
+task alone costs one more run of the failed check.
 
 What remains is handled according to what the task conflicts with:
 
@@ -675,6 +697,7 @@ prompt_file = ""                     # more prompt text from a file in the repo
 model = "opus"                       # default model (empty = the agent's default)
 max_budget_usd = 5                   # per task, over all attempts (0 = no limit)
 daily_budget_usd = 100               # no new attempts once this was spent in 24h
+budget_banner = true                 # dashboard banner at that cap, to raise or remove it
 default_execution = "local"          # local | cloud, for tasks that do not need this machine
 cloud_environment = ""               # Codex cloud environment id (Codex only)
 cloud_poll_seconds = 30              # how often a cloud session is checked
@@ -710,6 +733,9 @@ review_model = ""                    # empty = the cheapest model of the agent p
 review_budget_usd = 0.3              # spending limit of one review, 0 = none
 union_files = []                     # append-only files merged keeping both sides, e.g.
                                      # ["CHANGELOG.md", "docs/*backlog*.md"]
+suggest_union_files = true           # suggest files that keep conflicting by additions only
+max_unlanded = 10                    # pause new runs while more tasks wait to land, 0 = no limit
+auto_reintegrate = true              # rebase conflict-only or passes-alone rejections without an agent
 land = "manual"                      # manual | push (fast-forward the target) | pr (wait for the merge)
 auto_merge = false                   # land = "pr": merge each pull request once its checks pass
 push = false                         # push candidate branches only; never updates the target
@@ -721,6 +747,8 @@ create_pr = false                    # shorthand for delivery through the built-
 [scheduler]
 avoid_overlap = true                 # hold a task touching the same files as running or unlanded work
 overlap_max_wait_minutes = 120       # start it anyway after this long, 0 = no limit
+fresh_on_stale_start = true          # retry stale branches (missing dependency work) from scratch
+skip_blocked = true                  # unqueue tasks behind a failed or cancelled dependency
 
 [server]
 bind = "127.0.0.1:7878"               # used by the repository that starts the server; others join it
@@ -804,8 +832,8 @@ All endpoints are JSON. Send `Authorization: Bearer <token>` when a token is con
 
 | | |
 |---|---|
-| `GET /api/status` | Counts, running tasks, config summary |
-| `GET /api/settings` | Editable settings of the project (`values`, keyed `table.key`: `project.max_parallel`, `project.keep_worktrees`, `agent.provider`, `agent.model`, `agent.permissions`, `agent.timeout_minutes`, `agent.max_budget_usd`, `agent.daily_budget_usd`, `agent.default_execution`, `agent.cloud_environment`, `integration.max_batch`, `integration.auto_train`, `integration.isolation`, `integration.chain`, `integration.land`, `integration.auto_merge`, `integration.union_files` (a list), `integration.conflict_repair`, `integration.repair_model`, `integration.repair_budget_usd`, `integration.mid_model`, `integration.second_repair_budget_usd`, `integration.review`, `integration.review_model`, `integration.review_budget_usd`, `validation.flaky_retries`, `scheduler.avoid_overlap`, `scheduler.overlap_max_wait_minutes`, `server.poll_seconds`, `accounts.usage_refresh_minutes`) and the allowed `options` of enumerations |
+| `GET /api/status` | Counts, running tasks, config summary; `unlanded` (`{count, max, train, reason}`) while `integration.max_unlanded` pauses new runs, `budget_paused` at the daily budget |
+| `GET /api/settings` | Editable settings of the project (`values`, keyed `table.key`: `project.max_parallel`, `project.keep_worktrees`, `agent.provider`, `agent.model`, `agent.permissions`, `agent.timeout_minutes`, `agent.max_budget_usd`, `agent.daily_budget_usd`, `agent.budget_banner`, `agent.default_execution`, `agent.cloud_environment`, `integration.max_batch`, `integration.auto_train`, `integration.isolation`, `integration.chain`, `integration.land`, `integration.auto_merge`, `integration.union_files` (a list), `integration.suggest_union_files`, `integration.max_unlanded`, `integration.auto_reintegrate`, `integration.conflict_repair`, `integration.repair_model`, `integration.repair_budget_usd`, `integration.mid_model`, `integration.second_repair_budget_usd`, `integration.review`, `integration.review_model`, `integration.review_budget_usd`, `validation.flaky_retries`, `scheduler.avoid_overlap`, `scheduler.overlap_max_wait_minutes`, `scheduler.fresh_on_stale_start`, `scheduler.skip_blocked`, `server.poll_seconds`, `accounts.usage_refresh_minutes`) and the allowed `options` of enumerations; `union_suggestions` lists `{path, conflicts}` worth adding to `integration.union_files` |
 | `POST /api/settings` `{"project.max_parallel": 3, ...}` | Change any of those settings: validated (400 if invalid), written to `ForgeTrain.toml` keeping comments, and applied by reloading the project; its running tasks are requeued |
 | `GET /api/tasks[?status=S]`, `POST /api/tasks` `{title, description, ready, parent_id?, depends_on?, execution?}` | List (with `parent_id`, `depends_on`, `execution`, `execution_reason`, `ran_on`, `ran_reason`; epics add `derived_status`, `progress`) / add |
 | `GET /api/tasks/{id}`, `GET /api/tasks/{id}/log` | Details + events / log text |

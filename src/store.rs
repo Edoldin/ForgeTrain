@@ -40,6 +40,8 @@ pub struct NewSubtask {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Recovery {
+    /// Agent run (`attempts`) whose rejected work was re-integrated automatically.
+    pub reintegrated_run: Option<i64>,
     /// Reviews since the user last retried the task.
     pub reviews: u32,
     /// A review already had the checks run again.
@@ -536,6 +538,9 @@ impl Store {
                 model TEXT, cost_usd REAL NOT NULL, created_at TEXT NOT NULL);
              CREATE INDEX IF NOT EXISTS idx_costs_time ON costs(created_at);
              CREATE INDEX IF NOT EXISTS idx_tasks_parent ON tasks(parent_id);
+             CREATE TABLE IF NOT EXISTS conflicts (
+                path TEXT NOT NULL, head TEXT NOT NULL, task_id TEXT NOT NULL, additive INTEGER NOT NULL,
+                created_at TEXT NOT NULL, PRIMARY KEY(path, head));
              CREATE TABLE IF NOT EXISTS task_deps (
                 task_id TEXT NOT NULL, depends_on TEXT NOT NULL, PRIMARY KEY(task_id, depends_on));",
         )?;
@@ -710,6 +715,47 @@ impl Store {
             .into_iter()
             .filter(|t| !graph.is_container(&t.id) && graph.dependencies_satisfied(&t.id) && !self.is_splitting(&t.id))
             .collect())
+    }
+
+    /// Ready tasks that cannot start because a dependency failed, was cancelled or is blocked, each
+    /// with those dependencies.
+    pub fn blocked_ready(&self) -> Result<Vec<(String, Vec<String>)>> {
+        let ready = self.tasks(Some("ready"))?;
+        if ready.iter().all(|t| t.depends_on.is_empty()) {
+            return Ok(vec![]);
+        }
+        let mut graph = load_graph(&self.conn()?)?;
+        let mut blocked = vec![];
+        for t in ready {
+            let deps = graph.blocking_dependencies(&t.id);
+            if !deps.is_empty() && !graph.is_container(&t.id) {
+                blocked.push((t.id, deps));
+            }
+        }
+        Ok(blocked)
+    }
+
+    /// Record that the work `head` of a task conflicted on `path` in a train; `additive` when both
+    /// sides only added lines there. The same work counts once per file.
+    pub fn add_conflict(&self, path: &str, head: &str, task: &str, additive: bool) -> Result<()> {
+        self.conn()?.execute(
+            "INSERT OR IGNORE INTO conflicts(path,head,task_id,additive,created_at) VALUES(?1,?2,?3,?4,?5)",
+            params![path, head, task, additive, now()],
+        )?;
+        Ok(())
+    }
+
+    /// Files that conflicted at least `min` times, always with both sides only adding lines, with the
+    /// number of conflicts, most frequent first.
+    pub fn additive_conflicts(&self, min: i64) -> Result<Vec<(String, i64)>> {
+        Ok(self
+            .conn()?
+            .prepare(
+                "SELECT path, COUNT(*) FROM conflicts GROUP BY path HAVING COUNT(*) >= ?1 AND MIN(additive) = 1
+                 ORDER BY COUNT(*) DESC, path",
+            )?
+            .query_map([min], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
     /// Fill in `derived_status` and `progress` of the epics among `tasks`.
