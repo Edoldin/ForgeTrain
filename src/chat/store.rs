@@ -369,8 +369,13 @@ impl Store {
         Ok(())
     }
 
-    /// Remove the messages after `message`.
+    /// Remove the messages after `message`; what they proposed can no longer be confirmed.
     pub fn truncate_conversation(&self, conversation: &str, message: i64) -> Result<()> {
+        self.conn()?.execute(
+            "UPDATE chat_actions SET status='rejected', error='the answer proposing it was replaced', decided_at=?3
+             WHERE conversation_id=?1 AND message_id>?2 AND status='pending'",
+            params![conversation, message, now()],
+        )?;
         self.conn()?
             .execute("DELETE FROM messages WHERE conversation_id=?1 AND id>?2", params![conversation, message])?;
         Ok(())
@@ -403,6 +408,12 @@ impl Store {
         let mut c = self.conn()?;
         let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute("DELETE FROM messages WHERE conversation_id=?1", [id])?;
+        tx.execute("DELETE FROM chat_actions WHERE conversation_id=?1", [id])?;
+        tx.execute(
+            "DELETE FROM artifact_versions WHERE artifact_id IN (SELECT id FROM artifacts WHERE conversation_id=?1)",
+            [id],
+        )?;
+        tx.execute("DELETE FROM artifacts WHERE conversation_id=?1", [id])?;
         tx.execute("DELETE FROM conversations WHERE id=?1", [id])?;
         tx.commit()?;
         Ok(())
@@ -410,6 +421,11 @@ impl Store {
 
     /// Close the answers a server that went away left unfinished.
     pub fn recover_chats(&self) -> Result<usize> {
+        self.conn()?.execute(
+            "UPDATE chat_actions SET status='error', error='interrupted by a server restart', decided_at=?1
+             WHERE status='applying'",
+            [now()],
+        )?;
         Ok(self.conn()?.execute(
             "UPDATE messages SET status=?1, error='interrupted by a server restart', finished_at=?2 WHERE status=?3",
             params![STOPPED, now(), RUNNING],

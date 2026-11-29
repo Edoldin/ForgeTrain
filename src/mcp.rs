@@ -95,6 +95,122 @@ fn tools() -> Value {
     ])
 }
 
+/// Tools that change the project: in a chat they only propose the change.
+const CHANGES: [&str; 4] =
+    ["forgetrain_add_task", "forgetrain_task_action", "forgetrain_split_task", "forgetrain_import_tickets"];
+/// Changes only offered in a chat, where the user confirms them.
+const CHAT_CHANGES: [&str; 3] = ["forgetrain_create_tasks", "forgetrain_change_settings", "forgetrain_start_train"];
+
+/// The tools of the server run for a chat conversation: those of [`tools`], the changing ones as
+/// proposals, and the chat's own.
+fn chat_tools() -> Value {
+    let mut list = tools();
+    let task = json!({
+        "type": "object",
+        "properties": {
+            "key": { "type": "string", "description": "Name other tasks of this call use in depends_on" },
+            "title": { "type": "string" },
+            "description": { "type": "string" },
+            "depends_on": { "type": "array", "items": { "type": "string" }, "description": "Keys of tasks of this call, or ids of existing tasks" },
+            "labels": { "type": "array", "items": { "type": "string" } },
+            "model": { "type": "string" },
+            "max_budget_usd": { "type": "number" },
+            "priority": { "type": "integer" },
+            "execution": { "type": "string", "enum": ["local", "cloud", "auto"] }
+        },
+        "required": ["title"]
+    });
+    let own = json!([
+        {
+            "name": "artifact_write",
+            "description": "Create or update a document shown beside the chat. Writing an existing title adds a new version; pass the whole content.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "title": { "type": "string" },
+                    "kind": { "type": "string", "enum": crate::chat::artifacts::KINDS },
+                    "content": { "type": "string" },
+                    "language": { "type": "string", "description": "For kind code: the programming language" }
+                },
+                "required": ["title", "kind", "content"]
+            }
+        },
+        {
+            "name": "artifact_read",
+            "description": "Read an artifact of this conversation (by id or title; the latest version unless version is given). Without id, list them.",
+            "inputSchema": { "type": "object", "properties": { "id": { "type": "string" }, "version": { "type": "integer" } } }
+        },
+        {
+            "name": "forgetrain_create_tasks",
+            "description": "Create several tasks at once, optionally as the subtasks of a new epic or of an existing task, with dependencies between them: use it to turn a plan into tasks.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "epic": task,
+                    "tasks": { "type": "array", "items": task },
+                    "parent_id": { "type": "string", "description": "Existing task the new ones are subtasks of" },
+                    "ready": { "type": "boolean", "description": "Queue them for execution (default false: backlog)" },
+                    "artifact": { "type": "string", "description": "Id or title of the plan artifact they come from" }
+                },
+                "required": ["tasks"]
+            }
+        },
+        {
+            "name": "forgetrain_change_settings",
+            "description": "Change settings in ForgeTrain.toml, keyed table.key (such as project.max_parallel or validation.task). The user sees the diff.",
+            "inputSchema": { "type": "object", "properties": { "changes": { "type": "object" } }, "required": ["changes"] }
+        },
+        {
+            "name": "forgetrain_start_train",
+            "description": "Start an integration train of the checked tasks.",
+            "inputSchema": { "type": "object", "properties": { "batch": { "type": "integer" } } }
+        }
+    ]);
+    if let (Some(list), Some(own)) = (list.as_array_mut(), own.as_array()) {
+        list.extend(own.iter().cloned());
+        for tool in list.iter_mut() {
+            let name = tool["name"].as_str().unwrap_or_default();
+            if CHANGES.contains(&name) || CHAT_CHANGES.contains(&name) {
+                let about = tool["description"].as_str().unwrap_or_default();
+                tool["description"] = json!(format!(
+                    "{about} In this chat it only proposes the action: nothing changes until the user confirms it in the UI."
+                ));
+            }
+        }
+    }
+    list
+}
+
+/// The tools that behave differently in a chat conversation.
+fn chat_call(engine: &Engine, chat: &str, name: &str, args: &Value) -> Option<Result<String>> {
+    let s = |k: &str| args.get(k).and_then(Value::as_str);
+    Some(match name {
+        "artifact_write" => (|| {
+            let (Some(title), Some(kind), Some(content)) = (s("title"), s("kind"), s("content")) else {
+                return Err(anyhow!("title, kind and content are required"));
+            };
+            let (a, version) = engine.artifact_write(chat, title, kind, content, s("language"))?;
+            Ok(format!("Wrote artifact {} version {version}: {}", a.id, a.title))
+        })(),
+        "artifact_read" => (|| match s("id") {
+            Some(id) => {
+                let a = engine.artifact_show(chat, id, args.get("version").and_then(Value::as_i64))?;
+                Ok(format!("{} [{}, version {}]\n\n{}", a.artifact.title, a.kind, a.version, a.content))
+            }
+            None => Ok(serde_json::to_string_pretty(&engine.store.artifacts(chat)?)?),
+        })(),
+        _ if CHANGES.contains(&name) || CHAT_CHANGES.contains(&name) => {
+            engine.chat_propose(chat, name, args).map(|a| {
+                format!(
+                    "Proposed action {}: {}. Nothing has changed yet: the user has to confirm it in the chat.",
+                    a.id, a.summary
+                )
+            })
+        }
+        _ => return None,
+    })
+}
+
 fn call(engine: &Engine, name: &str, args: &Value) -> Result<String> {
     let s = |k: &str| args.get(k).and_then(Value::as_str).map(str::to_string);
     let pretty = |v: Value| serde_json::to_string_pretty(&v).unwrap_or_default();
@@ -210,7 +326,7 @@ fn call(engine: &Engine, name: &str, args: &Value) -> Result<String> {
     }
 }
 
-fn handle(engine: &Engine, msg: &Value) -> Option<Value> {
+fn handle(engine: &Engine, chat: Option<&str>, msg: &Value) -> Option<Value> {
     let id = msg.get("id").cloned();
     let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
     let params = msg.get("params").cloned().unwrap_or(Value::Null);
@@ -223,11 +339,12 @@ fn handle(engine: &Engine, msg: &Value) -> Option<Value> {
             "instructions": "ForgeTrain runs coding agents on queued tasks in isolated git worktrees, validates them and integrates passing work into candidate branches. Use forgetrain_add_task for well-scoped, independent tasks."
         })),
         "ping" => Ok(json!({})),
-        "tools/list" => Ok(json!({ "tools": tools() })),
+        "tools/list" => Ok(json!({ "tools": if chat.is_some() { chat_tools() } else { tools() } })),
         "tools/call" => {
             let name = params.get("name").and_then(Value::as_str).unwrap_or("");
             let args = params.get("arguments").cloned().unwrap_or(json!({}));
-            Ok(match call(engine, name, &args) {
+            let result = chat.and_then(|c| chat_call(engine, c, name, &args));
+            Ok(match result.unwrap_or_else(|| call(engine, name, &args)) {
                 Ok(text) => json!({ "content": [{ "type": "text", "text": text }], "isError": false }),
                 Err(e) => json!({ "content": [{ "type": "text", "text": format!("Error: {e:#}") }], "isError": true }),
             })
@@ -240,7 +357,13 @@ fn handle(engine: &Engine, msg: &Value) -> Option<Value> {
     })
 }
 
-pub fn serve_stdio(root: &Path) -> Result<()> {
+/// `chat`: the conversation the server runs for. Changes are then only proposed.
+pub fn serve_stdio(root: &Path, chat: Option<&str>) -> Result<()> {
+    // Also set for every process of a chat run, so that no other registration of this server gets
+    // around the confirmation.
+    let env = std::env::var("FORGETRAIN_CHAT_ID").ok().filter(|v| !v.is_empty());
+    let chat = chat.map(str::to_string).or(env);
+    let chat = chat.as_deref();
     let engine = Engine::open(root)?;
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout();
@@ -251,10 +374,10 @@ pub fn serve_stdio(root: &Path) -> Result<()> {
         }
         let reply = match serde_json::from_str::<Value>(&line) {
             Ok(Value::Array(batch)) => {
-                let out: Vec<Value> = batch.iter().filter_map(|m| handle(&engine, m)).collect();
+                let out: Vec<Value> = batch.iter().filter_map(|m| handle(&engine, chat, m)).collect();
                 if out.is_empty() { None } else { Some(Value::Array(out)) }
             }
-            Ok(msg) => handle(&engine, &msg),
+            Ok(msg) => handle(&engine, chat, &msg),
             Err(e) => {
                 Some(json!({ "jsonrpc": "2.0", "id": null, "error": { "code": -32700, "message": e.to_string() } }))
             }

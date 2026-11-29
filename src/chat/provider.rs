@@ -100,11 +100,14 @@ pub struct Invocation<'a> {
     /// This program and the repository, for the MCP server.
     pub exe: &'a str,
     pub root: &'a str,
+    /// The conversation answered: its tools write artifacts and propose actions there.
+    pub conversation: &'a str,
 }
 
 /// The MCP configuration Claude Code reads with `--mcp-config`.
-pub fn mcp_config(exe: &str, root: &str) -> Value {
-    json!({ "mcpServers": { MCP_NAME: { "command": exe, "args": ["--repo", root, "mcp"] } } })
+pub fn mcp_config(exe: &str, root: &str, conversation: &str) -> Value {
+    let args = ["--repo", root, "mcp", "--chat", conversation];
+    json!({ "mcpServers": { MCP_NAME: { "command": exe, "args": args } } })
 }
 
 /// Arguments of one run answering a message, with the model and budget of `limits`.
@@ -174,7 +177,7 @@ pub fn args(cfg: &AgentConfig, run: &Invocation, limits: &RunLimits) -> Vec<Stri
             let server = format!("mcp_servers.{MCP_NAME}");
             for (key, value) in [
                 ("command", json!(run.exe)),
-                ("args", json!(["--repo", run.root, "mcp"])),
+                ("args", json!(["--repo", run.root, "mcp", "--chat", run.conversation])),
                 ("env_vars", json!(["FORGETRAIN_HOME"])),
                 // Nobody can approve calls in a chat run.
                 ("default_tools_approval_mode", json!("approve")),
@@ -475,6 +478,7 @@ mod tests {
             mcp_file: Path::new("mcp.json"),
             exe: "/bin/forgetrain",
             root: "/repo",
+            conversation: "c1",
         }
     }
 
@@ -517,7 +521,10 @@ mod tests {
         assert!(has(&a, &["-c", "sandbox_mode=\"read-only\""]) && has(&a, &["-m", "m"]), "{a:?}");
         assert!(a.iter().any(|x| x == "--search") && !a.iter().any(|x| x.contains("danger")), "{a:?}");
         assert!(!a.iter().any(|x| x == "--sandbox"), "{a:?}");
-        assert!(a.iter().any(|x| x == "mcp_servers.forgetrain.args=[\"--repo\",\"/repo\",\"mcp\"]"), "{a:?}");
+        assert!(
+            a.iter().any(|x| x == "mcp_servers.forgetrain.args=[\"--repo\",\"/repo\",\"mcp\",\"--chat\",\"c1\"]"),
+            "{a:?}"
+        );
 
         let a = args(&c, &invocation(true, Session::New("x")), &RunLimits::default());
         assert!(!a.iter().any(|x| x == "resume" || x == "x"), "{a:?}");

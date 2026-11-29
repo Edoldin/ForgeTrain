@@ -160,7 +160,11 @@ pub enum Commands {
         command: TokenCommands,
     },
     /// Run as an MCP server on stdio (for Claude Code, Codex, Cursor...)
-    Mcp,
+    Mcp {
+        /// Serve a chat conversation: changes are proposed for the user to confirm
+        #[arg(long)]
+        chat: Option<String>,
+    },
     /// Start the server automatically when you log in
     Service {
         #[command(subcommand)]
@@ -480,7 +484,7 @@ pub fn main(cli: Cli) -> Result<()> {
     let root = repo_root(cli.repo.as_deref())?;
     match cli.command {
         Commands::Init { .. } | Commands::Remote { .. } | Commands::Token { .. } => unreachable!(),
-        Commands::Mcp => mcp::serve_stdio(&root),
+        Commands::Mcp { chat } => mcp::serve_stdio(&root, chat.as_deref()),
         Commands::Task { command } => {
             task(&root, command)?;
             if let Ok(e) = Engine::open(&root) {
@@ -1390,6 +1394,8 @@ pub fn spawn_server(
     let log = procs::open_log(&log_path)?;
     let mut cmd = std::process::Command::new(exe);
     cmd.arg("--repo").arg(root).args(["serve", "--foreground"]);
+    // A server started by a chat tool is no part of that conversation, nor are its agents.
+    cmd.env_remove("FORGETRAIN_CHAT_ID");
     if let Some(p) = previous {
         cmd.arg("--previous-bind").arg(p.to_string());
     }

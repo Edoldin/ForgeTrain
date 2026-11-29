@@ -11,6 +11,7 @@ use std::fmt::Write;
 /// Most open tasks and trains listed.
 const TASKS_LISTED: usize = 40;
 const TRAINS_LISTED: usize = 5;
+const ACTIONS_LISTED: usize = 20;
 /// Longest transcript replayed to a new session, in characters; the oldest messages go first.
 const TRANSCRIPT_MAX: usize = 60_000;
 
@@ -23,6 +24,21 @@ fn one_line(text: &str, max: usize) -> String {
 }
 
 impl Engine {
+    /// The actions proposed in a conversation and what became of them.
+    pub(super) fn chat_decisions(&self, conversation: &str) -> Result<String> {
+        let actions = self.store.chat_actions(conversation)?;
+        if actions.is_empty() {
+            return Ok(String::new());
+        }
+        let mut out = String::from("\n## Actions of this conversation\n");
+        for a in actions.iter().skip(actions.len().saturating_sub(ACTIONS_LISTED)) {
+            let how = a.result.as_deref().or(a.error.as_deref()).unwrap_or_default();
+            let _ = writeln!(out, "- [{}] {} {}", a.status, one_line(&a.summary, 160), one_line(how, 200));
+        }
+        out.push('\n');
+        Ok(out)
+    }
+
     /// The project context given to the agent of `conversation`.
     pub(super) fn chat_context(&self, conversation: &Conversation) -> Result<String> {
         let cfg = &*self.cfg;
@@ -50,11 +66,22 @@ impl Engine {
         if provider::has_tools(&cfg.agent.provider) {
             let _ = writeln!(
                 out,
-                "Use the tools of the \"{MCP_NAME}\" MCP server to create, edit, split and queue tasks and epics \
-                 and to read task logs and trains; they are allowed also while read-only. Change tasks only when \
-                 the user asks for it."
+                "Use the tools of the \"{MCP_NAME}\" MCP server to create, edit, split and queue tasks and epics, \
+                 change settings, start trains and read task logs and trains; they are allowed also while read-only. \
+                 Change the project only when the user asks for it. In this chat such tools only PROPOSE an action: \
+                 the user confirms or rejects it in the UI, so never say it happened before it is listed as applied. \
+                 Write documents, plans, specs, HTML previews, Mermaid or SVG diagrams and longer code snippets \
+                 with artifact_write (the same title makes a new version)."
             );
         }
+        let artifacts = self.store.artifacts(&conversation.id)?;
+        if !artifacts.is_empty() {
+            out.push_str("\n## Artifacts of this conversation (read them with artifact_read)\n");
+            for a in artifacts {
+                let _ = writeln!(out, "- {} [{}, version {}] {}", a.id, a.kind, a.versions.len(), a.title);
+            }
+        }
+        out.push_str(&self.chat_decisions(&conversation.id)?);
 
         out.push_str("\n## Configuration (ForgeTrain.toml)\n");
         let or_default = |s: &str| if s.trim().is_empty() { "(default)".to_string() } else { s.trim().to_string() };

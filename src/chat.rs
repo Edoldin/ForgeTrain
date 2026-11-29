@@ -3,7 +3,10 @@
 //! allows edits, which then happen in its own worktree. The answer is saved as it arrives and
 //! published as [`ChatEvent`]s that the server streams to the browser.
 
+pub mod actions;
+pub mod artifacts;
 mod context;
+mod mermaid;
 mod provider;
 pub mod store;
 
@@ -27,6 +30,8 @@ use store::{Conversation, DONE, FAILED, Message, RUNNING, STOPPED, SessionRef};
 use tokio::sync::watch;
 
 const AUTO: &str = "auto";
+/// Longest part of a message quoted to ask for its plan, in characters.
+const PLAN_QUOTE_MAX: usize = 20_000;
 const NEW_TITLE: &str = "New conversation";
 const TITLE_MAX: usize = 60;
 /// Longest message accepted, in bytes.
@@ -425,6 +430,79 @@ impl Engine {
         Ok((self.store.message(user)?, answer))
     }
 
+    /// Ask for a plan artifact about a task (in `conversation`, or a new one) or about the message
+    /// `message` of a conversation. Returns the conversation, the request and the answer.
+    pub fn chat_plan(
+        self: &Arc<Self>,
+        task: Option<&str>,
+        conversation: Option<&str>,
+        message: Option<i64>,
+        finished: impl FnOnce() + Send + 'static,
+    ) -> Result<(Conversation, Message, Message)> {
+        self.chat_needs_tools()?;
+        let (title, about) = match (task, message) {
+            (Some(task), None) => {
+                let t = self.store.task(task)?;
+                let about = format!("task {}: {}\n\n{}", t.id, t.title, t.description);
+                (format!("Plan: {}", t.title), about)
+            }
+            (None, Some(message)) => {
+                let m = self.store.message(message)?;
+                if conversation != Some(m.conversation_id.as_str()) {
+                    return Err(ChatError::NotFound(format!("the conversation has no message {message}")).into());
+                }
+                let said: String = m.content.chars().take(PLAN_QUOTE_MAX).collect();
+                (String::new(), format!("this message of the conversation:\n\n<message>\n{said}\n</message>"))
+            }
+            _ => bail!("pass either task_id, or conversation_id and message_id"),
+        };
+        let content = format!(
+            "Plan this. Look at the code as needed, then write the plan with the artifact_write tool (kind \"plan\"): \
+             the goal, the approach, and numbered steps that can each become a task, with what each depends on and \
+             how to tell it is done. Do not create tasks yet.\n\nPlan {about}"
+        );
+        let (id, created) = match conversation {
+            Some(id) => (id.to_string(), false),
+            None => (self.chat_create(Some(&title), None, false)?.id, true),
+        };
+        match self.chat_send(&id, &content, finished) {
+            Ok((user, answer)) => Ok((self.store.conversation(&id)?, user, answer)),
+            Err(e) => {
+                if created {
+                    let _ = self.chat_delete(&id);
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// Ask for the tasks of a plan artifact: the agent proposes them, the user confirms.
+    pub fn chat_plan_tasks(
+        self: &Arc<Self>,
+        id: &str,
+        artifact: &str,
+        finished: impl FnOnce() + Send + 'static,
+    ) -> Result<(Message, Message)> {
+        self.chat_needs_tools()?;
+        self.store.conversation(id)?;
+        let a = self.store.artifact(id, artifact)?;
+        let content = format!(
+            "Turn this plan into tasks: read the artifact \"{}\" (id {}) with artifact_read, then call \
+             forgetrain_create_tasks once, with artifact \"{}\", an epic, one subtask per step with a \
+             self-contained description and acceptance criteria, and depends_on between them.",
+            a.title, a.id, a.id
+        );
+        self.chat_send(id, &content, finished)
+    }
+
+    fn chat_needs_tools(&self) -> Result<()> {
+        let agent = &self.cfg.agent.provider;
+        if !provider::has_tools(agent) {
+            bail!("planning needs the ForgeTrain tools, which the {agent} chat does not have (claude and codex do)");
+        }
+        Ok(())
+    }
+
     /// Replace the last answer with a new one, in a new session. With `content`, the message it
     /// answers is changed to that first.
     pub fn chat_regenerate(
@@ -527,6 +605,7 @@ impl Engine {
             }
         }
         self.store.delete_conversation(id)?;
+        self.delete_artifacts(id);
         for kind in ["log", "context.md", "mcp.json", "title.log"] {
             let _ = std::fs::remove_file(self.chat_file(id, kind));
         }
@@ -669,6 +748,10 @@ impl Engine {
         let context_file = self.chat_file(&c.id, "context.md");
         std::fs::create_dir_all(context_file.parent().context("no log directory")?)?;
         let mut prompt = match resume {
+            // Claude Code gets the context again with every run; others hear what was decided here.
+            Some(_) if provider != "claude" => {
+                format!("{}{}", self.chat_decisions(&c.id)?, messages[at].content)
+            }
             Some(_) => messages[at].content.clone(),
             None => context::replay(&messages[..at], &messages[at].content),
         };
@@ -677,7 +760,7 @@ impl Engine {
         let mcp_file = self.chat_file(&c.id, "mcp.json");
         if provider == "claude" {
             std::fs::write(&context_file, &context)?;
-            std::fs::write(&mcp_file, provider::mcp_config(&exe, &root).to_string())?;
+            std::fs::write(&mcp_file, provider::mcp_config(&exe, &root, &c.id).to_string())?;
         } else if resume.is_none() {
             prompt = format!("{context}\n---\n\n{prompt}");
         }
@@ -698,6 +781,7 @@ impl Engine {
             mcp_file: &mcp_file,
             exe: &exe,
             root: &root,
+            conversation: &c.id,
         };
         let args = provider::args(&cfg, &run, &limits);
         let spec = self.chat_spec(&cfg, ws, log, args, &prompt, &limits, account.as_ref().map(|(a, _)| a), &c.id)?;

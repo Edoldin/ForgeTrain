@@ -1,6 +1,7 @@
 //! Orchestration core: task execution, validation, integration trains, recovery and scheduling.
 
 use crate::automodel::{self, AUTO, Choice, Quota, Tier};
+use crate::chat::artifacts;
 use crate::cloud::{self, Cloud, Poll, Work};
 use crate::config::{AgentConfig, Config, ConnectorConfig, LiveConfig, RouteConfig};
 use crate::connectors::Connector;
@@ -1510,6 +1511,29 @@ impl Engine {
         Ok(())
     }
 
+    /// A "save to repository" of a chat artifact: ForgeTrain writes the file itself and checks it
+    /// like any other work. No agent runs, so a failing check is final.
+    fn save_run(&self, task: &Task, path: &str, ws: &Path, start: &str, log: &Path) -> Result<End> {
+        self.store.set_ran(&task.id, cloud::LOCAL, "ForgeTrain writes the file itself, without an agent")?;
+        artifacts::write_saved(&self.saved_file(&task.id), ws, path)?;
+        procs::log_line(log, &format!("--- forgetrain: writing {path}"));
+        // Also when git ignores the path: the user asked for it.
+        gitops::git(ws, &["--literal-pathspecs", "add", "-f", "--", path])?;
+        if !gitops::git_ok(ws, &["diff", "--cached", "--quiet"]) {
+            gitops::commit_all(ws, &format!("{}\n\nForgeTrain task {}", task.title, task.id))?;
+        }
+        if gitops::commits_ahead(ws, start, "HEAD")? == 0 {
+            return Ok(End::NoChange(format!("{path} already has this content")));
+        }
+        let head = gitops::rev(ws, "HEAD")?;
+        let stop = || self.stopping() || self.store.cancel_requested(&task.id);
+        match self.validate(ws, log, &stop, self.cfg.validation.task_checks(), Stage::Task)? {
+            Check::Pass => Ok(End::Completed(head)),
+            Check::Fail(f) => bail!("{}", f.why),
+            Check::Stopped => Ok(self.stop_reason()),
+        }
+    }
+
     fn execute(&self, id: &str) -> Result<End> {
         let task = self.store.task(id)?;
         let log = self.log_path(id);
@@ -1556,6 +1580,9 @@ impl Engine {
             self.store.task(id)?.start_commit.unwrap_or_else(|| base_ref.clone())
         };
         self.store.set_workspace(id, &branch, &ws.to_string_lossy())?;
+        if let Some(path) = &task.recovery.save {
+            return self.save_run(&task, path, &ws, &start, &log);
+        }
 
         let stop = || self.stopping() || self.store.cancel_requested(id);
         let extra = self.prompt_extra();
