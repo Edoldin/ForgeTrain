@@ -215,7 +215,9 @@ async fn with_etag(resp: Response, known: Option<header::HeaderValue>) -> Respon
 }
 
 async fn dashboard() -> impl IntoResponse {
-    ([(header::CACHE_CONTROL, "no-store")], Html(DASHBOARD))
+    // Frames only show artifact previews: they cannot navigate to another site.
+    let headers = [(header::CACHE_CONTROL, "no-store"), (header::CONTENT_SECURITY_POLICY, "frame-src 'self'")];
+    (headers, Html(DASHBOARD))
 }
 
 async fn health() -> Json<Value> {
@@ -622,22 +624,8 @@ struct TrainReq {
 
 async fn start_train(Extension(st): Extension<Arc<Project>>, body: Option<Json<TrainReq>>) -> ApiResult {
     let e = Arc::clone(&st.engine);
-    if e.train_running() {
-        return Err(ApiError(StatusCode::CONFLICT, "an integration train is already running".into()));
-    }
-    let completed = {
-        let e = Arc::clone(&e);
-        blocking(move || e.store.count("completed")).await?
-    };
-    if completed == 0 {
-        return Err(ApiError(StatusCode::CONFLICT, "no checked tasks to integrate".into()));
-    }
     let batch = body.and_then(|b| b.0.batch);
-    std::thread::spawn(move || {
-        if let Err(err) = e.train(batch, false) {
-            eprintln!("[forgetrain] train: {err:#}");
-        }
-    });
+    blocking(move || e.spawn_train(batch)).await?;
     Ok(Json(json!({ "started": true })))
 }
 

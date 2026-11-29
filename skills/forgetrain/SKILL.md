@@ -80,6 +80,21 @@ forgetrain update --check      # newer release? without --check: install it (the
 forgetrain github status       # GitHub link, needed for issues and pull requests
 ```
 
+## In the ForgeTrain chat
+
+When these tools are present (`artifact_write`, `forgetrain_create_tasks`...), you are answering in a ForgeTrain
+chat conversation:
+
+- Put documents, plans, specs, HTML previews, Mermaid/SVG diagrams and longer snippets in artifacts
+  (`artifact_write`, kind `markdown|plan|spec|html|mermaid|svg|code`); writing the same title adds a version, so
+  pass the whole content. `artifact_read` reads them. HTML previews run no script and load nothing external.
+- Every tool that changes the project only **proposes** an action. Say what you proposed and that the user has to
+  confirm it; never report it as done until it is listed as applied.
+- To turn a plan into work, call `forgetrain_create_tasks` once: an `epic`, `tasks` with a `key` each and
+  `depends_on` naming those keys, and `artifact` naming the plan.
+- `forgetrain_change_settings` (`{"changes": {"table.key": value}}`) and `forgetrain_start_train` are proposals
+  too. To put an artifact in the repository, the user presses **Save to repo**.
+
 ## GitHub
 
 If a GitHub feature fails with "GitHub is not linked", ask the user to link it: *GitHub* in the dashboard's

@@ -178,6 +178,10 @@ For other MCP clients, run `forgetrain mcp` (stdio) with the repository as worki
 `forgetrain_show_task`, `forgetrain_task_action`, `forgetrain_split_task`,
 `forgetrain_import_tickets`, `forgetrain_list_trains`, `forgetrain_start_server`.
 
+The [chat](#chat) runs it as `forgetrain mcp --chat <conversation>`, which adds `artifact_write`,
+`artifact_read`, `forgetrain_create_tasks`, `forgetrain_change_settings` and `forgetrain_start_train`, and turns
+every tool that changes the project into a [proposal the user confirms](#actions-from-the-chat).
+
 An optional agent skill describing the workflow is in [`skills/forgetrain/SKILL.md`](skills/forgetrain/SKILL.md)
 (also shipped in each release archive).
 
@@ -201,8 +205,9 @@ keeps its own conversations, with their messages, tool calls, cost and tokens, i
   tools and no MCP server but ForgeTrain's, in `dontAsk` permission mode (plan mode would also refuse the
   tools that create tasks); Codex runs in its read-only sandbox. Other CLIs have no such switch: they run in
   a throwaway copy of the root's `HEAD`, whose changes are discarded.
-- Claude Code and Codex get the [ForgeTrain MCP server](#use-it-from-your-agent-mcp), so they can create,
-  edit, split and queue tasks even while read-only. Other providers can only answer.
+- Claude Code and Codex get the [ForgeTrain MCP server](#use-it-from-your-agent-mcp), so they can write
+  [artifacts](#artifacts) and [propose changes to the project](#actions-from-the-chat) even while read-only.
+  Other providers can only answer.
 - **Allow edits** (per conversation) runs it in the conversation's own worktree on branch
   `forgetrain/chat-<id>`, with `agent.permissions`; ForgeTrain commits what each answer changed there. The
   target branch is never touched. Deleting the conversation removes the worktree and keeps a branch that
@@ -214,6 +219,44 @@ keeps its own conversations, with their messages, tool calls, cost and tokens, i
 - `chat.max_budget_usd` limits each conversation, and chat spending counts in `agent.daily_budget_usd`
   (providers that report no cost cannot be limited this way). A new conversation is titled after its first
   message by the provider's cheap model (the *simple* tier of `[agent.tiers]`).
+
+### Artifacts
+
+With `artifact_write(title, kind, content)` the agent keeps documents beside the chat: `markdown`, `plan`,
+`spec`, `html`, `mermaid`, `svg` and `code`. Writing the same title again adds a **version**; they are stored in
+the database and under `.forgetrain/artifacts/<conversation>/`, and deleted with the conversation (a fork does
+not copy them).
+
+- The side panel (**Artifacts**, or **Open** on the card under an answer) shows them rendered, with the
+  version history, **Source**, **Copy** and **Download**.
+- HTML, SVG and diagrams are shown in an iframe with an empty `sandbox` (no scripts, no access to the
+  dashboard) whose `Content-Security-Policy` allows no network: only inline styles and `data:` images, fonts and
+  media. Links cannot leave for another site.
+- Mermaid is drawn by ForgeTrain itself, without external libraries: flowcharts (`graph`, `flowchart`) and
+  `sequenceDiagram`, in a simple layout that ignores styles and grouping blocks. Other diagram types are shown
+  as their source.
+- **Save to repo** queues a task that writes the shown version to the path you give. ForgeTrain writes the file
+  itself (no agent, no cost) on the task's branch, runs the task checks and integrates it like any other task,
+  never directly on the target branch. A failed check fails the task.
+
+### Actions from the chat
+
+In a chat the tools that change the project only **propose** an action. A card under the answer shows what it
+would do, and nothing changes until you press **Apply** (or **Reject**):
+
+- create a task, or several (an epic with subtasks and `depends_on`, for instance from a plan): all or none;
+- edit, queue, unqueue, cancel, retry, resolve or split tasks (edits show old and new values);
+- import tickets;
+- change settings: the card shows the diff of `ForgeTrain.toml`. If the file changed meanwhile, you confirm the
+  new diff; if applying it reloads the project while work runs, you are asked once more;
+- start an integration train.
+
+The conversation lists every action with its outcome and links to the tasks, trains or settings; the agent is
+told what you decided with your next message. An action proposed by an answer that is regenerated can no longer
+be applied.
+
+**Plan this** (on a message, or in a task's **More** menu) has the agent write a `plan` artifact; **Create tasks
+from plan** then has it propose the epic and subtasks for you to confirm.
 
 ## Agents and accounts
 
@@ -1057,7 +1100,11 @@ All endpoints are JSON. Send `Authorization: Bearer <token>` when a token is con
 | `GET /api/clean/merged-branches`, `POST /api/clean/merged-branches` `{}` | List / delete merged branches and worktrees (`local_branches`, `remote_branches`, `worktrees`, `warnings`, `total`) |
 | `POST /api/import` | Import new tickets from the connectors |
 | `GET /api/chats[?archived=true]`, `POST /api/chats` `{title?, model?, allow_edits?}` | [Chat](#chat) conversations, pinned and latest first (or the archived ones) / create one: `id`, `title`, `provider`, `model`, `run_model`, `account`, `session_id`, `cost_usd`, `tokens`, `max_budget_usd`, `archived`, `pinned`, `allow_edits`, `branch`, `workspace`, `forked_from`, `forked_message`, `messages` (count), `running`, `created_at`, `updated_at` |
-| `GET /api/chats/{id}`, `POST /api/chats/{id}` `{title?, model?, archived?, pinned?, allow_edits?}`, `DELETE /api/chats/{id}` | `{conversation, messages}`, each message with `role`, `content`, `tool_events` (`{id, name, input, result, is_error}`), `status` (`running`, `done`, `stopped`, `error`), `error`, `model`, `account`, `cost_usd`, `tokens`, times / change (`model: null` follows `agent.model`) / delete. 409 while it answers, for delete and `allow_edits` |
+| `POST /api/chats/plan` `{task_id}` or `{conversation_id, message_id}` | Ask for a [plan artifact](#actions-from-the-chat) about a task (in a new conversation, or `conversation_id`) or a message: `{conversation, message, answer}` |
+| `GET /api/chats/{id}/artifacts/{artifact}[?version=N]` | An [artifact](#artifacts) (by id or title; latest version by default): `artifact`, `version`, `kind`, `language`, `content`, `preview` (the document for a sandboxed iframe: HTML, SVG, drawn Mermaid) and `filename` |
+| `POST /api/chats/{id}/artifacts/{artifact}/save` `{path, version?}`, `POST /api/chats/{id}/artifacts/{artifact}/tasks` `{}` | Queue a task writing it to `path` of the repository (`{task}`) / ask the agent to propose tasks from a plan |
+| `POST /api/chats/{id}/actions/{action}/apply` `{confirm?}`, `POST .../reject` `{}` | Apply or refuse a [proposed action](#actions-from-the-chat); answers with the action. 409 if it is no longer pending, or cannot be applied right now (it stays pending): `ForgeTrain.toml` changed, a train runs, or settings need `confirm` to reload the project. Another failure marks it `error` |
+| `GET /api/chats/{id}`, `POST /api/chats/{id}` `{title?, model?, archived?, pinned?, allow_edits?}`, `DELETE /api/chats/{id}` | `{conversation, messages, artifacts, actions}` (the last two only on `GET`; `artifacts` with their `versions`, `actions` with `kind`, `summary`, `preview`, `status` (`pending`, `applying`, `applied`, `rejected`, `error`), `result`, `links`, `error`, `message_id`), each message with `role`, `content`, `tool_events` (`{id, name, input, result, is_error}`), `status` (`running`, `done`, `stopped`, `error`), `error`, `model`, `account`, `cost_usd`, `tokens`, times / change (`model: null` follows `agent.model`) / delete. 409 while it answers, for delete and `allow_edits` |
 | `POST /api/chats/{id}/messages` `{content}` | Send a message: answers at once with `{message, answer}` and writes the answer in the background. 409 while one is being written; 400 when a budget is spent |
 | `GET /api/chats/{id}/stream` | Server-Sent Events of the answer being written, from its start: `start` `{conversation_id, message_id}`, `delta` `{text}`, `tool_call` `{id, name, input}`, `tool_result` `{id, content, is_error}`, then `done` `{message}` (also when stopped) or `error` `{error, message}`, and the stream ends. Every `data` also has the event name as `type`. Without one running, only the end of the latest answer. With a token, read it with `fetch` (`EventSource` cannot send headers) |
 | `POST /api/chats/{id}/stop` `{}`, `POST /api/chats/{id}/regenerate` `{content?}` | Stop the answer being written (`stopping`), keeping what arrived / replace the last answer (`{answer}`), with `content` after changing the message it answers |
@@ -1092,6 +1139,9 @@ Project-specific endpoints take `?project=NAME` (or `X-ForgeTrain-Project`); def
 - Agents run with your user's permissions. ForgeTrain isolates work in git worktrees; it is not a sandbox.
 - Whoever can use the API can chat with an agent that reads the project and manages its tasks, and, in a
   conversation that allows edits, changes files with `agent.permissions`.
+- The confirmation of chat actions guards the agent's ForgeTrain tools. A read-only conversation has no other
+  way to change the project; an agent that may run commands (**Allow edits**) runs as your user and could use
+  the CLI or the local API directly.
 - Validation commands are trusted configuration and run through the shell.
 - Whoever holds the API token controls the server. Setting up projects and browsing folders
   (`/api/projects` with a `source`, `/api/fs/dirs`) is limited to the home directory, following links.

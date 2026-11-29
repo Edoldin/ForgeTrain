@@ -85,6 +85,9 @@ pub struct ModelStats {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Recovery {
+    /// A "save to repository" of a chat artifact: the file ForgeTrain writes itself instead of
+    /// running an agent.
+    pub save: Option<String>,
     /// Agent run (`attempts`) whose rejected work was re-integrated automatically.
     pub reintegrated_run: Option<i64>,
     /// Reviews since the user last retried the task.
@@ -159,6 +162,17 @@ pub struct FixStep {
     /// Set for an integration repair: the train check that fails when the work is combined with
     /// other work, which validates the repair.
     pub check: Option<String>,
+}
+
+/// A task of [`Store::create_tree`]: its parent and dependencies are other tasks of the same call
+/// (by position) or existing ones (by id).
+pub struct NewTreeTask<'a> {
+    pub title: &'a str,
+    pub description: &'a str,
+    pub parent_index: Option<usize>,
+    pub parent_id: Option<&'a str>,
+    pub depends_on_index: Vec<usize>,
+    pub depends_on_id: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -682,7 +696,18 @@ impl Store {
                 id INTEGER PRIMARY KEY AUTOINCREMENT, conversation_id TEXT NOT NULL, role TEXT NOT NULL,
                 content TEXT NOT NULL DEFAULT '', tool_events TEXT, status TEXT NOT NULL DEFAULT 'done', error TEXT,
                 model TEXT, account TEXT, cost_usd REAL, tokens INTEGER, created_at TEXT NOT NULL, finished_at TEXT);
-             CREATE INDEX IF NOT EXISTS idx_messages_conversation ON messages(conversation_id);",
+             CREATE INDEX IF NOT EXISTS idx_messages_conversation ON messages(conversation_id);
+             CREATE TABLE IF NOT EXISTS artifacts (
+                id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL, title TEXT NOT NULL, created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL, UNIQUE(conversation_id, title));
+             CREATE TABLE IF NOT EXISTS artifact_versions (
+                artifact_id TEXT NOT NULL, version INTEGER NOT NULL, kind TEXT NOT NULL, language TEXT,
+                content TEXT NOT NULL, message_id INTEGER, created_at TEXT NOT NULL,
+                PRIMARY KEY(artifact_id, version));
+             CREATE TABLE IF NOT EXISTS chat_actions (
+                id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL, message_id INTEGER, kind TEXT NOT NULL,
+                summary TEXT NOT NULL, args TEXT NOT NULL, preview TEXT NOT NULL, status TEXT NOT NULL, result TEXT,
+                links TEXT, error TEXT, created_at TEXT NOT NULL, decided_at TEXT);",
         )?;
         Ok(())
     }
@@ -733,6 +758,49 @@ impl Store {
             self.refresh_epics(&id)?;
         }
         self.task(&id)
+    }
+
+    /// Create several tasks with their parents and dependencies in one step (all or none), in the
+    /// backlog.
+    pub fn create_tree(&self, tasks: &[NewTreeTask]) -> Result<Vec<Task>> {
+        let stamp = now();
+        let ids: Vec<String> = tasks.iter().map(|_| short_id()).collect();
+        let at = |i: usize| ids.get(i).cloned().ok_or_else(|| anyhow!("invalid task index {i}"));
+        let mut c = self.conn()?;
+        let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for (id, t) in ids.iter().zip(tasks) {
+            if t.title.trim().is_empty() {
+                bail!("task title cannot be empty");
+            }
+            tx.execute(
+                "INSERT INTO tasks(id,title,description,status,created_at,updated_at)
+                 VALUES(?1,?2,?3,'backlog',?4,?4)",
+                params![id, t.title.trim(), t.description.trim(), stamp],
+            )?;
+        }
+        for (id, t) in ids.iter().zip(tasks) {
+            let parent = match t.parent_index {
+                Some(i) => Some(at(i)?),
+                None => t.parent_id.map(str::to_string),
+            };
+            let mut deps = t.depends_on_id.clone();
+            for &i in &t.depends_on_index {
+                deps.push(at(i)?);
+            }
+            if parent.is_some() || !deps.is_empty() {
+                apply_links(&tx, id, Some(parent.as_deref()), Some(&deps))?;
+            }
+        }
+        tx.commit()?;
+        for id in &ids {
+            let t = self.task(id)?;
+            self.event(Some(id), None, "created", &format!("{} [backlog]", t.title))?;
+            if t.parent_id.is_some() || !t.depends_on.is_empty() {
+                self.event(Some(id), None, "linked", &links_note(&t))?;
+                self.refresh_epics(id)?;
+            }
+        }
+        ids.iter().map(|id| self.task(id)).collect()
     }
 
     /// Create the subtasks of `parent` in one step (all or none), each also depending on

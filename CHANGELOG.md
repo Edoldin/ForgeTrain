@@ -24,6 +24,17 @@ Makes the pipeline work for large projects (slow test suites, remote-first workf
   `#chat/<id>` and `#work/task/<id>`. Drafts and scroll position survive reloads.
 - API: `GET /api/files?q=` suggests project files; `regenerate` takes `{content}` to change the message first.
 
+### Chat artifacts and project actions
+- **Artifacts**: the agent writes versioned documents, plans, specs, HTML previews, Mermaid/SVG diagrams and
+  snippets (`artifact_write`), shown in a side panel with history, copy and download. Previews run no script and
+  load nothing from the network. **Save to repo** writes one through a task, without an agent.
+- **Actions with confirmation**: in a chat, creating tasks or an epic, changing tasks, importing tickets,
+  changing settings (with the `ForgeTrain.toml` diff) and starting a train are only proposed; they apply when
+  you confirm the card, and the conversation lists them with links. Chat tools no longer change tasks at once.
+- **Plan this** on a task or a message, then **Create tasks from plan**.
+- API: `/api/chats/plan`, `/api/chats/{id}/artifacts/...`, `/api/chats/{id}/actions/...`;
+  `forgetrain mcp --chat <id>`.
+
 ### Projects in the dashboard
 - A **Projects** tab lists the repositories and opens, **detaches**, re-attaches or removes them (files are
   never deleted); a **New project** wizard takes an existing folder, clones a git URL or creates an empty

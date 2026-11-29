@@ -410,6 +410,34 @@ body.on-chat #savers:empty { display: none; }
 #chatFileList [role="option"] { cursor: pointer; }
 #chatFileList [aria-selected="true"] { background: color-mix(in srgb, var(--accent) 14%, transparent); }
 
+/* Artifacts beside the messages, and the cards of what an answer wrote or proposes. */
+.view.chat.art-open { grid-template-columns: 240px minmax(0, 1fr) minmax(0, 1fr); }
+.view.chat.art-open.side-closed { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+.chat-art { display: flex; flex-direction: column; gap: 8px; min-height: 0; min-width: 0; }
+.chat-art[hidden] { display: none; }
+.chat-art-head { display: flex; gap: 8px; }
+.chat-art-head select { min-width: 0; width: auto; }
+.chat-art-head #chatArtSelect { flex: 1; }
+.chat-art-body { flex: 1; min-height: 0; overflow: auto; }
+.chat-art-body iframe { width: 100%; height: 100%; min-height: 240px; border: 1px solid var(--line); border-radius: 8px; background: #fff; }
+.chat-art-body .md-code pre { max-height: none; }
+.msg-cards, #chatExtra { display: grid; gap: 8px; grid-template-columns: minmax(0, 1fr); }
+.msg-cards:empty, #chatExtra:empty { display: none; }
+#chatExtra { max-width: 820px; margin: 16px auto 0; }
+.chat-card { display: grid; gap: 6px; grid-template-columns: minmax(0, 1fr); border: 1px solid var(--line); border-radius: 8px; padding: 8px 12px; font-size: 13px; overflow-wrap: anywhere; }
+.chat-card.pending { border-color: var(--accent); }
+.chat-card.error { border-color: var(--s-failed); }
+.chat-card ul { margin: 0; padding-left: 20px; }
+.chat-card pre { margin: 0; max-height: 220px; overflow: auto; background: var(--bg); border-radius: 6px; padding: 6px 8px; font-size: 11px; white-space: pre-wrap; }
+.chat-card .add { color: var(--s-integrable); }
+.chat-card .del { color: var(--s-failed); }
+
+/* Narrower windows: the artifact takes the place of the conversation list. */
+@media (min-width: 701px) and (max-width: 1100px) {
+  .view.chat.art-open { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+  .view.chat.art-open .chat-side { display: none; }
+}
+
 /* Phones: the conversation list is a drawer. */
 @media (max-width: 700px) {
   .view.chat, .view.chat.side-closed { grid-template-columns: minmax(0, 1fr); }
@@ -419,6 +447,8 @@ body.on-chat #savers:empty { display: none; }
   body.on-chat header :is(.meta, .spacer, #usageBtn, #importBtn, #trainBtn) { display: none; }
   body.on-chat main { padding: 8px 8px 8px; gap: 8px; }
   .chat-scroll { padding: 10px; }
+  .view.chat.art-open, .view.chat.art-open.side-closed { grid-template-columns: minmax(0, 1fr); }
+  .view.chat .chat-art { position: fixed; z-index: 16; inset: 0; border-radius: 0; }
   .chat-head, .composer { padding: 8px 10px; }
   .composer textarea { min-height: 44px; }
   .chat-controls { gap: 4px 8px; }
@@ -665,12 +695,14 @@ body.on-chat #savers:empty { display: none; }
       <div class="chat-head">
         <button type="button" id="chatSideToggle" aria-controls="chatSide" aria-expanded="true">Conversations</button>
         <div class="chat-heading"><h2 id="chatTitle">New chat</h2><div class="small" id="chatInfo"></div></div>
+        <button type="button" id="chatArtBtn" aria-controls="chatArt" aria-expanded="false" hidden>Artifacts</button>
         <div id="chatMenu"></div>
       </div>
       <div class="section-error" id="err-chat" role="alert" hidden></div>
       <div class="chat-body">
         <div class="chat-scroll" id="chatScroll" tabindex="0" role="region" aria-label="Messages">
           <div id="chatLog" role="log" aria-live="off"></div>
+          <div id="chatExtra"></div>
         </div>
         <button type="button" class="chat-jump" id="chatJump" hidden>Jump to latest</button>
       </div>
@@ -697,6 +729,11 @@ body.on-chat #savers:empty { display: none; }
         </div>
         <div class="err" id="chatError" role="alert" hidden></div>
       </form>
+    </section>
+    <section class="chat-art" id="chatArt" aria-label="Artifacts" hidden>
+      <div class="chat-art-head"><select id="chatArtSelect" aria-label="Artifact"></select><select id="chatArtVersion" aria-label="Version"></select><button type="button" id="chatArtClose">Close</button></div>
+      <div class="chat-actions" id="chatArtActions"></div>
+      <div class="chat-art-body md" id="chatArtBody" tabindex="0" role="region" aria-label="Artifact content"></div>
     </section>
   </div>
   <div class="view projects" id="projects" role="tabpanel" aria-labelledby="tab-projects" hidden>
@@ -1248,6 +1285,7 @@ const MENU = {
   cancel: ["Close", "Keep it in the history; it is not retried"],
   resolve: ["Close as not needed", "Already solved or not needed: nothing to do"],
   split: ["Split", "An agent breaks it into subtasks"],
+  plan: ["Plan this", "A chat agent writes a plan for it"],
   "execution-local": ["Run on this computer", "For tasks that need its programs, hardware or files"],
   "execution-cloud": ["Run in the cloud", "Use the provider's cloud agent"],
   "execution-auto": ["Run where the project says", "Follow the default execution"],
@@ -1275,6 +1313,7 @@ function actionsFor(t, waits) {
   if (t.status === "failed") more.push("cancel");
   if (["failed","cancelled","backlog","ready"].includes(t.status)) more.push("resolve");
   if (["backlog","ready","failed"].includes(t.status) && !t.progress) more.push("split");
+  if (["backlog","ready","failed"].includes(t.status)) more.push("plan");
   if (["backlog","ready","failed","cancelled","no_change"].includes(t.status) && !t.progress) {
     more.push(...["local", "cloud", "auto"].filter(x => x !== (t.execution || "auto")).map(x => `execution-${x}`));
   }
@@ -3037,6 +3076,7 @@ const chat = {
   finals: new Map(), // finished answers by id, which a poll under way may still report as running
   editing: null, // the message being edited: { id, text, focus }
   files: [], model: "", edits: false, sending: false,
+  art: null, // the artifact shown: { id, version (null: latest), source, shown: the version loaded }
   draftKey: null,
   stick: true, // follow the end of the messages
   restore: true, // the scroll position is still to be set
@@ -3067,7 +3107,7 @@ function chatOpen() {
 function chatSwitch(id) {
   stopStream();
   chatGen++;
-  Object.assign(chat, { id, data: null, missing: false, live: null, editing: null, files: [], model: "", edits: false, draftKey: null, stick: true, restore: true });
+  Object.assign(chat, { id, data: null, missing: false, art: null, live: null, editing: null, files: [], model: "", edits: false, draftKey: null, stick: true, restore: true });
   chat.finals.clear();
   $("chatInput").value = "";
   chatGrow();
@@ -3175,7 +3215,10 @@ function chatEvent(e) {
   } else if (!chat.live) return;
   else if (e.type === "delta") chat.live.content += e.text;
   else if (e.type === "tool_call") chat.live.tools.push({ id: e.id, name: e.name, input: e.input, result: null, is_error: false });
-  else if (e.type === "tool_result") chat.live.tools = chat.live.tools.map(t => t.id === e.id ? { ...t, result: e.content, is_error: e.is_error } : t);
+  else if (e.type === "tool_result") {
+    chat.live.tools = chat.live.tools.map(t => t.id === e.id ? { ...t, result: e.content, is_error: e.is_error } : t);
+    loadChat(); // it may have written an artifact or proposed an action
+  }
   // Drawn a few times a second, however fast the text arrives.
   if (!chatDrawTimer) chatDrawTimer = setTimeout(() => { chatDrawTimer = null; chatSpeak(false); chatRenderLog(); chatRenderComposer(); }, 60);
 }
@@ -3221,6 +3264,7 @@ function chatRender() {
   chatRenderHead();
   chatRenderLog();
   chatRenderComposer();
+  chatRenderArt();
 }
 function chatGroup(c, now) {
   if (c.pinned) return "Pinned";
@@ -3287,6 +3331,8 @@ function toolSummary(t) {
   const id = String((!t.is_error && said) || input.id || "");
   const file = short(input.file_path || input.path || input.notebook_path);
   const texts = forge ? {
+    artifact_write: `Wrote artifact “${short(input.title)}”`, artifact_read: "Read an artifact",
+    create_tasks: "Proposed tasks", change_settings: "Proposed a settings change", start_train: "Proposed a train",
     status: "Checked the queue", list_tasks: "Listed tasks", list_trains: "Listed trains", import_tickets: "Imported tickets", start_server: "Started the server",
     add_task: id && !t.is_error ? `Created task ${id}` : `Create task “${short(input.title)}”`,
     show_task: `Looked at task ${id}`, split_task: `Split task ${id}`,
@@ -3334,7 +3380,8 @@ function chatFoot(m, how) {
     : [ago(m.created_at)];
   const button = (action, text, id = "") => `<button type="button" class="link" data-chat="${action}"${id && ` data-id="${id}"`}${busyAttr(`chat:${chat.id}`)}>${text}</button>`;
   const actions = running || how.editing ? "" : (how.editable ? button("edit", "Edit and resend", m.id) : "") +
-    (how.last && !how.answering ? button("regenerate", m.role === "user" ? "Answer" : "Regenerate", m.id) : "") + button("fork", "Fork from here", m.id);
+    (how.last && !how.answering ? button("regenerate", m.role === "user" ? "Answer" : "Regenerate", m.id) : "") + button("fork", "Fork from here", m.id) +
+    (m.content && !how.answering ? button("plan", "Plan this", m.id) : "");
   const about = meta.filter(Boolean).map(esc).join(" · ");
   return `<div>${state}${about ? `<span class="small">${about}</span>` : ""}${actions}</div>`;
 }
@@ -3357,7 +3404,8 @@ function chatEditForm() {
   return form;
 }
 function chatPatch(node, m, how) {
-  const [, tools, body, foot] = node.children;
+  const [, tools, body, cards, foot] = node.children;
+  patchBlocks(cards, chatCards(m.id));
   patchBlocks(tools, m.tool_events.map(t => toolCard(t, m.status === "running")));
   if (how.editing) {
     if (!body._editing) { body._editing = true; body.replaceChildren(chatEditForm()); }
@@ -3371,7 +3419,7 @@ function chatNode(m) {
   const node = document.createElement("article");
   node.className = `msg msg-${m.role === "user" ? "user" : "assistant"}`;
   node.setAttribute("aria-label", m.role === "user" ? "Your message" : "Answer");
-  node.innerHTML = `<div class="msg-who">${m.role === "user" ? "You" : "Agent"}</div><div class="msg-tools"></div><div class="msg-body md"></div><div class="msg-foot"></div>`;
+  node.innerHTML = `<div class="msg-who">${m.role === "user" ? "You" : "Agent"}</div><div class="msg-tools"></div><div class="msg-body md"></div><div class="msg-cards"></div><div class="msg-foot"></div>`;
   node._key = m.id;
   return node;
 }
@@ -3381,6 +3429,7 @@ function chatRenderLog() {
   const note = messages.length ? "" : chat.missing ? "This conversation does not exist: it may have been deleted. Choose another one or start a new chat."
     : chat.id && !chat.data ? "Loading…"
     : "Ask what the queue is doing, have tasks and epics written and queued, or ask about the code. The agent only reads unless you allow edits.";
+  chatRenderExtra(messages);
   if (note) {
     if (log._note !== note) { log._note = note; log.innerHTML = `<div class="empty">${esc(note)}</div>`; }
     $("chatJump").hidden = true;
@@ -3529,7 +3578,7 @@ async function chatSubmit() {
     chatGen++;
     stopStream();
     const earlier = chat.data.messages.filter(m => m.id !== r.message.id && m.id !== r.answer.id);
-    chat.data = { conversation: { ...chat.data.conversation, running: true }, messages: [...earlier, r.message, r.answer] };
+    chat.data = { ...chat.data, conversation: { ...chat.data.conversation, running: true }, messages: [...earlier, r.message, r.answer] };
     // What was typed while it was sent stays.
     if ($("chatInput").value === typed) $("chatInput").value = "";
     chat.files = [];
@@ -3571,6 +3620,165 @@ function chatRegenerate(content) {
     loadChat();
   }).finally(chatRender);
 }
+// ----- artifacts and the actions waiting for confirmation
+function chatLinkSafe(href) { return /^#(chat|work|options)(\/|$)/.test(href) ? href : "#work"; }
+function chatPreview(a) {
+  const p = a.preview || {};
+  const list = (items) => `<ul>${items.join("")}</ul>`;
+  const value = (v) => esc(v == null || v === "" ? "(none)" : typeof v === "string" ? v : JSON.stringify(v));
+  if (a.kind === "change_settings") {
+    const lines = String(p.diff || "").split("\n").map(l => `<span class="${l.startsWith("+") ? "add" : l.startsWith("-") ? "del" : ""}">${esc(l)}</span>`);
+    return `<div class="small">ForgeTrain.toml${p.reloads ? " · applying it reloads the project" : ""}</div><pre tabindex="0">${lines.join("\n")}</pre>`;
+  }
+  if (a.kind === "create_tasks") {
+    const task = (t) => `<li><details><summary>${esc(t.title)}${t.depends_on?.length ? ` <span class="small">after ${esc(t.depends_on.join(", "))}</span>` : ""}</summary><pre tabindex="0">${value(t.description)}</pre>` +
+      ["model", "max_budget_usd", "priority", "execution", "labels"].filter(k => t[k] != null && String(t[k])).map(k => `<div class="small">${k}: ${value(t[k])}</div>`).join("") + `</details></li>`;
+    return (p.epic ? `<div>Epic: <b>${esc(p.epic.title)}</b></div>${p.epic.description ? `<pre tabindex="0">${esc(p.epic.description)}</pre>` : ""}` : "") +
+      (p.parent ? `<div>Under task ${esc(p.parent.id)}: ${esc(p.parent.title)}</div>` : "") + list((p.tasks || []).map(task)) +
+      (p.artifact ? `<div class="small">From the plan “${esc(p.artifact)}”</div>` : "");
+  }
+  if (a.kind === "task_action") {
+    const changes = (p.changes || []).map(c => `<div class="small">${esc(c.field)}</div><pre tabindex="0"><span class="del">- ${value(c.from)}</span>\n<span class="add">+ ${value(c.to)}</span></pre>`).join("");
+    return `<div class="small">Task is ${esc(p.task?.status)}${p.max_budget_usd != null ? ` · budget ${value(p.max_budget_usd)}` : ""}${p.reason ? ` · ${value(p.reason)}` : ""}</div>${changes}`;
+  }
+  if (a.kind === "start_train") return list((p.tasks || []).map(t => `<li>${esc(t.id)}: ${esc(t.title)}</li>`));
+  if (a.kind === "split_task") return `<div class="small">The subtasks are ${p.ready ? "queued" : "left in the backlog"}.</div>`;
+  return "";
+}
+function chatActionCard(a) {
+  const words = { pending: "Waiting for your confirmation", applying: "Applying…", applied: "Applied", rejected: "Rejected", error: "Failed" };
+  const busy = busyAttr(`chat:${a.conversation_id}:${a.id}`);
+  const button = (verb, text, primary) => `<button type="button"${primary ? ` class="primary"` : ""} data-chat="${verb}" data-id="${esc(a.id)}"${busy}>${text}</button>`;
+  const links = (a.links || []).map(l => `<a href="${esc(chatLinkSafe(l.href))}">${esc(l.label)}</a>`).join(" · ");
+  return `<div class="chat-card ${esc(a.status)}"><div><b>${esc(a.summary)}</b> <span class="small">${words[a.status] || esc(a.status)}</span></div>` +
+    (a.status === "pending" ? chatPreview(a) + `<div class="chat-actions">${button("apply", "Apply", true)}${button("reject", "Reject")}</div>` : "") +
+    (a.result ? `<div class="small">${esc(a.result)}</div>` : "") + (links ? `<div>${links}</div>` : "") +
+    (a.error ? `<div class="err">${esc(a.error)}</div>` : "") + `</div>`;
+}
+function chatArtifactCard(a, v) {
+  return `<div class="chat-card"><div><b>${esc(a.title)}</b> <span class="small">${esc(v.kind)} · version ${v.version}</span></div><div class="chat-actions">` +
+    `<button type="button" data-chat="artopen" data-id="${esc(a.id)}" data-key="${v.version}">Open</button>` +
+    (v.kind === "plan" ? `<button type="button" data-chat="arttasks" data-id="${esc(a.id)}">Create tasks from plan</button>` : "") + `</div></div>`;
+}
+// What the answer `id` wrote and proposed.
+function chatCards(id) {
+  const written = (chat.data?.artifacts || []).flatMap(a => {
+    const v = a.versions.findLast(v => v.message_id === id);
+    return v ? [chatArtifactCard(a, v)] : [];
+  });
+  return [...written, ...(chat.data?.actions || []).filter(a => a.message_id === id).map(chatActionCard)];
+}
+// Actions that belong to no message shown, such as saving an artifact.
+function chatRenderExtra(messages) {
+  const shown = new Set(messages.map(m => m.id));
+  render("chatExtra", (chat.data?.actions || []).filter(a => !shown.has(a.message_id)).map(chatActionCard).join(""));
+}
+function chatRenderArt() {
+  if (tab !== "chat") return;
+  const list = chat.data?.artifacts || [], button = $("chatArtBtn");
+  const a = chat.art && list.find(x => x.id === chat.art.id);
+  button.hidden = !list.length;
+  button.textContent = `Artifacts (${list.length})`;
+  button.setAttribute("aria-expanded", !!a);
+  $("chatArt").hidden = !a;
+  $("chat").classList.toggle("art-open", !!a);
+  if (!a) return;
+  const latest = a.versions[a.versions.length - 1].version, version = chat.art.version ?? latest;
+  render("chatArtSelect", list.map(x => `<option value="${esc(x.id)}">${esc(x.title)}</option>`).join(""));
+  $("chatArtSelect").value = a.id;
+  render("chatArtVersion", [...a.versions].reverse().map(v => `<option value="${v.version}">Version ${v.version}${v.version === latest ? " (latest)" : ""}</option>`).join(""));
+  $("chatArtVersion").value = version;
+  const shown = chat.art.shown;
+  if (shown?.artifact.id !== a.id || shown.version !== version) { chatLoadArt(a.id, version); return; }
+  const act = (name, text) => `<button type="button" data-chat="${name}" data-id="${esc(a.id)}">${text}</button>`;
+  const markdown = ["markdown", "plan", "spec"].includes(shown.kind), rendered = markdown || !!shown.preview;
+  render("chatArtActions", (rendered ? act("artsource", chat.art.source ? "Rendered" : "Source") : "") + act("artcopy", "Copy") + act("artdownload", "Download") +
+    act("artsave", "Save to repo") + (shown.kind === "plan" ? act("arttasks", "Create tasks from plan") : ""));
+  const body = $("chatArtBody"), key = `${a.id}:${version}:${chat.art.source}`;
+  if (body._key === key) return;
+  body._key = key;
+  if (shown.preview && !chat.art.source) body.replaceChildren(chatFrame(a.title, shown.preview));
+  else body.innerHTML = markdown && !chat.art.source ? mdBlocks(shown.content).join("") : mdCode(shown.content, shown.language || shown.kind);
+}
+// An empty sandbox: no script, no access to the dashboard; the document's policy forbids the network.
+function chatFrame(title, preview) {
+  const frame = document.createElement("iframe");
+  frame.setAttribute("sandbox", "");
+  frame.setAttribute("referrerpolicy", "no-referrer");
+  frame.title = `Preview of ${title}`;
+  frame.srcdoc = preview;
+  return frame;
+}
+async function chatLoadArt(id, version) {
+  const art = chat.art, key = `${id}:${version}`;
+  if (art.loading === key) return;
+  art.loading = key;
+  try {
+    const shown = await api(`${chatPath(chat.id)}/artifacts/${encodeURIComponent(id)}?version=${version}`);
+    if (chat.art !== art || art.loading !== key) return;
+    art.loading = null;
+    art.shown = shown;
+    $("chatArtBody")._key = null;
+    chatRenderArt();
+  } catch (e) { art.loading = null; showError(e); }
+}
+function chatOpenArt(id, version = null) {
+  const latest = chat.data?.artifacts?.find(a => a.id === id)?.versions.at(-1)?.version;
+  chat.art = { id, version: version === latest ? null : version, source: false, shown: null };
+  $("chatArtBody").replaceChildren();
+  $("chatArtBody")._key = null;
+  chatRenderArt();
+}
+function chatArtAction(action) {
+  const shown = chat.art?.shown;
+  if (!shown) return;
+  if (action === "artsource") { chat.art.source = !chat.art.source; chatRenderArt(); }
+  else if (action === "artcopy") {
+    copyText(shown.content).then(() => showSuccess("Artifact copied.")).catch(() => showError(new Error("Could not copy the artifact.")));
+  } else if (action === "artdownload") {
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(new Blob([shown.content], { type: "text/plain;charset=utf-8" }));
+    a.download = shown.filename;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+  } else if (action === "artsave") {
+    const path = prompt("Save to which file of the repository? A task writes it on its own branch; the target branch changes only when that lands.", `docs/${shown.filename}`);
+    if (!path?.trim()) return;
+    const id = chat.id;
+    once(`chat:${id}:save`, async () => {
+      const r = await chatPost(`${chatPath(id)}/artifacts/${encodeURIComponent(shown.artifact.id)}/save`, { path: path.trim(), version: shown.version });
+      showSuccess(`Task ${r.task.id} saves ${path.trim()}.`);
+      chatGen++;
+      loadChat();
+      refresh();
+    });
+  }
+}
+// Confirm or refuse an action; settings that reload the project ask once more while work runs.
+function chatDecide(action, verb) {
+  const id = chat.id;
+  const post = (body) => chatPost(`${chatPath(id)}/actions/${encodeURIComponent(action)}/${verb}`, body, LONG_TIMEOUT_MS);
+  once(`chat:${id}:${action}`, async () => {
+    chatRender();
+    try { await post(verb === "apply" ? { confirm: false } : {}); }
+    catch (e) {
+      if (!/reloads the project/.test(e.message)) throw e;
+      if (confirm(`${e.message.split("; to do it")[0].replace("not saved: ", "")}.\n\nApply and reload now?`)) await post({ confirm: true });
+    } finally { chatGen++; loadChat(); refresh(); }
+  }).finally(chatRender);
+}
+// Send one of the requests the server writes (a plan, or the tasks of one) and follow its answer.
+function chatAsk(path, body) {
+  once("chat:ask", async () => {
+    const r = await chatPost(path, body, CHAT_SEND_TIMEOUT_MS);
+    const id = r.conversation?.id || r.message.conversation_id;
+    chatGen++;
+    if (chat.id !== id || tab !== "chat") { chatNavigate(id); return; }
+    chat.stick = true;
+    if (chatNarrow.matches) chat.art = null; // the panel covers the messages
+    await loadChat();
+  }).finally(chatRender);
+}
 function cancelEdit() {
   const id = chat.editing?.id;
   chat.editing = null;
@@ -3609,6 +3817,11 @@ function chatAction(el) {
     const m = chat.data?.messages.find(x => x.id === Number(id));
     if (m) { chat.editing = { id: m.id, text: m.content, focus: true }; chatRenderLog(); }
   } else if (action === "editcancel") cancelEdit();
+  else if (action === "apply" || action === "reject") chatDecide(id, action);
+  else if (action === "artopen") chatOpenArt(id, Number(el.dataset.key));
+  else if (action === "arttasks") chatAsk(`${chatPath(chat.id)}/artifacts/${encodeURIComponent(id)}/tasks`, {});
+  else if (action === "plan") chatAsk("/api/chats/plan", { conversation_id: chat.id, message_id: Number(id) });
+  else if (action.startsWith("art")) chatArtAction(action);
   else if (action === "fork") {
     const from = chat.id;
     chatManage(from, async () => {
@@ -3719,6 +3932,13 @@ function setupChat() {
   $("chatInput").addEventListener("input", () => { chatSaveDraft(); chatGrow(); });
   $("chatInput").addEventListener("keydown", (ev) => { if (sendsOn(ev)) { ev.preventDefault(); chatSubmit(); } });
   $("chatStop").onclick = chatStop;
+  $("chatArtBtn").onclick = () => {
+    if (chat.art) { chat.art = null; chatRenderArt(); }
+    else if (chat.data?.artifacts?.length) chatOpenArt(chat.data.artifacts.at(-1).id);
+  };
+  $("chatArtClose").onclick = () => { chat.art = null; chatRenderArt(); $("chatArtBtn").focus(); };
+  $("chatArtSelect").addEventListener("change", () => chatOpenArt($("chatArtSelect").value));
+  $("chatArtVersion").addEventListener("change", () => chatOpenArt(chat.art.id, Number($("chatArtVersion").value)));
   $("chatModel").addEventListener("change", () => {
     let model = $("chatModel").value;
     if (model === "__other") {
@@ -3999,6 +4219,8 @@ document.addEventListener("click", (ev) => {
       raiseTaskBudget(el.dataset.id);
     } else if (el.dataset.act === "retry-fresh") {
       if (confirm(`Retry task ${el.dataset.id} from scratch? Its branch and worktree are discarded.`)) act(el.dataset.id, "retry-fresh");
+    } else if (el.dataset.act === "plan") {
+      chatAsk("/api/chats/plan", { task_id: el.dataset.id });
     } else if (el.dataset.act === "split") {
       const id = el.dataset.id;
       if (confirm(`Split task ${id}? An agent reads the code (without changing it) and creates subtasks in the backlog.`)) split(id);

@@ -4676,3 +4676,202 @@ fn chat_edits_only_its_own_worktree() {
 fn add_backlog(root: &Path, title: &str) {
     ft_ok(root, &["task", "add", title]);
 }
+
+/// The tools of a chat conversation, as its agent calls them.
+struct ChatTools {
+    child: std::process::Child,
+    lines: std::io::Lines<BufReader<std::process::ChildStdout>>,
+}
+
+impl ChatTools {
+    fn new(root: &Path, conversation: &str) -> Self {
+        let mut child = Command::new(BIN)
+            .current_dir(root)
+            .isolated(&home_for(root))
+            .args(["mcp", "--chat", conversation])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        ChatTools { child, lines }
+    }
+
+    fn rpc(&mut self, method: &str, params: Value) -> Value {
+        let msg = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params });
+        writeln!(self.child.stdin.as_mut().unwrap(), "{msg}").unwrap();
+        serde_json::from_str::<Value>(&self.lines.next().unwrap().unwrap()).unwrap()["result"].clone()
+    }
+
+    /// Call a tool: whether it failed, and what it said.
+    fn call(&mut self, name: &str, args: Value) -> (bool, String) {
+        let r = self.rpc("tools/call", json!({ "name": name, "arguments": args }));
+        (r["isError"].as_bool().unwrap(), r["content"][0]["text"].as_str().unwrap().to_string())
+    }
+
+    fn ok(&mut self, name: &str, args: Value) -> String {
+        let (failed, text) = self.call(name, args);
+        assert!(!failed, "{name}: {text}");
+        text
+    }
+}
+
+impl Drop for ChatTools {
+    fn drop(&mut self) {
+        drop(self.child.stdin.take());
+        let _ = self.child.wait();
+    }
+}
+
+#[test]
+fn chat_artifacts_are_versioned_sandboxed_and_saved_through_a_task() {
+    let mut s = Chats::new("");
+    let id = s.create(json!({}));
+    let mut tools = ChatTools::new(&s.repo.root, &id);
+    let listed = tools.rpc("tools/list", json!({})).to_string();
+    for name in ["artifact_write", "artifact_read", "forgetrain_create_tasks", "forgetrain_start_train"] {
+        assert!(listed.contains(name), "{name}");
+    }
+
+    let write = |text: &str| json!({ "title": "The plan", "kind": "plan", "content": text });
+    assert!(tools.ok("artifact_write", write("# One")).contains("version 1"));
+    assert!(tools.ok("artifact_write", write("# Two")).contains("version 2"));
+    assert!(tools.ok("artifact_write", write("# Two")).contains("version 2"), "unchanged content");
+    assert!(tools.call("artifact_write", json!({ "title": "x", "kind": "exe", "content": "x" })).0);
+    assert!(tools.ok("artifact_read", json!({ "id": "The plan", "version": 1 })).contains("# One"));
+    let page = "<link rel=\"preconnect\" href=\"https://example.com\"><script>fetch('https://example.com')</script>";
+    tools.ok("artifact_write", json!({ "title": "Page", "kind": "html", "content": page }));
+
+    let shown = s.show(&id);
+    let artifacts = shown["artifacts"].as_array().unwrap();
+    assert_eq!(artifacts.len(), 2, "{shown}");
+    assert_eq!(artifacts[0]["versions"].as_array().unwrap().len(), 2);
+    let plan = artifacts[0]["id"].as_str().unwrap().to_string();
+    let dir = s.repo.root.join(format!(".forgetrain/artifacts/{id}/{plan}"));
+    assert_eq!(std::fs::read_to_string(dir.join("v1.md")).unwrap(), "# One");
+    assert_eq!(std::fs::read_to_string(dir.join("v2.md")).unwrap(), "# Two");
+    let base = format!("/api/chats/{id}/artifacts/{plan}");
+    assert_eq!(s.ok("GET", &base, None)["content"], "# Two");
+    assert_eq!(s.ok("GET", &format!("{base}?version=1"), None)["content"], "# One");
+    assert_eq!(s.request("GET", &format!("{base}?version=9"), None).0, 404);
+
+    // The preview is a document that may load nothing, for an iframe with an empty sandbox.
+    let page = artifacts[1]["id"].as_str().unwrap();
+    let preview = s.ok("GET", &format!("/api/chats/{id}/artifacts/{page}"), None)["preview"].clone();
+    let preview = preview.as_str().unwrap();
+    assert!(preview.starts_with("<!doctype html><meta http-equiv=\"Content-Security-Policy\""), "{preview}");
+    assert!(preview.contains("default-src 'none'") && !preview.contains("<link"), "{preview}");
+    let dashboard = http(&s.url, "GET", "/", None, None).1;
+    assert!(dashboard.contains("frame.setAttribute(\"sandbox\", \"\");"));
+
+    // Saving goes through a task, which writes the file on its own branch without an agent.
+    let save = format!("{base}/save");
+    assert_eq!(s.request("POST", &save, Some(json!({ "path": "../outside.md" }))).0, 400);
+    let task = s.ok("POST", &save, Some(json!({ "path": "docs/plan.md", "version": 1 })))["task"].clone();
+    assert_eq!(task["status"], "ready", "{task}");
+    let tid = task["id"].as_str().unwrap().to_string();
+    let actions = s.show(&id)["actions"].clone();
+    assert_eq!(actions[0]["status"], "applied", "{actions}");
+    assert_eq!(actions[0]["links"][0]["href"], format!("#work/task/{tid}"));
+    ft_ok(&s.repo.root, &["stop"]);
+    ft_ok(&s.repo.root, &["run"]);
+    assert_eq!(tasks(&s.repo.root)[0]["status"], "completed", "{:?}", tasks(&s.repo.root));
+    let branch = format!("forgetrain/task-{tid}:docs/plan.md");
+    assert_eq!(git(&s.repo.root, &["show", &branch]).trim(), "# One");
+    assert!(!s.repo.root.join("docs/plan.md").exists());
+    assert!(!git(&s.repo.root, &["ls-tree", "-r", "--name-only", "main"]).contains("docs/plan.md"));
+    assert_eq!(s.received(&id), "", "no agent ran");
+
+    // A train starts only once the user confirms it.
+    s.serve();
+    tools.ok("forgetrain_start_train", json!({}));
+    assert!(s.ok("GET", "/api/trains", None).as_array().unwrap().is_empty());
+    let action = s.show(&id)["actions"][1]["id"].as_str().unwrap().to_string();
+    let apply = format!("/api/chats/{id}/actions/{action}/apply");
+    assert_eq!(s.ok("POST", &apply, Some(json!({})))["status"], "applied");
+    wait_for("the train", Duration::from_secs(60), || tasks(&s.repo.root)[0]["status"] == "integrable");
+
+    s.ok("DELETE", &format!("/api/chats/{id}"), None);
+    assert!(!dir.exists());
+}
+
+#[test]
+fn chat_project_actions_wait_for_confirmation() {
+    let s = Chats::new("");
+    let config = || std::fs::read_to_string(s.repo.root.join("ForgeTrain.toml")).unwrap();
+    // "Plan this" asks for a plan artifact; its tasks are asked for the same way.
+    let first = s.ok("POST", "/api/chats/plan", Some(json!({ "task_id": api_task(&s, "Big feature") })));
+    let id = first["conversation"]["id"].as_str().unwrap().to_string();
+    let asked = first["message"]["content"].as_str().unwrap();
+    assert!(asked.contains("artifact_write") && asked.contains("Big feature"), "{asked}");
+    s.answered(&id);
+    let mut tools = ChatTools::new(&s.repo.root, &id);
+    tools.ok("artifact_write", json!({ "title": "Plan", "kind": "plan", "content": "1. a\n2. b" }));
+    let plan = s.show(&id)["artifacts"][0]["id"].as_str().unwrap().to_string();
+    let r = s.ok("POST", &format!("/api/chats/{id}/artifacts/{plan}/tasks"), Some(json!({})));
+    assert!(r["message"]["content"].as_str().unwrap().contains("forgetrain_create_tasks"), "{r}");
+    s.answered(&id);
+
+    let before = config();
+    let new = json!({ "artifact": plan, "ready": true, "epic": { "title": "Epic" }, "tasks": [
+        { "key": "a", "title": "First" }, { "key": "b", "title": "Second", "depends_on": ["a"] } ] });
+    assert!(tools.ok("forgetrain_create_tasks", new).contains("Nothing has changed yet"));
+    tools.ok("forgetrain_add_task", json!({ "title": "Unwanted" }));
+    tools.ok("forgetrain_change_settings", json!({ "changes": { "project.max_parallel": 3 } }));
+    let cycle = json!({ "tasks": [{ "key": "a", "title": "x", "depends_on": ["a"] }] });
+    assert!(tools.call("forgetrain_create_tasks", cycle).0);
+    assert!(tools.call("forgetrain_change_settings", json!({ "changes": { "no.such": 1 } })).0);
+    assert!(tools.call("forgetrain_start_train", json!({})).0, "nothing to integrate");
+    assert_eq!(tasks(&s.repo.root).len(), 1);
+    assert_eq!(config(), before);
+
+    let actions = s.show(&id)["actions"].as_array().unwrap().clone();
+    assert_eq!(actions.len(), 3, "{actions:?}");
+    assert!(actions.iter().all(|a| a["status"] == "pending"));
+    let diff = actions[2]["preview"]["diff"].as_str().unwrap();
+    assert!(diff.contains("-max_parallel = 1") && diff.contains("+max_parallel = 3"), "{diff}");
+    let decide = |action: &Value, verb: &str| {
+        let path = format!("/api/chats/{id}/actions/{}/{verb}", action["id"].as_str().unwrap());
+        s.request("POST", &path, Some(json!({})))
+    };
+
+    let (code, done) = decide(&actions[0], "apply");
+    assert_eq!((code, done["status"].as_str()), (200, Some("applied")), "{done}");
+    assert_eq!(done["links"].as_array().unwrap().len(), 3);
+    let all = tasks(&s.repo.root);
+    let by = |title: &str| all.iter().find(|t| t["title"] == title).unwrap().clone();
+    let (epic, a, b) = (by("Epic"), by("First"), by("Second"));
+    assert_eq!((&a["parent_id"], &b["parent_id"]), (&epic["id"], &epic["id"]));
+    assert_eq!(b["depends_on"], json!([a["id"]]));
+    assert_eq!((&epic["status"], &a["status"]), (&json!("backlog"), &json!("ready")));
+    assert_eq!(decide(&actions[0], "apply").0, 409, "applied only once");
+
+    assert_eq!(decide(&actions[1], "reject").1["status"], "rejected");
+    assert_eq!(decide(&actions[1], "apply").0, 409);
+    assert_eq!(tasks(&s.repo.root).len(), 4);
+
+    // A diff made from a file that changed meanwhile is shown again before it is applied.
+    std::fs::write(s.repo.root.join("ForgeTrain.toml"), format!("# edited\n{}", config())).unwrap();
+    let (code, why) = decide(&actions[2], "apply");
+    assert_eq!(code, 409, "{why}");
+    assert!(!config().contains("max_parallel = 3"));
+    assert_eq!(decide(&actions[2], "apply").0, 200);
+    assert!(config().contains("max_parallel = 3") && config().starts_with("# edited"));
+
+    // Task actions: confirmed ones apply; one that fails says why.
+    tools.ok("forgetrain_task_action", json!({ "id": b["id"], "action": "edit", "title": "Renamed" }));
+    tools.ok("forgetrain_task_action", json!({ "id": a["id"], "action": "ready" }));
+    assert_eq!(by("Second")["title"], "Second");
+    let actions = s.show(&id)["actions"].as_array().unwrap().clone();
+    assert_eq!(actions[3]["preview"]["changes"][0]["from"], "Second", "{actions:?}");
+    assert_eq!(decide(&actions[3], "apply").0, 200);
+    assert!(tasks(&s.repo.root).iter().any(|t| t["title"] == "Renamed"));
+    assert_eq!(decide(&actions[4], "apply").0, 400, "it is ready already");
+    assert_eq!(s.show(&id)["actions"][4]["status"], "error");
+    assert_eq!(decide(&json!({ "id": "nothing" }), "apply").0, 404);
+}
+
+/// A task in the backlog, added through the API.
+fn api_task(s: &Chats, title: &str) -> String {
+    s.ok("POST", "/api/tasks", Some(json!({ "title": title })))["id"].as_str().unwrap().to_string()
+}
