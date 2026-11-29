@@ -6,6 +6,7 @@ use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -41,9 +42,16 @@ pub enum Commands {
         /// Dashboard/API only; do not execute tasks
         #[arg(long)]
         no_scheduler: bool,
-        /// Run in the background (logs to server.log in the per-user ForgeTrain directory)
+        /// Run in the background (logs to server.log in the per-user ForgeTrain directory). The
+        /// default when no server runs yet and the output is not a terminal
         #[arg(long)]
         detach: bool,
+        /// Stay in the foreground even when the output is not a terminal
+        #[arg(long, conflicts_with = "detach")]
+        foreground: bool,
+        /// Used by a restart: the address the previous server listened on
+        #[arg(long, hide = true)]
+        previous_bind: Option<std::net::SocketAddr>,
     },
     /// Stop serving this repository (the server exits when no repository is left)
     Stop {
@@ -418,19 +426,25 @@ pub fn main(cli: Cli) -> Result<()> {
             }
             Ok(())
         }
-        Commands::Serve { bind, no_scheduler, detach } => {
+        Commands::Serve { bind, no_scheduler, detach, foreground, previous_bind } => {
             if let Some(v) = server::running_server(&root) {
                 println!("Already being served: {}", server::dashboard_url(&v));
                 return Ok(());
             }
-            if detach {
+            // A server tied to a script or agent would die with it (or keep it waiting forever).
+            // Services manage the process themselves.
+            let unattended = !foreground
+                && !std::io::stdout().is_terminal()
+                && std::env::var_os("FORGETRAIN_SUPERVISED").is_none()
+                && server::running_hub().is_none();
+            if detach || unattended {
                 let url = spawn_detached_with(&root, bind.as_deref(), no_scheduler)?;
                 println!("ForgeTrain is serving this repository: {url}");
                 println!("Server log: {}", server::hub_dir().join("server.log").display());
                 println!("Stop with: forgetrain stop (this repository) or forgetrain stop --all");
                 return Ok(());
             }
-            server::serve(&root, server::ServeOptions { bind, scheduler: !no_scheduler })
+            server::serve(&root, server::ServeOptions { bind, scheduler: !no_scheduler, previous: previous_bind })
         }
         Commands::Stop { .. } => stop(&root),
         Commands::Projects { .. } => unreachable!(),
@@ -1016,7 +1030,7 @@ fn spawn_detached_with(root: &Path, bind: Option<&str>, no_scheduler: bool) -> R
         return Ok(format!("{url}/?project={name}"));
     }
     let log_path = server::hub_dir().join("server.log");
-    let mut child = spawn_server(root, bind, no_scheduler)?;
+    let mut child = spawn_server(root, bind, no_scheduler, None)?;
     for _ in 0..100 {
         std::thread::sleep(Duration::from_millis(100));
         if let Some(v) = server::running_server(root) {
@@ -1030,13 +1044,21 @@ fn spawn_detached_with(root: &Path, bind: Option<&str>, no_scheduler: bool) -> R
 }
 
 /// Start `forgetrain serve` for `root` as a background process (logs to the per-user server.log).
-pub fn spawn_server(root: &Path, bind: Option<&str>, no_scheduler: bool) -> Result<std::process::Child> {
+pub fn spawn_server(
+    root: &Path,
+    bind: Option<&str>,
+    no_scheduler: bool,
+    previous: Option<std::net::SocketAddr>,
+) -> Result<std::process::Child> {
     let exe = crate::update::self_exe()?;
     std::fs::create_dir_all(server::hub_dir())?;
     let log_path = server::hub_dir().join("server.log");
     let log = procs::open_log(&log_path)?;
     let mut cmd = std::process::Command::new(exe);
-    cmd.arg("--repo").arg(root).arg("serve");
+    cmd.arg("--repo").arg(root).args(["serve", "--foreground"]);
+    if let Some(p) = previous {
+        cmd.arg("--previous-bind").arg(p.to_string());
+    }
     if let Some(b) = bind {
         cmd.args(["--bind", b]);
     }
@@ -1111,6 +1133,11 @@ fn stop(root: &Path) -> Result<()> {
     bail!("server still running after 120s")
 }
 
+/// The token for requests about the whole server, which concern no repository's configuration.
+fn hub_token() -> Option<String> {
+    crate::remote::token("").map(|(t, _)| t)
+}
+
 fn projects(json: bool) -> Result<()> {
     let Some(h) = server::running_hub() else {
         if json {
@@ -1121,7 +1148,7 @@ fn projects(json: bool) -> Result<()> {
         return Ok(());
     };
     let url = h["url"].as_str().unwrap_or_default();
-    let token = std::env::var("FORGETRAIN_TOKEN").ok();
+    let token = hub_token();
     let (code, body) = server::local_request(url, "GET", "/api/projects", token.as_deref(), None)?;
     if code != 200 {
         bail!("server answered {code}: {body}");
@@ -1167,7 +1194,7 @@ fn update_cmd(check_only: bool) -> Result<()> {
     println!("Installed {latest} at {}.", exe.display());
     if let Some(h) = server::running_hub() {
         let url = h["url"].as_str().unwrap_or_default().to_string();
-        let token = std::env::var("FORGETRAIN_TOKEN").ok();
+        let token = hub_token();
         let (code, body) = server::local_request(&url, "POST", "/api/hub/restart", token.as_deref(), Some("{}"))?;
         if code != 200 {
             bail!(
@@ -1337,7 +1364,7 @@ fn github_cmd(command: GithubCommands) -> Result<()> {
             let token = match env {
                 Some(var) => std::env::var(&var).with_context(|| format!("environment variable {var} is not set"))?,
                 None => {
-                    use std::io::{BufRead, IsTerminal};
+                    use std::io::BufRead;
                     let stdin = std::io::stdin();
                     if stdin.is_terminal() {
                         eprintln!(
@@ -1429,7 +1456,7 @@ fn stop_all() -> Result<()> {
         return Ok(());
     };
     let url = h["url"].as_str().unwrap_or_default().to_string();
-    let token = std::env::var("FORGETRAIN_TOKEN").ok();
+    let token = hub_token();
     let (code, body) = server::local_request(&url, "POST", "/api/hub/shutdown", token.as_deref(), Some("{}"))?;
     if code != 200 {
         bail!("server refused shutdown ({code}): {body}");
@@ -1844,7 +1871,7 @@ fn platform_service(root: &Path, exe: &Path, name: &str, command: ServiceCommand
             let path = std::env::var("PATH").unwrap_or_default();
             let text = format!(
                 "[Unit]\nDescription=ForgeTrain server for {root}\nAfter=network-online.target\n\n\
-                 [Service]\nType=simple\nWorkingDirectory={root}\nExecStart=\"{exe}\" --repo \"{root}\" serve\n\
+                 [Service]\nType=simple\nWorkingDirectory={root}\nExecStart=\"{exe}\" --repo \"{root}\" serve --foreground\n\
                  Environment=\"PATH={path}\"\nEnvironment=FORGETRAIN_SUPERVISED=1\nRestart=on-failure\nRestartSec=5\nKillMode=mixed\nTimeoutStopSec=90\n\n\
                  [Install]\nWantedBy=default.target\n",
                 root = root.display(),

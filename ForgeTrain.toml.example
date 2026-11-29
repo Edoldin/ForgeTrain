@@ -113,7 +113,8 @@ avoid_overlap = true
 [server]
 bind = "127.0.0.1:7878"
 token = ""
-#   required for non-loopback binds (or set FORGETRAIN_TOKEN)
+#   required for non-loopback binds; leave empty and generate one in the dashboard (Options > Remote
+#   access), which also chooses the listen address, or set FORGETRAIN_TOKEN
 poll_seconds = 5
 
 [accounts]
