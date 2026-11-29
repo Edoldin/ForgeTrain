@@ -16,13 +16,22 @@ pub(super) const MERGE_CONFLICT: &str = "merge conflict with the base";
 /// The best way to retry a task, and what else is possible.
 #[derive(Debug, Clone, Serialize)]
 pub struct RetryAdvice {
-    /// The suggested task action: `reintegrate`, `retry` (keeps the branch) or `retry-fresh`.
+    /// The suggested task action: `reintegrate`, `retry-keep-branch`, `retry-fresh`, or `retry`
+    /// when there is no branch to keep or discard.
     pub action: &'static str,
     pub reason: String,
     /// It was rejected for a merge conflict.
     pub conflict: bool,
     /// It has a branch that re-integration can try.
     pub can_reintegrate: bool,
+}
+
+/// A task put back to work, and how.
+#[derive(Debug, Clone)]
+pub struct Retried {
+    pub task: Task,
+    /// One line saying what was chosen, e.g. "keeping the branch: ...".
+    pub chosen: String,
 }
 
 /// What happened to one task of a bulk action.
@@ -398,7 +407,7 @@ impl Engine {
         } else if stale {
             ("retry-fresh", "from scratch: its branch was started without the work of its dependencies".into())
         } else if t.branch.is_some() {
-            ("retry", "keeping the branch: the agent continues from its previous work".into())
+            ("retry-keep-branch", "keeping the branch: the agent continues from its previous work".into())
         } else {
             ("retry", "run it again".into())
         };
@@ -408,15 +417,75 @@ impl Engine {
     /// Retry a task the way [`Engine::retry_advice`] suggests.
     pub fn retry_smart(&self, id: &str) -> Result<(Task, RetryAdvice)> {
         let t = self.store.task(id)?;
-        let Some(advice) = self.retry_advice(&t) else {
+        let Some(mut advice) = self.retry_advice(&t) else {
             bail!("only failed, cancelled or no_change tasks can be retried (task {} is {})", t.id, t.status);
         };
         let t = match advice.action {
-            "reintegrate" => self.reintegrate(&t.id)?,
+            "reintegrate" => self
+                .reintegrate(&t.id)
+                .map_err(|e| anyhow!("{e:#} (to retry with an agent instead: --keep-branch or --fresh)"))?,
             // Also for `retry-fresh`: the retry itself sets the stale branch aside, keeping its work.
             _ => self.retry(&t.id, false)?,
         };
+        // A stale branch with uncommitted changes that may not be committed is kept after all.
+        if advice.action == "retry-fresh" && t.branch.is_some() {
+            advice.action = "retry-keep-branch";
+            advice.reason = "keeping the branch: its uncommitted changes would be lost otherwise".into();
+        }
         Ok((t, advice))
+    }
+
+    /// Retry a task as a user asked: `retry` (smart: [`Engine::retry_smart`]; `retry-smart` is the
+    /// same), `retry-keep-branch` or `retry-fresh`.
+    pub fn retry_as(&self, id: &str, action: &str) -> Result<Retried> {
+        let fresh = match action {
+            "retry" | "retry-smart" => {
+                let (task, advice) = self.retry_smart(id)?;
+                return Ok(Retried { task, chosen: advice.reason });
+            }
+            "retry-keep-branch" => false,
+            "retry-fresh" => true,
+            other => bail!("unknown retry '{other}' (retry, retry-keep-branch, retry-fresh)"),
+        };
+        let had_branch = self.store.task(id)?.branch.is_some();
+        let task = self.retry(id, fresh)?;
+        let chosen = match (fresh, had_branch, task.branch.is_some()) {
+            (true, _, _) => "from scratch, as asked: the previous branch is discarded",
+            (false, true, false) => {
+                "from scratch: its branch was started without the work of its dependencies (the work is kept)"
+            }
+            (false, true, true) => "keeping the branch, as asked",
+            (false, false, _) => "run it again: there is no branch to keep",
+        };
+        Ok(Retried { task, chosen: chosen.into() })
+    }
+
+    /// Retry the failed dependencies that block task `id` (each as [`Engine::retry_smart`] suggests).
+    /// If the scheduler had moved the task to the backlog for that, it is queued again.
+    pub fn retry_dependency(&self, id: &str) -> Result<Retried> {
+        let t = self.store.task(id)?;
+        let tasks = self.store.tasks(None)?;
+        let roots = self.waiting_reasons(&tasks)?.remove(&t.id).map(|w| w.blocked_by).unwrap_or_default();
+        if roots.is_empty() {
+            bail!("task {} is not blocked by a failed or cancelled dependency", t.id);
+        }
+        let mut chosen = vec![];
+        for dep in &roots {
+            let (_, advice) = self.retry_smart(dep)?;
+            chosen.push(format!("retried dependency {dep}: {}", advice.reason));
+        }
+        let skipped = t.status == "backlog"
+            && self
+                .store
+                .events(Some(&t.id), 50)?
+                .iter()
+                .find(|e| matches!(e.kind.as_str(), "skipped" | "state"))
+                .is_some_and(|e| e.kind == "skipped");
+        if skipped {
+            self.store.transition(&t.id, "ready", None)?;
+            chosen.push(format!("queued task {} again", t.id));
+        }
+        Ok(Retried { task: self.store.task(&t.id)?, chosen: chosen.join("; ") })
     }
 
     /// Apply `retry-smart` or `reintegrate` to each task; one failing does not stop the others.

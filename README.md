@@ -61,8 +61,12 @@ forgetrain serve --detach       # scheduler + dashboard in the background
 forgetrain open                 # http://127.0.0.1:7878/
 
 forgetrain task add "Add a --json flag to the export command" \
-  -d "Print the export as JSON when --json is passed. Add a test." --ready
+  -d "Print the export as JSON when --json is passed. Add a test."   # queued; --backlog to hold it
 ```
+
+On a terminal, `init` asks how validated work should reach your branch: you land it (`manual`), ForgeTrain
+pushes it (`push`) or it opens pull requests (`pr`); `--land` answers in a script, which otherwise gets
+`manual`. See [Landing](#landing).
 
 The server picks up ready tasks, runs up to `max_parallel` agents, validates each result, and when
 work is available starts an integration train. Review the resulting `forgetrain/train-*` branch (or the PR,
@@ -80,6 +84,20 @@ The dashboard's **Work** tab shows the tasks, epics, integration trains and rece
 configuration is in its **Options** tab (`#options`): AI providers and usage (agent accounts and CLIs),
 [remote access](#remote-access), server status and updates, and the project and server settings. The **Usage** button in the top bar shows
 the fullest usage window (e.g. *Claude 68% wk*) and opens `#options/usage`.
+
+Settings saved there apply to the running project at once (parallel agents, budgets, scheduler,
+integration, usage...) without touching its agents. Only a change of provider or permissions (or, if you
+edited the file, of the base, target branch or `work_dir`) reloads the project; the dashboard asks first
+while agents run.
+
+**Why isn't it running?** The dashboard row, `task list`, `task show` and the MCP tools say it for every
+task: a dependency that is not done, or failed (the task shows as **blocked**, with *Retry dependency*), an
+overlapping task, a pause with the time it ends (daily budget, all accounts out of usage, too much work
+waiting to land), no free agent slot, or being split. `status` prints those pauses as `PAUSED:` lines.
+
+A failed task shows what kind of failure it was (agent error, task check, broke the train checks, fails
+only combined with other work, merge conflict, budget, timeout or usage limit), the cause in one line, the
+last 20 lines of the failing check and a button with the recommended action.
 
 **One server for all your repositories.** Run `forgetrain serve --detach` in another repository and it
 joins the server that is already running, under the same address. Every repository keeps its own
@@ -113,6 +131,17 @@ The token is kept as `api-token` in the per-user ForgeTrain directory, readable 
 dashboard. The chosen address is kept next to it in `remote.json` and takes precedence over `server.bind`
 (`serve --bind` wins when starting a server). To go back, choose *This computer only*; deleting those files
 while the server is stopped removes the token and the choice.
+
+**Headless servers.** The same from a shell on the server:
+
+```sh
+forgetrain remote enable                # Tailscale if detected; --all for every interface
+forgetrain token show                   # the token, the addresses and a QR code that logs in
+forgetrain token rotate                 # a new token
+```
+
+They print the addresses, a login link and its QR code in the terminal. A running server applies the change
+when it restarts: add `--restart` (running agents are requeued).
 
 The server speaks plain HTTP: reach it over a network you trust or an encrypted one such as Tailscale.
 
@@ -375,9 +404,12 @@ only ever fast-forwarded, and if it moved, the train is rebuilt on it and checke
 cannot land stays `passed` or `partial` and records why. Landed branches are deleted only with
 `delete_merged_branches = true`; otherwise [clean them up](#retrying-re-integrating-and-cleaning-up) later.
 
+While validated tasks are not on the target branch, the dashboard keeps a strip, "N tasks validated, not on
+main", with **Land now** and **Always land** (which sets `land = "push"`); `status` says the same.
+
 Candidates that pile up unlanded tend to conflict. While more than `integration.max_unlanded` (10;
 0 = no limit) tasks are `integrable`, no new agent run starts, by the server or `forgetrain run`, and the
-dashboard shows "N tasks waiting to land" with a **Land** button. With `land = "push"` or `"pr"` the limit
+dashboard shows "N tasks waiting to land" with a **Land now** button. With `land = "push"` or `"pr"` the limit
 is ignored unless a waiting candidate failed to land (or to be set to auto-merge).
 
 Restarting is safe. If the server dies, tasks left `running` are requeued on the next start. On
@@ -385,16 +417,18 @@ Restarting is safe. If the server dies, tasks left `running` are requeued on the
 
 ### Retrying, re-integrating and cleaning up
 
-A failed or cancelled task can be tried again in three ways:
+`forgetrain task retry ID` (the **Retry** button, the `retry` action of the API and MCP) chooses what fits
+the failure and says it (`chosen: ...`): re-integration for merge-conflict rejections, otherwise keeping the
+branch. The choices:
 
 | | |
 |---|---|
 | `forgetrain task reintegrate ID` | **No agent.** For work that is fine but failed for an external reason (a merge conflict, a combined-test failure): the branch is rebased on the current integration tip (a branch containing merge commits gets the tip merged into it) and, if that is clean, the task is `completed` again for the next train, which checks it as usual. Otherwise nothing changes and the reason is reported. It needs work that passed the task checks. |
-| `forgetrain task retry ID` | The agent continues on its branch (cheaper than starting over). |
+| `forgetrain task retry ID --keep-branch` | The agent continues on its branch (cheaper than starting over). |
 | `forgetrain task retry ID --fresh` | The branch and worktree (and any work waiting to be ported) are discarded and the task starts from scratch. |
 
-`forgetrain task retry ID --smart` (the **Retry** button) chooses: re-integration for merge-conflict
-rejections, otherwise keeping the branch. A retry that would keep a **stale** branch, one started without
+If the chosen re-integration is not possible, nothing changes and the error says so: use `--keep-branch` or
+`--fresh`. A retry that would keep a **stale** branch, one started without
 the work of the task's dependencies that a new run would get, starts from scratch instead
 (`scheduler.fresh_on_stale_start`, on by default); its commits stay in `forgetrain/prev-<id>`. `task retry --all-failed` does that for every failed task and
 `task reintegrate --all-conflicts` re-integrates those rejected for a conflict; the dashboard offers both
@@ -412,14 +446,14 @@ Large pieces of work can be split into subtasks (`--parent ID`) that run in a gi
 (`--depends-on ID`, repeatable):
 
 ```sh
-forgetrain task add "Billing"                                  # the epic; prints its id, say 1a2b
-forgetrain task add "Billing: schema" --parent 1a2b --ready    # say 3c4d
-forgetrain task add "Billing: API" --parent 1a2b --depends-on 3c4d --ready
+forgetrain task add "Billing" --backlog                       # the epic; prints its id, say 1a2b
+forgetrain task add "Billing: schema" --parent 1a2b            # say 3c4d
+forgetrain task add "Billing: API" --parent 1a2b --depends-on 3c4d
 forgetrain task ready 1a2b                                     # optional: no agent runs for it
 ```
 
-Add the epic without `--ready`: until it has its first subtask it is an ordinary task, and a running
-server could start it before you add one.
+Add the epic with `--backlog` (MCP `ready: false`): tasks are queued by default, and until it has its first
+subtask an epic is an ordinary task that a running server could start. Once it has subtasks it never runs.
 
 Instead of writing the subtasks yourself, let an agent do it:
 
@@ -559,7 +593,7 @@ session right away, while its prompt cache is warm, with just the failing check 
 output (`claude -p --resume <id>`). A run stopped by `timeout_minutes` or by its budget is continued the same
 way. An attempt gets up to `agent.fix_rounds` (2; 0 = never) of these rounds, within the task's budget and the
 daily budget; conflict repairs and fixes get them too, within their own limit. If the budget is spent, the
-session is kept: once you raise the budget and `task retry` (keeping the branch), the next attempt continues
+session is kept: once you raise the budget and `task retry --keep-branch`, the next attempt continues
 it instead of starting cold (unless the title or description changed). Only after the rounds is the failure
 [reviewed](#reviews).
 
@@ -660,19 +694,19 @@ environment, push or session start), the task runs local with a `cloud_fallback`
 
 | Command | |
 |---|---|
-| `forgetrain init [--force]` | Create `ForgeTrain.toml` (and git-exclude `.forgetrain/`) |
+| `forgetrain init [--force] [--land manual\|push\|pr]` | Create `ForgeTrain.toml` (and git-exclude `.forgetrain/`) |
 | `forgetrain doctor` | Verify the setup: base freshness, agent permissions, checks per stage |
 | `forgetrain serve [--detach\|--foreground] [--bind ADDR] [--no-scheduler]` | Server: scheduler, dashboard, API. Detaches by itself when no server runs and the output is not a terminal |
 | `forgetrain stop [--all]` / `forgetrain open` | Stop serving this repository (or everything) / open its dashboard |
 | `forgetrain projects [--json]` | Repositories served by the running server |
-| `forgetrain task add TITLE [-d TEXT] [--ready] [--model M] [--budget USD] [--label L] [--priority N] [--parent ID] [--depends-on ID] [--execution local\|cloud\|auto]` | Add a task, optionally as a subtask and after other tasks |
+| `forgetrain task add TITLE [-d TEXT] [--backlog] [--model M] [--budget USD] [--label L] [--priority N] [--parent ID] [--depends-on ID] [--execution local\|cloud\|auto]` | Add a task (queued unless `--backlog`), optionally as a subtask and after other tasks |
 | `forgetrain task edit ID [--title T] [--description TEXT\|--description-file FILE] [--model M] [--budget USD] [--label L] [--priority N] [--parent ID] [--depends-on ID] [--execution local\|cloud\|auto]` | Change title, description (backlog, ready, failed, cancelled and running tasks; a running one uses it in its next attempt), model, budget, labels, priority, epic, dependencies (`""` clears) or where it runs |
 | `forgetrain task split ID [--ready]` | Break a task into subtasks with a read-only agent |
 | `forgetrain task list [--status S] [--json]` | List tasks, subtasks indented under their epic |
 | `forgetrain task show ID` / `task log ID` | Details, dependencies, subtasks with progress, history / full log |
 | `forgetrain task ready\|backlog\|cancel ID` | Queue, unqueue, cancel (also stops a running agent, or closes a failed task) |
 | `forgetrain task resolve ID [--reason TEXT]` | Close a task that needs no change (already solved, obsolete) |
-| `forgetrain task retry ID [--fresh\|--smart]` / `task retry --all-failed` | Requeue a failed, cancelled or no_change task (`--fresh` discards its branch; `--smart` [chooses](#retrying-re-integrating-and-cleaning-up) by the failure) |
+| `forgetrain task retry ID [--keep-branch\|--fresh]` / `task retry --all-failed` | Retry a failed, cancelled or no_change task the way that [fits the failure](#retrying-re-integrating-and-cleaning-up), or keeping / discarding its branch |
 | `forgetrain task reintegrate ID` / `task reintegrate --all-conflicts` | Without an agent, rebase a failed task's branch and mark it completed again |
 | `forgetrain run [--limit N] [--train]` | Run ready tasks once without a server |
 | `forgetrain train [--batch N] [--no-chain]` | Run an integration train |
@@ -683,7 +717,9 @@ environment, push or session start), the task runs local with a `cloud_fallback`
 | `forgetrain import [--connector NAME]` | Import new tickets as tasks |
 | `forgetrain connector list\|status` | Connectors and their capabilities / pending and failed reports |
 | `forgetrain connector test NAME` or `-- CMD...` | Check a connector against the protocol (dry runs) |
-| `forgetrain status [--json]` | Queue summary |
+| `forgetrain status [--json]` | Queue summary, pauses with their end, validated work not landed |
+| `forgetrain remote enable [--tailscale\|--all] [--restart]` | [Remote access](#remote-access) from the shell: listen address, token, login QR |
+| `forgetrain token show` / `token rotate [--restart]` | The API token with addresses and QR codes / replace it |
 | `forgetrain clean [--failed]` | Remove worktrees of finished tasks (branches are not touched) |
 | `forgetrain clean --merged-branches [--dry-run]` | Delete merged task and train branches and their worktrees, locally and on the remote |
 | `forgetrain service install\|uninstall\|status` | Autostart at login |
@@ -881,12 +917,12 @@ All endpoints are JSON. Send `Authorization: Bearer <token>` when a token is con
 
 | | |
 |---|---|
-| `GET /api/status` | Counts, running tasks, config summary; `unlanded` (`{count, max, train, reason}`) while `integration.max_unlanded` pauses new runs, `budget_paused` at the daily budget |
+| `GET /api/status` | Counts, running tasks, config summary; `unlanded` (`{count, max, train, reason}`) while `integration.max_unlanded` pauses new runs, `budget_paused` at the daily budget; `paused` (`{kind, reason, until}` for each thing stopping new runs) and `validated` (`{count, train}`, integrable tasks not landed) |
 | `GET /api/settings` | Editable settings of the project (`values`, keyed `table.key`: `project.max_parallel`, `project.keep_worktrees`, `agent.provider`, `agent.model`, `agent.permissions`, `agent.timeout_minutes`, `agent.max_budget_usd`, `agent.daily_budget_usd`, `agent.budget_banner`, `agent.fix_rounds`, `agent.default_execution`, `agent.cloud_environment`, `integration.max_batch`, `integration.auto_train`, `integration.isolation`, `integration.chain`, `integration.land`, `integration.auto_merge`, `integration.union_files` (a list), `integration.suggest_union_files`, `integration.max_unlanded`, `integration.auto_reintegrate`, `integration.conflict_repair`, `integration.combined_repair`, `integration.repair_model`, `integration.repair_budget_usd`, `integration.mid_model`, `integration.second_repair_budget_usd`, `integration.review`, `integration.review_model`, `integration.review_budget_usd`, `validation.flaky_retries`, `scheduler.avoid_overlap`, `scheduler.overlap_max_wait_minutes`, `scheduler.fresh_on_stale_start`, `scheduler.skip_blocked`, `server.poll_seconds`, `accounts.usage_refresh_minutes`) and the allowed `options` of enumerations; `union_suggestions` lists `{path, conflicts}` worth adding to `integration.union_files` |
-| `POST /api/settings` `{"project.max_parallel": 3, ...}` | Change any of those settings: validated (400 if invalid), written to `ForgeTrain.toml` keeping comments, and applied by reloading the project; its running tasks are requeued |
-| `GET /api/tasks[?status=S]`, `POST /api/tasks` `{title, description, ready, parent_id?, depends_on?, execution?}` | List (with `parent_id`, `depends_on`, `execution`, `execution_reason`, `ran_on`, `ran_reason`; epics add `derived_status`, `progress`) / add |
+| `POST /api/settings` `{"project.max_parallel": 3, ...}` | Change any of those settings: validated (400 if invalid), written to `ForgeTrain.toml` keeping comments, and applied to the running project. A new `agent.provider` or `agent.permissions` reloads it instead (`reloaded: true`), requeueing its running tasks: 409 while any runs, unless `?confirm=true` |
+| `GET /api/tasks[?status=S]`, `POST /api/tasks` `{title, description, ready, parent_id?, depends_on?, execution?}` | List (with `parent_id`, `depends_on`, `execution`, `execution_reason`, `ran_on`, `ran_reason`; epics add `derived_status`, `progress`; waiting tasks `waiting_reason`, `waiting_kind`, `waiting_until`, `blocked_by`; failed ones `failure`: `{kind, label, cause, output, action, action_label}`) / add |
 | `GET /api/tasks/{id}`, `GET /api/tasks/{id}/log` | Details + events / log text |
-| `POST /api/tasks/{id}/{ready\|backlog\|retry\|retry-fresh\|retry-smart\|reintegrate\|cancel\|resolve\|execution-local\|execution-cloud\|execution-auto}` | Actions. Failed, cancelled and no_change tasks listed by `GET /api/tasks` carry `retry`: `{action, reason, conflict, can_reintegrate}`, the suggested way to retry them |
+| `POST /api/tasks/{id}/{ready\|backlog\|retry\|retry-keep-branch\|retry-fresh\|retry-dependency\|reintegrate\|cancel\|resolve\|edit\|budget\|execution-local\|execution-cloud\|execution-auto}` | Actions; `retry` chooses by the failure (`retry-smart` is the same) and retries answer with `chosen`; `budget` takes `{max_budget_usd}`. Failed, cancelled and no_change tasks listed by `GET /api/tasks` carry `retry`: `{action, reason, conflict, can_reintegrate}`, the suggested way to retry them |
 | `POST /api/tasks/bulk` `{action, ids}` | `retry-smart` or `reintegrate` for several tasks; `results` has `{id, ok, action, message}` for each |
 | `POST /api/tasks/{id}/split` `{ready?}` | Split into subtasks in the background; the result is in the task's history and log |
 | `GET /api/trains`, `POST /api/trains` `{batch?}`, `GET /api/trains/{id}/log` | Trains |
@@ -894,7 +930,7 @@ All endpoints are JSON. Send `Authorization: Bearer <token>` when a token is con
 | `POST /api/trains/{id}/land` `{}` | With `land = "manual"`, land a candidate in the background; failures show in the events |
 | `GET /api/clean/merged-branches`, `POST /api/clean/merged-branches` `{}` | List / delete merged branches and worktrees (`local_branches`, `remote_branches`, `worktrees`, `warnings`, `total`) |
 | `POST /api/import` | Import new tickets from the connectors |
-| `GET /api/events?limit=N`, `GET /api/health`, `POST /api/shutdown` | Misc (`health`, which needs no token, has an `instance` that changes with every server start) |
+| `GET /api/events?limit=N` (each with a human `label`), `GET /api/health`, `POST /api/shutdown` | Misc (`health`, which needs no token, has an `instance` that changes with every server start) |
 | `GET /api/projects`, `POST /api/projects` `{path}`, `POST /api/hub/shutdown` | Repositories served by the server |
 | `GET /api/update[?refresh=1]`, `POST /api/update` | Latest release (`current`, `latest`, `available`, `supported`, `release_url`, `checked_at`, `error`) / install it and restart the server |
 | `POST /api/hub/restart` | Restart the server; it reads the configuration, listen address and token anew |

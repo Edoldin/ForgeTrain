@@ -139,6 +139,7 @@ button.disclose[aria-expanded="true"]::before { transform: rotate(45deg); }
 .progress .bar span { height: 100%; }
 .waits { margin-top: 4px; overflow-wrap: anywhere; }
 .waiting { align-self: center; overflow-wrap: anywhere; }
+.failout { margin: 4px 0 0; max-height: 9em; overflow: auto; font-size: 11px; white-space: pre-wrap; overflow-wrap: anywhere; opacity: .85; }
 .bulk { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 8px; }
 .bulk:empty { display: none; }
 
@@ -347,7 +348,7 @@ button.help { flex: none; width: 18px; height: 18px; padding: 0; border-radius: 
         <label class="field sort">Sort by
           <select id="sort"><option value="priority">Priority</option><option value="newest">Newest first</option><option value="oldest">Oldest first</option><option value="updated">Recently updated</option></select>
         </label>
-        <button type="button" id="resetFilters" title="Backlog, ready, running and failed tasks, by priority">Reset</button>
+        <button type="button" id="resetFilters" title="Backlog, ready, running, integrable and failed tasks, by priority">Reset</button>
       </div>
     </div>
     <div class="bulk" id="bulk" role="group" aria-label="Actions on the tasks listed"></div>
@@ -541,7 +542,7 @@ const HELP = {
   "task:no_change": "No change: nothing to change, because it was already solved or is obsolete.",
   "task:failed": "Failed: the agent, the checks or a train rejected it.",
   "task:cancelled": "Cancelled: stopped or closed by the user. It does not run unless retried.",
-  "task:blocked": "Blocked: an epic that cannot progress. What is left failed, was cancelled, or waits for something that did.",
+  "task:blocked": "Blocked: it cannot progress. A dependency (or, for an epic, what is left of it) failed, was cancelled, or waits for something that did.",
   "train:running": "Running: the train is being assembled and checked.",
   "train:passed": "Passed: no task was rejected. The candidate branch passed the train checks and has not landed yet.",
   "train:partial": "Partial: some tasks were accepted into the candidate and others rejected. Not landed yet.",
@@ -624,9 +625,10 @@ function trainChip(s, id) {
 }
 let bannerTimer = null;
 function showError(e) {
-  const b = $("banner"); b.textContent = e.message || String(e); b.hidden = false;
+  const b = $("banner"); b.textContent = e.message || String(e); b.hidden = false; b.classList.remove("warn");
   clearTimeout(bannerTimer); bannerTimer = setTimeout(() => b.hidden = true, 8000);
 }
+function showNote(text) { showError(new Error(text)); $("banner").classList.add("warn"); }
 // Replace a region only when its content changed: keeps focus, open menus and text selection.
 function render(id, html) {
   const el = $(id);
@@ -636,18 +638,60 @@ function render(id, html) {
   if (focused) tipElement(focused)?.focus({ preventScroll: true });
 }
 
+// " until <time>" when the pause of this kind is expected to end by itself.
+function resumes(st, kind) {
+  const at = (st.paused || []).find(p => p.kind === kind)?.until;
+  return at ? ` until ${new Date(at).toLocaleString()}` : "";
+}
+
 // What the automatic token savers are holding back, with the way out.
 function saverBanners(st) {
-  const banners = [], u = st.unlanded;
+  const banners = [], u = st.unlanded, v = st.validated;
+  const always = `<button type="button" data-landalways="${esc(st.base)}"${tip("", "always-land", `Set integration.land = "push": each accepted train fast-forwards ${st.base}, never forced.`)}>Always land</button>`;
+  if (v && !u && st.land === "manual") {
+    const now = v.train ? `<button type="button" class="primary" data-landtrain="${esc(v.train)}" data-base="${esc(st.base)}"${st.train_running ? " disabled" : ""}${tip("", "validated-land", `Fast-forward ${st.base} with train ${v.train} (and those it is stacked on). Never forced.`)}>Land now</button>` : "";
+    banners.push(`<div class="banner warn"><span><b>${v.count} ${v.count === 1 ? "task" : "tasks"} validated, not on ${esc(st.base)}.</b></span>${now}${always}</div>`);
+  }
   if (u) {
-    const land = st.land === "manual" && u.train ? `<button type="button" class="primary" data-landtrain="${esc(u.train)}" data-base="${esc(st.base)}"${st.train_running ? " disabled" : ""}${tip("", "unlanded-land", `Fast-forward ${st.base} with train ${u.train} (and those it is stacked on). Never forced.`)}>Land</button>` : "";
-    banners.push(`<div class="banner warn"><span><b>${u.count} tasks waiting to land.</b> No new agent run starts while more than ${u.max} wait${st.land === "manual" ? "" : "; automatic landing is failing (see the trains)"}.</span>${land}</div>`);
+    const land = st.land === "manual" && u.train ? `<button type="button" class="primary" data-landtrain="${esc(u.train)}" data-base="${esc(st.base)}"${st.train_running ? " disabled" : ""}${tip("", "unlanded-land", `Fast-forward ${st.base} with train ${u.train} (and those it is stacked on). Never forced.`)}>Land now</button>` : "";
+    banners.push(`<div class="banner warn"><span><b>${u.count} tasks waiting to land.</b> No new agent run starts while more than ${u.max} wait${st.land === "manual" ? "" : "; automatic landing is failing (see the trains)"}.</span>${land}${st.land === "manual" ? always : ""}</div>`);
   }
   if (st.budget_paused && st.budget_banner) {
-    banners.push(`<div class="banner warn"><span><b>Daily budget reached:</b> ${money(st.spend.last_24h)} of ${money(st.spend.daily_budget)} spent in the last 24 hours. Paused: new agent runs (${st.counts.ready || 0} ready task(s) waiting) and reviews of failures.</span>` +
+    banners.push(`<div class="banner warn"><span><b>Daily budget reached:</b> ${money(st.spend.last_24h)} of ${money(st.spend.daily_budget)} spent in the last 24 hours. Paused${resumes(st, "budget")}: new agent runs (${st.counts.ready || 0} ready task(s) waiting) and reviews of failures.</span>` +
       `<button type="button" data-budget="${st.spend.daily_budget}" data-tip-id="budget-raise">Raise the cap…</button><button type="button" data-budget="remove" data-tip-id="budget-remove">Remove the cap</button></div>`);
   }
   return banners.join("");
+}
+
+async function alwaysLand(base) {
+  const name = project;
+  if (!confirm(`Always land? Each accepted train fast-forwards ${base} (integration.land = "push", never forced). For pull requests choose "pr" in Options instead.`)) return;
+  try { await saveSetting(name, { "integration.land": "push" }); } catch (e) { showError(e); }
+}
+
+// The budget of one task ran out: raise it, then retry.
+async function raiseTaskBudget(id) {
+  const t = allTasks?.find(x => x.id === id);
+  const v = prompt(`New budget for task ${id}, over all its attempts (USD)`, String(Math.ceil(Math.max(t?.max_budget_usd || 0, t?.cost_usd || 0, 0.5) * 2)));
+  if (v === null) return;
+  const usd = Number(v);
+  if (!(usd > (t?.cost_usd || 0))) { showError(new Error(`Enter an amount above what it already spent (${money(t?.cost_usd || 0)}).`)); return; }
+  try {
+    await api(`/api/tasks/${id}/budget`, { method: "POST", body: JSON.stringify({ max_budget_usd: usd }) });
+    await act(id, "retry");
+  } catch (e) { showError(e); }
+}
+
+// Saves settings, asking first when applying them stops running work. Null if the user declines.
+async function postSettings(query, changes) {
+  const post = (q) => api("/api/settings" + q, { method: "POST", body: JSON.stringify(changes) }, SAVE_TIMEOUT_MS);
+  try { return await post(query); }
+  catch (e) {
+    if (!/\?confirm=true/.test(e.message)) throw e;
+    const what = e.message.replace(/^not saved: a/, "A").replace(/; to do it anyway.*$/, "");
+    if (!confirm(`${what}.\n\nSave and reload now?`)) return null;
+    return post(query + (query ? "&" : "?") + "confirm=true");
+  }
 }
 
 async function changeBudget(choice) {
@@ -673,14 +717,10 @@ function addUnionFile(path) {
 async function saveSetting(name, changes) {
   if (saving) return;
   const query = name ? `?project=${encodeURIComponent(name)}` : "";
-  const st = await api("/api/status" + query);
-  const n = st.active.length;
-  const running = [n ? `${n} running agent(s)` : "", st.train_running ? "the running train" : ""].filter(Boolean).join(" and ");
-  if (running && !confirm(`Saving reloads the project: ${running} will be stopped, and unfinished tasks requeued. Save now?`)) return;
   saving = true; settingsSeq++; updateSettingsButtons();
   try {
-    const saved = await api("/api/settings" + query, { method: "POST", body: JSON.stringify(changes) }, SAVE_TIMEOUT_MS);
-    if (settings && settings.project === name && !changedFields().length) {
+    const saved = await postSettings(query, changes);
+    if (saved && settings && settings.project === name && !changedFields().length) {
       $("settingsFields")._html = null;
       showSettings(name, saved);
       $("settingsNote").textContent = "Changes saved to ForgeTrain.toml";
@@ -690,15 +730,19 @@ async function saveSetting(name, changes) {
 
 async function act(id, action, body = {}) {
   // Re-integrating runs git (and fetches the base), which can take a while.
-  const timeout = action === "reintegrate" ? LONG_TIMEOUT_MS : TIMEOUT_MS;
-  try { await api(`/api/tasks/${id}/${action}`, { method: "POST", body: JSON.stringify(body) }, timeout); }
+  const timeout = ["reintegrate","retry","retry-dependency"].includes(action) ? LONG_TIMEOUT_MS : TIMEOUT_MS;
+  try {
+    const t = await api(`/api/tasks/${id}/${action}`, { method: "POST", body: JSON.stringify(body) }, timeout);
+    if (t.chosen) showNote(`Task ${id}, chosen: ${t.chosen}`);
+  }
   catch (e) { showError(e); }
   refresh();
 }
 
 const MENU = {
   ready: ["Queue anyway", "It starts once the tasks it waits for are done"],
-  retry: ["Retry keeping the branch", "The agent continues from its previous work; cheaper. A branch lacking a dependency's work may start over"],
+  retry: ["Retry", "Whatever fits the failure: re-integrate, keep the branch or start over"],
+  "retry-keep-branch": ["Retry keeping the branch", "The agent continues from its previous work; cheaper. A branch lacking a dependency's work may start over"],
   "retry-fresh": ["Retry from scratch", "Discard its branch and start again"],
   reintegrate: ["Re-integrate", "No agent: rebase the branch on the integration tip, for the next train"],
   cancel: ["Close", "Keep it in the history; it is not retried"],
@@ -712,17 +756,19 @@ function actionsFor(t, waits) {
   const b = (a, text, why) => `<button data-id="${t.id}" data-act="${a}"${why ? tip("", `task-${t.id}-do-${a}`, why) : ""}>${text}</button>`;
   const main = [], more = [];
   const blocked = waits.length && ["backlog","ready"].includes(t.status);
-  if (blocked) main.push(`<span class="waiting small"${tip("waits", `task-${t.id}-waiting`)}>waiting for ${esc(waits.join(", "))}</span>`);
+  if (t.waiting_kind === "blocked") main.push(b("retry-dependency", "Retry dependency", `Retry ${(t.blocked_by || []).join(", ")}, each the way that fits its failure.`));
   if (t.status === "backlog") { if (blocked) more.push("ready"); else main.push(b("ready", "Queue", "Queue it: an agent starts when a slot is free.")); }
   if (t.status === "ready") main.push(b("backlog", "Unqueue", "Move it back to the backlog."));
   if (["backlog","ready","running"].includes(t.status)) main.push(b("cancel", "Cancel", "Stop or dequeue it."));
   if (["failed","cancelled","no_change"].includes(t.status)) {
     // The main button does what the server advises for this failure; the menu has every choice.
     const advice = t.retry || { action: "retry", reason: "run it again" };
-    // A plain retry starts a stale branch from scratch by itself, keeping its work.
-    const action = advice.action === "retry-fresh" ? "retry" : advice.action;
-    main.push(b(action, "Retry", `Retry, ${advice.reason.replace(/^re-integrate: /, "by re-integrating: ")}`));
-    more.push("retry", "retry-fresh");
+    const why = `Retry, ${advice.reason.replace(/^re-integrate: /, "by re-integrating: ")}`;
+    // "retry" does what was advised; only a spent budget needs something else first.
+    if (t.failure?.action === "budget") main.push(b("budget", t.failure.action_label, "Raise this task's budget, then retry it."));
+    else main.push(b("retry", t.failure?.action_label || "Retry", why));
+    if (t.failure?.action === "budget") more.push("retry");
+    more.push("retry-keep-branch", "retry-fresh");
     if (t.retry?.can_reintegrate) more.push("reintegrate");
   }
   if (t.status === "failed") more.push("cancel");
@@ -859,9 +905,11 @@ function taskRow(t, tree) {
     ? `<a href="${esc(t.ext_url)}" target="_blank" rel="noopener">${esc(t.source)} #${esc(t.ext_id)}</a>`
     : `<span class="small">${esc(t.source)} #${esc(t.ext_id)}</span>`) : "";
   const desc = t.description ? `<div class="desc">${esc(t.description.slice(0, 180))}${t.description.length > 180 ? "…" : ""}</div>` : "";
-  const why = !t.last_error ? "" : t.status === "no_change" ? `<div class="note">${esc(t.last_error)}</div>`
-    : ["failed","cancelled","ready"].includes(t.status) ? `<div class="err">${esc(t.last_error)}</div>` : "";
-  const held = t.status === "ready" && t.waiting ? `<div class="small">waiting: ${esc(t.waiting)}</div>` : "";
+  const f = t.failure;
+  const why = f ? `<div class="err"><b>${esc(f.label)}:</b> ${esc(f.cause)}</div>` + (f.output ? `<pre class="failout" aria-label="Last lines of the failing check">${esc(f.output)}</pre>` : "")
+    : !t.last_error ? "" : t.status === "no_change" ? `<div class="note">${esc(t.last_error)}</div>`
+    : ["cancelled","ready"].includes(t.status) ? `<div class="err">${esc(t.last_error)}</div>` : "";
+  const held = t.waiting_reason ? `<div class="small waiting">${t.waiting_kind === "blocked" ? "" : "waiting: "}${esc(t.waiting_reason)}</div>` : "";
   const files = t.files || [];
   const changed = files.length ? `<span class="small"${tip("files", `task-${t.id}-files`, files.join("\n"))}>${files.length} ${files.length === 1 ? "file" : "files"} changed</span>` : "";
   const sub = [ticket, t.branch ? `<span class="mono small">${esc(t.branch)}</span>` : "", changed,
@@ -875,7 +923,7 @@ function taskRow(t, tree) {
     return `<span class="mono"${tip("waits", `task-${t.id}-waits-${id}`, d ? `${d.title} (${label(stateOf(d))})` : "")}>${esc(id)}</span>`;
   }).join(", ")}</div>` : "";
   const epic = t.progress ? progressBar(t.progress, t.id) + disclosure(t, tree) : "";
-  const state = stateOf(t);
+  const state = t.waiting_kind === "blocked" ? "blocked" : stateOf(t);
   return `<tr${tree.depth ? ` class="nested" style="--depth:${Math.min(tree.depth, 4)}"` : ""}>
     <td class="id">${t.id}</td>
     <td class="main"><div class="tree"><div class="title">${esc(t.title)}</div>${desc}${why}${held}${waits}${sub ? `<div class="sub">${sub}</div>` : ""}${epic}</div></td>
@@ -886,7 +934,7 @@ function taskRow(t, tree) {
 
 // ---------------------------------------------------------------- task filters
 // The view (statuses shown, search, sort) lives in the URL query and is remembered per project.
-const DEFAULT_STATUSES = ["backlog","ready","running","failed"];
+const DEFAULT_STATUSES = ["backlog","ready","running","integrable","failed"];
 const SORTS = {
   // The API lists tasks oldest first and sorting is stable, so ties keep creation order.
   priority: (a, b) => (a.priority == null) - (b.priority == null) || a.priority - b.priority,
@@ -1000,7 +1048,8 @@ async function runBulk(action) {
   const tasks = bulkTargets[action];
   const count = (a) => tasks.filter(t => t.retry?.action === a).length;
   const plan = action === "reintegrate" ? `Re-integrate ${tasks.length} task(s) rejected for a merge conflict? No agent runs.`
-    : `Retry ${tasks.length} failed task(s)?\n\n${count("reintegrate")} re-integrated (no agent)\n${count("retry")} retried keeping the branch` +
+    : `Retry ${tasks.length} failed task(s)?\n\n${count("reintegrate")} re-integrated (no agent)\n${count("retry-keep-branch")} retried keeping the branch` +
+      (count("retry") ? `\n${count("retry")} run again` : "") +
       (count("retry-fresh") ? `\n${count("retry-fresh")} retried from scratch (stale branch)` : "");
   if (!tasks.length || !confirm(plan)) return;
   bulkBusy = true; renderTasks();
@@ -1070,8 +1119,8 @@ async function refresh() {
       render("meta", `<span><b>${esc(repoName)}</b></span>` +
         `<span${tip("running", "meta-running")}>${st.active.length} running${st.train_running ? " · <b>train running</b>" : ""}</span>` +
         `<span${tip("spend", "meta-spend")}>spent <b>$${st.spend.last_24h.toFixed(2)}</b>/24h${st.spend.daily_budget > 0 ? ` of $${st.spend.daily_budget.toFixed(2)}` : ""}</span>` +
-        (st.budget_paused ? `<span${tip("budgetPaused", "meta-budget")}><b>${esc(st.budget_paused)}</b></span>` : "") +
-        (st.accounts_exhausted ? `<span${tip("accountsExhausted", "meta-accounts", st.accounts_exhausted)}><b>all ${esc(st.provider)} accounts are out of usage</b></span>` : "") +
+        (st.budget_paused ? `<span${tip("budgetPaused", "meta-budget")}><b>${esc(st.budget_paused)}${resumes(st, "budget") && ` · paused${resumes(st, "budget")}`}</b></span>` : "") +
+        (st.accounts_exhausted ? `<span${tip("accountsExhausted", "meta-accounts", st.accounts_exhausted)}><b>all ${esc(st.provider)} accounts are out of usage${resumes(st, "accounts")}</b></span>` : "") +
         (st.reports.failed ? `<span${tip("reports", "meta-reports")}><b>${st.reports.failed} ticket report(s) failed</b></span>` : "") +
         (st.shutting_down ? `<span><b>stopping…</b></span>` : ""));
       render("savers", saverBanners(st));
@@ -1111,7 +1160,7 @@ async function refresh() {
         ${["passed","partial","landing"].includes(t.status) ? `<button class="link" data-droptrain="${t.id}"${tip("", `train-${t.id}-drop`, "Discard this candidate; its tasks are integrated again later.")}>Drop</button>` : ""}</div></div>`).join("")
         : `<div class="empty">Completed tasks are integrated here.</div>`);
       render("events", events.length ? events.map(e => `<div class="item"><span class="small">${ago(e.created_at)}</span>
-        <span class="mono">${e.task_id || (e.train_id ? "train " + e.train_id : "")}</span> <span class="kind">${esc(e.kind)}</span>
+        <span class="mono">${e.task_id || (e.train_id ? "train " + e.train_id : "")}</span> <span class="kind" title="${esc(e.kind)}">${esc(e.label || e.kind)}</span>
         <span class="small">${esc(String(e.details).replaceAll(" -> ", " → ").slice(0, 160))}</span></div>`).join("")
         : `<div class="empty">Nothing has happened yet.</div>`);
     } catch (e) {
@@ -1661,7 +1710,7 @@ function openTab(name) {
 }
 
 // ---------------------------------------------------------------- settings
-const SAVE_TIMEOUT_MS = 90000; // saving waits for running agents to stop
+const SAVE_TIMEOUT_MS = 90000; // a save that reloads the project waits for its agents to stop
 // [key, label, minimum of a number]; the control follows from the value and its allowed options, and the
 // description comes from the server.
 // A setting the server offers that is not listed here is shown, under its key, in its table's section.
@@ -1832,12 +1881,8 @@ async function saveSettings(ev) {
   // The request goes to the project the form was loaded for, even if another one is opened meanwhile.
   const query = target.project ? `?project=${encodeURIComponent(target.project)}` : "";
   try {
-    const st = await api("/api/status" + query);
-    const n = st.active.length;
-    const running = [n ? `${n} running agent(s)` : "", st.train_running ? "the running train" : ""].filter(Boolean).join(" and ");
-    if (running && !confirm(`Saving reloads the project: ${running} will be stopped, and unfinished tasks requeued. Save now?`)) return;
-    const saved = await api("/api/settings" + query, { method: "POST", body: JSON.stringify(changes) }, SAVE_TIMEOUT_MS);
-    if (settings === target) {
+    const saved = await postSettings(query, changes);
+    if (saved && settings === target) {
       $("settingsFields")._html = null;
       showSettings(target.project, saved);
       $("settingsNote").textContent = "Changes saved to ForgeTrain.toml";
@@ -1983,7 +2028,7 @@ $("legendClose").onclick = () => $("legendDlg").close();
 document.addEventListener("click", (ev) => {
   // Close an open action menu when clicking elsewhere.
   document.querySelectorAll("details.menu[open]").forEach(m => { if (!m.contains(ev.target)) m.open = false; });
-  const el = ev.target.closest("[data-act],[data-log],[data-trainlog],[data-droptrain],[data-filter],[data-chip],[data-showall],[data-project],[data-acct],[data-install],[data-github],[data-copy],[data-epic],[data-edit],[data-remote],[data-landtrain],[data-bulk],[data-budget],[data-union]");
+  const el = ev.target.closest("[data-act],[data-log],[data-trainlog],[data-droptrain],[data-filter],[data-chip],[data-showall],[data-project],[data-acct],[data-install],[data-github],[data-copy],[data-epic],[data-edit],[data-remote],[data-landtrain],[data-bulk],[data-budget],[data-union],[data-landalways]");
   if (!el) return;
   if (el.dataset.epic) { toggleEpic(el.dataset.epic); return; }
   if (el.dataset.copy) { copyText(el.dataset.copy).then(() => { el.textContent = "copied"; setTimeout(() => el.textContent = "copy", 1500); }).catch(() => {}); return; }
@@ -2030,6 +2075,7 @@ document.addEventListener("click", (ev) => {
   if (el.dataset.bulk) { runBulk(el.dataset.bulk); return; }
   if (el.dataset.budget) { changeBudget(el.dataset.budget); return; }
   if (el.dataset.union) { addUnionFile(el.dataset.union); return; }
+  if (el.dataset.landalways) { alwaysLand(el.dataset.landalways); return; }
   if (el.dataset.landtrain) {
     const id = el.dataset.landtrain;
     if (confirm(`Land train ${id}? ${el.dataset.base} is fast-forwarded to it (and the trains it is stacked on land first).`))
@@ -2043,6 +2089,8 @@ document.addEventListener("click", (ev) => {
       if (reason !== null) act(el.dataset.id, "resolve", { reason });
     } else if (el.dataset.act === "cancel" && el.closest(".pop")) {
       if (confirm(`Close task ${el.dataset.id}? It stays in the history and is not retried.`)) act(el.dataset.id, "cancel");
+    } else if (el.dataset.act === "budget") {
+      raiseTaskBudget(el.dataset.id);
     } else if (el.dataset.act === "retry-fresh") {
       if (confirm(`Retry task ${el.dataset.id} from scratch? Its branch and worktree are discarded.`)) act(el.dataset.id, "retry-fresh");
     } else if (el.dataset.act === "split") {

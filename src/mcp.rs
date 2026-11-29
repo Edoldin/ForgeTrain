@@ -3,7 +3,7 @@
 
 use crate::engine::Engine;
 use crate::store::RUNNING_EDIT_NOTE;
-use crate::{procs, server};
+use crate::{failure, procs, server};
 use anyhow::{Result, anyhow};
 use serde_json::{Value, json};
 use std::io::{BufRead, Write};
@@ -15,17 +15,17 @@ fn tools() -> Value {
     json!([
         {
             "name": "forgetrain_status",
-            "description": "Queue counts, configuration summary and whether the ForgeTrain server (which executes tasks) is running.",
+            "description": "Queue counts, what pauses new runs and until when (paused), validated work not landed yet, configuration summary and whether the ForgeTrain server (which executes tasks) is running.",
             "inputSchema": { "type": "object", "properties": {} }
         },
         {
             "name": "forgetrain_list_tasks",
-            "description": "List ForgeTrain tasks, optionally filtered by status (backlog, ready, running, completed, integrable, merged, failed, cancelled).",
+            "description": "List ForgeTrain tasks, optionally filtered by status (backlog, ready, running, completed, integrable, merged, no_change, failed, cancelled). Each says why it is not running (waiting_reason; waiting_kind \"blocked\" with blocked_by when a dependency failed) and, if failed, the kind of failure, its cause and the recommended action (failure, retry).",
             "inputSchema": { "type": "object", "properties": { "status": { "type": "string" } } }
         },
         {
             "name": "forgetrain_add_task",
-            "description": "Add a development task. A coding agent will implement it in an isolated git worktree once it is ready. Write a self-contained description with acceptance criteria.",
+            "description": "Add a development task, queued unless ready is false. A coding agent will implement it in an isolated git worktree. Write a self-contained description with acceptance criteria. Add epics with ready false: once a task has subtasks it never runs itself.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -45,18 +45,19 @@ fn tools() -> Value {
         },
         {
             "name": "forgetrain_show_task",
-            "description": "Task details, history and the tail of its execution log.",
+            "description": "Task details (including waiting_reason and, if failed, the cause, the end of the failing check's output and the recommended action), history and the tail of its execution log.",
             "inputSchema": { "type": "object", "properties": { "id": { "type": "string" } }, "required": ["id"] }
         },
         {
             "name": "forgetrain_task_action",
-            "description": "Change a task: ready (queue it), backlog, retry (keep previous work), retry-fresh (discard branch), retry-smart (whichever of retry or reintegrate fits the failure), reintegrate (no agent: rebase a branch that failed for an external reason, such as a merge conflict, and mark it completed), cancel (also closes a failed task), resolve (close it as needing no change, e.g. already solved; optional reason), execution-local / execution-cloud / execution-auto (where it runs), edit (change title and/or description of a backlog, ready, running, failed or cancelled task; on a running task it applies to the next attempt).",
+            "description": "Change a task: ready (queue it), backlog, retry (smart, the default: re-integrates without an agent, keeps the branch or starts fresh, whichever fits the failure; the answer says what it chose), retry-keep-branch (the agent continues from its previous work), retry-fresh (discard branch), retry-dependency (retry the failed dependencies that block this task), budget (set max_budget_usd), reintegrate (no agent: rebase a branch that failed for an external reason, such as a merge conflict, and mark it completed), cancel (also closes a failed task), resolve (close it as needing no change, e.g. already solved; optional reason), execution-local / execution-cloud / execution-auto (where it runs), edit (change title and/or description of a backlog, ready, running, failed or cancelled task; on a running task it applies to the next attempt).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "id": { "type": "string" },
-                    "action": { "type": "string", "enum": ["ready", "backlog", "retry", "retry-fresh", "retry-smart", "reintegrate", "cancel", "resolve", "edit", "execution-local", "execution-cloud", "execution-auto"] },
+                    "action": { "type": "string", "enum": ["ready", "backlog", "retry", "retry-keep-branch", "retry-fresh", "retry-dependency", "budget", "reintegrate", "cancel", "resolve", "edit", "execution-local", "execution-cloud", "execution-auto"] },
                     "reason": { "type": "string", "description": "For resolve: why no change is needed" },
+                    "max_budget_usd": { "type": "number", "description": "For budget: the task's spending limit over all attempts (0 clears it)" },
                     "title": { "type": "string", "description": "For edit: the new title" },
                     "description": { "type": "string", "description": "For edit: the new description, replacing the whole old one" }
                 },
@@ -107,7 +108,10 @@ fn call(engine: &Engine, name: &str, args: &Value) -> Result<String> {
             }
             Ok(pretty(v))
         }
-        "forgetrain_list_tasks" => Ok(pretty(json!(engine.store.tasks(s("status").as_deref())?))),
+        "forgetrain_list_tasks" => {
+            let tasks = engine.store.tasks(s("status").as_deref())?;
+            Ok(pretty(json!(engine.describe_tasks(&tasks)?)))
+        }
         "forgetrain_add_task" => {
             let title = s("title").ok_or_else(|| anyhow!("title is required"))?;
             let ready = args.get("ready").and_then(Value::as_bool).unwrap_or(true);
@@ -152,14 +156,17 @@ fn call(engine: &Engine, name: &str, args: &Value) -> Result<String> {
             let t = engine.store.task(&id)?;
             let events = engine.store.events(Some(&t.id), 30)?;
             let log = procs::tail(&engine.log_path(&t.id), 8 * 1024);
-            Ok(format!("{}\n\nLog tail:\n{}", pretty(json!({ "task": t, "events": events })), log))
+            let task = engine.describe_tasks(std::slice::from_ref(&t))?.remove(0);
+            let events = failure::labelled(&events);
+            Ok(format!("{}\n\nLog tail:\n{}", pretty(json!({ "task": task, "events": events })), log))
         }
         "forgetrain_task_action" => {
             let id = s("id").ok_or_else(|| anyhow!("id is required"))?;
             let action = s("action").ok_or_else(|| anyhow!("action is required"))?;
-            let t = server::task_action(engine, &id, &action, args)?;
+            let (t, chosen) = server::task_action(engine, &id, &action, args)?;
             if action != "edit" {
-                return Ok(format!("Task {} is now {}", t.id, t.status));
+                let chosen = chosen.map(|c| format!("chosen: {c}\n")).unwrap_or_default();
+                return Ok(format!("{chosen}Task {} is now {}", t.id, t.status));
             }
             let mut out = format!("Edited task {} [{}]: {}", t.id, t.status, t.title);
             if t.status == "running" {

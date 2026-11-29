@@ -6,6 +6,7 @@ mod config;
 mod connectors;
 mod engine;
 mod epics;
+mod failure;
 mod github;
 mod gitops;
 mod login;

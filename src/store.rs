@@ -59,6 +59,8 @@ pub struct Recovery {
     pub failure_before: Option<String>,
     /// Last lines of the check the latest run failed on, for the next one.
     pub output: String,
+    /// That check passes on the task's work alone: only the combination with other work fails it.
+    pub combined: bool,
     /// The next conflict repair is the second one, with a stronger model.
     pub second_repair: bool,
     /// Commit holding work that could not be repaired or rebased: the next full attempts port it.
@@ -760,6 +762,33 @@ impl Store {
             }
         }
         Ok(blocked)
+    }
+
+    /// The tasks and their relations, to tell what waits for what.
+    pub fn graph(&self) -> Result<Graph> {
+        load_graph(&self.conn()?)
+    }
+
+    /// When spending in the last 24 hours drops below `cap` again, if it is at or above it now.
+    pub fn budget_resumes_at(&self, cap: f64) -> Result<Option<chrono::DateTime<chrono::Utc>>> {
+        let day = chrono::Duration::hours(24);
+        let since = (chrono::Utc::now() - day).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let costs: Vec<(f64, String)> = self
+            .conn()?
+            .prepare("SELECT cost_usd, created_at FROM costs WHERE created_at >= ?1 ORDER BY created_at")?
+            .query_map([since], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        let mut left: f64 = costs.iter().map(|c| c.0).sum();
+        if left < cap {
+            return Ok(None);
+        }
+        for (cost, at) in costs {
+            left -= cost;
+            if left < cap {
+                return Ok(chrono::DateTime::parse_from_rfc3339(&at).ok().map(|t| t.with_timezone(&chrono::Utc) + day));
+            }
+        }
+        Ok(None)
     }
 
     /// Record that the work `head` of a task conflicted on `path` in a train; `additive` when both

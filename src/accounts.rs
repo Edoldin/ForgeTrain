@@ -610,6 +610,27 @@ impl Accounts {
         self.pick_with(provider, Fetch::Background)
     }
 
+    /// When the first account of `provider` without usage left has some again, if known.
+    pub fn resumes_at(&self, provider: &str) -> Result<Option<DateTime<Utc>>> {
+        let mut first: Option<DateTime<Utc>> = None;
+        for a in self.for_provider(provider)?.into_iter().filter(|a| a.enabled) {
+            let u = self.usage_with(&a, Fetch::Background)?;
+            let later = |t: &DateTime<Utc>| *t > Utc::now();
+            let blocked = a.blocked_until.as_deref().and_then(parse_time).filter(later);
+            let spent = [u.five_hour.as_ref(), u.weekly.as_ref()]
+                .into_iter()
+                .flatten()
+                .filter(|w| w.used_pct > 99.0)
+                .filter_map(|w| w.resets_at.as_deref().and_then(parse_time).filter(later))
+                .max();
+            // Both have to pass before the account is usable.
+            if let Some(at) = blocked.max(spent) {
+                first = Some(first.map_or(at, |f| f.min(at)));
+            }
+        }
+        Ok(first)
+    }
+
     /// The account `id` of `provider`, if it is enabled and has usage left.
     pub fn available(&self, provider: &str, id: &str) -> Result<Option<(Account, Usage)>> {
         let Some(a) = self.for_provider(provider)?.into_iter().find(|a| a.id == id && a.enabled) else {

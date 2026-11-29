@@ -1194,13 +1194,34 @@ fn server_settings_are_saved_and_applied_without_a_restart() {
     assert!(s["options"]["integration.isolation"].as_array().unwrap().contains(&"bisect".into()), "{s}");
     assert_eq!(s["values"]["integration.union_files"], serde_json::json!([]), "{s}");
 
-    // Saving requeues the running task, which the reloaded project picks up again.
+    // Scheduler, budget and integration settings apply to the running engine: agents go on.
     let sleeper = add(&r.root, "SLEEP reload");
     wait_for("sleeper running", Duration::from_secs(30), || status_of(&r.root, &sleeper) == "running");
+    let second = add(&r.root, "SLEEP second");
+    let waiting = get(&format!("/api/tasks/{second}"))["task"].clone();
+    assert_eq!(waiting["waiting_kind"], "slot", "{waiting}");
+    assert!(waiting["waiting_reason"].as_str().unwrap().contains("no free slot (1 of 1"), "{waiting}");
     let (code, body) = http(&url, "POST", "/api/settings", None, Some(r#"{"project.max_parallel":3}"#));
     assert_eq!(code, 200, "{body}");
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["reloaded"], false, "{body}");
     assert_eq!(get("/api/status")["max_parallel"], 3);
     assert_eq!(get("/api/settings")["values"]["project.max_parallel"], 3);
+    wait_for("the second to run", Duration::from_secs(30), || status_of(&r.root, &second) == "running");
+    let events = get(&format!("/api/tasks/{sleeper}"))["events"].to_string();
+    assert!(!events.contains("requeued") && !events.contains("interrupted"), "{events}");
+    assert_eq!(status_of(&r.root, &sleeper), "running");
+
+    // Other permissions need a reload, which stops the agents: only when confirmed.
+    let before = std::fs::read_to_string(&file).unwrap();
+    let change = r#"{"agent.permissions":"full"}"#;
+    let (code, body) = http(&url, "POST", "/api/settings", None, Some(change));
+    assert!(code == 409 && body.contains("confirm=true"), "{code} {body}");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), before);
+    assert_eq!(status_of(&r.root, &sleeper), "running");
+    let (code, body) = http(&url, "POST", "/api/settings?confirm=true", None, Some(change));
+    assert_eq!(code, 200, "{body}");
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["reloaded"], true, "{body}");
+    assert_eq!(get("/api/status")["permissions"], "full");
     let events = get(&format!("/api/tasks/{sleeper}"))["events"].to_string();
     assert!(events.contains("requeued"), "{events}");
     wait_for("sleeper runs again", Duration::from_secs(30), || status_of(&r.root, &sleeper) == "running");
@@ -2564,7 +2585,7 @@ fn merged_branches_are_deleted_only_when_enabled() {
 fn split_creates_subtasks_with_parent_and_dependencies() {
     let r = setup(1, "");
     let root = &r.root;
-    let first = ft_ok(root, &["task", "add", "Groundwork"]);
+    let first = ft_ok(root, &["task", "add", "Groundwork", "--backlog"]);
     let first = first.split_whitespace().nth(2).unwrap().to_string();
     let out = ft_ok(root, &["task", "add", "SPLIT billing", "--ready", "--depends-on", &first]);
     let epic = out.split_whitespace().nth(2).unwrap().to_string();
@@ -2624,7 +2645,7 @@ fn retriage_asks_subtasks_to_check_they_are_still_open() {
     let config = std::fs::read_to_string(root.join("ForgeTrain.toml")).unwrap();
     std::fs::write(root.join("ForgeTrain.toml"), config.replace("[agent]\n", "[agent]\nretriage = true\n")).unwrap();
     let lone = add(root, "Lone task");
-    let epic = ft_ok(root, &["task", "add", "Epic"]);
+    let epic = ft_ok(root, &["task", "add", "Epic", "--backlog"]);
     let epic = epic.split_whitespace().nth(2).unwrap();
     let out = ft_ok(root, &["task", "add", "ALREADY solved part", "--ready", "--parent", epic]);
     let child = out.split_whitespace().nth(2).unwrap().to_string();
@@ -2638,7 +2659,7 @@ fn retriage_asks_subtasks_to_check_they_are_still_open() {
 #[test]
 fn split_over_http_runs_in_the_background() {
     let r = setup(1, "[server]\nbind = \"127.0.0.1:0\"\npoll_seconds = 1\n");
-    let id = ft_ok(&r.root, &["task", "add", "SPLIT api"]);
+    let id = ft_ok(&r.root, &["task", "add", "SPLIT api", "--backlog"]);
     let id = id.split_whitespace().nth(2).unwrap().to_string();
     ft_ok(&r.root, &["serve", "--detach"]);
     struct Guard(PathBuf);
@@ -3361,7 +3382,7 @@ fn dashboard_api_offers_retry_land_and_clean() {
     };
     let (code, list) = call("GET", "/api/tasks?status=failed", None);
     assert_eq!(code, 200, "{out}");
-    assert_eq!(list[0]["retry"]["action"], "retry", "{list}");
+    assert_eq!(list[0]["retry"]["action"], "retry-keep-branch", "{list}");
 
     let (code, found) = call("GET", "/api/clean/merged-branches", None);
     assert!(code == 200 && found["total"].as_u64() >= Some(4), "{found}");
@@ -3753,4 +3774,99 @@ fn rotated_token_and_new_address_apply_on_restart() {
     assert_eq!(call(&moved, "GET", "/api/status", None, None).0, 401);
     assert_eq!(call(&moved, "GET", "/api/status", Some(&second), None).0, 200);
     assert!(ft_ok(&r.root, &["stop"]).contains("Stop"));
+}
+
+#[test]
+fn waiting_and_failed_tasks_say_why_and_what_to_do() {
+    let r = setup(1, "[integration]\nauto_train = false\nreview = false\n\n[server]\nbind = \"127.0.0.1:0\"\n");
+    let bad = add(&r.root, "FAIL on purpose");
+    let out = ft_ok(&r.root, &["task", "add", "Builds on it", "--depends-on", &bad]);
+    assert!(out.contains("[ready]"), "tasks are queued unless --backlog: {out}");
+    let child = out.split_whitespace().nth(2).unwrap().to_string();
+    ft(&r.root, &["run", "--limit", "5"]);
+
+    let blocked = task_of(&r.root, &child);
+    assert_eq!(blocked["waiting_kind"], "blocked", "{blocked}");
+    assert_eq!(blocked["blocked_by"], serde_json::json!([bad]), "{blocked}");
+    let failed = task_of(&r.root, &bad);
+    assert!(failed["failure"]["cause"].is_string() && failed["failure"]["action"].is_string(), "{failed}");
+    let list = ft_ok(&r.root, &["task", "list"]);
+    assert!(list.contains(&format!("blocked: dependency {bad} failed")), "{list}");
+    let show = ft_ok(&r.root, &["task", "show", &child]);
+    assert!(show.contains("Waiting:   blocked") && show.contains(&format!("task retry {bad}")), "{show}");
+    let show = ft_ok(&r.root, &["task", "show", &bad]);
+    assert!(show.contains("Failure:") && show.contains("Next:"), "{show}");
+    // A failing check shows which kind of failure it is and the end of its output.
+    let checked = add(&r.root, "BROKEN check");
+    write_config(
+        &r.root,
+        1,
+        &format!("commands = [{:?}]", "echo the-check-output && exit 1"),
+        "[integration]\nauto_train = false\nreview = false\n",
+    );
+    ft(&r.root, &["run", "--limit", "1"]);
+    let failed = task_of(&r.root, &checked)["failure"].clone();
+    assert_eq!(failed["kind"], "task_check", "{failed}");
+    assert!(failed["output"].as_str().unwrap().contains("the-check-output"), "{failed}");
+
+    let out = ft_ok(&r.root, &["task", "retry", &bad]);
+    assert!(out.contains("chosen: "), "{out}");
+    assert_eq!(status_of(&r.root, &bad), "ready");
+    ft(&r.root, &["run", "--limit", "5"]);
+    let out = ft_ok(&r.root, &["task", "retry", &bad, "--keep-branch"]);
+    assert!(out.contains("chosen: "), "{out}");
+
+    // Both fail again; the scheduler moves the blocked task to the backlog, and retrying
+    // its dependency queues it again.
+    ft(&r.root, &["run", "--limit", "5"]);
+    assert_eq!(status_of(&r.root, &child), "backlog");
+    ft_ok(&r.root, &["serve", "--detach", "--no-scheduler"]);
+    struct Guard(PathBuf);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let _ = ft(&self.0, &["stop"]);
+        }
+    }
+    let _guard = Guard(r.root.clone());
+    let path = format!("/api/tasks/{child}/retry-dependency");
+    let (code, body) = http(&server_url(&r.root), "POST", &path, None, Some("{}"));
+    assert!(code == 200 && body.contains("queued task"), "{code} {body}");
+    assert_eq!((status_of(&r.root, &bad), status_of(&r.root, &child)), ("ready".into(), "ready".into()));
+}
+
+#[test]
+fn status_says_what_pauses_new_runs_and_until_when() {
+    let r = setup(1, "[integration]\nauto_train = false\nreview = false\n\n[server]\nbind = \"127.0.0.1:0\"\n");
+    let config = std::fs::read_to_string(r.root.join("ForgeTrain.toml")).unwrap();
+    let config = config.replace("[agent]\n", "[agent]\ndaily_budget_usd = 0.2\n");
+    std::fs::write(r.root.join("ForgeTrain.toml"), config).unwrap();
+    add(&r.root, "FAIL with budget");
+    ft(&r.root, &["run"]);
+    let next = add(&r.root, "Next one");
+    let status = ft_ok(&r.root, &["status"]);
+    assert!(status.contains("PAUSED:     budget paused until "), "{status}");
+    let json: Value = serde_json::from_str(&ft_ok(&r.root, &["status", "--json"])).unwrap();
+    assert!(json["paused"][0]["until"].is_string(), "{json}");
+    let waiting = task_of(&r.root, &next);
+    assert_eq!(waiting["waiting_kind"], "budget", "{waiting}");
+}
+
+#[test]
+fn init_sets_how_to_land_and_remote_access_is_enabled_from_the_cli() {
+    let r = setup(1, "");
+    let out = ft_ok(&r.root, &["init", "--force", "--land", "push"]);
+    assert!(out.contains("landing:       push"), "{out}");
+    let config = std::fs::read_to_string(r.root.join("ForgeTrain.toml")).unwrap();
+    assert!(config.contains("land = \"push\""), "{config}");
+
+    let out = ft(&r.root, &["remote", "enable"]);
+    assert!(!out.status.success() && text(&out).contains("--all"), "{}", text(&out));
+    let out = ft_ok(&r.root, &["remote", "enable", "--all"]);
+    assert!(out.contains("Generated an API token") && out.contains("0.0.0.0:7878"), "{out}");
+    assert!(out.contains("http://127.0.0.1:7878/") && out.contains("No server is running"), "{out}");
+    let token_line = |out: &str| out.lines().find(|l| l.starts_with("Token: ")).unwrap().to_string();
+    let first = token_line(&ft_ok(&r.root, &["token", "show"]));
+    let rotated = token_line(&ft_ok(&r.root, &["token", "rotate"]));
+    assert_ne!(first, rotated);
+    assert_eq!(token_line(&ft_ok(&r.root, &["token", "show"])), rotated);
 }

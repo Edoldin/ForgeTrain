@@ -2,7 +2,9 @@ use crate::agent::AttemptType;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
+use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use toml_edit::{DocumentMut, Item};
 
 pub const CONFIG_FILE: &str = "ForgeTrain.toml";
@@ -105,6 +107,54 @@ pub struct Config {
     pub accounts: AccountsConfig,
     /// Ticket sources and delivery targets (`[[connectors]]` tables).
     pub connectors: Vec<ConnectorConfig>,
+}
+
+/// The configuration of a running engine, which saved settings replace without stopping it. Reads
+/// always see the newest one; older ones are kept, as running work may still borrow them.
+#[derive(Debug)]
+pub struct LiveConfig(Version);
+
+#[derive(Debug)]
+struct Version {
+    cfg: Config,
+    next: OnceLock<Box<Version>>,
+}
+
+impl LiveConfig {
+    pub fn new(cfg: Config) -> Self {
+        Self(Version { cfg, next: OnceLock::new() })
+    }
+
+    /// Use `cfg` from now on.
+    pub fn replace(&self, cfg: Config) {
+        let mut new = Box::new(Version { cfg, next: OnceLock::new() });
+        let mut at = &self.0;
+        while let Err(back) = at.next.set(new) {
+            new = back;
+            at = at.next.get().expect("set failed, so there is a newer version");
+        }
+    }
+}
+
+impl Deref for LiveConfig {
+    type Target = Config;
+    fn deref(&self) -> &Config {
+        let mut at = &self.0;
+        while let Some(next) = at.next.get() {
+            at = next;
+        }
+        &at.cfg
+    }
+}
+
+impl DerefMut for LiveConfig {
+    fn deref_mut(&mut self) -> &mut Config {
+        let mut at = &mut self.0;
+        while at.next.get().is_some() {
+            at = at.next.get_mut().expect("just checked");
+        }
+        &mut at.cfg
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -691,6 +741,16 @@ impl Config {
         let cfg: Config = toml::from_str(&out).with_context(|| format!("invalid {CONFIG_FILE}"))?;
         cfg.check()?;
         Ok((out, cfg))
+    }
+
+    /// Whether a running project has to be reloaded (stopping its agents) to use `new`; every other
+    /// setting applies to it as it is.
+    pub fn needs_reload(&self, new: &Config) -> bool {
+        self.agent.provider != new.agent.provider
+            || self.agent.permissions != new.agent.permissions
+            || self.project.base_ref() != new.project.base_ref()
+            || self.project.target_branch != new.project.target_branch
+            || self.project.work_dir != new.project.work_dir
     }
 
     pub fn work_root(&self, root: &Path) -> PathBuf {

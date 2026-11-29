@@ -28,7 +28,7 @@ pub struct Progress {
 }
 
 /// The work is finished and validated: dependencies on such a task are satisfied.
-fn is_done(status: &str) -> bool {
+pub fn is_done(status: &str) -> bool {
     matches!(status, "integrable" | "merged" | "no_change")
 }
 
