@@ -81,8 +81,9 @@ for example under a process supervisor or as a container's main process (`forget
 already does).
 
 The dashboard's **Work** tab shows the tasks, epics, integration trains and recent activity. All
-configuration is in its **Options** tab (`#options`): AI providers and usage (agent accounts and CLIs),
-[remote access](#remote-access), server status and updates, and the project and server settings. The **Usage** button in the top bar shows
+configuration is in its **Settings** tab (`#options`): AI providers and usage (agent accounts and CLIs),
+[remote access](#remote-access), server status and updates, and the project and server settings (including the check lists, target branch, prompt instructions,
+[model routing](#configuration) rules and connectors). The **Usage** button in the top bar shows
 the fullest usage window (e.g. *Claude 68% wk*) and opens `#options/usage`.
 
 Settings saved there apply to the running project at once (parallel agents, budgets, scheduler,
@@ -110,7 +111,7 @@ server's address, list of repositories and log live in a per-user folder (`~/.lo
 
 ## Remote access
 
-To use the dashboard from a phone or another computer, open **Remote access** in the dashboard's *Options*
+To use the dashboard from a phone or another computer, open **Remote access** in the dashboard's *Settings*
 tab on the server's computer. No file or environment variable needs editing:
 
 1. **Generate token**. Every device then needs it.
@@ -173,7 +174,7 @@ An optional agent skill describing the workflow is in [`skills/forgetrain/SKILL.
 | `copilot` | GitHub Copilot CLI (`copilot`) | Copilot subscription; Copilot Free works with a small monthly allowance | live monthly quota when the token can be read, else tokens counted by ForgeTrain |
 
 `forgetrain provider list` shows which are installed. `forgetrain provider install opencode` (or the
-**Install** button under *Agent CLIs* in the dashboard's *Options* tab) installs one. With `provider = "opencode"` and no
+**Install** button under *Agent CLIs* in the dashboard's *Settings* tab) installs one. With `provider = "opencode"` and no
 `model`, ForgeTrain picks one of OpenCode's free models.
 
 **GitHub Copilot CLI** (`provider = "copilot"`). The *Install* button uses `winget install GitHub.Copilot`
@@ -219,7 +220,7 @@ words printed by tests), its account is paused until the window resets and the t
 account. Deferred and interrupted runs do not count as attempts. When every account is out of
 usage, tasks wait in `ready`. Accounts belong to the user, so every repository served by the server
 shares them. When no account of a provider is enabled, its CLI runs as it would on its own. The dashboard
-shows them under *AI providers & usage* in its *Options* tab, where you can also add, pause, remove and log
+shows them under *AI providers & usage* in its *Settings* tab, where you can also add, pause, remove and log
 them in.
 
 **How usage is read.** Checking usage never spends model tokens: no prompt is sent. ForgeTrain only reads
@@ -280,7 +281,7 @@ take precedence over the key, and so that `agy` is set to use it (`modelProvider
 
 The `github` connector (issues, sub-issues, pull requests) works through the GitHub CLI, `gh`. Link your
 account once; it is shared by every repository served by the server. Use the *GitHub* section of the
-dashboard's *Options* tab, or the CLI:
+dashboard's *Settings* tab, or the CLI:
 
 ```sh
 forgetrain github status               # gh installed? linked as whom, how, with which scopes (--json)
@@ -307,7 +308,7 @@ forgetrain github logout               # remove the stored token or, without one
 ## Tickets and connectors
 
 Tasks can come from your tracker instead of being typed in. Connectors import tickets, report progress back
-(started, integrable, merged, failed...) and can open the pull/merge request for each validated candidate.
+(started, validated, landed, failed...) and can open the pull/merge request for each validated candidate.
 
 ```toml
 [[connectors]]
@@ -330,6 +331,10 @@ forgetrain connector test issues     # protocol check, dry runs only
 forgetrain import                    # the server also polls every poll_minutes
 ```
 
+The dashboard's **Connectors** card (Settings tab) turns on the GitHub issues import and sets its labels,
+`import_as` and reported events, with a **Test** button; saving applies to the running server. Other
+connectors are written in `ForgeTrain.toml`.
+
 Built-in connectors: `github` and `files` (Markdown tickets in a folder). For anything else, copy
 [`examples/connectors/template_connector.py`](examples/connectors/template_connector.py), a complete
 connector in about 100 lines of standard-library Python, or start from the
@@ -347,6 +352,17 @@ backlog ─► ready ─► running ─► completed ─► integrable ─► me
               failed / cancelled   failed      completed (train dropped)
                   no_change     (rejected)
 ```
+
+| Value (API, `--status`, connectors) | Shown in the dashboard and CLI as |
+| --- | --- |
+| `completed` | checked |
+| `integrable` | validated (not landed) |
+| `merged` | landed |
+| `no_change` | nothing to do |
+| train `partial` | passed, N rejected |
+
+The values themselves never change, so scripts and connectors keep working. `backlog`, `ready`, `running`,
+`failed` and `cancelled` are shown as they are.
 
 1. **Run.** For a ready task ForgeTrain creates branch `forgetrain/task-<id>` and a worktree under
    `.forgetrain/worktrees/<id>`, starting from the **base** (`project.base`, e.g. `origin/main`, fetched
@@ -391,9 +407,9 @@ Stacked trains land parent first. A train that cannot land yet (protected branch
 linked) stays `landing`, records why in an event and is tried again by the server, `forgetrain sync` and
 the next train. Trains accepted before you switched from `manual` are landed too.
 
-`push` and `create_pr` are not landing: **`push = true` only pushes the candidate branches**
+`push` and `create_pr` are not landing: **`push_candidates = true` only pushes the candidate branches**
 (`forgetrain/train-*`) and never updates the target branch; `create_pr = true` also opens a pull request,
-which ForgeTrain waits for only with `land = "pr"`. `doctor` warns about `push = true` with
+which ForgeTrain waits for only with `land = "pr"`. `push` is its former name and is still read. `doctor` warns about `push_candidates = true` with
 `land = "manual"`.
 
 #### Landing by hand
@@ -402,7 +418,7 @@ With `land = "manual"`, `forgetrain train land <id>` (the **Land** button of a t
 lands one accepted train with the rules of `"push"`: the trains it is stacked on land first, the target is
 only ever fast-forwarded, and if it moved, the train is rebuilt on it and checked again. A train that
 cannot land stays `passed` or `partial` and records why. Landed branches are deleted only with
-`delete_merged_branches = true`; otherwise [clean them up](#retrying-re-integrating-and-cleaning-up) later.
+`delete_merged_branches = true`; otherwise [clean them up](#retrying-re-validating-and-cleaning-up) later.
 
 While validated tasks are not on the target branch, the dashboard keeps a strip, "N tasks validated, not on
 main", with **Land now** and **Always land** (which sets `land = "push"`); `status` says the same.
@@ -415,10 +431,10 @@ is ignored unless a waiting candidate failed to land (or to be set to auto-merge
 Restarting is safe. If the server dies, tasks left `running` are requeued on the next start. On
 `forgetrain stop`, Ctrl+C or a service stop, running agents are stopped and their tasks go back to `ready`.
 
-### Retrying, re-integrating and cleaning up
+### Retrying, re-validating and cleaning up
 
 `forgetrain task retry ID` (the **Retry** button, the `retry` action of the API and MCP) chooses what fits
-the failure and says it (`chosen: ...`): re-integration for merge-conflict rejections, otherwise keeping the
+the failure and says it (`chosen: ...`): re-validation without an agent for merge-conflict rejections, otherwise keeping the
 branch. The choices:
 
 | | |
@@ -427,14 +443,14 @@ branch. The choices:
 | `forgetrain task retry ID --keep-branch` | The agent continues on its branch (cheaper than starting over). |
 | `forgetrain task retry ID --fresh` | The branch and worktree (and any work waiting to be ported) are discarded and the task starts from scratch. |
 
-If the chosen re-integration is not possible, nothing changes and the error says so: use `--keep-branch` or
+If the chosen re-validation is not possible, nothing changes and the error says so: use `--keep-branch` or
 `--fresh`. A retry that would keep a **stale** branch, one started without
 the work of the task's dependencies that a new run would get, starts from scratch instead
 (`scheduler.fresh_on_stale_start`, on by default); its commits stay in `forgetrain/prev-<id>`. `task retry --all-failed` does that for every failed task and
-`task reintegrate --all-conflicts` re-integrates those rejected for a conflict; the dashboard offers both
+`task reintegrate --all-conflicts` re-validates those rejected for a conflict; the dashboard offers both
 for the failed tasks currently listed.
 
-`forgetrain clean --merged-branches` (**Clean merged branches** in the dashboard's Options) deletes the
+`forgetrain clean --merged-branches` (**Clean merged branches** in the dashboard's Settings tab) deletes the
 task and train branches, and their worktrees, whose work is already in the base, locally and on
 `integration.remote`. It first says how many (`--dry-run` stops there). It keeps the branches of failed,
 cancelled and unfinished tasks and of candidates that have not landed, branches this repository's
@@ -478,7 +494,7 @@ current base and answers `FORGETRAIN: NO_CHANGE` with the commit otherwise.
   the backlog** with a `skipped` event, even if you queued it by hand (`scheduler.skip_blocked`, on by
   default). The server checks before starting tasks, `forgetrain run` when it begins. Queue it again once
   the dependency is fixed. Tasks waiting for unfinished or backlog dependencies stay queued.
-- A task with subtasks is a **container**: no agent ever runs for it, and its stored status stays where
+- A task with subtasks is an **epic**: no agent ever runs for it, and its stored status stays where
   you put it (normally `backlog` or `ready`). A task that is `running`, `completed`, `integrable` or
   `merged` cannot get its first subtask.
 - Its **derived status** (`derived_status` in the API, shown by `task list` and `task show`) is `merged`
@@ -486,7 +502,7 @@ current base and answers `FORGETRAIN: NO_CHANGE` with the commit otherwise.
   needs no change. While any subtask can still make progress it is `running` (one is running) or else
   `backlog`/`ready`. With nothing left that can progress and a subtask failed or cancelled (or waiting
   for a task that is) it is `blocked`. Cancelling the epic itself shows `cancelled`; it does not cancel
-  the subtasks. An epic cannot be resolved as `no_change`.
+  the subtasks. An epic cannot be closed as not needed (`task resolve`).
 - `progress` counts the direct subtasks: `{total, done, failed, running, by_status}`. `done` is
   integrable, merged or no_change; `failed` includes cancelled and blocked ones.
 - An epic imported from a ticket reports `started`, `integrable`, `merged` (once all subtasks landed)
@@ -549,12 +565,12 @@ Redoing a task costs a full agent run, so a train first tries to solve conflicts
   `.git/info/attributes` takes precedence.
 
   A file that conflicted in trains 2 or more times, every time with both sides only adding lines, is
-  **suggested** for this list by `forgetrain doctor` and under the setting in the dashboard's Options,
+  **suggested** for this list by `forgetrain doctor` and under the setting in the dashboard's Settings tab,
   with a one-click **Add** (`suggest_union_files`, on by default).
 
-**Re-integration first** (`auto_reintegrate`, on by default). A task a train rejects only for a merge
+**Re-validation first** (`auto_reintegrate`, on by default). A task a train rejects only for a merge
 conflict, or for a check that passes when the task is tested alone on top of the train's starting point
-(an interaction with the batch, or a flaky check), is [re-integrated](#retrying-re-integrating-and-cleaning-up)
+(an interaction with the batch, or a flaky check), is [re-validated](#retrying-re-validating-and-cleaning-up)
 without an agent: if its branch rebases cleanly, it is `completed` again for the next train. This happens
 once per agent run; if it is not possible, or the task is rejected again, what follows applies. Testing a
 task alone costs one more run of the failed check.
@@ -607,7 +623,7 @@ cache, unless a `warm_fix` [route](#configuration) says otherwise.
 
 A task can pass alone and still break a train check together with other work; its branch cannot reproduce
 that. When a train rejects such a task (it passes the check when tried alone, or it did before being
-re-integrated), the review picks an **integration repair** (`integration.combined_repair`, on by default):
+re-validated), the review picks an **integration repair** (`integration.combined_repair`, on by default):
 the work is merged into the integration tip, the repair model gets the failing check's output, and the result
 is validated with the task checks and that train check. With reviews off it is queued directly. A task gets
 one until you `task retry` it.
@@ -658,7 +674,7 @@ than Claude Code and Codex, "read-only" is only asked for, and the reviewer's ch
 
 Each attempt of a task runs either on this computer or in the provider's cloud agent:
 
-- `agent.default_execution = "local" | "cloud"` (default `local`; also in the Options tab) applies to
+- `agent.default_execution = "local" | "cloud"` (default `local`; also in the Settings tab) applies to
   tasks on *auto*.
 - A task that needs this computer (running or inspecting local binaries or game files, Windows, a GPU or
   other hardware, local MCP tools such as reverse-engineering tools, files outside the repository, local
@@ -705,15 +721,15 @@ environment, push or session start), the task runs local with a `cloud_fallback`
 | `forgetrain task list [--status S] [--json]` | List tasks, subtasks indented under their epic |
 | `forgetrain task show ID` / `task log ID` | Details, dependencies, subtasks with progress, history / full log |
 | `forgetrain task ready\|backlog\|cancel ID` | Queue, unqueue, cancel (also stops a running agent, or closes a failed task) |
-| `forgetrain task resolve ID [--reason TEXT]` | Close a task that needs no change (already solved, obsolete) |
-| `forgetrain task retry ID [--keep-branch\|--fresh]` / `task retry --all-failed` | Retry a failed, cancelled or no_change task the way that [fits the failure](#retrying-re-integrating-and-cleaning-up), or keeping / discarding its branch |
-| `forgetrain task reintegrate ID` / `task reintegrate --all-conflicts` | Without an agent, rebase a failed task's branch and mark it completed again |
+| `forgetrain task resolve ID [--reason TEXT]` | Close as not needed: the task needs no change (already solved, obsolete) |
+| `forgetrain task retry ID [--keep-branch\|--fresh]` / `task retry --all-failed` | Retry a failed, cancelled or no_change task the way that [fits the failure](#retrying-re-validating-and-cleaning-up), or keeping / discarding its branch |
+| `forgetrain task reintegrate ID` / `task reintegrate --all-conflicts` | Without an agent, rebase a failed task's branch and mark it checked again |
 | `forgetrain run [--limit N] [--train]` | Run ready tasks once without a server |
 | `forgetrain train [--batch N] [--no-chain]` | Run an integration train |
 | `forgetrain train --drop TRAIN_ID` | Discard an accepted candidate and the trains stacked on it |
 | `forgetrain train land TRAIN_ID` | With `land = "manual"`, fast-forward the target with a candidate |
 | `forgetrain trains` | List integration trains |
-| `forgetrain sync` | Fetch the base, mark landed tasks as merged and land waiting trains (without a server) |
+| `forgetrain sync` | Fetch the base, mark landed tasks as landed (`merged`) and land waiting trains (without a server) |
 | `forgetrain import [--connector NAME]` | Import new tickets as tasks |
 | `forgetrain connector list\|status` | Connectors and their capabilities / pending and failed reports |
 | `forgetrain connector test NAME` or `-- CMD...` | Check a connector against the protocol (dry runs) |
@@ -807,7 +823,7 @@ max_unlanded = 10                    # pause new runs while more tasks wait to l
 auto_reintegrate = true              # rebase conflict-only or passes-alone rejections without an agent
 land = "manual"                      # manual | push (fast-forward the target) | pr (wait for the merge)
 auto_merge = false                   # land = "pr": merge each pull request once its checks pass
-push = false                         # push candidate branches only; never updates the target
+push_candidates = false              # push candidate branches only; never updates the target
 remote = "origin"
 delivery = ""                        # [[connectors]] name that opens PRs/MRs (implies push)
 create_pr = false                    # shorthand for delivery through the built-in github connector
@@ -821,7 +837,7 @@ skip_blocked = true                  # unqueue tasks behind a failed or cancelle
 
 [server]
 bind = "127.0.0.1:7878"               # used by the repository that starts the server; others join it
-token = ""                           # or env FORGETRAIN_TOKEN, or generate one under Options > Remote access
+token = ""                           # or env FORGETRAIN_TOKEN, or generate one under Settings > Remote access
 poll_seconds = 5
 
 [accounts]
@@ -918,7 +934,10 @@ All endpoints are JSON. Send `Authorization: Bearer <token>` when a token is con
 | | |
 |---|---|
 | `GET /api/status` | Counts, running tasks, config summary; `unlanded` (`{count, max, train, reason}`) while `integration.max_unlanded` pauses new runs, `budget_paused` at the daily budget; `paused` (`{kind, reason, until}` for each thing stopping new runs) and `validated` (`{count, train}`, integrable tasks not landed) |
-| `GET /api/settings` | Editable settings of the project (`values`, keyed `table.key`: `project.max_parallel`, `project.keep_worktrees`, `agent.provider`, `agent.model`, `agent.permissions`, `agent.timeout_minutes`, `agent.max_budget_usd`, `agent.daily_budget_usd`, `agent.budget_banner`, `agent.fix_rounds`, `agent.default_execution`, `agent.cloud_environment`, `integration.max_batch`, `integration.auto_train`, `integration.isolation`, `integration.chain`, `integration.land`, `integration.auto_merge`, `integration.union_files` (a list), `integration.suggest_union_files`, `integration.max_unlanded`, `integration.auto_reintegrate`, `integration.conflict_repair`, `integration.combined_repair`, `integration.repair_model`, `integration.repair_budget_usd`, `integration.mid_model`, `integration.second_repair_budget_usd`, `integration.review`, `integration.review_model`, `integration.review_budget_usd`, `validation.flaky_retries`, `scheduler.avoid_overlap`, `scheduler.overlap_max_wait_minutes`, `scheduler.fresh_on_stale_start`, `scheduler.skip_blocked`, `server.poll_seconds`, `accounts.usage_refresh_minutes`) and the allowed `options` of enumerations; `union_suggestions` lists `{path, conflicts}` worth adding to `integration.union_files` |
+| `GET /api/connectors` | The `github` issues connector (`import`, `labels`, `import_as`, `report`; `name` is null while there is none), the report `events` and the `others` |
+| `POST /api/connectors/github` `{import, labels, import_as, report}` | Save the GitHub issues connector to `ForgeTrain.toml` and apply it |
+| `POST /api/connectors/test[?name=N]` | Test a connector without side effects (`ok`, `checks`); without `name`, the body may hold unsaved GitHub settings |
+| `GET /api/settings` | Editable settings of the project (`values`, keyed `table.key`: `project.max_parallel`, `project.keep_worktrees`, `agent.provider`, `agent.model`, `agent.permissions`, `agent.timeout_minutes`, `agent.max_budget_usd`, `agent.daily_budget_usd`, `agent.budget_banner`, `agent.fix_rounds`, `agent.default_execution`, `agent.cloud_environment`, `agent.instructions`, `agent.route` (a list of `{labels, attempts, model, max_budget_usd}`), `project.target_branch`, `project.base`, `validation.task`, `validation.train` (lists of commands), `integration.conflict_retries`, `integration.max_batch`, `integration.auto_train`, `integration.isolation`, `integration.chain`, `integration.land`, `integration.auto_merge`, `integration.union_files` (a list), `integration.suggest_union_files`, `integration.max_unlanded`, `integration.auto_reintegrate`, `integration.conflict_repair`, `integration.combined_repair`, `integration.repair_model`, `integration.repair_budget_usd`, `integration.mid_model`, `integration.second_repair_budget_usd`, `integration.review`, `integration.review_model`, `integration.review_budget_usd`, `validation.flaky_retries`, `scheduler.avoid_overlap`, `scheduler.overlap_max_wait_minutes`, `scheduler.fresh_on_stale_start`, `scheduler.skip_blocked`, `server.poll_seconds`, `accounts.usage_refresh_minutes`) and the allowed `options` of enumerations; `union_suggestions` lists `{path, conflicts}` worth adding to `integration.union_files` |
 | `POST /api/settings` `{"project.max_parallel": 3, ...}` | Change any of those settings: validated (400 if invalid), written to `ForgeTrain.toml` keeping comments, and applied to the running project. A new `agent.provider` or `agent.permissions` reloads it instead (`reloaded: true`), requeueing its running tasks: 409 while any runs, unless `?confirm=true` |
 | `GET /api/tasks[?status=S]`, `POST /api/tasks` `{title, description, ready, parent_id?, depends_on?, execution?}` | List (with `parent_id`, `depends_on`, `execution`, `execution_reason`, `ran_on`, `ran_reason`; epics add `derived_status`, `progress`; waiting tasks `waiting_reason`, `waiting_kind`, `waiting_until`, `blocked_by`; failed ones `failure`: `{kind, label, cause, output, action, action_label}`) / add |
 | `GET /api/tasks/{id}`, `GET /api/tasks/{id}/log[?offset=N]` | Details + events / log text (its last 256 KiB). With `offset`, only what was written since that byte: continue from the `X-Log-Offset` header, and replace what you have when `X-Log-Reset` is `1` |

@@ -80,7 +80,7 @@ pub fn explain(t: &Task, advice: Option<&RetryAdvice>) -> Option<Explanation> {
     };
     let action_label = match action {
         "budget" => "Raise budget",
-        "reintegrate" => "Re-integrate",
+        "reintegrate" => "Re-validate without agent",
         "retry-keep-branch" => "Retry keeping the branch",
         "retry-fresh" => "Retry from scratch",
         _ => "Retry",
@@ -105,9 +105,9 @@ pub fn event_label(kind: &str) -> &str {
         "rebased" => "Branch rebased",
         "fresh_start" => "Starting from scratch",
         "kept_work" => "Previous work kept",
-        "reintegrated" => "Re-integrated without an agent",
-        "reintegrate_failed" => "Could not re-integrate",
-        "auto_reintegrate_failed" => "Automatic re-integration failed",
+        "reintegrated" => "Re-validated without an agent",
+        "reintegrate_failed" => "Could not re-validate",
+        "auto_reintegrate_failed" => "Automatic re-validation failed",
         "warm_retry" => "Agent resumed to fix it",
         "resumed" => "Agent session resumed",
         "review" => "Failure reviewed",

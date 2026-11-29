@@ -83,7 +83,7 @@ pub enum Commands {
         #[arg(long)]
         train: bool,
     },
-    /// Integrate completed tasks into a validated candidate branch
+    /// Integrate checked tasks into a validated candidate branch
     #[command(args_conflicts_with_subcommands = true)]
     Train {
         #[command(subcommand)]
@@ -97,7 +97,7 @@ pub enum Commands {
         #[arg(long, value_name = "TRAIN_ID", conflicts_with_all = ["batch", "no_chain"])]
         drop: Option<String>,
     },
-    /// Fetch the base and mark tasks whose changes already landed there as merged
+    /// Fetch the target branch and mark tasks whose changes already landed there as landed
     Sync,
     /// List recent integration trains
     Trains,
@@ -106,7 +106,7 @@ pub enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Remove worktrees of integrated and cancelled tasks (branches are kept)
+    /// Remove worktrees of validated and cancelled tasks (branches are kept)
     Clean {
         /// Also remove worktrees of failed tasks
         #[arg(long)]
@@ -202,7 +202,7 @@ pub enum TaskCommands {
         title: String,
         #[arg(long, short, default_value = "")]
         description: String,
-        /// Queue it for execution (the default)
+        /// Queue it to run (the default)
         #[arg(long)]
         ready: bool,
         /// Keep it in the backlog: nothing runs until it is queued (use it for epics, until their
@@ -224,10 +224,10 @@ pub enum TaskCommands {
         /// Make it a subtask of this epic (a task with subtasks is never run itself)
         #[arg(long, value_name = "ID")]
         parent: Option<String>,
-        /// Start only once this task is integrable, merged or no_change (repeatable)
+        /// Start only once this task is validated, landed or has nothing to do (repeatable)
         #[arg(long = "depends-on", value_name = "ID")]
         depends_on: Vec<String>,
-        /// Where it runs: local, or the provider's cloud; auto follows agent.default_execution
+        /// Runs on: local, or the provider's cloud; auto follows agent.default_execution
         #[arg(long, value_name = "WHERE", value_parser = ["local", "cloud", "auto"])]
         execution: Option<String>,
     },
@@ -260,7 +260,7 @@ pub enum TaskCommands {
         /// Replace the dependencies (repeatable; pass --depends-on "" to clear)
         #[arg(long = "depends-on", value_name = "ID")]
         depends_on: Option<Vec<String>>,
-        /// Where it runs: local | cloud | auto (follow agent.default_execution)
+        /// Runs on: local | cloud | auto (follow agent.default_execution)
         #[arg(long, value_name = "WHERE", value_parser = ["local", "cloud", "auto"])]
         execution: Option<String>,
     },
@@ -282,11 +282,11 @@ pub enum TaskCommands {
     Show { id: String },
     /// Print the task execution log
     Log { id: String },
-    /// Queue a task for execution
+    /// Queue a task to run
     Ready { id: String },
     /// Move a ready task back to the backlog
     Backlog { id: String },
-    /// Retry a failed or cancelled task the way that fits its failure: re-integrate it without an
+    /// Retry a failed or cancelled task the way that fits its failure: re-validate it without an
     /// agent, keep its branch or start from scratch
     Retry {
         #[arg(required_unless_present = "all_failed")]
@@ -304,8 +304,9 @@ pub enum TaskCommands {
         #[arg(long, conflicts_with_all = ["id", "fresh", "keep_branch"])]
         all_failed: bool,
     },
-    /// Without an agent: rebase the branch of a failed or cancelled task onto the integration tip and
-    /// mark it completed again (for failures that are not its fault, such as a merge conflict)
+    /// Re-validate without agent: rebase the branch of a failed or cancelled task onto the integration tip and
+    /// mark it checked again (for failures that are not its fault, such as a merge conflict)
+    #[command(visible_alias = "revalidate")]
     Reintegrate {
         #[arg(required_unless_present = "all_conflicts")]
         id: Option<String>,
@@ -313,9 +314,9 @@ pub enum TaskCommands {
         #[arg(long, conflicts_with = "id")]
         all_conflicts: bool,
     },
-    /// Cancel a queued or running task, or close a failed one so it is not retried
+    /// Cancel a queued or running task, or Close a failed one so it is not retried
     Cancel { id: String },
-    /// Close a task that needs no change (already solved, obsolete); it is not retried
+    /// Close as not needed: the task needs no change (already solved, obsolete); it is not retried
     Resolve {
         id: String,
         /// Why no change is needed (kept with the task and reported to its ticket)
@@ -542,7 +543,7 @@ pub fn main(cli: Cli) -> Result<()> {
             if let Some(TrainCommands::Land { id }) = command {
                 let t = e.land_train(&id)?;
                 flush_reports(&e, &root);
-                println!("Train {} {}: {}", t.id, t.status, t.details);
+                println!("Train {} {}: {}", t.id, t.status_label(), t.details);
                 if t.status != "landed" {
                     bail!("train {} did not land (see 'forgetrain trains' and its log)", t.id);
                 }
@@ -551,7 +552,10 @@ pub fn main(cli: Cli) -> Result<()> {
             }
             if let Some(id) = drop {
                 let dropped = e.drop_train(&id)?;
-                println!("Dropped train(s) {}; their tasks are completed again.", dropped.join(", "));
+                println!(
+                    "Dropped train(s) {}; their tasks are checked again, waiting for a train.",
+                    dropped.join(", ")
+                );
                 return Ok(());
             }
             print_train(e.train(batch, no_chain)?);
@@ -572,7 +576,7 @@ pub fn main(cli: Cli) -> Result<()> {
             };
             let n = n + landed as usize;
             flush_reports(&e, &root);
-            println!("{n} task(s) marked merged (base: {}).", e.cfg.project.base_ref());
+            println!("{n} task(s) marked landed (target branch: {}).", e.cfg.project.base_ref());
             Ok(())
         }
         Commands::Trains => {
@@ -583,9 +587,9 @@ pub fn main(cli: Cli) -> Result<()> {
             }
             for t in trains {
                 println!(
-                    "{}  {:<11} {}  accepted={} rejected={}  {}{}",
+                    "{}  {:<18} {}  accepted={} rejected={}  {}{}",
                     t.id,
-                    t.status,
+                    t.status_label(),
                     t.branch,
                     t.accepted.len(),
                     t.rejected.len(),
@@ -613,7 +617,7 @@ pub fn main(cli: Cli) -> Result<()> {
                 "Agent:      {} ({})   max_parallel={}",
                 e.cfg.agent.provider, e.cfg.agent.permissions, e.cfg.project.max_parallel
             );
-            println!("Base:       {}", e.cfg.project.base_ref());
+            println!("Target:     {}", e.cfg.project.base_ref());
             let day = e.store.spend(Some(24))?;
             let cap = e.cfg.agent.daily_budget_usd;
             println!(
@@ -623,7 +627,7 @@ pub fn main(cli: Cli) -> Result<()> {
                 e.store.spend(None)?
             );
             for (s, n) in e.store.counts()? {
-                println!("  {s:<11} {n}");
+                println!("  {:<22} {n}", crate::store::status_label(&s));
             }
             for p in e.pauses()? {
                 println!("PAUSED:     {}", p.reason);
@@ -720,9 +724,9 @@ fn bulk(e: &Engine, action: &str, ids: &[String]) -> Result<()> {
 
 fn print_train(t: Option<crate::store::Train>) {
     match t {
-        None => println!("No completed tasks to integrate."),
+        None => println!("No checked tasks to integrate."),
         Some(t) => {
-            println!("Train {} {}: {}", t.id, t.status, t.details);
+            println!("Train {} {}: {}", t.id, t.status_label(), t.details);
             if !t.accepted.is_empty() && t.status == "landed" {
                 println!("Landed in the target branch: {}", t.accepted.join(", "));
             } else if !t.accepted.is_empty() {
@@ -773,7 +777,7 @@ fn init(repo: Option<&Path>, force: bool, land: Option<&str>) -> Result<()> {
     if path.exists() && !force {
         println!("{} already exists (use --force to overwrite).", path.display());
         if land.is_some() {
-            println!("Nothing changed: set integration.land in it (or in the dashboard's Options).");
+            println!("Nothing changed: set integration.land in it (or in the dashboard's Settings tab).");
         }
     } else {
         let branch = gitops::current_branch(&root).unwrap_or_else(|| "main".into());
@@ -1000,7 +1004,7 @@ fn task(root: &Path, command: TaskCommands) -> Result<()> {
             println!(
                 "Created task {} [{}]: {}{}{}",
                 t.id,
-                t.status,
+                crate::store::status_label(&t.status),
                 t.title,
                 limits.model.map(|m| format!("  model={m}")).unwrap_or_default(),
                 total.map(|b| format!("  budget={}", engine::usd(b))).unwrap_or_default()
@@ -1009,7 +1013,7 @@ fn task(root: &Path, command: TaskCommands) -> Result<()> {
                 println!("  priority {p}");
             }
             if let Some(x) = &t.execution {
-                println!("  execution {x}");
+                println!("  runs on {x}");
             }
             if let Some(p) = &t.parent_id {
                 println!("  subtask of {p}");
@@ -1064,7 +1068,7 @@ fn task(root: &Path, command: TaskCommands) -> Result<()> {
             }
             if let Some(x) = execution.as_deref() {
                 let t = set_execution(&e.store, &id, x)?;
-                println!("Task {}: execution={}", t.id, t.execution.as_deref().unwrap_or("auto"));
+                println!("Task {}: runs on={}", t.id, t.execution.as_deref().unwrap_or("auto"));
             }
             let mut t = e.store.set_options(&id, model.as_deref(), budget, labels.as_deref())?;
             if text {
@@ -1084,7 +1088,7 @@ fn task(root: &Path, command: TaskCommands) -> Result<()> {
             );
             if links {
                 println!(
-                    "  parent={} depends_on=[{}]",
+                    "  epic={} depends_on=[{}]",
                     t.parent_id.as_deref().unwrap_or("none"),
                     t.depends_on.join(", ")
                 );
@@ -1097,7 +1101,7 @@ fn task(root: &Path, command: TaskCommands) -> Result<()> {
             } else if tasks.is_empty() {
                 println!("No tasks.");
             } else {
-                println!("{:<9} {:<11} {:>3} {:>8}  TITLE", "ID", "STATUS", "TRY", "COST");
+                println!("{:<9} {:<22} {:>8} {:>8}  TITLE", "ID", "STATUS", "ATTEMPTS", "COST");
                 let waiting = e.waiting_reasons(&tasks)?;
                 for (depth, t) in as_tree(&tasks) {
                     let cost = if t.cost_usd > 0.0 { format!("${:.2}", t.cost_usd) } else { "-".into() };
@@ -1128,24 +1132,26 @@ fn task(root: &Path, command: TaskCommands) -> Result<()> {
                     if let Some(f) = failure::explain(t, None) {
                         note.push_str(&format!("  [{}: {}]", f.label, f.cause));
                     }
-                    println!("{:<9} {:<11} {:>3} {:>8}  {indent}{}{note}", t.id, status, t.attempts, cost, t.title);
+                    let status = crate::store::status_label(status);
+                    println!("{:<9} {:<22} {:>8} {:>8}  {indent}{}{note}", t.id, status, t.attempts, cost, t.title);
                 }
             }
         }
         TaskCommands::Show { id } => {
             let t = e.store.task(&id)?;
-            println!("ID:        {}\nTitle:     {}\nStatus:    {}\nAttempts:  {}", t.id, t.title, t.status, t.attempts);
+            let status = crate::store::status_label(&t.status);
+            println!("ID:        {}\nTitle:     {}\nStatus:    {status}\nAttempts:  {}", t.id, t.title, t.attempts);
             if let Some(d) = &t.derived_status {
-                println!("Epic:      {d} (derived from its subtasks)");
+                println!("Epic:      {} (derived from its subtasks)", crate::store::status_label(d));
             }
             if let Some(p) = &t.parent_id {
-                println!("Parent:    {p}  {}", e.store.task(p)?.title);
+                println!("Subtask of: {p}  {}", e.store.task(p)?.title);
             }
             if !t.depends_on.is_empty() {
                 let deps = t
                     .depends_on
                     .iter()
-                    .map(|d| Ok(format!("{d} ({})", e.store.task(d)?.effective_status())))
+                    .map(|d| Ok(format!("{d} ({})", crate::store::status_label(e.store.task(d)?.effective_status()))))
                     .collect::<Result<Vec<_>>>()?;
                 println!("Depends:   {}", deps.join(", "));
             }
@@ -1183,7 +1189,7 @@ fn task(root: &Path, command: TaskCommands) -> Result<()> {
                 println!("Labels:    {}", t.labels.join(", "));
             }
             println!(
-                "Execution: {}{}",
+                "Runs on:   {}{}",
                 t.execution.as_deref().unwrap_or("auto"),
                 t.execution_reason.as_deref().map(|r| format!(" ({r})")).unwrap_or_default()
             );
@@ -1227,9 +1233,14 @@ fn task(root: &Path, command: TaskCommands) -> Result<()> {
             if let Some(p) = &t.progress {
                 println!("\nSubtasks:");
                 for c in e.store.children(&t.id)? {
-                    println!("  {}  {:<11} {}", c.id, c.effective_status(), c.title);
+                    println!("  {}  {:<22} {}", c.id, crate::store::status_label(c.effective_status()), c.title);
                 }
-                let by_status = p.by_status.iter().map(|(s, n)| format!("{s} {n}")).collect::<Vec<_>>().join(", ");
+                let by_status = p
+                    .by_status
+                    .iter()
+                    .map(|(s, n)| format!("{} {n}", crate::store::status_label(s)))
+                    .collect::<Vec<_>>()
+                    .join(", ");
                 println!(
                     "Progress:  {}/{} done, {} failed, {} running ({by_status})",
                     p.done, p.total, p.failed, p.running
@@ -1237,7 +1248,11 @@ fn task(root: &Path, command: TaskCommands) -> Result<()> {
             }
             println!("\nHistory:");
             for ev in e.store.events(Some(&t.id), 50)?.into_iter().rev() {
-                println!("  {}  {:<16} {}", ev.created_at, ev.kind, ev.details);
+                let details = match ev.kind.as_str() {
+                    "state" => crate::store::state_label(&ev.details),
+                    _ => ev.details,
+                };
+                println!("  {}  {:<16} {details}", ev.created_at, ev.kind);
             }
         }
         TaskCommands::Log { id } => {
@@ -1282,8 +1297,11 @@ fn task(root: &Path, command: TaskCommands) -> Result<()> {
         }
         TaskCommands::Resolve { id, reason } => report(e.resolve(&id, reason.as_deref())?),
         TaskCommands::Cancel { id } => {
+            let was_failed = e.store.task(&id)?.status == "failed";
             let t = e.store.request_cancel(&id)?;
-            if t.status == "running" {
+            if was_failed {
+                println!("Closed task {}: it will not be retried.", t.id);
+            } else if t.status == "running" {
                 println!("Cancellation requested for {}; the runner will stop the agent shortly.", t.id);
             } else {
                 report(t);
@@ -1317,7 +1335,7 @@ fn as_tree(tasks: &[Task]) -> Vec<(usize, &Task)> {
 }
 
 fn report(t: crate::store::Task) {
-    println!("Task {} is now {}.", t.id, t.status);
+    println!("Task {} is now {}.", t.id, crate::store::status_label(&t.status));
 }
 
 pub fn spawn_detached(root: &Path) -> Result<String> {
@@ -1460,7 +1478,7 @@ fn projects(json: bool) -> Result<()> {
         return Ok(());
     }
     println!("Server: {url}/");
-    println!("{:<24} {:>7} {:>6} {:>9} {:>6}  REPOSITORY", "PROJECT", "RUNNING", "READY", "COMPLETED", "FAILED");
+    println!("{:<24} {:>7} {:>6} {:>9} {:>6}  REPOSITORY", "PROJECT", "RUNNING", "READY", "CHECKED", "FAILED");
     for p in list {
         let c = |k: &str| p["counts"][k].as_i64().unwrap_or(0);
         println!(
@@ -1983,7 +2001,7 @@ fn doctor(root: &Path) -> Result<()> {
             Some(true),
             "cloud",
             format!(
-                "{} via remote '{}' (default execution: {}); the CLI cannot cancel sessions or report their cost",
+                "{} via remote '{}' (runs on by default: {}); the CLI cannot cancel sessions or report their cost",
                 c.name(),
                 c.remote,
                 a.default_execution
@@ -2027,18 +2045,18 @@ fn doctor(root: &Path) -> Result<()> {
         ),
     );
     let land = cfg.integration.land.as_str();
-    if cfg.integration.push && land == "manual" {
+    if cfg.integration.push_candidates && land == "manual" {
         let hint = "trains are pushed but never merged (set integration.land = \"push\" or \"pr\")";
-        line(None, "landing", format!("push = true and land = manual: {hint}"));
+        line(None, "landing", format!("push_candidates = true and land = manual: {hint}"));
     } else if land == "pr" && gitops::remote_of(root, cfg.project.base_ref()).is_none() {
-        let hint = "merged pull requests do not update it; set project.base to the remote branch";
-        line(None, "landing", format!("land = pr with the local base '{}': {hint}", cfg.project.base_ref()));
+        let hint = "merged pull requests do not update it; set project.base (the target ref) to the remote branch";
+        line(None, "landing", format!("land = pr with the local target branch '{}': {hint}", cfg.project.base_ref()));
     } else {
         line(Some(true), "landing", format!("land = {land}"));
     }
     let delete = cfg.integration.deletes_merged_branches();
-    let effect = if delete { "task and train branches are deleted once merged" } else { "branches are kept" };
-    line(Some(true), "merged branches", format!("delete_merged_branches = {delete} ({effect})"));
+    let effect = if delete { "task and train branches are deleted once landed" } else { "branches are kept" };
+    line(Some(true), "landed branches", format!("delete_merged_branches = {delete} ({effect})"));
     let v = &cfg.validation;
     if v.task_checks().is_empty() && v.train_checks().is_empty() {
         line(None, "validation", "no checks configured; agent work is only checked for producing commits".into());
@@ -2072,7 +2090,7 @@ fn doctor(root: &Path) -> Result<()> {
     if !cfg.agent.prompt_file.trim().is_empty() && !root.join(cfg.agent.prompt_file.trim()).is_file() {
         line(Some(false), "prompt_file", format!("{} not found", cfg.agent.prompt_file));
     }
-    if cfg.integration.push || cfg.integration.create_pr || land == "pr" {
+    if cfg.integration.push_candidates || cfg.integration.create_pr || land == "pr" {
         let remote = &cfg.integration.remote;
         match gitops::git(root, &["remote", "get-url", remote]) {
             Ok(u) => line(Some(true), "remote", format!("{remote} -> {u}")),

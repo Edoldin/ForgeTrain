@@ -1,14 +1,16 @@
 //! Long-running server: scheduler + HTTP API + embedded dashboard.
 
-use crate::config::Config;
+use crate::config::{Config, ConnectorConfig, EVENTS, GithubImport};
+use crate::connectors::{self, Connector};
 use crate::engine::{self, Engine, RunnerLock, SHUTDOWN};
 use crate::failure;
+use crate::gitops;
 use crate::procs;
 use crate::remote;
 use crate::store::TaskEdit;
 use crate::sysmon;
 use anyhow::{Context, Result, bail};
-use axum::body::Body;
+use axum::body::{Body, Bytes};
 use axum::extract::{Extension, Path as UrlPath, Query, Request, State};
 use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::middleware::{self, Next};
@@ -284,6 +286,81 @@ async fn save_settings(
         .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
 }
 
+/// The Connectors card: the GitHub issues connector (its defaults while there is none) and the others.
+fn connectors_json(cfg: &Config) -> Value {
+    let github = cfg.github_connector();
+    let shown = github.cloned().unwrap_or_else(|| ConnectorConfig { import: false, ..Default::default() });
+    let labels = shown.options.get("labels").and_then(|l| serde_json::to_value(l).ok()).unwrap_or_else(|| json!([]));
+    let others: Vec<Value> = cfg
+        .connectors
+        .iter()
+        .filter(|c| github.is_none_or(|g| g.name != c.name))
+        .map(|c| {
+            let kind = if c.builtin.is_empty() { "command".to_string() } else { format!("builtin {}", c.builtin) };
+            json!({ "name": c.name, "kind": kind, "import": c.import })
+        })
+        .collect();
+    json!({
+        "github": {
+            "name": github.map(|g| g.name.clone()),
+            "import": shown.import,
+            "labels": labels,
+            "import_as": shown.import_as,
+            "report": shown.report,
+        },
+        "events": EVENTS,
+        "others": others,
+    })
+}
+
+async fn get_connectors(Extension(st): Extension<Arc<Project>>) -> Json<Value> {
+    Json(connectors_json(&st.engine.cfg))
+}
+
+/// Write the GitHub issues connector to ForgeTrain.toml and apply it to the running project.
+async fn save_github_connector(
+    State(hub): State<Arc<Hub>>,
+    Extension(st): Extension<Arc<Project>>,
+    Json(body): Json<GithubImport>,
+) -> ApiResult {
+    tokio::task::spawn_blocking(move || hub.apply_github_connector(&st.name, &body).map(Json))
+        .await
+        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+}
+
+#[derive(Deserialize)]
+struct TestQuery {
+    /// A configured connector. Without it, the body holds GitHub settings to try before saving them.
+    name: Option<String>,
+}
+
+/// Exercise a connector without side effects (as `forgetrain connector test`).
+async fn test_connector(Extension(st): Extension<Arc<Project>>, Query(q): Query<TestQuery>, body: Bytes) -> ApiResult {
+    let body: Option<GithubImport> = if body.is_empty() {
+        None
+    } else {
+        let parsed = serde_json::from_slice(&body);
+        Some(parsed.map_err(|e| ApiError(StatusCode::BAD_REQUEST, format!("invalid GitHub settings: {e}")))?)
+    };
+    let e = Arc::clone(&st.engine);
+    blocking(move || {
+        let candidate;
+        let connector = match (&q.name, body) {
+            (Some(name), _) => e.cfg.connectors.iter().find(|c| &c.name == name),
+            (None, Some(new)) => {
+                let text = std::fs::read_to_string(Config::path(&e.root))?;
+                candidate = Config::edit_github_import(&text, &new)?.1;
+                candidate.github_connector()
+            }
+            (None, None) => e.cfg.github_connector(),
+        };
+        let connector = connector.context("no such connector")?;
+        let checks = connectors::checks(&Connector::new(connector, &e.root));
+        Ok(Json(json!({ "ok": checks.iter().all(|c| c.ok), "checks": checks })))
+    })
+    .await
+}
+
 #[derive(Deserialize)]
 struct ListQuery {
     status: Option<String>,
@@ -532,7 +609,7 @@ async fn start_train(Extension(st): Extension<Arc<Project>>, body: Option<Json<T
         blocking(move || e.store.count("completed")).await?
     };
     if completed == 0 {
-        return Err(ApiError(StatusCode::CONFLICT, "no completed tasks to integrate".into()));
+        return Err(ApiError(StatusCode::CONFLICT, "no checked tasks to integrate".into()));
     }
     let batch = body.and_then(|b| b.0.batch);
     std::thread::spawn(move || {
@@ -1139,6 +1216,9 @@ fn router(hub: Arc<Hub>) -> Router {
         .route("/api/github/install", get(github_install_status).post(github_install))
         .route("/api/status", get(status))
         .route("/api/settings", get(get_settings).post(save_settings))
+        .route("/api/connectors", get(get_connectors))
+        .route("/api/connectors/github", post(save_github_connector))
+        .route("/api/connectors/test", post(test_connector))
         .route("/api/tasks", get(list_tasks).post(add_task))
         .route("/api/tasks/bulk", post(bulk_tasks))
         .route("/api/tasks/{id}", get(show_task))
@@ -1421,6 +1501,16 @@ impl Hub {
         let path = Config::path(&p.engine.root);
         let text = std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
         let (new_text, cfg) = Config::edit_settings(&text, changes)?;
+        let base = cfg.project.base_ref();
+        if base != p.engine.cfg.project.base_ref() {
+            if cfg.project.fetch {
+                // A failure shows below: the ref is then not known here.
+                let _ = gitops::fetch_ref(&p.engine.root, base);
+            }
+            if gitops::rev(&p.engine.root, base).is_err() {
+                return Err(invalid(&format!("not saved: '{base}' is not a branch or ref of this repository")));
+            }
+        }
         // Nothing to apply when the running project already uses these values: leave it alone.
         let changed = changes.keys().any(|k| p.engine.cfg.settings().get(k) != cfg.settings().get(k));
         let reload = changed && p.engine.cfg.needs_reload(&cfg);
@@ -1458,6 +1548,30 @@ impl Hub {
         let mut v = settings_json(&cfg);
         v["reloaded"] = json!(reload);
         Ok(v)
+    }
+
+    /// Save the GitHub issues connector; it applies to the running project at once.
+    fn apply_github_connector(&self, name: &str, new: &GithubImport) -> std::result::Result<Value, ApiError> {
+        let _changes = self.lock_changes();
+        let Some(p) = self.project(Some(name)) else {
+            return Err(ApiError(StatusCode::NOT_FOUND, format!("unknown project '{name}'")));
+        };
+        if engine::shutting_down() {
+            return Err(ApiError(StatusCode::CONFLICT, "the server is stopping".into()));
+        }
+        let path = Config::path(&p.engine.root);
+        let text = std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
+        let (new_text, cfg) = Config::edit_github_import(&text, new)?;
+        if new_text != text {
+            replace_file(&path, &new_text)?;
+        }
+        // Only the connectors: other changes made to the file by hand may need a reload.
+        let mut live = (*p.engine.cfg).clone();
+        live.connectors = cfg.connectors;
+        let saved = connectors_json(&live);
+        p.engine.apply_config(live);
+        let _ = p.wake.send(());
+        Ok(saved)
     }
 
     /// Detach a project and attach the same repository again, so it reads its configuration anew.
@@ -1551,7 +1665,7 @@ fn listen(
     }
     if !addr.ip().is_loopback() && !has_token {
         bail!(
-            "refusing to listen on non-loopback address {addr} without an API token (generate one in the dashboard's Options while listening locally, or set server.token or FORGETRAIN_TOKEN)"
+            "refusing to listen on non-loopback address {addr} without an API token (generate one in the dashboard's Settings tab while listening locally, or set server.token or FORGETRAIN_TOKEN)"
         );
     }
     rt.block_on(tokio::net::TcpListener::bind(addr))

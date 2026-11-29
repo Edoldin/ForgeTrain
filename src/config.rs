@@ -17,6 +17,19 @@ pub const BUILTIN_CONNECTORS: &[&str] = &["github", "files"];
 /// Task events reported to ticket connectors.
 pub const EVENTS: &[&str] = &["started", "completed", "integrable", "merged", "no_change", "failed", "cancelled"];
 
+/// What the dashboard's Connectors card changes of the GitHub issues connector.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GithubImport {
+    /// Import issues as tasks.
+    pub import: bool,
+    /// Import only issues with all of these labels (empty = every open issue).
+    #[serde(default)]
+    pub labels: Vec<String>,
+    pub import_as: String,
+    pub report: Vec<String>,
+}
+
 /// Type of a setting that can be changed from the dashboard.
 #[derive(Debug, Clone, Copy)]
 pub enum SettingKind {
@@ -28,6 +41,8 @@ pub enum SettingKind {
     Flag,
     /// List of text values.
     List,
+    /// The `[[agent.route]]` rules.
+    Routes,
 }
 
 /// This file: the doc comments of the config fields are the setting descriptions shown to users.
@@ -55,6 +70,8 @@ fn field_doc(key: &str) -> String {
 
 /// Settings the dashboard and `/api/settings` may change, as "table.key".
 pub const SETTINGS: &[(&str, SettingKind)] = &[
+    ("project.target_branch", SettingKind::Text),
+    ("project.base", SettingKind::Text),
     ("project.max_parallel", SettingKind::Count),
     ("project.keep_worktrees", SettingKind::Text),
     ("agent.provider", SettingKind::Text),
@@ -67,6 +84,8 @@ pub const SETTINGS: &[(&str, SettingKind)] = &[
     ("agent.fix_rounds", SettingKind::Count),
     ("agent.default_execution", SettingKind::Text),
     ("agent.cloud_environment", SettingKind::Text),
+    ("agent.instructions", SettingKind::Text),
+    ("agent.route", SettingKind::Routes),
     ("integration.max_batch", SettingKind::Count),
     ("integration.auto_train", SettingKind::Flag),
     ("integration.isolation", SettingKind::Text),
@@ -75,6 +94,7 @@ pub const SETTINGS: &[(&str, SettingKind)] = &[
     ("integration.auto_merge", SettingKind::Flag),
     ("integration.union_files", SettingKind::List),
     ("integration.suggest_union_files", SettingKind::Flag),
+    ("integration.conflict_retries", SettingKind::Count),
     ("integration.max_unlanded", SettingKind::Count),
     ("integration.auto_reintegrate", SettingKind::Flag),
     ("integration.conflict_repair", SettingKind::Flag),
@@ -86,6 +106,8 @@ pub const SETTINGS: &[(&str, SettingKind)] = &[
     ("integration.review", SettingKind::Flag),
     ("integration.review_model", SettingKind::Text),
     ("integration.review_budget_usd", SettingKind::Amount),
+    ("validation.task", SettingKind::List),
+    ("validation.train", SettingKind::List),
     ("validation.flaky_retries", SettingKind::Count),
     ("scheduler.avoid_overlap", SettingKind::Flag),
     ("scheduler.overlap_max_wait_minutes", SettingKind::Count),
@@ -94,6 +116,86 @@ pub const SETTINGS: &[(&str, SettingKind)] = &[
     ("server.poll_seconds", SettingKind::Count),
     ("accounts.usage_refresh_minutes", SettingKind::Count),
 ];
+
+fn string_array(list: &[String]) -> toml_edit::Value {
+    list.iter().map(String::as_str).collect::<toml_edit::Array>().into()
+}
+
+/// Set a key of a table, keeping a comment written on the same line.
+fn set_value(table: &mut dyn toml_edit::TableLike, name: &str, mut value: toml_edit::Value) {
+    match table.get_mut(name) {
+        Some(item) => {
+            if let Some(old) = item.as_value() {
+                *value.decor_mut() = old.decor().clone();
+            }
+            *item = Item::Value(value);
+        }
+        None => {
+            table.insert(name, Item::Value(value));
+        }
+    }
+}
+
+/// Replace the `route` tables of `[agent]` with `new`. A rule that stays the same keeps its table (with
+/// its comments); a changed one is edited in the table at its place.
+fn write_routes(agent: &mut dyn toml_edit::TableLike, old: &[RouteConfig], new: &[RouteConfig]) {
+    let tables: Vec<toml_edit::Table> = match agent.get("route") {
+        Some(Item::ArrayOfTables(a)) => a.iter().cloned().collect(),
+        _ => vec![],
+    };
+    if new.is_empty() {
+        agent.remove("route");
+        return;
+    }
+    let mut used = vec![false; tables.len()];
+    let mut from: Vec<Option<usize>> = new
+        .iter()
+        .map(|rule| {
+            let i = (0..tables.len()).find(|&i| !used[i] && old.get(i) == Some(rule))?;
+            used[i] = true;
+            Some(i)
+        })
+        .collect();
+    for (at, source) in from.iter_mut().enumerate() {
+        if source.is_none() && used.get(at) == Some(&false) {
+            used[at] = true;
+            *source = Some(at);
+        }
+    }
+    // All of them stay together, where the first one was.
+    let position = tables.first().and_then(toml_edit::Table::position);
+    let mut out = toml_edit::ArrayOfTables::new();
+    for (rule, source) in new.iter().zip(from) {
+        let mut table = source.map(|i| tables[i].clone()).unwrap_or_default();
+        if source.and_then(|i| old.get(i)) != Some(rule) {
+            for (name, list) in [("labels", &rule.labels), ("attempts", &rule.attempts)] {
+                if list.is_empty() {
+                    table.remove(name);
+                } else {
+                    set_value(&mut table, name, string_array(list));
+                }
+            }
+            if rule.model.is_empty() {
+                table.remove("model");
+            } else {
+                set_value(&mut table, "model", rule.model.as_str().into());
+            }
+            let budget = rule.max_budget_usd;
+            if budget == 0.0 {
+                table.remove("max_budget_usd");
+            } else if budget.fract() == 0.0 && budget.abs() < 1e15 {
+                set_value(&mut table, "max_budget_usd", (budget as i64).into());
+            } else {
+                set_value(&mut table, "max_budget_usd", budget.into());
+            }
+        }
+        if let Some(p) = position {
+            table.set_position(p);
+        }
+        out.push(table);
+    }
+    agent.insert("route", Item::ArrayOfTables(out));
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -268,7 +370,7 @@ pub struct AgentConfig {
     pub route: Vec<RouteConfig>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RouteConfig {
     /// The rule applies when a task has any of these labels.
@@ -300,7 +402,7 @@ pub struct ValidationConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct IntegrationConfig {
-    /// Maximum completed tasks per integration train; a train takes the whole queue up to this.
+    /// Maximum checked tasks per integration train; a train takes the whole queue up to this.
     /// (`batch_size`, its former name, is still read.)
     #[serde(alias = "batch_size")]
     pub max_batch: usize,
@@ -341,13 +443,13 @@ pub struct IntegrationConfig {
     /// Glob patterns (gitattributes syntax) of append-only files: trains merge them with `merge=union`,
     /// keeping the lines of both sides.
     pub union_files: Vec<String>,
-    /// Suggest (in the doctor command and the Options tab) adding to union_files the files that
+    /// Suggest (in the doctor command and the Settings tab) adding to union_files the files that
     /// conflicted in trains 2 or more times with both sides only adding lines.
     pub suggest_union_files: bool,
-    /// Start no new agent runs while more than this many tasks are integrable but not landed, as they
+    /// Start no new agent runs while more than this many tasks are validated but not landed, as they
     /// stack up and cause conflicts (0 = no limit). Ignored when landing is automatic and working.
     pub max_unlanded: usize,
-    /// Re-integrate without an agent (rebase onto the integration tip) a task a train rejected only for
+    /// Re-validate without an agent (rebase onto the integration tip) a task a train rejected only for
     /// a merge conflict, or for a failure that disappears when the task is tested alone; once per
     /// agent run. Only if that is not possible is the failure reviewed.
     pub auto_reintegrate: bool,
@@ -358,8 +460,9 @@ pub struct IntegrationConfig {
     /// land = "pr": ask GitHub to merge each pull request once its checks pass (gh pr merge --auto).
     pub auto_merge: bool,
     /// Push successful candidate branches (forgetrain/train-*) to `remote`. This never updates the
-    /// target branch; use `land` for that.
-    pub push: bool,
+    /// target branch; use `land` for that. (`push`, its former name, is still read.)
+    #[serde(alias = "push")]
+    pub push_candidates: bool,
     pub remote: String,
     /// Open a pull request with the GitHub CLI (`gh`) for successful candidates. Implies push.
     /// Shorthand for `delivery` with the built-in github connector. ForgeTrain does not wait for the
@@ -482,7 +585,7 @@ impl Default for IntegrationConfig {
             auto_reintegrate: true,
             land: "manual".into(),
             auto_merge: false,
-            push: false,
+            push_candidates: false,
             remote: "origin".into(),
             create_pr: false,
             delivery: String::new(),
@@ -583,6 +686,14 @@ impl Config {
         if let Some(p) = self.integration.union_files.iter().find(bad) {
             bail!("integration.union_files: invalid pattern {p:?} (no empty, negated or multi-line patterns)");
         }
+        let target = self.project.target_branch.as_str();
+        if target.is_empty() || target.contains(char::is_whitespace) || target.starts_with('-') {
+            bail!("project.target_branch must be a branch name");
+        }
+        let base = self.project.base.trim();
+        if base.contains(char::is_whitespace) || base.starts_with('-') {
+            bail!("project.base must be a git ref, or empty for the target branch");
+        }
         if !KEEP_WORKTREES.contains(&self.project.keep_worktrees.as_str()) {
             bail!("project.keep_worktrees must be \"failed\", \"all\" or \"none\"");
         }
@@ -652,7 +763,10 @@ impl Config {
 
     /// Current values of [`SETTINGS`], keyed "table.key".
     pub fn settings(&self) -> serde_json::Map<String, Json> {
-        let all = serde_json::to_value(self).unwrap_or_default();
+        let mut all = serde_json::to_value(self).unwrap_or_default();
+        // The checks that run: unset lists fall back to `validation.commands`.
+        all["validation"]["task"] = self.validation.task_checks().into();
+        all["validation"]["train"] = self.validation.train_checks().into();
         SETTINGS
             .iter()
             .map(|(key, _)| (key.to_string(), all.pointer(&format!("/{}", key.replace('.', "/"))).cloned().into()))
@@ -669,6 +783,7 @@ impl Config {
             "agent.default_execution": ["local", "cloud"],
             "integration.isolation": ISOLATION,
             "integration.land": LAND,
+            "agent.route": AttemptType::ALL.iter().map(|t| t.name()).collect::<Vec<_>>(),
         })
     }
 
@@ -689,7 +804,20 @@ impl Config {
             let Some((_, kind)) = SETTINGS.iter().find(|(k, _)| k == key) else {
                 bail!("unknown setting '{key}'");
             };
-            let mut value: toml_edit::Value = match kind {
+            let (table, name) = key.split_once('.').context("setting without a table")?;
+            let table = doc
+                .entry(table)
+                .or_insert_with(toml_edit::table)
+                .as_table_like_mut()
+                .with_context(|| format!("[{table}] in {CONFIG_FILE} is not a table"))?;
+            let value: toml_edit::Value = match kind {
+                SettingKind::Routes => {
+                    let routes: Vec<RouteConfig> = serde_json::from_value(new.clone())
+                        .with_context(|| format!("{key} must be a list of routing rules"))?;
+                    let old: Config = toml::from_str(text).with_context(|| format!("parsing {CONFIG_FILE}"))?;
+                    write_routes(table, &old.agent.route, &routes);
+                    continue;
+                }
                 SettingKind::Text => new.as_str().with_context(|| format!("{key} must be a text value"))?.into(),
                 SettingKind::Flag => new.as_bool().with_context(|| format!("{key} must be true or false"))?.into(),
                 SettingKind::List => new
@@ -711,29 +839,17 @@ impl Config {
                     None => new.as_f64().with_context(|| format!("{key} must be a number"))?.into(),
                 },
             };
-            let (table, name) = key.split_once('.').context("setting without a table")?;
-            let table = doc
-                .entry(table)
-                .or_insert_with(toml_edit::table)
-                .as_table_like_mut()
-                .with_context(|| format!("[{table}] in {CONFIG_FILE} is not a table"))?;
             // The former name of the setting: both at once would not parse.
             if key == "integration.max_batch" {
                 table.remove("batch_size");
             }
-            match table.get_mut(name) {
-                Some(item) => {
-                    // Keep a comment written on the same line.
-                    if let Some(old) = item.as_value() {
-                        *value.decor_mut() = old.decor().clone();
-                    }
-                    *item = Item::Value(value);
-                }
-                None => {
-                    table.insert(name, Item::Value(value));
-                }
-            }
+            set_value(table, name, value);
         }
+        Self::edited(text, &doc)
+    }
+
+    /// The edited config file, keeping the line endings of `text`, and the configuration it holds.
+    fn edited(text: &str, doc: &DocumentMut) -> Result<(String, Self)> {
         let mut out = doc.to_string();
         if text.contains("\r\n") {
             out = out.replace("\r\n", "\n").replace('\n', "\r\n");
@@ -741,6 +857,61 @@ impl Config {
         let cfg: Config = toml::from_str(&out).with_context(|| format!("invalid {CONFIG_FILE}"))?;
         cfg.check()?;
         Ok((out, cfg))
+    }
+
+    /// The connector that imports GitHub issues: the first `builtin = "github"` one.
+    pub fn github_connector(&self) -> Option<&ConnectorConfig> {
+        self.connectors.iter().find(|c| c.builtin.trim() == "github")
+    }
+
+    /// Change the GitHub issues connector in the text of a config file, adding one if there is none and
+    /// keeping everything else (comments, other connectors and options).
+    pub fn edit_github_import(text: &str, new: &GithubImport) -> Result<(String, Self)> {
+        let old: Config = toml::from_str(text).with_context(|| format!("parsing {CONFIG_FILE}"))?;
+        let mut doc: DocumentMut = text.parse().with_context(|| format!("parsing {CONFIG_FILE}"))?;
+        if old.connectors.is_empty() {
+            doc.remove("connectors");
+        }
+        let tables = doc
+            .entry("connectors")
+            .or_insert_with(|| Item::ArrayOfTables(Default::default()))
+            .as_array_of_tables_mut()
+            .with_context(|| format!("write connectors as [[connectors]] tables in {CONFIG_FILE} to edit them here"))?;
+        let index = match old.connectors.iter().position(|c| c.builtin.trim() == "github") {
+            Some(i) => i,
+            None => {
+                let taken = |name: &str| old.connectors.iter().any(|c| c.name.trim() == name);
+                let name = ["github", "github-issues"]
+                    .into_iter()
+                    .map(String::from)
+                    .chain((2..).map(|n| format!("github-{n}")))
+                    .find(|n| !taken(n))
+                    .context("no free connector name")?;
+                let mut table = toml_edit::Table::new();
+                table.insert("name", toml_edit::value(name));
+                table.insert("builtin", toml_edit::value("github"));
+                tables.push(table);
+                tables.len() - 1
+            }
+        };
+        let table = tables.get_mut(index).context("connector not found")?;
+        set_value(table, "import", new.import.into());
+        set_value(table, "import_as", new.import_as.as_str().into());
+        set_value(table, "report", string_array(&new.report));
+        let labels: Vec<String> = new.labels.iter().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect();
+        match table.get_mut("options").and_then(Item::as_table_like_mut) {
+            Some(options) if labels.is_empty() => {
+                options.remove("labels");
+            }
+            Some(options) => set_value(options, "labels", string_array(&labels)),
+            None if labels.is_empty() => {}
+            None => {
+                let mut options = toml_edit::InlineTable::new();
+                options.insert("labels", string_array(&labels));
+                table.insert("options", toml_edit::value(options));
+            }
+        }
+        Self::edited(text, &doc)
     }
 
     /// Whether a running project has to be reloaded (stopping its agents) to use `new`; every other
@@ -768,7 +939,7 @@ impl Config {
         let commands = validation.iter().map(|c| format!("{c:?}")).collect::<Vec<_>>().join(", ");
         format!(
             r#"# ForgeTrain configuration. Reference: https://github.com/Edoldin/ForgeTrain#configuration
-# The dashboard's Options tab edits most settings. See also the commands `forgetrain account` (several
+# The dashboard's Settings tab edits most settings. See also the commands `forgetrain account` (several
 # logins per provider), `provider` (agent CLIs), `github` (link your account) and `update`.
 
 [project]
@@ -847,7 +1018,7 @@ flaky_retries = 0
 
 [integration]
 max_batch = 10
-#   a train takes every completed task up to this, as soon as no other train is running
+#   a train takes every checked task up to this, as soon as no other train is running
 auto_train = true
 chain = true
 #   stack new trains (and new tasks) on the previous accepted candidate until it lands in `base`
@@ -886,7 +1057,7 @@ union_files = []
 suggest_union_files = true
 #   suggest adding files that conflicted 2+ times with both sides only adding lines
 max_unlanded = 10
-#   no new agent runs while more tasks than this are integrable but not landed (0 = no limit);
+#   no new agent runs while more tasks than this are validated but not landed (0 = no limit);
 #   ignored while automatic landing works
 auto_reintegrate = true
 #   a task rejected only for a merge conflict, or for a failure it does not have alone, is rebased
@@ -897,7 +1068,7 @@ land = "manual"
 #   | pr (open a pull request and wait until it is merged or closed)
 auto_merge = false
 #   land = "pr": ask GitHub to merge each pull request once its checks pass
-push = false
+push_candidates = false
 #   only pushes the candidate branches (forgetrain/train-*); it never updates the target branch
 remote = "origin"
 create_pr = false
@@ -1146,6 +1317,76 @@ mod tests {
             r#"{"agent.executable": "sh"}"#,
         ] {
             assert!(Config::edit_settings(&text, &change(bad)).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn dashboard_edits_routes_checks_and_instructions() {
+        let text = Config::render_template("main", "", &["cargo test".into()]).replace(
+            "[validation]",
+            "# mechanical work\n[[agent.route]]\nlabels = [\"docs\"]\nmodel = \"haiku\" # cheap\n\n[validation]",
+        );
+        let change = |json: &str| serde_json::from_str::<serde_json::Map<String, Json>>(json).unwrap();
+        assert_eq!(toml::from_str::<Config>(&text).unwrap().settings()["validation.task"][0], "cargo test");
+        let (out, cfg) = Config::edit_settings(
+            &text,
+            &change(
+                r#"{"agent.route": [{"attempts": ["repair"], "model": "sonnet"},
+                    {"labels": ["docs"], "model": "haiku"}],
+                    "validation.task": ["cargo check"], "validation.train": [],
+                    "agent.instructions": "Line one.\nLine two.", "integration.conflict_retries": 3,
+                    "project.base": "origin/main"}"#,
+            ),
+        )
+        .unwrap();
+        assert!(out.contains("# mechanical work") && out.contains("model = \"haiku\" # cheap"), "{out}");
+        assert_eq!(cfg.agent.route.len(), 2);
+        assert_eq!(cfg.agent.route[0].model, "sonnet");
+        assert_eq!(cfg.agent.route[1].labels, ["docs"]);
+        assert_eq!(cfg.validation.task_checks(), ["cargo check"]);
+        assert!(cfg.validation.train_checks().is_empty());
+        assert_eq!(cfg.validation.commands, ["cargo test"]);
+        assert_eq!(cfg.agent.instructions, "Line one.\nLine two.");
+        assert_eq!(cfg.integration.conflict_retries, 3);
+        assert_eq!(cfg.project.base_ref(), "origin/main");
+
+        let (out, cfg) = Config::edit_settings(&out, &change(r#"{"agent.route": []}"#)).unwrap();
+        assert!(cfg.agent.route.is_empty(), "{out}");
+        for bad in [r#"{"agent.route": [{"model": "opus"}]}"#, r#"{"project.target_branch": ""}"#] {
+            assert!(Config::edit_settings(&out, &change(bad)).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn github_import_is_added_and_edited_in_place() {
+        let text = Config::render_template("main", "", &[]);
+        let mut new = GithubImport {
+            import: true,
+            labels: vec!["agent".into()],
+            import_as: "ready".into(),
+            report: vec!["merged".into()],
+        };
+        let (out, cfg) = Config::edit_github_import(&text, &new).unwrap();
+        let github = cfg.github_connector().unwrap();
+        assert_eq!((github.name.as_str(), github.import, github.import_as.as_str()), ("github", true, "ready"));
+        assert_eq!(github.options["labels"].as_array().unwrap().len(), 1);
+        assert_eq!(github.report, ["merged"]);
+
+        let with_options = out.replace("options = { labels = [\"agent\"] }", "options = { repo = \"a/b\" } # mine");
+        new.import = false;
+        new.labels = vec![];
+        let (out, cfg) = Config::edit_github_import(&with_options, &new).unwrap();
+        assert_eq!(cfg.connectors.len(), 1);
+        assert!(!cfg.connectors[0].import && out.contains("repo = \"a/b\"") && out.contains("# mine"), "{out}");
+        new.import_as = "later".into();
+        assert!(Config::edit_github_import(&out, &new).is_err());
+    }
+
+    #[test]
+    fn push_is_still_read_as_push_candidates() {
+        for key in ["push", "push_candidates"] {
+            let cfg: Config = toml::from_str(&format!("[integration]\n{key} = true\n")).unwrap();
+            assert!(cfg.integration.push_candidates, "{key}");
         }
     }
 

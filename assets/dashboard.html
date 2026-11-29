@@ -264,6 +264,9 @@ dialog pre { margin: 0; padding: 12px 14px; font-family: var(--mono); font-size:
 .setting .field-head { font-size: 12px; color: var(--muted); }
 #settingsFields label.check { display: flex; gap: 8px; align-items: center; color: var(--ink); }
 .setting { display: grid; gap: 3px; }
+#settingsFields .routes { display: grid; gap: 8px; justify-items: start; }
+#settingsFields fieldset.route { border: 1px solid var(--line); border-radius: 7px; padding: 10px; gap: 8px; justify-self: stretch; }
+#connForm fieldset { border: 0; margin: 0; padding: 0; min-width: 0; }
 .form-foot { position: sticky; bottom: 0; background: var(--panel); border-top: 1px solid var(--line); padding: 10px 0; display: grid; gap: 8px; }
 .form-foot .err { margin: 0; }
 #configMeta { margin-bottom: 12px; }
@@ -336,7 +339,7 @@ button.help { flex: none; width: 18px; height: 18px; padding: 0; border-radius: 
 <div class="tabbar">
   <div class="views" id="views" role="tablist" aria-label="View">
     <button type="button" role="tab" id="tab-work" data-tab="work" aria-controls="work" aria-selected="true">Work</button>
-    <button type="button" role="tab" id="tab-options" data-tab="options" aria-controls="options" aria-selected="false" tabindex="-1">Options <span class="badge new" id="updateBadge" hidden>update</span></button>
+    <button type="button" role="tab" id="tab-options" data-tab="options" aria-controls="options" aria-selected="false" tabindex="-1">Settings <span class="badge new" id="updateBadge" hidden>update</span></button>
   </div>
 </div>
 <main>
@@ -365,10 +368,10 @@ button.help { flex: none; width: 18px; height: 18px; padding: 0; border-radius: 
           <label class="field wide">Labels <input type="text" id="labels" placeholder="comma separated"></label>
         </div>
         <div class="row">
-          <label class="field wide">Parent
+          <label class="field wide">Epic
             <select id="parent"><option value="">None</option></select>
           </label>
-          <label class="field">Execution <select id="execution"><option value="">Auto</option><option value="local">Local</option><option value="cloud">Cloud</option></select></label>
+          <label class="field">Runs on <select id="execution"><option value="">Auto</option><option value="local">Local</option><option value="cloud">Cloud</option></select></label>
           <label class="field wide">Depends on <input type="text" id="dependsOn" placeholder="task ids, comma separated" autocomplete="off" spellcheck="false"></label>
         </div>
         <div class="row" style="align-items:center">
@@ -386,7 +389,7 @@ button.help { flex: none; width: 18px; height: 18px; padding: 0; border-radius: 
         <label class="field sort">Sort by
           <select id="sort"><option value="priority">Priority</option><option value="newest">Newest first</option><option value="oldest">Oldest first</option><option value="updated">Recently updated</option></select>
         </label>
-        <button type="button" id="resetFilters" title="Backlog, ready, running, integrable and failed tasks, by priority">Reset</button>
+        <button type="button" id="resetFilters" title="Backlog, ready, running, validated (not landed) and failed tasks, by priority">Reset</button>
       </div>
     </div>
     <div class="bulk" id="bulk" role="group" aria-label="Actions on the tasks listed"></div>
@@ -491,10 +494,23 @@ button.help { flex: none; width: 18px; height: 18px; padding: 0; border-radius: 
   <div class="column">
   <section aria-labelledby="maintHead">
     <div class="section-head"><h2 id="maintHead">Maintenance</h2><span class="small" id="cleanNote" role="status"></span></div>
-    <div class="row" style="align-items:center"><span class="small">Task and train branches and worktrees whose work is already in the base, here and on the remote. Failed and cancelled tasks keep theirs.</span><div class="spacer"></div><button type="button" id="cleanBtn" data-tip-id="clean-merged" data-tip-more="Counts what would be removed and asks before deleting anything.">Clean merged branches…</button></div>
+    <div class="row" style="align-items:center"><span class="small">Task and train branches and worktrees whose work is already in the target branch, here and on the remote. Failed and cancelled tasks keep theirs.</span><div class="spacer"></div><button type="button" id="cleanBtn" data-tip-id="clean-merged" data-tip-more="Counts what would be removed and asks before deleting anything.">Clean landed branches…</button></div>
+  </section>
+  <section aria-labelledby="connHead">
+    <div class="section-head"><h2 id="connHead">Connectors</h2><span class="small" id="connNote" role="status">Saved to ForgeTrain.toml</span></div>
+    <div class="section-error" id="err-connectors" role="alert" hidden></div>
+    <form class="acct-form" id="connForm" hidden>
+      <label class="small"><input type="checkbox" id="cImport"> Import GitHub issues as tasks</label>
+      <label class="field">Only issues with these labels <input type="text" id="cLabels" placeholder="comma separated; empty = every open issue" autocomplete="off" spellcheck="false"></label>
+      <label class="field">Import as <select id="cImportAs"><option value="backlog">Backlog (review first)</option><option value="ready">Ready (run right away)</option></select></label>
+      <fieldset><legend class="small">Report to the issue when a task is</legend><div class="row" id="cReport"></div></fieldset>
+      <div class="row" style="align-items:center"><button type="button" id="cTest" title="Try these settings without saving them or changing anything on GitHub">Test</button><div class="spacer"></div><button class="primary" type="submit" id="cSave">Save</button></div>
+    </form>
+    <div id="cOthers"></div>
+    <div class="small" id="cResult" role="status"></div>
   </section>
   <section aria-labelledby="settingsTitle">
-    <div class="section-head"><h2 id="settingsTitle">Settings</h2></div>
+    <div class="section-head"><h2 id="settingsTitle">Project settings</h2></div>
     <div class="meta" id="configMeta"></div>
     <form id="settingsForm" novalidate>
       <div class="section-error" id="err-settings" role="alert" hidden></div>
@@ -546,7 +562,7 @@ button.help { flex: none; width: 18px; height: 18px; padding: 0; border-radius: 
     </div>
     <div class="row">
       <label class="field wide">Labels <input type="text" id="editLabels" placeholder="comma separated" autocomplete="off"></label>
-      <label class="field wide">Parent <select id="editParent"></select></label>
+      <label class="field wide">Epic <select id="editParent"></select></label>
     </div>
     <fieldset class="deps">
       <legend>Depends on <span id="editDepsCount"></span></legend>
@@ -557,7 +573,7 @@ button.help { flex: none; width: 18px; height: 18px; padding: 0; border-radius: 
 </dialog>
 <script>
 const STATUSES = ["backlog","ready","running","completed","integrable","merged","no_change","failed","cancelled"];
-const LABELS = { no_change: "no change" };
+const LABELS = { completed: "checked", integrable: "validated (not landed)", merged: "landed", no_change: "nothing to do" };
 const POLL_MS = 2500, TIMEOUT_MS = 8000, LONG_TIMEOUT_MS = 120000, STALE_MS = 10000, SETTINGS_MS = 15000;
 const NOTICE_MS = 8000, LOG_KEEP_CHARS = 1 << 20;
 const $ = (id) => document.getElementById(id);
@@ -700,41 +716,41 @@ const HELP = {
   "task:backlog": "Backlog: not queued. No agent runs it until you queue it.",
   "task:ready": "Ready: queued, waiting for a free agent slot or for its dependencies.",
   "task:running": "Running: an agent is working on it.",
-  "task:completed": "Completed: the agent finished and the task checks passed. Waiting for an integration train; not in the base branch yet.",
-  "task:integrable": "Integrable: accepted by a train. Its candidate branch passed the train checks, but has not landed in the base branch yet.",
-  "task:merged": "Merged: landed in the base branch.",
-  "task:no_change": "No change: nothing to change, because it was already solved or is obsolete.",
+  "task:completed": "Checked: the agent finished and the task checks passed. Waiting for an integration train; not in the target branch yet.",
+  "task:integrable": "Validated (not landed): accepted by a train. Its candidate branch passed the train checks, but has not landed in the target branch yet.",
+  "task:merged": "Landed: in the target branch.",
+  "task:no_change": "Nothing to do: nothing to change, because it was already solved or is obsolete.",
   "task:failed": "Failed: the agent, the checks or a train rejected it.",
   "task:cancelled": "Cancelled: stopped or closed by the user. It does not run unless retried.",
   "task:blocked": "Blocked: it cannot progress. A dependency (or, for an epic, what is left of it) failed, was cancelled, or waits for something that did.",
   "train:running": "Running: the train is being assembled and checked.",
   "train:passed": "Passed: no task was rejected. The candidate branch passed the train checks and has not landed yet.",
-  "train:partial": "Partial: some tasks were accepted into the candidate and others rejected. Not landed yet.",
+  "train:partial": "Passed, with rejections: some tasks were accepted into the candidate and others rejected. Not landed yet.",
   "train:failed": "Failed: tasks were rejected and none accepted, so there is no candidate to land.",
   "train:landing": "Landing: ForgeTrain is moving the candidate into the target branch: pushing it (after Land, or automatically), or waiting for its pull request to be merged or closed. The event feed says why if it takes long.",
-  "train:landed": "Landed: its accepted tasks are in the base branch.",
-  "train:empty": "Empty: nothing was accepted or rejected, e.g. the changes were already in the base or the tasks were deferred.",
+  "train:landed": "Landed: its accepted tasks are in the target branch.",
+  "train:empty": "Empty: nothing was accepted or rejected, e.g. the changes were already in the target branch or the tasks were deferred.",
   "train:error": "Error: the train itself broke before finishing; see its details and log.",
   "train:interrupted": "Interrupted: stopped by a server shutdown before finishing.",
   "train:dropped": "Dropped: its candidate was discarded.",
-  progress: "Epic progress over its direct subtasks. Merged: landed in the base or needing no change. Integrable: passed a train, not landed yet. The epic's status is derived from its subtasks.",
+  progress: "Epic progress over its direct subtasks. Landed: in the target branch, or nothing to do. Validated (not landed): passed a train. The epic's status is derived from its subtasks.",
   priority: "Priority: P0 is the most urgent and lower numbers run first. Tasks without a priority run last.",
   repair: "Repair: this run only resolves a merge conflict.",
   fix: "Fix: this run changes the existing work instead of redoing it: a targeted fix a review asked for, or the repair of a check failing only combined with other work.",
   recovery: "Part of the cost spent on reviews of failures and on the targeted fixes they asked for.",
-  execution: "Where the task runs: local (this computer) or cloud (the provider's cloud agent, from the GitHub remote). Tasks that need this computer run local.",
+  execution: "Runs on: local (this computer) or cloud (the provider's cloud agent, from the GitHub remote). Tasks that need this computer run local.",
   cancelling: "Cancellation was requested; the agent is being stopped.",
-  tries: "Tries: agent runs on this task so far, including conflict repairs and targeted fixes.",
+  attempts: "Attempts: agent runs on this task so far, including conflict repairs and targeted fixes.",
   cost: "Cost reported by the agent over all attempts. A second amount is the budget set on this task.",
   model: "Model chosen for this task.",
   account: "Agent account of the latest attempt.",
   files: "Files changed by its branch:",
-  waits: "Unfinished dependency: it must be integrable, merged or no change first.",
+  waits: "Unfinished dependency: it must be validated, landed or have nothing to do first.",
   running: "Agents working in this repository right now.",
   spend: "Agent cost reported in the last 24 hours. With a daily budget, no new attempt starts once it is spent.",
   budgetPaused: "New attempts are paused until spending in the last 24 hours drops below the daily budget.",
   reports: "Progress reports that could not be sent to ticket connectors. Run: forgetrain connector status",
-  base: "Git ref that tasks and trains start from.",
+  base: "Target branch: the git ref tasks and trains start from.",
   agent: "Coding agent, its permission preset, and how many agents may run at the same time.",
   isolation: "How a failing train finds the culprit. Chained: new trains build on the previous accepted candidate until it lands.",
   live: "Whether the data on this page is up to date.",
@@ -783,8 +799,10 @@ function statusChip(s, running, id, more) {
   return `<span class="status" tabindex="0"${tip(`task:${s}`, id, more)}><span class="dot ${running ? "pulse" : ""}" style="background:var(--s-${s})"></span>${esc(label(s))}</span>`;
 }
 const TRAIN_COLORS = { passed: "integrable", partial: "completed", landing: "integrable", landed: "merged", running: "running", dropped: "cancelled", empty: "backlog", interrupted: "cancelled" };
-function trainChip(s, id) {
-  return `<span class="status" tabindex="0"${tip(`train:${s}`, `train-${id}-status`)}><span class="dot ${s === "running" ? "pulse" : ""}" style="background:var(--s-${TRAIN_COLORS[s] || "failed"})"></span>${esc(s)}</span>`;
+function trainChip(train) {
+  const s = train.status, id = train.id;
+  const text = s === "partial" ? `passed, ${(train.rejected || []).length} rejected` : s;
+  return `<span class="status" tabindex="0"${tip(`train:${s}`, `train-${id}-status`)}><span class="dot ${s === "running" ? "pulse" : ""}" style="background:var(--s-${TRAIN_COLORS[s] || "failed"})"></span>${esc(text)}</span>`;
 }
 // A selector that finds this control again after its region is drawn anew.
 function focusKey(el) {
@@ -847,7 +865,7 @@ function patchRow(tr, fresh) {
 }
 
 // A section that could not be loaded says so, with a button to try again.
-const SECTIONS = { tasks: "the tasks", trains: "the trains", events: "the activity", accounts: "the accounts", providers: "the agent CLIs", github: "GitHub", remote: "remote access", system: "the server resources", settings: "the settings" };
+const SECTIONS = { tasks: "the tasks", trains: "the trains", events: "the activity", accounts: "the accounts", providers: "the agent CLIs", github: "GitHub", connectors: "the connectors", remote: "remote access", system: "the server resources", settings: "the settings" };
 function sectionError(name, message) {
   const id = "err-" + name;
   render(id, message ? `<span>Could not load ${SECTIONS[name]}: ${esc(message)}</span><button type="button" data-retry="${name}">Retry</button>` : "");
@@ -855,7 +873,7 @@ function sectionError(name, message) {
 }
 function retrySection(el) {
   const name = el.dataset.retry;
-  const lazy = { log: loadLog, providers: loadProviders, github: loadGithub, remote: loadRemote, system: loadSystem, settings: loadSettings }[name];
+  const lazy = { log: loadLog, providers: loadProviders, github: loadGithub, remote: loadRemote, system: loadSystem, settings: loadSettings, connectors: loadConnectors }[name];
   setBusy(el, true);
   Promise.resolve(lazy ? lazy(true) : refresh()).finally(() => setBusy(el, false));
 }
@@ -897,7 +915,7 @@ function renderBanners(st) {
 
 async function alwaysLand(base) {
   const name = project;
-  if (!confirm(`Always land? Each accepted train fast-forwards ${base} (integration.land = "push", never forced). For pull requests choose "pr" in Options instead.`)) return;
+  if (!confirm(`Always land? Each accepted train fast-forwards ${base} (integration.land = "push", never forced). For pull requests choose "pr" in Settings instead.`)) return;
   try { await saveSetting(name, { "integration.land": "push" }); } catch (e) { showError(e); }
 }
 
@@ -961,7 +979,7 @@ async function saveSetting(name, changes) {
 }
 
 function act(id, action, body = {}) {
-  // Re-integrating runs git (and fetches the base), which can take a while.
+  // Re-validating runs git (and fetches the target branch), which can take a while.
   const timeout = ["reintegrate","retry","retry-dependency"].includes(action) ? LONG_TIMEOUT_MS : TIMEOUT_MS;
   return once(`${id}:${action}`, async () => {
     try {
@@ -988,7 +1006,7 @@ function landTrain(id, base) {
   });
 }
 function dropTrain(id) {
-  if (!confirm(`Drop train ${id}? Its tasks (and those of trains stacked on it) go back to completed.`)) return;
+  if (!confirm(`Drop train ${id}? Its tasks (and those of trains stacked on it) go back to checked.`)) return;
   once(`${id}:drop`, async () => {
     try { await api(`/api/trains/${id}/drop`, { method: "POST", body: "{}" }); }
     catch (e) { showError(e); }
@@ -1007,12 +1025,12 @@ function runTrain() {
 
 const MENU = {
   ready: ["Queue anyway", "It starts once the tasks it waits for are done"],
-  retry: ["Retry", "Whatever fits the failure: re-integrate, keep the branch or start over"],
+  retry: ["Retry", "Whatever fits the failure: re-validate without agent, keep the branch or start over"],
   "retry-keep-branch": ["Retry keeping the branch", "The agent continues from its previous work; cheaper. A branch lacking a dependency's work may start over"],
   "retry-fresh": ["Retry from scratch", "Discard its branch and start again"],
-  reintegrate: ["Re-integrate", "No agent: rebase the branch on the integration tip, for the next train"],
+  reintegrate: ["Re-validate without agent", "No agent: rebase the branch on the integration tip, for the next train"],
   cancel: ["Close", "Keep it in the history; it is not retried"],
-  resolve: ["Mark as no change", "Already solved or not needed"],
+  resolve: ["Close as not needed", "Already solved or not needed: nothing to do"],
   split: ["Split", "An agent breaks it into subtasks"],
   "execution-local": ["Run on this computer", "For tasks that need its programs, hardware or files"],
   "execution-cloud": ["Run in the cloud", "Use the provider's cloud agent"],
@@ -1030,7 +1048,7 @@ function actionsFor(t, waits) {
   if (["failed","cancelled","no_change"].includes(t.status)) {
     // The main button does what the server advises for this failure; the menu has every choice.
     const advice = t.retry || { action: "retry", reason: "run it again" };
-    const why = `Retry, ${advice.reason.replace(/^re-integrate: /, "by re-integrating: ")}`;
+    const why = `Retry, ${advice.reason.replace(/^re-validate: /, "by re-validating without an agent: ")}`;
     // "retry" does what was advised; only a spent budget needs something else first.
     if (t.failure?.action === "budget") main.push(b("budget", t.failure.action_label, "Raise this task's budget, then retry it."));
     else main.push(b("retry", t.failure?.action_label || "Retry", why));
@@ -1184,7 +1202,7 @@ function waitingFor(t, byId) {
 function progressBar(p, id) {
   const n = (s) => p.by_status[s] || 0;
   const merged = n("merged") + n("no_change"), integrable = n("integrable");
-  const text = [`${merged}/${p.total} merged`, integrable ? `${integrable} integrable` : "",
+  const text = [`${merged}/${p.total} landed`, integrable ? `${integrable} validated` : "",
     p.running ? `${p.running} running` : "", p.failed ? `${p.failed} failed` : ""].filter(Boolean).join(" · ");
   const part = (count, s) => count ? `<span style="width:${count / p.total * 100}%;background:var(--s-${s})"></span>` : "";
   return `<div class="progress"${tip("progress", `task-${id}-progress`)}><span class="bar" role="progressbar" aria-label="Subtask progress" aria-valuemin="0" aria-valuemax="${p.total}" aria-valuenow="${merged}" aria-valuetext="${text}">` +
@@ -1260,7 +1278,7 @@ function taskRow(t, tree) {
     <td class="id">${t.id}</td>
     <td class="main"><div class="tree"><div class="title">${esc(t.title)}</div>${desc}${why}${held}${waits}${sub ? `<div class="sub">${sub}</div>` : ""}${epic}</div></td>
     <td class="st">${statusChip(state, state === "running", `task-${t.id}-status`, state === "failed" && t.last_error ? `Last error: ${t.last_error.slice(0, 400)}${t.last_error.length > 400 ? "…" : ""}` : "")}${t.priority != null ? ` <span class="chip"${tip("priority", `task-${t.id}-priority`)}>P${t.priority}</span>` : ""}${t.repair && ["ready","running"].includes(state) ? ` <span class="chip"${tip("repair", `task-${t.id}-repair`)}>repair</span>` : ""}${fix && ["ready","running"].includes(state) ? ` <span class="chip"${tip("fix", `task-${t.id}-fix`, fix.check ? `Failing combined: ${fix.check}` : fix.instruction)}>fix</span>` : ""}${executionChip(t)}${t.cancel_requested ? `<div class="small"${tip("cancelling", `task-${t.id}-cancelling`)}>cancelling…</div>` : ""}<div class="small">${ago(t.updated_at)}</div></td>
-    <td class="num small">${t.progress && !t.attempts ? "" : `<div${tip("tries", `task-${t.id}-tries`)}>${t.attempts} ${t.attempts === 1 ? "try" : "tries"}</div>`}${cost}${recovery}${t.model ? `<div class="mono"${tip("model", `task-${t.id}-model`)}>${esc(t.model)}</div>` : ""}${t.account ? `<div${tip("account", `task-${t.id}-account`)}>${esc(t.account)}</div>` : ""}</td>
+    <td class="num small">${t.progress && !t.attempts ? "" : `<div${tip("attempts", `task-${t.id}-attempts`)}>${t.attempts} ${t.attempts === 1 ? "attempt" : "attempts"}</div>`}${cost}${recovery}${t.model ? `<div class="mono"${tip("model", `task-${t.id}-model`)}>${esc(t.model)}</div>` : ""}${t.account ? `<div${tip("account", `task-${t.id}-account`)}>${esc(t.account)}</div>` : ""}</td>
     <td class="act"><div class="actions">${actionsFor(t, tree.waits)}</div></td></tr>`;
 }
 
@@ -1383,14 +1401,14 @@ function renderBulk(rows) {
   const state = (action) => busyAttr(`bulk:${action}`) || (running ? " disabled" : "");
   const button = (action, text, why) => bulkTargets[action].length
     ? `<button type="button" data-bulk="${action}"${state(action)}${tip("", `bulk-${action}`, why)}>${text} (${bulkTargets[action].length})</button>` : "";
-  render("bulk", button("retry-smart", "Retry all failed", "Retry each failed task listed the way that fits its failure: re-integrate or keep the branch.") +
-    button("reintegrate", "Re-integrate all conflicts", "No agent: rebase the branches rejected for a merge conflict onto the integration tip. Those that still conflict stay failed."));
+  render("bulk", button("retry-smart", "Retry all failed", "Retry each failed task listed the way that fits its failure: re-validate without agent or keep the branch.") +
+    button("reintegrate", "Re-validate all conflicts without agent", "No agent: rebase the branches rejected for a merge conflict onto the integration tip. Those that still conflict stay failed."));
 }
 async function runBulk(action) {
   const tasks = bulkTargets[action];
   const count = (a) => tasks.filter(t => t.retry?.action === a).length;
-  const plan = action === "reintegrate" ? `Re-integrate ${tasks.length} task(s) rejected for a merge conflict? No agent runs.`
-    : `Retry ${tasks.length} failed task(s)?\n\n${count("reintegrate")} re-integrated (no agent)\n${count("retry-keep-branch")} retried keeping the branch` +
+  const plan = action === "reintegrate" ? `Re-validate ${tasks.length} task(s) rejected for a merge conflict? No agent runs.`
+    : `Retry ${tasks.length} failed task(s)?\n\n${count("reintegrate")} re-validated without agent\n${count("retry-keep-branch")} retried keeping the branch` +
       (count("retry") ? `\n${count("retry")} run again` : "") +
       (count("retry-fresh") ? `\n${count("retry-fresh")} retried from scratch (stale branch)` : "");
   if (!tasks.length || !confirm(plan)) return;
@@ -1415,7 +1433,7 @@ async function cleanMerged() {
     const names = [...found.local_branches, ...found.remote_branches.map(b => `${b} (remote)`)];
     const list = names.slice(0, 15).join("\n") + (names.length > 15 ? `\n… and ${names.length - 15} more` : "");
     if (!found.total) render("cleanNote", "Nothing to remove.");
-    else if (!confirm(`Remove ${summary(found)}? Their work is already in the base.\n\n${list}`)) render("cleanNote", "");
+    else if (!confirm(`Remove ${summary(found)}? Their work is already in the target branch.\n\n${list}`)) render("cleanNote", "");
     else {
       render("cleanNote", "Removing…");
       const done = await api(path, { method: "POST", body: "{}" }, LONG_TIMEOUT_MS);
@@ -1455,7 +1473,7 @@ function renderProjects(list) {
 function renderStatus(st) {
   document.documentElement.style.setProperty("--head-h", document.querySelector("header").offsetHeight + "px");
   const repoName = st.repo.split(/[\\/]/).pop();
-  render("configMeta", `<span><b>${esc(repoName)}</b></span><span${tip("base", "meta-base")}>base <b>${esc(st.base)}</b></span>` +
+  render("configMeta", `<span><b>${esc(repoName)}</b></span><span${tip("base", "meta-base")}>target branch <b>${esc(st.base)}</b></span>` +
     `<span${tip("agent", "meta-agent")}>agent <b>${esc(st.provider)}</b> (${esc(st.permissions)}) × ${st.max_parallel}</span>` +
     `<span${tip("isolation", "meta-isolation")}>isolation <b>${esc(st.isolation)}</b>${st.chain ? " · chained" : ""}</span>`);
   // A pause with its own banner is not repeated here.
@@ -1471,13 +1489,13 @@ function renderStatus(st) {
   setBusy(tb, starting);
   tb.disabled = !starting && (st.train_running || !st.counts.completed);
   tb.title = st.train_running ? "A train is already running"
-    : !st.counts.completed ? "No completed tasks to integrate yet"
-    : `Integrate ${st.counts.completed} completed task(s) into a validated candidate branch`;
+    : !st.counts.completed ? "No checked tasks to integrate yet"
+    : `Integrate ${st.counts.completed} checked task(s) into a validated candidate branch`;
   $("importBtn").hidden = !st.connectors.some(c => c.import);
 }
 function renderTrains(trains, st) {
   render("trains", trains.length ? trains.slice(0, 8).map(t => `<div class="item">
-    <div class="top"><span class="mono">${t.id}</span>${trainChip(t.status, t.id)}</div>
+    <div class="top"><span class="mono">${t.id}</span>${trainChip(t)}</div>
     <div class="mono small">${esc(t.branch)}</div>
     <div class="small">${t.details ? esc(t.details) + " · " : ""}${ago(t.created_at)}</div>
     ${t.parent ? `<div class="small">stacked on <span class="mono">${esc(t.parent)}</span></div>` : ""}
@@ -1485,12 +1503,18 @@ function renderTrains(trains, st) {
     <div class="sub"><button type="button" class="link" data-trainlog="${t.id}"${tip("", `train-${t.id}-log`, "Show what the train merged and checked.")}>View log</button>
     ${st.land === "manual" && ["passed","partial","landing"].includes(t.status) ? `<button type="button" class="link" data-landtrain="${t.id}" data-base="${esc(st.base)}"${st.train_running ? " disabled" : ""}${busyAttr(`${t.id}:land`)}${tip("", `train-${t.id}-land`, `Fast-forward ${st.base} with this candidate (and those it is stacked on). Never forced; if the target moved, it is rebuilt and checked again first.`)}>Land</button>` : ""}
     ${["passed","partial","landing"].includes(t.status) ? `<button type="button" class="link" data-droptrain="${t.id}"${busyAttr(`${t.id}:drop`)}${tip("", `train-${t.id}-drop`, "Discard this candidate; its tasks are integrated again later.")}>Drop</button>` : ""}</div></div>`).join("")
-    : `<div class="empty">Completed tasks are integrated here.</div>`);
+    : `<div class="empty">Checked tasks are integrated here.</div>`);
+}
+// Status changes read with the same names as everywhere else.
+function eventDetails(e) {
+  const details = String(e.details);
+  if (e.kind !== "state") return details.replaceAll(" -> ", " → ");
+  return details.replace(/^(\w+) -> (\w+)/, (_, from, to) => `${label(from)} → ${label(to)}`);
 }
 function renderEvents(events) {
   render("events", events.length ? events.map(e => `<div class="item"><span class="small">${ago(e.created_at)}</span>
     <span class="mono">${e.task_id || (e.train_id ? "train " + e.train_id : "")}</span> <span class="kind" title="${esc(e.kind)}">${esc(e.label || e.kind)}</span>
-    <span class="small">${esc(String(e.details).replaceAll(" -> ", " → ").slice(0, 160))}</span></div>`).join("")
+    <span class="small">${esc(eventDetails(e).slice(0, 160))}</span></div>`).join("")
     : `<div class="empty">Nothing has happened yet.</div>`);
 }
 // Draws whatever of the page has data; also after a button starts or ends its request.
@@ -1551,6 +1575,7 @@ async function refresh() {
     loadGithub(false);
     loadRemote(false);
     loadSettings(false);
+    loadConnectors(false);
     loadUpdate(false);
     if (again) { again = false; await refresh(); }
   })();
@@ -1586,6 +1611,7 @@ function selectProject(name) {
   $("tasks").innerHTML = `<tr><td colspan="5" class="empty loading">Loading…</td></tr>`;
   for (const id of ["trains", "events"]) { $(id)._html = null; $(id).innerHTML = `<div class="empty loading">Loading…</div>`; }
   resetSettings();
+  resetConnectors();
   $("parent").innerHTML = `<option value="">None</option>`; $("dependsOn").value = ""; // ids of the previous project
 }
 
@@ -1710,7 +1736,7 @@ function useProviders(list) {
   render("aProvider", list.filter(p => p.accounts).map(p => `<option value="${esc(p.id)}">${esc(p.name)}</option>`).join(""));
   if (chosen) sel.value = chosen;
 }
-// Loaded once for the names, then kept fresh while Options is open.
+// Loaded once for the names, then kept fresh while Settings is open.
 async function loadProviders(force) {
   if (providers && tab !== "options") return;
   if (!force && Date.now() - providersAt < 15000) return;
@@ -1742,7 +1768,7 @@ async function watchInstall(id) {
     if (pre) { pre.hidden = !r.log; pre.textContent = r.log; pre.scrollTop = pre.scrollHeight; }
     if (!r.running) {
       if (r.installed) showSuccess(`${PROVIDER_NAMES[id] || id} installed: ${r.installed}`);
-      else showError(new Error(`Installing ${PROVIDER_NAMES[id] || id} failed; see its log under Agent CLIs in Options`));
+      else showError(new Error(`Installing ${PROVIDER_NAMES[id] || id} failed; see its log under Agent CLIs in Settings`));
       loadProviders(true);
       return;
     }
@@ -1879,7 +1905,7 @@ async function watchGhInstall() {
       pre.hidden = !r.log; pre.textContent = r.log; pre.scrollTop = pre.scrollHeight;
       if (!r.running) {
         if (r.installed) pre.hidden = true;
-        else showError(new Error("Installing gh failed; see its log under GitHub in Options"));
+        else showError(new Error("Installing gh failed; see its log under GitHub in Settings"));
         break;
       }
       await new Promise(res => setTimeout(res, 1500));
@@ -2081,7 +2107,7 @@ async function runUpdate() {
 }
 
 // ---------------------------------------------------------------- tabs
-// "Work" and "Options" (all configuration). The open one is kept in the URL hash.
+// "Work" and "Settings" (#options: all configuration). The open one is kept in the URL hash.
 const TABS = ["work", "options"];
 const tabFromHash = () => location.hash.split("/")[0] === "#options" ? "options" : "work";
 const USAGE_HASH = "options/usage"; // deep link to AI providers & usage
@@ -2105,7 +2131,7 @@ function openTab(name) {
   // Content above may still be loading: scroll now and again once the accounts are drawn.
   scrollToUsage = location.hash === "#" + USAGE_HASH;
   showUsageSection();
-  if (lastOk) { loadProviders(true); loadGithub(true); loadRemote(true); loadSettings(true); }
+  if (lastOk) { loadProviders(true); loadGithub(true); loadRemote(true); loadSettings(true); loadConnectors(true); }
 }
 
 // ---------------------------------------------------------------- settings
@@ -2115,6 +2141,8 @@ const SAVE_TIMEOUT_MS = 90000; // a save that reloads the project waits for its 
 // A setting the server offers that is not listed here is shown, under its key, in its table's section.
 const SETTING_GROUPS = [
   ["Project", [
+    ["project.target_branch", "Target branch"],
+    ["project.base", "Start from ref (empty = target branch)"],
     ["project.keep_worktrees", "Keep worktrees"],
   ]],
   ["Agent", [
@@ -2126,10 +2154,14 @@ const SETTING_GROUPS = [
     ["agent.daily_budget_usd", "Daily budget (USD)", 0],
     ["agent.budget_banner", "Banner when the daily budget is reached"],
     ["agent.fix_rounds", "Warm retries per attempt (0 = none)", 0],
-    ["agent.default_execution", "Where tasks run by default"],
+    ["agent.default_execution", "Runs on (default for tasks)"],
     ["agent.cloud_environment", "Codex cloud environment"],
+    ["agent.instructions", "Instructions added to every prompt"],
+    ["agent.route", "Model and budget rules (first match wins)"],
   ]],
   ["Validation", [
+    ["validation.task", "Checks of each task"],
+    ["validation.train", "Checks of each train"],
     ["validation.flaky_retries", "Retries of a failing check", 0],
   ]],
   ["Integration", [
@@ -2141,7 +2173,8 @@ const SETTING_GROUPS = [
     ["integration.union_files", "Append-only files"],
     ["integration.suggest_union_files", "Suggest append-only files"],
     ["integration.max_unlanded", "Most tasks waiting to land (0 = no limit)", 0],
-    ["integration.auto_reintegrate", "Re-integrate rejected tasks"],
+    ["integration.auto_reintegrate", "Re-validate rejected tasks without agent"],
+    ["integration.conflict_retries", "Redos of a conflicting task", 0],
     ["integration.conflict_repair", "Repair conflicts"],
     ["integration.combined_repair", "Repair combined failures"],
     ["integration.repair_model", "Repair model"],
@@ -2184,20 +2217,67 @@ function settingGroups(values) {
 function settingField([key, name, min], value, options, help) {
   const id = settingId(key), attrs = `id="${id}" data-key="${key}" aria-describedby="${id}-help"`;
   // The description is also in a hidden element, so the control is described without opening the tooltip.
-  const more = [help, Array.isArray(value) ? "One pattern per line." : ""].filter(Boolean).join("\n");
+  const item = key.startsWith("validation.") ? "command" : "pattern";
+  const more = [help, Array.isArray(value) && key !== "agent.route" ? `One ${item} per line.` : ""].filter(Boolean).join("\n");
   const about = `<button type="button" class="help" aria-label="About ${esc(name)}"${tip("", `${id}-about`, more)}>?</button>`
     + `<span id="${id}-help" hidden>${esc(more)}</span>`;
   if (typeof value === "boolean") {
     return `<div class="setting"><div class="field-head"><label class="check"><input type="checkbox" ${attrs}${value ? " checked" : ""}> ${esc(name)}</label>${about}</div></div>`;
   }
-  const input = options
+  if (key === "agent.route") {
+    return `<div class="setting"><div class="field-head"><span>${esc(name)}</span>${about}</div>`
+      + `<div class="routes" ${attrs} role="group" aria-label="${esc(name)}">${value.map(r => routeRow(r, options || [])).join("")}`
+      + `<button type="button" data-addroute>Add rule</button></div></div>`;
+  }
+  const input = key === "agent.instructions"
+    ? `<textarea ${attrs} autocomplete="off">${esc(value)}</textarea>`
+    : options
     ? `<select ${attrs}>${options.map(o => `<option${o === value ? " selected" : ""}>${esc(o)}</option>`).join("")}</select>`
     : Array.isArray(value)
-      ? `<textarea ${attrs} data-list placeholder="one pattern per line" autocomplete="off" spellcheck="false">${esc(value.join("\n"))}</textarea>`
+      ? `<textarea ${attrs} data-list placeholder="one ${item} per line" autocomplete="off" spellcheck="false">${esc(value.join("\n"))}</textarea>`
       : typeof value === "number"
         ? `<input type="number" ${attrs} value="${value}" min="${min}" step="${key.endsWith("_usd") ? "any" : 1}">`
         : `<input type="text" ${attrs} value="${esc(value)}" autocomplete="off" spellcheck="false">`;
   return `<div class="setting"><div class="field-head"><label for="${id}">${esc(name)}</label>${about}</div>${input}</div>`;
+}
+
+// One [[agent.route]] rule.
+function routeRow(r, kinds) {
+  const rule = cleanRoute(r);
+  const box = (kind) => `<label class="check"><input type="checkbox" name="rKind" value="${esc(kind)}"${rule.attempts.includes(kind) ? " checked" : ""}> ${esc(kind)}</label>`;
+  return `<fieldset class="route"><legend>Rule</legend>`
+    + `<label class="field">Task labels <input type="text" name="rLabels" value="${esc(rule.labels.join(", "))}" placeholder="comma separated" autocomplete="off"></label>`
+    + `<div class="row" role="group" aria-label="Kinds of runs (none = full attempts)">${kinds.map(box).join("")}</div>`
+    + `<label class="field">Model <input type="text" name="rModel" value="${esc(rule.model)}" autocomplete="off" spellcheck="false"></label>`
+    + `<label class="field">Budget per task (USD, 0 = none) <input type="number" name="rBudget" value="${rule.max_budget_usd}" min="0" step="any"></label>`
+    + `<button type="button" data-removeroute>Remove rule</button></fieldset>`;
+}
+function cleanRoute(r) {
+  return { labels: cleanList(r.labels || []), attempts: [...(r.attempts || [])].sort(),
+    model: (r.model || "").trim(), max_budget_usd: Number(r.max_budget_usd) || 0 };
+}
+// The rules as shown; null if a budget is not a number.
+function routeValues(el) {
+  const rows = [...el.querySelectorAll("fieldset.route")];
+  if (rows.some(row => row.querySelector('[name="rBudget"]').validity.badInput)) return null;
+  const of = (row, name) => row.querySelector(`[name="${name}"]`).value;
+  return rows.map(row => cleanRoute({
+    labels: splitList(of(row, "rLabels")),
+    attempts: [...row.querySelectorAll('[name="rKind"]:checked')].map(box => box.value),
+    model: of(row, "rModel"), max_budget_usd: of(row, "rBudget"),
+  }));
+}
+// Add a rule, or remove the one of the button.
+function editRoutes(button) {
+  const group = button.closest(".routes");
+  if (button.hasAttribute("data-addroute")) {
+    button.insertAdjacentHTML("beforebegin", routeRow({}, settings.options["agent.route"]));
+    button.previousElementSibling.querySelector("input").focus();
+  } else {
+    button.closest("fieldset").remove();
+    group.querySelector("[data-addroute]").focus();
+  }
+  updateSettingsButtons();
 }
 
 function settingsError(message) {
@@ -2207,8 +2287,10 @@ function settingsError(message) {
 
 // Values are compared and saved without surrounding blanks and empty list lines.
 const cleanList = (list) => list.map(s => s.trim()).filter(Boolean);
-const cleanValue = (v) => Array.isArray(v) ? cleanList(v) : typeof v === "string" ? v.trim() : v;
+const cleanValue = (v) => Array.isArray(v) ? v.some(x => typeof x === "object") ? v.map(cleanRoute) : cleanList(v.flatMap(x => x.split("\n")))
+  : typeof v === "string" ? v.replaceAll("\r\n", "\n").trim() : v;
 function fieldValue(el) {
+  if (el.classList.contains("routes")) return routeValues(el);
   if (el.type === "checkbox") return el.checked;
   if (el.type === "number") return el.validity.badInput || el.value.trim() === "" ? null : Number(el.value);
   return el.hasAttribute("data-list") ? cleanList(el.value.split("\n")) : el.value.trim();
@@ -2231,7 +2313,7 @@ function showSettings(name, s) {
   settings = { project: name, values: s.values, options: s.options, help: s.help || {}, union_suggestions: found };
   const suggested = found.map(f => `<div class="row small" style="align-items:center"><span><span class="mono">${esc(f.path)}</span> conflicted ${f.conflicts} times, both sides only adding lines.</span><button type="button" data-union="${esc(f.path)}"${tip("", `union-add-${f.path}`, "Add it to the append-only files and save.")}>Add</button></div>`).join("");
   const field = (f) => settingField(f, s.values[f[0]], s.options[f[0]], settings.help[f[0]]) + (f[0] === "integration.union_files" ? suggested : "");
-  $("settingsTitle").textContent = name ? `Settings · ${name}` : "Settings";
+  $("settingsTitle").textContent = name ? `Project settings · ${name}` : "Project settings";
   render("settingsFields", settingGroups(s.values).map(([group, fields]) =>
     `<fieldset><legend>${group}</legend>${fields.map(field).join("")}</fieldset>`).join(""));
   updateSettingsButtons();
@@ -2242,7 +2324,7 @@ function resetSettings() {
   sectionError("settings", "");
   $("settingsFields")._html = null;
   $("settingsFields").innerHTML = `<div class="empty loading">Loading…</div>`;
-  $("settingsTitle").textContent = "Settings";
+  $("settingsTitle").textContent = "Project settings";
   $("settingsNote").textContent = "Saved to ForgeTrain.toml";
   settingsError("");
   updateSettingsButtons();
@@ -2277,7 +2359,7 @@ async function saveSettings(ev) {
   if (saving || !target) return;
   for (const el of changedFields()) {
     const value = fieldValue(el);
-    if (value === null) { settingsError(`${el.labels[0].textContent.trim()}: enter a number.`); el.focus(); return; }
+    if (value === null) { settingsError(`${el.labels?.[0] ? el.labels[0].textContent.trim() : el.getAttribute("aria-label")}: enter a number.`); el.focus(); return; }
     changes[el.dataset.key] = value;
   }
   if (!Object.keys(changes).length) return;
@@ -2293,6 +2375,79 @@ async function saveSettings(ev) {
     }
   } catch (e) { if (settings === target) settingsError(e.message); else showError(e); }
   finally { saving = false; updateSettingsButtons(); refresh(); }
+}
+
+// ---------------------------------------------------------------- connectors
+const REPORT_LABELS = { started: "started", completed: "checked", integrable: "validated (not landed)", merged: "landed", no_change: "nothing to do", failed: "failed", cancelled: "cancelled" };
+let connDirty = false, connBusy = false, connAt = 0, connSeq = 0;
+const projectQuery = () => project ? `?project=${encodeURIComponent(project)}` : "";
+
+function updateConnectorButtons() {
+  $("cSave").disabled = connBusy || !connDirty;
+  $("cTest").disabled = connBusy;
+}
+function showConnectors(c) {
+  const g = c.github;
+  connDirty = false;
+  $("cImport").checked = g.import;
+  $("cLabels").value = g.labels.join(", ");
+  $("cImportAs").value = g.import_as;
+  render("cReport", c.events.map(e => `<label class="small"><input type="checkbox" value="${esc(e)}"${g.report.includes(e) ? " checked" : ""}> ${esc(REPORT_LABELS[e] || e)}</label>`).join(""));
+  render("cOthers", c.others.map(o => `<div class="row small" style="align-items:center"><span><b>${esc(o.name)}</b> ${esc(o.kind)}${o.import ? ", imports tickets" : ""}</span><div class="spacer"></div><button type="button" data-ctest="${esc(o.name)}">Test</button></div>`).join(""));
+  $("connForm").hidden = false;
+  updateConnectorButtons();
+}
+function resetConnectors() {
+  connSeq++; connAt = 0; connDirty = false;
+  $("connForm").hidden = true;
+  $("cReport")._html = null;
+  render("cOthers", "");
+  $("cResult").textContent = "";
+  $("connNote").textContent = "Saved to ForgeTrain.toml";
+  sectionError("connectors", "");
+}
+// Refreshed now and then, but never over edits that are not saved yet.
+async function loadConnectors(force) {
+  if (tab !== "options" || connBusy || connDirty) return;
+  if (!force && Date.now() - connAt < SETTINGS_MS) return;
+  connAt = Date.now();
+  const seq = ++connSeq;
+  try {
+    const c = await api("/api/connectors" + projectQuery());
+    if (seq !== connSeq || connDirty) return;
+    showConnectors(c);
+    sectionError("connectors", "");
+  } catch (e) { if (seq === connSeq) sectionError("connectors", e.message); }
+}
+const connectorForm = () => ({
+  import: $("cImport").checked, labels: splitList($("cLabels").value), import_as: $("cImportAs").value,
+  report: [...$("cReport").querySelectorAll("input:checked")].map(box => box.value),
+});
+async function saveConnector(ev) {
+  ev.preventDefault();
+  if (connBusy) return;
+  connBusy = true; const seq = ++connSeq; updateConnectorButtons();
+  try {
+    const saved = await api("/api/connectors/github" + projectQuery(), { method: "POST", body: JSON.stringify(connectorForm()) });
+    if (seq === connSeq) { showConnectors(saved); $("connNote").textContent = "Changes saved to ForgeTrain.toml"; }
+  } catch (e) { if (seq === connSeq) $("cResult").textContent = e.message; else showError(e); }
+  finally { connBusy = false; updateConnectorButtons(); refresh(); }
+}
+// Without a name: the GitHub settings as shown in the form, saved or not.
+async function testConnector(button, name) {
+  if (button.disabled) return;
+  button.disabled = true;
+  const seq = connSeq, query = new URLSearchParams();
+  if (project) query.set("project", project);
+  if (name) query.set("name", name);
+  $("cResult").textContent = "Testing…";
+  try {
+    const opts = { method: "POST", ...(name ? {} : { body: JSON.stringify(connectorForm()) }) };
+    const r = await api(`/api/connectors/test?${query}`, opts, LONG_TIMEOUT_MS);
+    if (seq !== connSeq) return;
+    $("cResult").innerHTML = `<b>${r.ok ? "Test passed." : "Test failed."}</b>` + r.checks.map(c => `<div class="${c.ok ? "" : "err"}">${c.ok ? "ok" : "failed"} · ${esc(c.what)}: ${esc(c.detail)}</div>`).join("");
+  } catch (e) { if (seq === connSeq) $("cResult").textContent = e.message; }
+  finally { button.disabled = false; }
 }
 
 // Poll on a self-scheduling loop (not setInterval) so slow answers never pile up.
@@ -2456,7 +2611,7 @@ $("legendClose").onclick = () => $("legendDlg").close();
 document.addEventListener("click", (ev) => {
   // Close an open action menu when clicking elsewhere.
   document.querySelectorAll("details.menu[open]").forEach(m => { if (!m.contains(ev.target)) m.open = false; });
-  const el = ev.target.closest("[data-act],[data-log],[data-trainlog],[data-droptrain],[data-chip],[data-showall],[data-acct],[data-install],[data-github],[data-copy],[data-epic],[data-edit],[data-remote],[data-landtrain],[data-bulk],[data-budget],[data-union],[data-landalways],[data-retry]");
+  const el = ev.target.closest("[data-act],[data-log],[data-trainlog],[data-droptrain],[data-chip],[data-showall],[data-acct],[data-install],[data-github],[data-copy],[data-epic],[data-edit],[data-remote],[data-landtrain],[data-bulk],[data-budget],[data-union],[data-landalways],[data-retry],[data-ctest],[data-addroute],[data-removeroute]");
   // A button whose request is under way ignores clicks.
   if (!el || el.getAttribute("aria-disabled") === "true") return;
   if (el.dataset.retry) { retrySection(el); return; }
@@ -2499,6 +2654,8 @@ document.addEventListener("click", (ev) => {
   if (el.dataset.bulk) { runBulk(el.dataset.bulk); return; }
   if (el.dataset.budget) { changeBudget(el.dataset.budget); return; }
   if (el.dataset.union) { addUnionFile(el.dataset.union); return; }
+  if (el.matches("[data-addroute],[data-removeroute]")) { editRoutes(el); return; }
+  if (el.dataset.ctest) { testConnector(el, el.dataset.ctest); return; }
   if (el.dataset.landalways) { alwaysLand(el.dataset.landalways); return; }
   if (el.dataset.landtrain) { landTrain(el.dataset.landtrain, el.dataset.base); return; }
   if (el.dataset.act) {
@@ -2506,7 +2663,7 @@ document.addEventListener("click", (ev) => {
     // The focus stays on the row when its menu closes.
     if (menu) { menu.open = false; menu.querySelector("summary").focus({ preventScroll: true }); }
     if (el.dataset.act === "resolve") {
-      const reason = prompt("Why does this task need no change? (kept with the task and sent to its ticket)", "already solved");
+      const reason = prompt("Close as not needed. Why does this task need no change? (kept with the task and sent to its ticket)", "already solved");
       if (reason !== null) act(el.dataset.id, "resolve", { reason });
     } else if (el.dataset.act === "cancel" && el.closest(".pop")) {
       if (confirm(`Close task ${el.dataset.id}? It stays in the history and is not retried.`)) act(el.dataset.id, "cancel");
@@ -2630,6 +2787,9 @@ for (const type of ["input", "change"]) $("settingsFields").addEventListener(typ
   updateSettingsButtons();
 });
 $("settingsReset").onclick = discardSettings;
+$("connForm").addEventListener("submit", saveConnector);
+for (const type of ["input", "change"]) $("connForm").addEventListener(type, () => { connDirty = true; $("cResult").textContent = ""; updateConnectorButtons(); });
+$("cTest").onclick = () => testConnector($("cTest"), null);
 $("logClose").onclick = () => $("logDlg").close();
 $("editClose").onclick = closeEdit;
 // Escape asks like Cancel does before dropping changes.

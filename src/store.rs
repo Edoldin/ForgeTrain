@@ -9,6 +9,24 @@ use std::time::Duration;
 pub const STATUSES: &[&str] =
     &["backlog", "ready", "running", "completed", "integrable", "merged", "no_change", "failed", "cancelled"];
 
+/// How a task status reads to people. The API, the database and connectors keep the values themselves.
+pub fn status_label(status: &str) -> &str {
+    match status {
+        "completed" => "checked",
+        "integrable" => "validated (not landed)",
+        "merged" => "landed",
+        "no_change" => "nothing to do",
+        other => other,
+    }
+}
+
+/// The details of a "state" event ("completed -> integrable: why") with the statuses as people read them.
+pub fn state_label(details: &str) -> String {
+    let Some((from, rest)) = details.split_once(" -> ") else { return details.to_string() };
+    let (to, why) = rest.split_at(rest.find(':').unwrap_or(rest.len()));
+    format!("{} -> {}{why}", status_label(from), status_label(to))
+}
+
 /// Statuses in which a task's title and description can be edited.
 const EDITABLE: &[&str] = &["backlog", "ready", "running", "failed", "cancelled"];
 
@@ -245,6 +263,16 @@ pub struct Train {
     pub finished_at: Option<String>,
 }
 
+impl Train {
+    /// How the train's status reads to people.
+    pub fn status_label(&self) -> String {
+        match self.status.as_str() {
+            "partial" => format!("passed, {} rejected", self.rejected.len()),
+            other => other.to_string(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct Event {
     pub id: i64,
@@ -425,7 +453,7 @@ fn apply_links(c: &Connection, id: &str, parent: Option<Option<&str>>, depends_o
         };
         if let Some(p) = &parent {
             if p == id {
-                bail!("task {id} cannot be its own parent");
+                bail!("task {id} cannot be its own epic");
             }
             let (status, current): (String, bool) = c.query_row(
                 "SELECT status, EXISTS(SELECT 1 FROM tasks WHERE id=?2 AND parent_id=?1) FROM tasks WHERE id=?1",
@@ -470,7 +498,7 @@ fn apply_links(c: &Connection, id: &str, parent: Option<Option<&str>>, depends_o
 }
 
 fn links_note(t: &Task) -> String {
-    format!("parent={} depends_on=[{}]", t.parent_id.as_deref().unwrap_or("-"), t.depends_on.join(", "))
+    format!("epic={} depends_on=[{}]", t.parent_id.as_deref().unwrap_or("-"), t.depends_on.join(", "))
 }
 
 fn map_train(r: &Row<'_>) -> rusqlite::Result<Train> {
@@ -1790,5 +1818,21 @@ mod tests {
         drop(c);
         let s = Store::open(&p).unwrap();
         assert_eq!(s.task("abc").unwrap().attempts, 0);
+    }
+}
+
+#[cfg(test)]
+mod label_tests {
+    use super::{state_label, status_label};
+
+    #[test]
+    fn statuses_read_as_labels_and_values_stay() {
+        assert_eq!(status_label("completed"), "checked");
+        assert_eq!(status_label("integrable"), "validated (not landed)");
+        assert_eq!(status_label("merged"), "landed");
+        assert_eq!(status_label("no_change"), "nothing to do");
+        assert_eq!(status_label("ready"), "ready");
+        assert_eq!(state_label("completed -> integrable: train a: b"), "checked -> validated (not landed): train a: b");
+        assert_eq!(state_label("something else"), "something else");
     }
 }
