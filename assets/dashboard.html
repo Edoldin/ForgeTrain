@@ -58,8 +58,10 @@ button.update:hover:not(:disabled) { border-color: var(--s-integrable); backgrou
 main { max-width: 1240px; margin: 0 auto; padding: 18px 16px 60px; display: grid; gap: 18px; grid-template-columns: minmax(0, 1fr); }
 .view { display: grid; gap: 18px; grid-template-columns: minmax(0, 1fr) 340px; align-items: start; }
 .view.options { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-@media (max-width: 960px) { .view, .view.options { grid-template-columns: minmax(0, 1fr); } }
+@media (max-width: 960px) { .view, .view.options, .view.projects { grid-template-columns: minmax(0, 1fr); } }
 .column { display: grid; gap: 18px; align-content: start; min-width: 0; }
+@media (min-width: 961px) { .view.projects { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+.projects .item { display: grid; gap: 4px; }
 section { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; min-width: 0; }
 h2 { font-size: 16px; margin: 0; font-weight: 650; }
 .section-head { display: flex; align-items: baseline; gap: 10px; margin-bottom: 10px; }
@@ -151,6 +153,9 @@ button.disclose[aria-expanded="true"]::before { transform: rotate(45deg); }
 /* Agent accounts */
 .acct { border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; display: grid; gap: 5px; }
 /* Only the meters of a disabled account fade: its name and actions stay readable. */
+#npForm[hidden], #npConfig[hidden], #npForm label[hidden] { display: none; }
+#npConfig { display: grid; gap: 12px; margin-top: 8px; }
+#npText { max-height: 260px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; }
 .acct.off .meter { opacity: .55; }
 .acct .top { display: flex; align-items: center; gap: 8px; }
 .acct .name { font-weight: 600; overflow-wrap: anywhere; }
@@ -258,15 +263,15 @@ dialog pre { margin: 0; padding: 12px 14px; font-family: var(--mono); font-size:
 #editForm textarea { flex: 1 0 140px; font-family: var(--mono); font-size: 12px; }
 
 /* Settings */
-#settingsFields { margin-bottom: 12px; display: grid; gap: 12px; }
-#settingsFields fieldset { border: 0; border-top: 1px solid var(--line); margin: 0; padding: 10px 0 0; display: grid; gap: 12px; min-width: 0; }
-#settingsFields fieldset:first-of-type { border-top: 0; }
-#settingsFields legend { float: left; width: 100%; padding: 0; font-weight: 650; }
+:is(#settingsFields, #npFields) { margin-bottom: 12px; display: grid; gap: 12px; }
+:is(#settingsFields, #npFields) fieldset { border: 0; border-top: 1px solid var(--line); margin: 0; padding: 10px 0 0; display: grid; gap: 12px; min-width: 0; }
+:is(#settingsFields, #npFields) fieldset:first-of-type { border-top: 0; }
+:is(#settingsFields, #npFields) legend { float: left; width: 100%; padding: 0; font-weight: 650; }
 .setting .field-head { font-size: 12px; color: var(--muted); }
-#settingsFields label.check { display: flex; gap: 8px; align-items: center; color: var(--ink); }
+:is(#settingsFields, #npFields) label.check { display: flex; gap: 8px; align-items: center; color: var(--ink); }
 .setting { display: grid; gap: 3px; }
-#settingsFields .routes { display: grid; gap: 8px; justify-items: start; }
-#settingsFields fieldset.route { border: 1px solid var(--line); border-radius: 7px; padding: 10px; gap: 8px; justify-self: stretch; }
+:is(#settingsFields, #npFields) .routes { display: grid; gap: 8px; justify-items: start; }
+:is(#settingsFields, #npFields) fieldset.route { border: 1px solid var(--line); border-radius: 7px; padding: 10px; gap: 8px; justify-self: stretch; }
 #connForm fieldset { border: 0; margin: 0; padding: 0; min-width: 0; }
 .form-foot { position: sticky; bottom: 0; background: var(--panel); border-top: 1px solid var(--line); padding: 10px 0; display: grid; gap: 8px; }
 .form-foot .err { margin: 0; }
@@ -315,7 +320,7 @@ button.help { flex: none; width: 18px; height: 18px; padding: 0; border-radius: 
   button, select, .menu > summary, input[type=text], input[type=password], input[type=search], input[type=number] { min-height: 44px; min-width: 44px; }
   .menu > summary { display: flex; align-items: center; justify-content: center; }
   details.new > summary, details.panel > summary { min-height: 44px; }
-  .seg label, label.small, #settingsFields label.check, .picker label { display: flex; align-items: center; gap: 8px; min-height: 44px; }
+  .seg label, label.small, :is(#settingsFields, #npFields) label.check, .picker label { display: flex; align-items: center; gap: 8px; min-height: 44px; }
   .status[tabindex], .live { min-height: 44px; min-width: 44px; }
   [data-tip], [data-tip-more] { cursor: pointer; }
   button.help { position: relative; width: 28px; height: 28px; min-width: 0; min-height: 0; font-size: 13px; }
@@ -340,6 +345,7 @@ button.help { flex: none; width: 18px; height: 18px; padding: 0; border-radius: 
 <div class="tabbar">
   <div class="views" id="views" role="tablist" aria-label="View">
     <button type="button" role="tab" id="tab-work" data-tab="work" aria-controls="work" aria-selected="true">Work</button>
+    <button type="button" role="tab" id="tab-projects" data-tab="projects" aria-controls="projects" aria-selected="false" tabindex="-1">Projects</button>
     <button type="button" role="tab" id="tab-options" data-tab="options" aria-controls="options" aria-selected="false" tabindex="-1">Settings <span class="badge new" id="updateBadge" hidden>update</span></button>
   </div>
 </div>
@@ -523,6 +529,42 @@ button.help { flex: none; width: 18px; height: 18px; padding: 0; border-radius: 
     </form>
   </section>
   </div>
+  </div>
+  <div class="view projects" id="projects" role="tabpanel" aria-labelledby="tab-projects" hidden>
+    <section aria-labelledby="projHead">
+      <div class="section-head"><h2 id="projHead">Projects</h2><span class="small">Detaching or removing one never deletes files</span></div>
+      <div class="section-error" id="err-projects" role="alert" hidden></div>
+      <div class="list" id="projectList"><div class="empty loading">Loading…</div></div>
+    </section>
+    <section aria-labelledby="npHead">
+      <div class="section-head"><h2 id="npHead">New project</h2><span class="small" id="npStep">1 of 2 · repository</span></div>
+      <form class="acct-form" id="npForm">
+        <div class="seg" role="radiogroup" aria-label="Repository">
+          <label><input type="radio" name="npSource" value="folder" checked> Existing folder</label>
+          <label><input type="radio" name="npSource" value="clone"> Clone a git URL</label>
+          <label><input type="radio" name="npSource" value="init"> New empty repository</label>
+        </div>
+        <label class="field" id="npUrlWrap" hidden>Git URL <input type="text" id="npUrl" placeholder="https://github.com/owner/repo.git" autocomplete="off" autocapitalize="off" spellcheck="false"></label>
+        <label class="field"><span id="npPathLabel">Folder on the server</span>
+          <input type="text" id="npPath" list="npDirs" required autocomplete="off" autocapitalize="off" spellcheck="false">
+        </label>
+        <datalist id="npDirs"></datalist>
+        <div class="small" id="npHint">Only folders inside the home directory of the user running the server. Private GitHub repositories use the account linked in Settings.</div>
+        <div class="err" id="npError" role="alert" hidden></div>
+        <div class="row"><div class="spacer"></div><button class="primary" type="submit" id="npNext">Continue</button></div>
+      </form>
+      <form id="npConfig" novalidate hidden>
+        <div class="small" id="npSummary"></div>
+        <details class="panel"><summary>ForgeTrain.toml before your changes</summary><pre id="npText"></pre></details>
+        <div id="npFields"></div>
+        <label class="small"><input type="checkbox" id="npIgnore" checked> Add <code class="cmd">.forgetrain/</code> to .gitignore</label>
+        <label class="small"><input type="checkbox" id="npImport"> Import GitHub issues as tasks</label>
+        <label class="field">Only issues with these labels <input type="text" id="npLabels" placeholder="comma separated; empty = every open issue" autocomplete="off" spellcheck="false"></label>
+        <label class="field">Import as <select id="npImportAs"><option value="backlog">Backlog (review first)</option><option value="ready">Ready (run right away)</option></select></label>
+        <div class="err" id="npSaveError" role="alert" hidden></div>
+        <div class="row"><button type="button" id="npBack">Cancel</button><div class="spacer"></div><button class="primary" type="submit" id="npSave">Save and serve</button></div>
+      </form>
+    </section>
   </div>
 </main>
 <div class="notices" id="notices" role="region" aria-label="Notifications"></div>
@@ -1593,6 +1635,7 @@ async function refresh() {
     loadRemote(false);
     loadSettings(false);
     loadConnectors(false);
+    loadProjects();
     loadUpdate(false);
     if (again) { again = false; await refresh(); }
   })();
@@ -2124,9 +2167,9 @@ async function runUpdate() {
 }
 
 // ---------------------------------------------------------------- tabs
-// "Work" and "Settings" (#options: all configuration). The open one is kept in the URL hash.
-const TABS = ["work", "options"];
-const tabFromHash = () => location.hash.split("/")[0] === "#options" ? "options" : "work";
+// "Work", "Projects" and "Settings" (#options: all configuration). The open one is kept in the URL hash.
+const TABS = ["work", "projects", "options"];
+const tabFromHash = () => TABS.find(t => location.hash.split("/")[0] === "#" + t) || "work";
 const USAGE_HASH = "options/usage"; // deep link to AI providers & usage
 let tab = "work";
 function showTab(name) {
@@ -2149,6 +2192,7 @@ function openTab(name) {
   scrollToUsage = location.hash === "#" + USAGE_HASH;
   showUsageSection();
   if (lastOk) { loadProviders(true); loadGithub(true); loadRemote(true); loadSettings(true); loadConnectors(true); }
+  if (name === "projects") { loadProjects(); browse(); }
 }
 
 // ---------------------------------------------------------------- settings
@@ -2223,7 +2267,7 @@ const SETTING_GROUPS = [
 ];
 let settings = null; // { project, values, options, help } as shown in the form
 let saving = false, settingsSeq = 0; // answers to requests older than the latest change are ignored
-const settingId = (key) => "set-" + key.replace(".", "-");
+const settingId = (key, prefix = "set-") => prefix + key.replace(".", "-");
 
 function settingGroups(values) {
   const groups = SETTING_GROUPS.map(([group, fields]) => [group, fields.filter(f => f[0] in values)]);
@@ -2235,8 +2279,9 @@ function settingGroups(values) {
   return groups.filter(([, fields]) => fields.length);
 }
 
-function settingField([key, name, min], value, options, help) {
-  const id = settingId(key), attrs = `id="${id}" data-key="${key}" aria-describedby="${id}-help"`;
+// `form` is the form the field belongs to: the project settings, or those of a new project.
+function settingField([key, name, min], value, options, help, form = settings) {
+  const id = settingId(key, form.prefix), attrs = `id="${id}" data-key="${key}" aria-describedby="${id}-help"`;
   // The description is also in a hidden element, so the control is described without opening the tooltip.
   const item = key.startsWith("validation.") ? "command" : "pattern";
   const more = [help, Array.isArray(value) && key !== "agent.route" ? `One ${item} per line.` : ""].filter(Boolean).join("\n");
@@ -2250,7 +2295,7 @@ function settingField([key, name, min], value, options, help) {
       + `<div class="routes" ${attrs} role="group" aria-label="${esc(name)}">${value.map(r => routeRow(r, options || [])).join("")}`
       + `<button type="button" data-addroute>Add rule</button></div></div>`;
   }
-  if (key === "agent.tiers") return tiersField(attrs, name, value, options, about);
+  if (key === "agent.tiers") return tiersField(attrs, name, value, options, about, form);
   if (key === "agent.model") {
     return `<div class="setting"><div class="field-head"><label for="${id}">${esc(name)}</label>${about}</div>`
       + `<input type="text" ${attrs} value="${esc(value)}" autocomplete="off" spellcheck="false">`
@@ -2279,24 +2324,24 @@ function cleanTiers(map) {
   return out;
 }
 // The models of the configured provider, one per tier.
-function tiersField(attrs, name, value, defaults, about) {
-  const provider = settings.values["agent.provider"], set = value?.[provider] || {};
+function tiersField(attrs, name, value, defaults, about, form) {
+  const provider = form.values["agent.provider"], set = value?.[provider] || {};
   const field = (t) => `<label class="field">${t} <input type="text" name="${t}" value="${esc(set[t] || "")}" placeholder="${esc(defaults?.[provider]?.[t] || "agent default")}" autocomplete="off" spellcheck="false"></label>`;
   return `<div class="setting"><div class="field-head"><span>${esc(name)} (${esc(provider)})</span>${about}</div>`
-    + `<div class="row tiers" ${attrs} role="group" aria-label="${esc(name)}">${TIERS.map(field).join("")}</div>${autoReport()}</div>`;
+    + `<div class="row tiers" ${attrs} role="group" aria-label="${esc(name)}">${TIERS.map(field).join("")}</div>${autoReport(form)}</div>`;
 }
 // What the automatic choices learned: success and cost by complexity and model, and advice.
-function autoReport() {
-  const { stats = [], suggestions = [] } = settings.auto || {};
+function autoReport(form) {
+  const { stats = [], suggestions = [] } = form.auto || {};
   const lines = stats.map(s => `<div class="small">${esc(s.complexity)} on <span class="mono">${esc(s.model || "agent default")}</span>: ${s.successes} of ${s.runs} attempts succeeded, ${money(s.avg_cost)} on average</div>`);
   return lines.join("") + suggestions.map(s => `<div class="small waiting">${esc(s)}</div>`).join("");
 }
 // The "automatic" checkbox writes agent.model; typing there moves the checkbox.
-function syncAutoModel(el) {
-  const input = $(settingId("agent.model")), box = $("settingsFields").querySelector(".auto-model");
+function syncAutoModel(el, form = settings, fields = "settingsFields") {
+  const input = $(settingId("agent.model", form.prefix)), box = $(fields).querySelector(".auto-model");
   if (!input || !box) return;
   if (el !== box) { box.checked = input.value.trim() === "auto"; return; }
-  const before = settings.values["agent.model"];
+  const before = form.values["agent.model"];
   input.value = box.checked ? "auto" : before === "auto" ? "" : before;
 }
 
@@ -2330,7 +2375,8 @@ function routeValues(el) {
 function editRoutes(button) {
   const group = button.closest(".routes");
   if (button.hasAttribute("data-addroute")) {
-    button.insertAdjacentHTML("beforebegin", routeRow({}, settings.options["agent.route"]));
+    const form = button.closest("#npFields") ? wizard : settings;
+    button.insertAdjacentHTML("beforebegin", routeRow({}, form.options["agent.route"]));
     button.previousElementSibling.querySelector("input").focus();
   } else {
     button.closest("fieldset").remove();
@@ -2348,22 +2394,22 @@ function settingsError(message) {
 const cleanList = (list) => list.map(s => s.trim()).filter(Boolean);
 const cleanValue = (v) => Array.isArray(v) ? v.some(x => typeof x === "object") ? v.map(cleanRoute) : cleanList(v.flatMap(x => x.split("\n")))
   : typeof v === "string" ? v.replaceAll("\r\n", "\n").trim() : v && typeof v === "object" ? cleanTiers(v) : v;
-function fieldValue(el) {
+function fieldValue(el, form = settings) {
   if (el.classList.contains("routes")) return routeValues(el);
   if (el.classList.contains("tiers")) {
     const models = Object.fromEntries(TIERS.map(t => [t, el.querySelector(`[name="${t}"]`).value]));
     // The fields shown are those of the provider as loaded.
-    return cleanTiers({ ...settings.values["agent.tiers"], [settings.values["agent.provider"]]: models });
+    return cleanTiers({ ...form.values["agent.tiers"], [form.values["agent.provider"]]: models });
   }
   if (el.type === "checkbox") return el.checked;
   if (el.type === "number") return el.validity.badInput || el.value.trim() === "" ? null : Number(el.value);
   return el.hasAttribute("data-list") ? cleanList(el.value.split("\n")) : el.value.trim();
 }
 // The fields the user changed since they were loaded.
-function changedFields() {
-  if (!settings) return [];
-  return [...$("settingsFields").querySelectorAll("[data-key]")]
-    .filter(el => JSON.stringify(fieldValue(el)) !== JSON.stringify(cleanValue(settings.values[el.dataset.key])));
+function changedFields(form = settings, fields = "settingsFields") {
+  if (!form) return [];
+  return [...$(fields).querySelectorAll("[data-key]")]
+    .filter(el => JSON.stringify(fieldValue(el, form)) !== JSON.stringify(cleanValue(form.values[el.dataset.key])));
 }
 function updateSettingsButtons() {
   const clean = !changedFields().length;
@@ -2441,6 +2487,162 @@ async function saveSettings(ev) {
     }
   } catch (e) { if (settings === target) settingsError(e.message); else showError(e); }
   finally { saving = false; updateSettingsButtons(); refresh(); }
+}
+
+// ---------------------------------------------------------------- projects
+let managed = []; // every registered project, served or not
+async function loadProjects() {
+  if (tab !== "projects") return;
+  try {
+    managed = await api("/api/projects?all=true");
+    renderProjectList();
+    sectionError("projects", "");
+  } catch (e) { sectionError("projects", e.message); }
+}
+function projectCounts(p) {
+  const counts = Object.entries(p.counts || {}).filter(([, n]) => n);
+  return counts.length ? counts.map(([s, n]) => `${n} ${label(s)}`).join(" · ") : "no tasks yet";
+}
+function renderProjectList() {
+  const button = (p, action, text, about) => `<button type="button" class="link" data-proj="${action}" data-name="${esc(p.name)}"${busyAttr(`${p.name}:project`)}${tip("", `project-${p.name}-${action}`, about)}>${text}</button>`;
+  render("projectList", managed.map(p => `<div class="item">
+    <div class="top"><b>${esc(p.name)}</b><span class="small">${p.served ? (p.active ? `${p.active} running` : "served") + (p.train_running ? " · train running" : "") : p.missing ? "detached · folder or ForgeTrain.toml missing" : "detached"}</span></div>
+    <div class="mono small">${esc(p.repo)}</div>
+    <div class="small">${p.provider ? `agent ${esc(p.provider)}` : ""}${p.served ? ` · ${esc(projectCounts(p))} · ${p.last_activity ? `active ${ago(p.last_activity)}` : "no activity yet"}` : ""}</div>
+    <div class="sub">${p.served
+      ? button(p, "open", "Open", "Show its tasks and settings.") + " " + button(p, "detach", "Detach", "Stop serving it. It stays in this list and can be attached again.")
+      : button(p, "attach", "Re-attach", "Serve it again.")}
+    ${button(p, "remove", "Remove", "Take it out of the list. Its files are not deleted.")}</div></div>`).join("")
+    || `<div class="empty">No projects.</div>`);
+}
+function openProject(name) {
+  if (name !== project) {
+    if (changedFields().length && !confirm("Discard the unsaved settings of this project?")) return;
+    selectProject(name);
+  }
+  selectTab("work"); refresh();
+}
+function projectAction(el) {
+  const name = el.dataset.name, action = el.dataset.proj, p = managed.find(x => x.name === name);
+  if (!p) return;
+  if (action === "open") { openProject(name); return; }
+  if (action === "detach" && !confirm(`Stop serving ${name}? Nothing is deleted; you can attach it again.`)) return;
+  if (action === "remove" && !confirm(`Remove ${name} from the list${p.served ? " and stop serving it" : ""}? Its files are not deleted.`)) return;
+  const running = p.active || p.train_running;
+  if (running && action !== "attach" && !confirm(`${name} has work running, which is stopped (unfinished tasks are requeued). Continue?`)) return;
+  once(`${name}:project`, async () => {
+    renderProjectList();
+    if (action === "attach") await api("/api/projects", { method: "POST", body: JSON.stringify({ name }) }, SAVE_TIMEOUT_MS);
+    else {
+      const query = new URLSearchParams({ remove: action === "remove", confirm: !!running });
+      await api(`/api/projects/${encodeURIComponent(name)}?${query}`, { method: "DELETE" }, SAVE_TIMEOUT_MS);
+      if (name === project) selectProject(null);
+    }
+    showSuccess(`${name} ${action === "attach" ? "attached" : action === "detach" ? "detached" : "removed"}.`);
+  }).finally(() => { loadProjects(); refresh(); });
+}
+
+// ---------------------------------------------------------------- new project
+let wizard = null; // the proposed configuration of the repository being added
+let homeDir = "", listed = null, suggestedPath = "";
+const CLONE_TIMEOUT_MS = 16 * 60000; // the server gives up on a clone after 15 minutes
+const npSource = () => document.querySelector('input[name="npSource"]:checked').value;
+function npError(id, message) { $(id).textContent = message; $(id).hidden = !message; }
+
+// Autocomplete: the folders inside the one typed so far.
+async function browse() {
+  const typed = $("npPath").value, dir = typed.slice(0, Math.max(typed.lastIndexOf("/"), typed.lastIndexOf("\\")) + 1);
+  if (dir === listed) return;
+  listed = dir;
+  try {
+    const r = await api("/api/fs/dirs?path=" + encodeURIComponent(dir));
+    if (dir !== listed) return;
+    homeDir = r.home;
+    $("npPath").placeholder = homeDir;
+    if (!$("npPath").value) { $("npPath").value = suggestedPath = homeDir + "/"; listed = suggestedPath; }
+    $("npDirs").replaceChildren(...r.dirs.map(d => new Option(d.git ? "git repository" : "", dir ? dir + d.name : d.path)));
+  } catch { if (dir === listed) $("npDirs").replaceChildren(); }
+}
+// A destination suggested from the URL, until another path is typed.
+function suggestDestination() {
+  if (npSource() !== "clone" || !homeDir) return;
+  const name = $("npUrl").value.trim().replace(/[\/\\]+$/, "").split(/[\/\\:]/).pop().replace(/\.git$/, "");
+  if ($("npPath").value !== suggestedPath) return;
+  $("npPath").value = suggestedPath = `${homeDir}/${name}`;
+}
+function showSource() {
+  const source = npSource();
+  $("npUrlWrap").hidden = source !== "clone";
+  $("npUrl").required = source === "clone";
+  $("npPathLabel").textContent = source === "folder" ? "Folder on the server" : source === "clone" ? "Clone into (a new or empty folder)" : "Create in (a new or empty folder)";
+  npError("npError", "");
+  suggestDestination();
+}
+async function previewProject(ev) {
+  ev.preventDefault();
+  const button = $("npNext");
+  if (button.disabled) return;
+  const source = npSource(), body = { source, path: $("npPath").value.trim(), preview: true };
+  if (source === "clone") body.url = $("npUrl").value.trim();
+  button.disabled = true; button.textContent = source === "clone" ? "Cloning…" : "Checking…"; npError("npError", "");
+  try {
+    const r = await api("/api/projects", { method: "POST", body: JSON.stringify(body) }, CLONE_TIMEOUT_MS);
+    if (r.served) { npError("npError", `This repository is already served as project ${r.served}.`); return; }
+    showProposal(r);
+  } catch (e) { npError("npError", e.message); }
+  finally { button.disabled = false; button.textContent = "Continue"; }
+}
+function showProposal(r) {
+  wizard = { prefix: "new-", path: r.path, values: r.values, options: r.options, help: r.help, connector: r.connectors.github };
+  $("npSummary").innerHTML = `<div class="mono">${esc(r.path)}</div>` + (r.existing
+    ? `<div class="waiting">This repository already has a ForgeTrain.toml. Its checks and connectors run commands on the server: read it before serving.</div>`
+    : `<div>Proposed ForgeTrain.toml. Nothing is saved or served until you confirm.</div>`)
+    + (r.values["validation.task"].length ? "" : `<div class="waiting">No test command was detected: add one to the checks.</div>`);
+  $("npText").textContent = r.text;
+  const field = (f) => settingField(f, r.values[f[0]], r.options[f[0]], r.help[f[0]], wizard);
+  const group = ([name, fields]) => `<fieldset><legend>${name}</legend>${fields.map(field).join("")}</fieldset>`;
+  const main = ["Project", "Validation"], groups = settingGroups(r.values);
+  $("npFields")._html = null;
+  render("npFields", groups.filter(g => main.includes(g[0])).map(group).join("")
+    + `<details class="panel"><summary>More settings</summary>${groups.filter(g => !main.includes(g[0])).map(group).join("")}</details>`);
+  $("npIgnore").checked = !r.gitignored; $("npIgnore").disabled = r.gitignored;
+  $("npImport").checked = wizard.connector.import;
+  $("npLabels").value = wizard.connector.labels.join(", ");
+  $("npImportAs").value = wizard.connector.import_as;
+  npError("npSaveError", "");
+  $("npForm").hidden = true; $("npConfig").hidden = false;
+  $("npStep").textContent = "2 of 2 · configuration";
+}
+function closeWizard() {
+  wizard = null; listed = null;
+  $("npForm").hidden = false; $("npConfig").hidden = true;
+  $("npStep").textContent = "1 of 2 · repository";
+  $("npFields")._html = null; $("npFields").innerHTML = "";
+}
+async function createProject(ev) {
+  ev.preventDefault();
+  const button = $("npSave"), form = wizard;
+  if (button.disabled || !form) return;
+  const settings = {};
+  for (const el of changedFields(form, "npFields")) {
+    const value = fieldValue(el, form);
+    if (value === null) { npError("npSaveError", `${el.labels?.[0] ? el.labels[0].textContent.trim() : el.getAttribute("aria-label")}: enter a number.`); return; }
+    settings[el.dataset.key] = value;
+  }
+  const body = { source: "folder", path: form.path, settings, gitignore: $("npIgnore").checked };
+  const before = form.connector;
+  const github = { import: $("npImport").checked, labels: splitList($("npLabels").value), import_as: $("npImportAs").value, report: before.report };
+  // The connector is written only if it was changed here.
+  if (JSON.stringify([github.import, github.labels, github.import_as]) !== JSON.stringify([before.import, before.labels, before.import_as])) body.github = github;
+  button.disabled = true; button.textContent = "Saving…"; npError("npSaveError", "");
+  try {
+    const added = await api("/api/projects", { method: "POST", body: JSON.stringify(body) }, SAVE_TIMEOUT_MS);
+    showSuccess(`Project ${added.name} is served.`);
+    closeWizard();
+    $("npPath").value = ""; $("npUrl").value = "";
+    openProject(added.name);
+  } catch (e) { npError("npSaveError", e.message); }
+  finally { button.disabled = false; button.textContent = "Save and serve"; }
 }
 
 // ---------------------------------------------------------------- connectors
@@ -2677,7 +2879,7 @@ $("legendClose").onclick = () => $("legendDlg").close();
 document.addEventListener("click", (ev) => {
   // Close an open action menu when clicking elsewhere.
   document.querySelectorAll("details.menu[open]").forEach(m => { if (!m.contains(ev.target)) m.open = false; });
-  const el = ev.target.closest("[data-act],[data-log],[data-trainlog],[data-droptrain],[data-chip],[data-showall],[data-acct],[data-install],[data-github],[data-copy],[data-epic],[data-edit],[data-remote],[data-landtrain],[data-bulk],[data-budget],[data-union],[data-landalways],[data-retry],[data-ctest],[data-addroute],[data-removeroute]");
+  const el = ev.target.closest("[data-act],[data-log],[data-trainlog],[data-droptrain],[data-chip],[data-showall],[data-acct],[data-install],[data-github],[data-copy],[data-epic],[data-edit],[data-remote],[data-landtrain],[data-bulk],[data-budget],[data-union],[data-landalways],[data-retry],[data-ctest],[data-addroute],[data-removeroute],[data-proj]");
   // A button whose request is under way ignores clicks.
   if (!el || el.getAttribute("aria-disabled") === "true") return;
   if (el.dataset.retry) { retrySection(el); return; }
@@ -2718,6 +2920,7 @@ document.addEventListener("click", (ev) => {
     return;
   }
   if (el.dataset.bulk) { runBulk(el.dataset.bulk); return; }
+  if (el.dataset.proj) { projectAction(el); return; }
   if (el.dataset.budget) { changeBudget(el.dataset.budget); return; }
   if (el.dataset.union) { addUnionFile(el.dataset.union); return; }
   if (el.matches("[data-addroute],[data-removeroute]")) { editRoutes(el); return; }
@@ -2848,6 +3051,15 @@ $("githubForm").addEventListener("submit", async (ev) => {
   finally { btn.disabled = false; btn.textContent = "Link"; }
 });
 $("settingsForm").addEventListener("submit", saveSettings);
+$("npForm").addEventListener("submit", previewProject);
+$("npConfig").addEventListener("submit", createProject);
+$("npBack").onclick = closeWizard;
+$("npPath").addEventListener("input", browse);
+$("npUrl").addEventListener("input", suggestDestination);
+document.querySelectorAll('input[name="npSource"]').forEach(r => r.addEventListener("change", showSource));
+for (const type of ["input", "change"]) $("npFields").addEventListener(type, (ev) => {
+  if (ev.target.matches(`.auto-model, #${settingId("agent.model", "new-")}`)) syncAutoModel(ev.target, wizard, "npFields");
+});
 for (const type of ["input", "change"]) $("settingsFields").addEventListener(type, (ev) => {
   if (ev.target.matches(`.auto-model, #${settingId("agent.model")}`)) syncAutoModel(ev.target);
   $("settingsNote").textContent = "Saved to ForgeTrain.toml";
@@ -2913,6 +3125,7 @@ $("importBtn").onclick = async () => {
 };
 $("trainBtn").onclick = () => { if (!pending.has("train:run")) runTrain(); };
 showTab(tabFromHash());
+if (tab === "projects") browse();
 scrollToUsage = location.hash === "#" + USAGE_HASH;
 loop();
 systemLoop();

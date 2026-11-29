@@ -4151,3 +4151,183 @@ fn auto_model_follows_the_usage_left() {
     assert_eq!(status_of(root, &hard), "ready");
     assert!(events_of(root, &hard, "deferred")[0].contains("waits for quota"));
 }
+
+/// A repository with one commit, as a developer would have it before adding it to ForgeTrain.
+fn plain_repo(root: &Path, file: &str) {
+    std::fs::create_dir_all(root).unwrap();
+    git(root, &["init", "-q", "-b", "main"]);
+    git(root, &["config", "user.name", "Test"]);
+    git(root, &["config", "user.email", "test@example.com"]);
+    std::fs::write(root.join(file), "{}\n").unwrap();
+    git(root, &["add", "."]);
+    git(root, &["commit", "-q", "-m", "init"]);
+}
+
+#[test]
+fn dashboard_api_adds_detaches_and_removes_projects() {
+    let r = setup(1, "[server]\nbind = \"127.0.0.1:0\"\ntoken = \"secret\"\n");
+    // The home directory of the server (see `Isolated`).
+    let home = home_for(&r.root).join("user");
+    std::fs::create_dir_all(&home).unwrap();
+    let serve = || {
+        let out = ft(&r.root, &["serve", "--detach", "--no-scheduler"]);
+        assert!(out.status.success(), "{}", text(&out));
+        server_url(&r.root)
+    };
+    let request = |url: &str, method: &str, path: &str, body: Option<Value>| {
+        let body = body.map(|b| b.to_string());
+        let (code, body) = http_with(url, method, path, None, Some("secret"), body.as_deref());
+        (code, serde_json::from_str::<Value>(&body).unwrap_or(Value::Null))
+    };
+    let url = serve();
+    let call = |method: &str, path: &str, body: Option<Value>| request(&url, method, path, body);
+    let at = |p: &Path| p.to_string_lossy().replace('\\', "/");
+    let names = |list: &Value| -> Vec<String> {
+        list.as_array().unwrap().iter().map(|p| p["name"].as_str().unwrap().to_string()).collect()
+    };
+
+    // Everything needs the token.
+    for (method, path) in [("GET", "/api/fs/dirs"), ("POST", "/api/projects"), ("DELETE", "/api/projects/project")] {
+        assert_eq!(http(&url, method, path, None, Some("{}")).0, 401, "{method} {path}");
+    }
+
+    // Folder names only, and only inside the home directory.
+    let folder = home.join("folder");
+    plain_repo(&folder, "package.json");
+    std::fs::write(home.join("notes.txt"), "private\n").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&r.root, home.join("escape")).unwrap();
+    let (code, dirs) = call("GET", "/api/fs/dirs", None);
+    assert_eq!(code, 200, "{dirs}");
+    assert_eq!(names(&dirs["dirs"]), ["folder"], "{dirs}");
+    assert_eq!(dirs["dirs"][0]["git"], true, "{dirs}");
+    assert!(dirs["parent"].is_null(), "{dirs}");
+    let mut outside = vec![at(&r.root), format!("{}/../..", at(&home)), at(home.parent().unwrap())];
+    if cfg!(unix) {
+        outside.push(at(&home.join("escape")));
+    }
+    for path in &outside {
+        let (code, e) = call("GET", &format!("/api/fs/dirs?path={path}"), None);
+        assert_eq!(code, 403, "{path}: {e}");
+        for source in ["folder", "init", "clone"] {
+            let body = json!({ "source": source, "path": path, "url": "https://example.invalid/r.git" });
+            let (code, e) = call("POST", "/api/projects", Some(body));
+            assert_eq!(code, 403, "{source} {path}: {e}");
+        }
+    }
+
+    // An existing folder: the proposal of `init`, edited, then saved and served.
+    let body = json!({ "source": "folder", "path": at(&folder), "preview": true });
+    let (code, p) = call("POST", "/api/projects", Some(body));
+    assert_eq!(code, 200, "{p}");
+    assert_eq!(p["values"]["validation.task"], json!(["npm test"]), "{p}");
+    assert_eq!((p["existing"].as_bool(), p["gitignored"].as_bool()), (Some(false), Some(false)), "{p}");
+    assert!(!folder.join("ForgeTrain.toml").exists());
+    let bad = json!({ "source": "folder", "path": at(&folder), "settings": { "project.base": "no-such-branch" } });
+    assert_eq!(call("POST", "/api/projects", Some(bad)).0, 400);
+    assert!(!folder.join("ForgeTrain.toml").exists());
+    let body = json!({
+        "source": "folder", "path": at(&folder), "gitignore": true,
+        "settings": { "validation.task": ["echo ok"], "project.max_parallel": 3 },
+        "github": { "import": false, "labels": ["agent"], "import_as": "ready", "report": ["merged"] },
+    });
+    let (code, added) = call("POST", "/api/projects", Some(body.clone()));
+    assert_eq!((code, added["name"].as_str()), (200, Some("folder")), "{added}");
+    let config = std::fs::read_to_string(folder.join("ForgeTrain.toml")).unwrap();
+    for expected in ["echo ok", "max_parallel = 3", "builtin = \"github\"", "agent"] {
+        assert!(config.contains(expected), "{expected}: {config}");
+    }
+    assert_eq!(std::fs::read_to_string(folder.join(".gitignore")).unwrap(), ".forgetrain/\n");
+    assert!(std::fs::read_to_string(folder.join(".git/info/exclude")).unwrap().contains("/.forgetrain/"));
+    assert!(folder.join(".forgetrain/server.json").exists());
+    let (code, e) = call("POST", "/api/projects", Some(body));
+    assert_eq!(code, 409, "{e}");
+
+    // A clone of a local bare repository.
+    let seed = home.join("remotes/seed");
+    plain_repo(&seed, "Cargo.toml");
+    let bare = home.join("remotes/app.git");
+    git(&home, &["clone", "-q", "--bare", &at(&seed), &at(&bare)]);
+    let clone = home.join("clones/app");
+    let body = json!({ "source": "clone", "path": at(&clone), "url": at(&r.root), "preview": true });
+    assert_eq!(call("POST", "/api/projects", Some(body)).0, 403, "a local source outside the home directory");
+    let body = json!({ "source": "clone", "path": at(&clone), "url": at(&bare), "preview": true });
+    let (code, p) = call("POST", "/api/projects", Some(body.clone()));
+    assert_eq!(code, 200, "{p}");
+    assert_eq!(p["values"]["project.base"], "origin/main", "{p}");
+    assert_eq!(p["values"]["validation.task"], json!(["cargo test"]), "{p}");
+    assert!(clone.join("Cargo.toml").exists() && !clone.join("ForgeTrain.toml").exists());
+    let (code, e) = call("POST", "/api/projects", Some(body));
+    assert_eq!(code, 400, "the destination is taken: {e}");
+    let body = json!({ "source": "folder", "path": at(&clone) });
+    let (code, added) = call("POST", "/api/projects", Some(body));
+    assert_eq!((code, added["name"].as_str()), (200, Some("app")), "{added}");
+    assert!(!clone.join(".gitignore").exists());
+    let broken = home.join("clones/broken");
+    let body = json!({ "source": "clone", "path": at(&broken), "url": at(&home.join("remotes/none.git")) });
+    assert_eq!(call("POST", "/api/projects", Some(body)).0, 400);
+    assert!(!broken.exists());
+
+    // A new empty repository, in one request.
+    let fresh = home.join("new/fresh");
+    let (code, added) = call("POST", "/api/projects", Some(json!({ "source": "init", "path": at(&fresh) })));
+    assert_eq!((code, added["name"].as_str()), (200, Some("fresh")), "{added}");
+    assert_eq!(git(&fresh, &["rev-list", "--count", "HEAD"]), "1");
+    assert!(fresh.join("ForgeTrain.toml").exists());
+    assert_eq!(call("POST", "/api/projects", Some(json!({ "source": "init", "path": at(&fresh) }))).0, 400);
+
+    // A link in a repository cannot make the server read or write outside it.
+    #[cfg(unix)]
+    {
+        let linked = home.join("linked");
+        plain_repo(&linked, "README.md");
+        std::os::unix::fs::symlink(r.root.join("ForgeTrain.toml"), linked.join("ForgeTrain.toml")).unwrap();
+        let body = json!({ "source": "folder", "path": at(&linked), "preview": true });
+        let (code, e) = call("POST", "/api/projects", Some(body));
+        assert_eq!(code, 400, "{e}");
+        assert!(e["error"].as_str().unwrap().contains("link"), "{e}");
+    }
+
+    let (_, list) = call("GET", "/api/projects", None);
+    assert_eq!(names(&list), ["project", "folder", "app", "fresh"], "{list}");
+    assert_eq!(list[1]["provider"], "claude", "{list}");
+    assert_eq!(list[1]["counts"]["ready"], 0, "{list}");
+
+    // Detach and attach again, under the same name.
+    let (code, d) = call("DELETE", "/api/projects/app", None);
+    assert_eq!(code, 200, "{d}");
+    assert!(!clone.join(".forgetrain/server.json").exists());
+    assert_eq!(names(&call("GET", "/api/projects", None).1), ["project", "folder", "fresh"]);
+    let (_, all) = call("GET", "/api/projects?all=true", None);
+    assert_eq!((all[3]["name"].as_str(), all[3]["served"].as_bool()), (Some("app"), Some(false)), "{all}");
+    let (code, a) = call("POST", "/api/projects", Some(json!({ "name": "app" })));
+    assert_eq!((code, a["name"].as_str()), (200, Some("app")), "{a}");
+    assert!(clone.join(".forgetrain/server.json").exists());
+
+    // Removing forgets the project and leaves its files.
+    let (code, d) = call("DELETE", "/api/projects/app?remove=true", None);
+    assert_eq!((code, d["removed"].as_bool()), (200, Some(true)), "{d}");
+    assert!(clone.join("ForgeTrain.toml").exists() && clone.join(".forgetrain").exists());
+    assert_eq!(names(&call("GET", "/api/projects?all=true", None).1), ["project", "folder", "fresh"]);
+    assert_eq!(call("DELETE", "/api/projects/app", None).0, 404);
+    assert_eq!(call("POST", "/api/projects", Some(json!({ "name": "app" }))).0, 404);
+
+    // A detached project stays detached when the server restarts.
+    assert_eq!(call("DELETE", "/api/projects/fresh", None).0, 200);
+    assert_eq!(call("POST", "/api/hub/shutdown", Some(json!({}))).0, 200);
+    wait_for("the server to stop", Duration::from_secs(30), || !r.root.join(".forgetrain/server.json").exists());
+    wait_for("the server file to go", Duration::from_secs(30), || !home_for(&r.root).join("server.json").exists());
+    let url = serve();
+    let call = |method: &str, path: &str, body: Option<Value>| request(&url, method, path, body);
+    assert_eq!(names(&call("GET", "/api/projects", None).1), ["project", "folder"]);
+    let (_, all) = call("GET", "/api/projects?all=true", None);
+    assert_eq!(names(&all), ["project", "folder", "fresh"], "{all}");
+
+    // A detached one can be removed; the only project served cannot be detached.
+    assert_eq!(call("DELETE", "/api/projects/fresh?remove=true", None).0, 200);
+    assert_eq!(call("DELETE", "/api/projects/folder?remove=true", None).0, 200);
+    let (code, e) = call("DELETE", "/api/projects/project", None);
+    assert_eq!(code, 409, "{e}");
+    assert_eq!(names(&call("GET", "/api/projects?all=true", None).1), ["project"]);
+    assert_eq!(call("POST", "/api/hub/shutdown", Some(json!({}))).0, 200);
+}

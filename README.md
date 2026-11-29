@@ -102,12 +102,32 @@ last 20 lines of the failing check and a button with the recommended action.
 
 **One server for all your repositories.** Run `forgetrain serve --detach` in another repository and it
 joins the server that is already running, under the same address. Every repository keeps its own
-`ForgeTrain.toml`, queue, agents, worktrees and state. The dashboard shows one tab per repository, and
-`forgetrain projects` lists them. `forgetrain stop` stops serving the current repository only, and the server exits
+`ForgeTrain.toml`, queue, agents, worktrees and state. The dashboard switches between repositories in its
+header, and `forgetrain projects` lists them. `forgetrain stop` stops serving the current repository only, and the server exits
 when none is left. `forgetrain stop --all` stops everything. The server remembers its repositories and
 serves them all again the next time it starts, so a single `forgetrain service install` is enough. The
 server's address, list of repositories and log live in a per-user folder (`~/.local/state/forgetrain`,
 `%LOCALAPPDATA%\forgetrain` on Windows, or `FORGETRAIN_HOME`).
+
+**Projects without the terminal.** The dashboard's **Projects** tab lists the repositories (task counts,
+folder, agent, last activity) and can open one, **detach** it (stop serving it; its running tasks are
+requeued), **re-attach** it or **remove** it from the list. None of this deletes files. A detached repository
+stays detached when the server restarts; one stopped with `forgetrain stop` while others are served counts as
+detached too. The only repository served cannot be detached there.
+
+**New project** takes a repository in one of three ways:
+
+- an **existing folder** of the server (the path autocompletes),
+- a **git URL** cloned into a new or empty folder (private GitHub repositories use the
+  [linked account](#github-account); SSH URLs need a key that works without a prompt),
+- a **new empty repository** (`git init` and a first commit).
+
+It then detects the checks, target branch and base like `forgetrain init`, and shows the `ForgeTrain.toml` in
+the settings form. Saving writes the file, adds `.forgetrain/` to `.gitignore` if you leave that checked, sets
+up the [GitHub issues connector](#tickets-and-connectors) if you want it, and serves the project. A clone or
+new repository stays on disk if you cancel. All folders, including local repositories to clone, must be inside
+the home directory of the user running the server. A repository that already has a `ForgeTrain.toml` keeps it:
+read it first, because its checks and connectors run commands on the server.
 
 ## Remote access
 
@@ -1003,7 +1023,11 @@ All endpoints are JSON. Send `Authorization: Bearer <token>` when a token is con
 | `GET /api/clean/merged-branches`, `POST /api/clean/merged-branches` `{}` | List / delete merged branches and worktrees (`local_branches`, `remote_branches`, `worktrees`, `warnings`, `total`) |
 | `POST /api/import` | Import new tickets from the connectors |
 | `GET /api/events?limit=N` (each with a human `label`), `GET /api/health`, `POST /api/shutdown` | Misc (`health`, which needs no token, has an `instance` that changes with every server start) |
-| `GET /api/projects`, `POST /api/projects` `{path}`, `POST /api/hub/shutdown` | Repositories served by the server |
+| `GET /api/projects[?all=true]`, `POST /api/hub/shutdown` | Repositories served by the server (`name`, `repo`, `provider`, `last_activity`, `counts`, `active`, `train_running`); with `all`, also the detached ones (`served: false`, `missing`) / stop it |
+| `POST /api/projects` `{path}` or `{name}` | Serve an initialized repository / a detached project again |
+| `POST /api/projects` `{source, path, url?, preview?, settings?, gitignore?, github?}` | Set up a project: `source` is `folder`, `clone` (of `url` into `path`) or `init` (new repository). With `preview`, the repository is prepared and the answer proposes its configuration (`path`, `existing`, `text`, `values`, `options`, `help`, `connectors`, `gitignored`, `served`) without saving it; otherwise `ForgeTrain.toml` is written with the changed `settings` (as in `POST /api/settings`) and the `github` connector (as in `POST /api/connectors/github`), and the project is served. Paths outside the home directory: 403 |
+| `DELETE /api/projects/{name}[?remove=true]` | Detach a project; with `remove`, forget it too. Files are never deleted. 409 for the only project served and, unless `?confirm=true`, while its work runs |
+| `GET /api/fs/dirs?path=P` | Folder names (never files) inside `P`, by default the home directory (`home`, `path`, `parent`, `dirs` of `{name, path, git}`, `truncated`). Hidden folders are left out; outside the home directory: 403 |
 | `GET /api/update[?refresh=1]`, `POST /api/update` | Latest release (`current`, `latest`, `available`, `supported`, `release_url`, `checked_at`, `error`) / install it and restart the server |
 | `POST /api/hub/restart` | Restart the server; it reads the configuration, listen address and token anew |
 | `GET /api/remote`, `POST /api/remote` `{mode, address?}` | [Remote access](#remote-access): `listen`, the `bind` and `mode` of the next start, `tailscale_ip`, `urls` and `next_urls` (`url`, `label`, `qr` as SVG), `token` (`required`, `source`, `external`, `pending`; never the token itself) and `restart_needed` / save the address (`mode`: `local`, `all`, `tailscale` or `custom`), applied on restart |
@@ -1026,6 +1050,9 @@ Project-specific endpoints take `?project=NAME` (or `X-ForgeTrain-Project`); def
 
 - Agents run with your user's permissions. ForgeTrain isolates work in git worktrees; it is not a sandbox.
 - Validation commands are trusted configuration and run through the shell.
+- Whoever holds the API token controls the server. Setting up projects and browsing folders
+  (`/api/projects` with a `source`, `/api/fs/dirs`) is limited to the home directory, following links.
+  `{path}`, used by `forgetrain serve`, attaches an already initialized repository anywhere.
 - The server listens on `127.0.0.1` by default. Without a token it only accepts requests with a local
   `Host` header (DNS-rebinding protection), and it refuses to bind to a non-loopback address without a token.
   A token generated in the dashboard is stored readable by your user only; agents run as that user and can

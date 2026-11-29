@@ -6,6 +6,7 @@ use crate::engine::{self, Engine, RunnerLock, SHUTDOWN};
 use crate::failure;
 use crate::gitops;
 use crate::procs;
+use crate::projects::{self, OutsideHome, Source};
 use crate::remote;
 use crate::store::TaskEdit;
 use crate::sysmon;
@@ -15,7 +16,7 @@ use axum::extract::{Extension, Path as UrlPath, Query, Request, State};
 use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -84,7 +85,11 @@ impl IntoResponse for ApiError {
 
 impl From<anyhow::Error> for ApiError {
     fn from(e: anyhow::Error) -> Self {
-        ApiError(StatusCode::BAD_REQUEST, format!("{e:#}"))
+        let status = match e.downcast_ref::<OutsideHome>() {
+            Some(_) => StatusCode::FORBIDDEN,
+            None => StatusCode::BAD_REQUEST,
+        };
+        ApiError(status, format!("{e:#}"))
     }
 }
 
@@ -135,6 +140,8 @@ async fn auth(State(hub): State<Arc<Hub>>, headers: HeaderMap, mut req: Request,
     }
     let api = path.starts_with("/api/");
     let hub_wide = HUB_PATHS.contains(&path)
+        || path.starts_with("/api/projects/")
+        || path.starts_with("/api/fs/")
         || path.starts_with("/api/accounts")
         || path.starts_with("/api/providers")
         || path.starts_with("/api/github")
@@ -1119,20 +1126,45 @@ async fn hub_shutdown() -> ApiResult {
     Ok(Json(json!({ "stopping": true, "server": true })))
 }
 
-async fn list_projects(State(hub): State<Arc<Hub>>) -> ApiResult {
+#[derive(Deserialize)]
+struct ProjectsQuery {
+    /// Also the registered projects that are not served.
+    #[serde(default)]
+    all: bool,
+}
+
+async fn list_projects(State(hub): State<Arc<Hub>>, Query(q): Query<ProjectsQuery>) -> ApiResult {
     let projects = hub.projects.read().unwrap().clone();
     blocking(move || {
         let mut out = vec![];
-        for p in projects {
+        for p in &projects {
             let counts: serde_json::Map<String, Value> =
                 p.engine.store.counts()?.into_iter().map(|(k, v)| (k, json!(v))).collect();
             out.push(json!({
                 "name": p.name,
                 "repo": p.engine.root.to_string_lossy(),
+                "served": true,
+                "provider": p.engine.cfg.agent.provider,
+                "last_activity": p.engine.store.events(None, 1)?.pop().map(|e| e.created_at),
                 "counts": counts,
                 "active": p.engine.active_tasks().len(),
                 "train_running": p.engine.train_running(),
             }));
+        }
+        if q.all {
+            for r in load_registry() {
+                if !r.detached || projects.iter().any(|p| p.engine.root == r.path) {
+                    continue;
+                }
+                let cfg = Config::load(&r.path).ok();
+                out.push(json!({
+                    "name": r.name,
+                    "repo": r.path.to_string_lossy(),
+                    "served": false,
+                    "missing": !Config::path(&r.path).exists(),
+                    "provider": cfg.map(|c| c.agent.provider),
+                }));
+            }
         }
         Ok(Json(json!(out)))
     })
@@ -1186,21 +1218,71 @@ fn system_json(hub: &Hub) -> Value {
     v
 }
 
+/// POST /api/projects. `{path}` attaches an initialized repository (`forgetrain serve`), `{name}` one
+/// that was detached; with a `source`, a project is set up first.
 #[derive(Deserialize)]
-struct AttachReq {
+struct ProjectReq {
+    path: Option<String>,
+    name: Option<String>,
+    source: Option<Source>,
+    /// The git URL to clone.
+    url: Option<String>,
+    /// Prepare the repository and answer its proposed configuration, without saving or serving it.
+    #[serde(default)]
+    preview: bool,
+    /// Settings changed from the proposed configuration.
+    #[serde(default)]
+    settings: serde_json::Map<String, Value>,
+    /// Add `.forgetrain/` to .gitignore.
+    #[serde(default)]
+    gitignore: bool,
+    /// The GitHub issues connector.
+    github: Option<GithubImport>,
+}
+
+async fn create_project(State(hub): State<Arc<Hub>>, Json(body): Json<ProjectReq>) -> ApiResult {
+    tokio::task::spawn_blocking(move || hub.create_project(body).map(Json))
+        .await
+        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+}
+
+#[derive(Deserialize)]
+struct RemoveQuery {
+    /// Also remove it from the registry. Its files are never touched.
+    #[serde(default)]
+    remove: bool,
+    /// Detach even though that stops running work.
+    #[serde(default)]
+    confirm: bool,
+}
+
+async fn delete_project(
+    State(hub): State<Arc<Hub>>,
+    UrlPath(name): UrlPath<String>,
+    Query(q): Query<RemoveQuery>,
+) -> ApiResult {
+    tokio::task::spawn_blocking(move || hub.remove_project(&name, q.remove, q.confirm).map(Json))
+        .await
+        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+}
+
+#[derive(Deserialize)]
+struct DirsQuery {
+    #[serde(default)]
     path: String,
 }
 
-async fn attach_project(State(hub): State<Arc<Hub>>, Json(body): Json<AttachReq>) -> ApiResult {
-    let p = blocking(move || hub.attach(Path::new(&body.path))).await?;
-    Ok(Json(json!({ "name": p.name, "repo": p.engine.root.to_string_lossy() })))
+async fn list_dirs(Query(q): Query<DirsQuery>) -> ApiResult {
+    blocking(move || Ok(Json(projects::list_dirs(&q.path)?))).await
 }
 
 fn router(hub: Arc<Hub>) -> Router {
     Router::new()
         .route("/", get(dashboard))
         .route("/api/health", get(health))
-        .route("/api/projects", get(list_projects).post(attach_project))
+        .route("/api/projects", get(list_projects).post(create_project))
+        .route("/api/projects/{name}", delete(delete_project))
+        .route("/api/fs/dirs", get(list_dirs))
         .route("/api/system", get(system))
         .route("/api/hub/shutdown", post(hub_shutdown))
         .route("/api/hub/restart", post(hub_restart))
@@ -1283,6 +1365,9 @@ fn registry_file() -> PathBuf {
 struct Registered {
     name: String,
     path: PathBuf,
+    /// Not served until it is attached again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    detached: bool,
 }
 
 fn load_registry() -> Vec<Registered> {
@@ -1375,14 +1460,24 @@ impl Hub {
         }))
     }
 
+    /// Record the projects served, keeping those that were detached.
     fn save_registry(&self) {
-        let list: Vec<Registered> = self
+        self.write_registry(load_registry().into_iter().filter(|r| r.detached).collect());
+    }
+
+    fn write_registry(&self, detached: Vec<Registered>) {
+        let mut list: Vec<Registered> = self
             .projects
             .read()
             .unwrap()
             .iter()
-            .map(|p| Registered { name: p.name.clone(), path: p.engine.root.clone() })
+            .map(|p| Registered { name: p.name.clone(), path: p.engine.root.clone(), detached: false })
             .collect();
+        for d in detached {
+            if !list.iter().any(|r| r.path == d.path) {
+                list.push(d);
+            }
+        }
         let _ = std::fs::create_dir_all(hub_dir());
         let tmp = registry_file().with_extension("json.tmp");
         if std::fs::write(&tmp, serde_json::to_string_pretty(&list).unwrap_or_default()).is_ok() {
@@ -1398,11 +1493,20 @@ impl Hub {
             return Ok(Arc::clone(p));
         }
         let mut p = self.open_project(&root)?;
+        let registry = load_registry();
         let mut list = self.projects.write().unwrap();
+        // Names of detached projects stay theirs, and a project attached again gets its own back.
+        let taken = |name: &str| {
+            list.iter().any(|p| p.name == name)
+                || registry.iter().any(|r| r.detached && r.path != root && r.name == name)
+        };
         let base = project_name(&root);
-        let mut name = base.clone();
+        let mut name = match registry.iter().find(|r| r.detached && r.path == root) {
+            Some(r) => r.name.clone(),
+            None => base.clone(),
+        };
         let mut n = 2;
-        while list.iter().any(|p| p.name == name) {
+        while taken(&name) {
             name = format!("{base}-{n}");
             n += 1;
         }
@@ -1610,9 +1714,97 @@ impl Hub {
         p.lock.lock().unwrap().take();
         if forget {
             self.projects.write().unwrap().retain(|q| q.name != p.name);
-            self.save_registry();
+            let root = p.engine.root.clone();
+            let mut detached: Vec<Registered> =
+                load_registry().into_iter().filter(|r| r.detached && r.path != root).collect();
+            detached.push(Registered { name: p.name.clone(), path: root, detached: true });
+            self.write_registry(detached);
             println!("Stopped serving project '{}'", p.name);
         }
+    }
+
+    fn create_project(&self, req: ProjectReq) -> std::result::Result<Value, ApiError> {
+        let invalid = |msg: &str| ApiError(StatusCode::BAD_REQUEST, msg.into());
+        let stopping = || ApiError(StatusCode::CONFLICT, "the server is stopping".into());
+        let served = |p: &Project| json!({ "name": p.name, "repo": p.engine.root.to_string_lossy() });
+        let Some(source) = req.source else {
+            let _changes = self.lock_changes();
+            if engine::shutting_down() {
+                return Err(stopping());
+            }
+            let path = match (req.path, req.name) {
+                (Some(path), _) => PathBuf::from(path),
+                (None, Some(name)) => match self.project(Some(&name)) {
+                    Some(p) => return Ok(served(&p)),
+                    None => load_registry()
+                        .into_iter()
+                        .find(|r| r.name == name)
+                        .map(|r| r.path)
+                        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, format!("unknown project '{name}'")))?,
+                },
+                (None, None) => return Err(invalid("expected 'path', 'name' or 'source'")),
+            };
+            return Ok(served(&*self.attach(&path)?));
+        };
+        let path = req.path.as_deref().unwrap_or_default();
+        // Not under the lock: a clone takes as long as it takes.
+        let root = projects::prepare(source, path, req.url.as_deref())?;
+        let attached = || {
+            let real = std::fs::canonicalize(&root).ok();
+            let list = self.projects.read().unwrap();
+            list.iter().find(|p| std::fs::canonicalize(&p.engine.root).ok() == real).map(|p| p.name.clone())
+        };
+        if req.preview {
+            let proposal = projects::proposal(&root)?;
+            let mut v = settings_json(&proposal.config);
+            v["path"] = json!(root.to_string_lossy());
+            v["existing"] = json!(proposal.existing);
+            v["text"] = json!(proposal.text);
+            v["served"] = json!(attached());
+            v["gitignored"] = json!(projects::is_ignored(&root));
+            v["connectors"] = connectors_json(&proposal.config);
+            return Ok(v);
+        }
+        let _changes = self.lock_changes();
+        if engine::shutting_down() {
+            return Err(stopping());
+        }
+        if let Some(name) = attached() {
+            let msg = format!("already served as project '{name}'; change it in its settings");
+            return Err(ApiError(StatusCode::CONFLICT, msg));
+        }
+        projects::configure(&root, &req.settings, req.github.as_ref(), req.gitignore)?;
+        let p = self.attach(&root).context("ForgeTrain.toml was saved but the project cannot be served")?;
+        Ok(served(&p))
+    }
+
+    /// Detach a project and, with `remove`, forget it. Nothing of the repository is deleted.
+    fn remove_project(&self, name: &str, remove: bool, confirm: bool) -> std::result::Result<Value, ApiError> {
+        let conflict = |msg: &str| ApiError(StatusCode::CONFLICT, msg.into());
+        let _changes = self.lock_changes();
+        if engine::shutting_down() {
+            return Err(conflict("the server is stopping"));
+        }
+        if let Some(p) = self.project(Some(name)) {
+            if self.projects.read().unwrap().len() <= 1 {
+                return Err(conflict(
+                    "this is the only project served; add another first, or stop the server ('forgetrain stop --all')",
+                ));
+            }
+            if !confirm && (!p.engine.active_tasks().is_empty() || p.engine.train_running()) {
+                return Err(conflict(
+                    "work is running: detaching stops it (unfinished tasks are requeued); to do it anyway, \
+                     repeat with ?confirm=true",
+                ));
+            }
+            self.detach(name, true);
+        } else if !load_registry().iter().any(|r| r.detached && r.name == name) {
+            return Err(ApiError(StatusCode::NOT_FOUND, format!("unknown project '{name}'")));
+        }
+        if remove {
+            self.write_registry(load_registry().into_iter().filter(|r| r.detached && r.name != name).collect());
+        }
+        Ok(json!({ "name": name, "served": false, "removed": remove }))
     }
 
     fn wait_all_idle(&self) {
@@ -1627,7 +1819,7 @@ impl Hub {
 }
 
 /// Overwrite a file atomically, keeping its permissions (and the link, if it is a symlink).
-fn replace_file(path: &Path, text: &str) -> Result<()> {
+pub(crate) fn replace_file(path: &Path, text: &str) -> Result<()> {
     let path = std::fs::canonicalize(path)?;
     let tmp = path.with_extension("toml.tmp");
     std::fs::copy(&path, &tmp)
@@ -1725,7 +1917,7 @@ pub fn serve(root: &Path, opts: ServeOptions) -> Result<()> {
     let remembered = load_registry(); // read before attaching rewrites it
     let first = hub.attach(root)?;
     for r in remembered {
-        if std::fs::canonicalize(&r.path).ok().as_deref() == Some(first.engine.root.as_path()) {
+        if r.detached || std::fs::canonicalize(&r.path).ok().as_deref() == Some(first.engine.root.as_path()) {
             continue;
         }
         if let Err(e) = hub.attach(&r.path) {

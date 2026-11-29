@@ -14,6 +14,7 @@ mod login;
 mod mcp;
 mod overlap;
 mod procs;
+mod projects;
 mod remote;
 mod review;
 mod server;
