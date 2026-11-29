@@ -161,6 +161,16 @@ button.disclose[aria-expanded="true"]::before { transform: rotate(45deg); }
 .chip.free { border-color: var(--s-integrable); color: var(--s-integrable); }
 .chip.tier { border-color: var(--s-ready); color: var(--s-ready); }
 .meter { display: grid; grid-template-columns: 52px 1fr 42px; gap: 8px; align-items: center; font-size: 12px; color: var(--muted); }
+.acct .meter { grid-template-columns: minmax(0, 104px) 1fr 38px minmax(0, 94px); }
+.acct .meter > span:first-child, .acct .meter em { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.acct .meter em { font-style: normal; font-variant-numeric: tabular-nums; }
+#usage { scroll-margin-top: 90px; }
+#usage h3 { font-size: 13px; margin: 14px 0 6px; }
+#usageBtn { font-variant-numeric: tabular-nums; }
+#usageBtn b { font-weight: 600; margin-left: 4px; }
+#usageBtn.warn b { color: var(--s-running); }
+#usageBtn.full { border-color: var(--s-failed); }
+#usageBtn.full b { color: var(--s-failed); }
 .meter .bar { height: 6px; border-radius: 3px; background: var(--line); overflow: hidden; }
 .meter .bar span { display: block; height: 100%; border-radius: 3px; background: var(--s-integrable); }
 .meter .bar span.warn { background: var(--s-running); }
@@ -274,6 +284,7 @@ button.help { flex: none; width: 18px; height: 18px; padding: 0; border-radius: 
   <div class="meta" id="meta">Connecting…</div>
   <div class="spacer"></div>
   <span class="live" id="live" role="status" aria-live="polite" tabindex="0" data-tip="live" data-tip-id="live"><span class="dot"></span><span id="liveText">connecting</span></span>
+  <button type="button" id="usageBtn" data-tip="usageButton" data-tip-id="usage-button">Usage<b id="usageTop"></b></button>
   <button id="importBtn" hidden title="Import new tickets from the configured connectors">Import tickets</button>
   <button id="trainBtn" class="primary">Run train</button>
 </header>
@@ -348,8 +359,9 @@ button.help { flex: none; width: 18px; height: 18px; padding: 0; border-radius: 
   </div>
   <div class="view options" id="options" role="tabpanel" aria-labelledby="tab-options" hidden>
   <div class="column">
-    <section aria-labelledby="acctHead">
-      <div class="section-head"><h2 id="acctHead">Agent accounts</h2><span class="small" id="acctNote"></span></div>
+    <section id="usage" aria-labelledby="usageHead">
+      <div class="section-head"><h2 id="usageHead">AI providers &amp; usage</h2></div>
+      <div class="section-head"><h3 id="acctHead">Agent accounts</h3><span class="small" id="acctNote"></span></div>
       <div class="acct login" id="acctLogin" hidden>
         <div class="small" id="loginInfo" aria-live="polite"></div>
         <form class="row" id="loginForm" hidden>
@@ -378,6 +390,8 @@ button.help { flex: none; width: 18px; height: 18px; padding: 0; border-radius: 
           <div class="row" style="align-items:center"><span class="small" id="aHint">Log in through the web right after adding the account.</span><div class="spacer"></div><button class="primary" type="submit">Add account</button></div>
         </form>
       </details>
+      <h3 id="provHead">Agent CLIs</h3>
+      <div id="providers"><div class="empty">Loading…</div></div>
     </section>
     <section aria-labelledby="ghHead">
       <div class="section-head"><h2 id="ghHead">GitHub</h2><span class="small" id="ghNote"></span></div>
@@ -392,10 +406,6 @@ button.help { flex: none; width: 18px; height: 18px; padding: 0; border-radius: 
           <div class="row" style="align-items:center"><span class="small">Fine-grained or classic. Scopes: <code class="cmd">repo</code>, <code class="cmd">read:org</code>, and <code class="cmd">project</code> if you use project boards. Stored on the server's computer.</span><div class="spacer"></div><button class="primary" type="submit">Link</button></div>
         </form>
       </details>
-    </section>
-    <section aria-labelledby="provHead">
-      <div class="section-head"><h2 id="provHead">Agent CLIs</h2></div>
-      <div id="providers"><div class="empty">Loading…</div></div>
     </section>
     <section aria-labelledby="sysHead">
       <div class="section-head"><h2 id="sysHead">Server</h2><span class="small" id="sysNote"></span></div>
@@ -515,7 +525,12 @@ const HELP = {
   accountRunning: "Runs using this account right now.",
   accountStatus: "Only enabled accounts that are available are picked. Others are disabled, need a login, reached a usage limit (until it resets) or are exhausted.",
   accountTokens: "Tokens and cost of ForgeTrain runs on this account in the last 7 days.",
-  usageSource: "Where the usage figures come from: reported live by the provider, or estimated locally from ForgeTrain runs against the weekly allowance.",
+  usageSource: "Where the usage figures come from: live from the provider, from the CLI's last session, or estimated from ForgeTrain runs against the weekly allowance. Checking spends no tokens.",
+  usageModel: "Share of this model's own usage window already used, as the provider reports it.",
+  usageLedger: "Tokens of ForgeTrain runs with this model in the last 7 days: share of the weekly allowance, or of the account's tokens without one.",
+  usageRefresh: "Check this account's usage now. The server also does it periodically and after each of its runs.",
+  usageButton: "The fullest usage window of all agent accounts. Opens AI providers & usage.",
+  usageCurrent: "The login this computer's CLI already has. It is used without adding an account.",
   free: "Works without any account.",
   freeTier: "Has a free tier, with a free account.",
   paid: "Needs a paid account or API key.",
@@ -1005,19 +1020,72 @@ function until(ts) {
   if (s < 86400) return `resets in ${Math.round(s / 3600)}h`;
   return `resets in ${Math.round(s / 86400)}d`;
 }
-function meter(label, w, key, id, detail) {
+function meter(label, w, key, id, detail, note) {
   if (!w) return "";
   const p = Math.max(0, Math.min(100, w.used_pct));
   const cls = p >= 90 ? "full" : p >= 70 ? "warn" : "";
-  const more = [`${p.toFixed(0)}% used`, until(w.resets_at), detail].filter(Boolean).join(" · ");
+  const more = [`${p.toFixed(0)}% used`, until(w.resets_at), w.resets_at && new Date(w.resets_at).toLocaleString(), detail].filter(Boolean).join(" · ");
   return `<div class="meter"${tip(key, id, more)}><span>${label}</span>` +
     `<span class="bar" role="progressbar" aria-label="${label} usage" aria-valuenow="${p.toFixed(0)}" aria-valuemin="0" aria-valuemax="100"><span class="${cls}" style="width:${p}%"></span></span>` +
-    `<b>${p.toFixed(0)}%</b></div>`;
+    `<b>${p.toFixed(0)}%</b>` + (note === undefined ? "" : `<em>${esc(note)}</em>`) + `</div>`;
 }
 function fmtTokens(n) { return n >= 1e6 ? (n / 1e6).toFixed(1) + "M" : n >= 1e3 ? Math.round(n / 1e3) + "k" : String(n); }
+// Short name of a window by its length: "5h", "wk", "mo".
+function windowName(w, fallback) {
+  const m = w.minutes;
+  return !m ? fallback : m >= 28 * 1440 ? "mo" : m >= 7 * 1440 ? "wk" : m >= 1440 ? Math.round(m / 1440) + "d" : Math.round(m / 60) + "h";
+}
+const WINDOW_LABELS = { "5h": "5 hours", wk: "week", mo: "month" };
+function windowRows(a) {
+  const u = a.usage, id = `acct-${a.id}`;
+  const row = (label, w, key, rid) => meter(label, w, key, rid, "", until(w?.resets_at));
+  const five = u.five_hour && windowName(u.five_hour, "5h"), week = u.weekly && windowName(u.weekly, "wk");
+  let html = row(WINDOW_LABELS[five] || five, u.five_hour, "usageFive", `${id}-five`) +
+    row(WINDOW_LABELS[week] || week, u.weekly, "usageWeek", `${id}-week`) +
+    u.models.map((m, i) => row(`${esc(m.model)} · ${windowName(m, "wk")}`, m, "usageModel", `${id}-model-${i}`)).join("");
+  // Providers that report nothing: what ForgeTrain's own runs took, by model.
+  if (!u.models.length && (u.source === "local" || u.source === "none")) {
+    html += u.model_tokens.map((m, i) => meter(esc(m.model || "default model"), { used_pct: m.used_pct ?? 0 }, "usageLedger", `${id}-ledger-${i}`,
+      `${fmtTokens(m.tokens)} tokens in ${m.runs} run${m.runs === 1 ? "" : "s"}, share of ${m.of_allowance ? "the weekly allowance" : "this account's tokens"}`,
+      `${fmtTokens(m.tokens)} tokens`)).join("");
+  }
+  return html;
+}
+function usageSourceText(a) {
+  const u = a.usage;
+  if (u.source === "live") return u.note ? `last live data ${ago(u.data_at)}` : "live";
+  if (u.source === "session") return `from last session ${ago(u.data_at)}`;
+  if (u.source === "local") return "estimated from ForgeTrain runs";
+  return u.ready && !u.checked_at ? "checking usage…" : "usage unknown";
+}
+// The top bar shows the fullest window of the accounts that can be used.
+function renderUsageButton(list) {
+  let top = null;
+  for (const a of list) {
+    const u = a.usage;
+    if (!a.enabled || !u.ready) continue;
+    const windows = [u.five_hour && [u.five_hour, windowName(u.five_hour, "5h")], u.weekly && [u.weekly, windowName(u.weekly, "wk")],
+      ...u.models.map(m => [m, `${m.model} ${windowName(m, "wk")}`])].filter(Boolean);
+    for (const [w, name] of windows) {
+      if (w.resets_at && new Date(w.resets_at) <= Date.now()) continue;
+      if (!top || w.used_pct > top.pct) top = { pct: w.used_pct, name, provider: (PROVIDER_NAMES[a.provider] || a.provider).split(" ")[0], account: a };
+    }
+  }
+  const b = $("usageBtn");
+  $("usageTop").textContent = top ? `${top.provider} ${Math.round(top.pct)}% ${top.name}` : "";
+  b.className = !top ? "" : top.pct >= 90 ? "full" : top.pct >= 70 ? "warn" : "";
+  if (top) b.dataset.tipMore = `${PROVIDER_NAMES[top.account.provider] || top.account.provider}, ${top.account.implicit ? "current login" : top.account.name}: ${Math.round(top.pct)}% of its ${top.name} window used`;
+  else delete b.dataset.tipMore;
+}
+let scrollToUsage = false;
+function showUsageSection() {
+  if (!scrollToUsage || tab !== "options") return;
+  $("usage").scrollIntoView({ block: "start" });
+}
 let accountNames = {};
 function renderAccounts(list, st) {
   accountNames = Object.fromEntries(list.map(a => [a.id, a.name]));
+  renderUsageButton(list);
   const pending = list.find(a => a.logging_in);
   if (pending && !loginId) { loginId = pending.id; loginName = pending.name; watchLogin(); }
   // The account the next run of this project would use: same provider, available, most usage left.
@@ -1027,29 +1095,31 @@ function renderAccounts(list, st) {
   render("acctNote", list.length ? (hasProvider ? `<span${tip("accountPick", "acct-pick")}>this project: ${esc(st.provider)}</span>` : `${esc(st.provider)} uses its current login`) : "");
   render("accounts", list.length ? list.map(a => {
     const u = a.usage, off = !a.enabled;
-    const source = u.source === "live" ? "reported by " + (PROVIDER_NAMES[a.provider] || a.provider) : u.source === "local" ? "estimated from ForgeTrain runs" : "usage unknown";
+    const name = a.implicit ? "Current login" : a.name;
     const bad = !["available", "disabled"].includes(u.status);
     return `<div class="acct ${off ? "off" : ""}">
-      <div class="top"><span class="name">${esc(a.name)}</span><span class="chip"${tip("accountProvider", `acct-${a.id}-provider`)}>${esc(PROVIDER_NAMES[a.provider] || a.provider)}</span>
+      <div class="top"><span class="name"${a.implicit ? tip("usageCurrent", `acct-${a.id}-current`) : ""}>${esc(name)}</span><span class="chip"${tip("accountProvider", `acct-${a.id}-provider`)}>${esc(PROVIDER_NAMES[a.provider] || a.provider)}</span>
         ${next && next.id === a.id ? `<span class="chip next"${tip("accountPick", `acct-${a.id}-next`, `The next ${st.provider} run of this project uses this account.`)}>next run</span>` : ""}
         ${a.running ? `<span class="chip"${tip("accountRunning", `acct-${a.id}-running`)}>${a.running} running</span>` : ""}
         <div class="spacer"></div>
+        <button type="button" class="link" data-acct="${a.id}" data-acct-act="refresh" aria-label="Refresh the usage of ${esc(a.name)}"${tip("usageRefresh", `acct-${a.id}-refresh`)}>refresh</button>
         <details class="menu" data-menu="acct-${a.id}"><summary aria-label="Actions for account ${esc(a.name)}">More</summary><div class="pop">
           <button data-acct="${a.id}" data-acct-act="${a.enabled ? "disable" : "enable"}">${a.enabled ? "Disable" : "Enable"}<span class="hint">${a.enabled ? "Stop using it for new runs" : "Use it again"}</span></button>
           <button data-acct="${a.id}" data-acct-act="limit" data-limit="${a.weekly_limit ?? ""}">Weekly allowance…<span class="hint">Tokens per week, when the provider does not report usage</span></button>
           ${a.web_login ? `<button data-acct="${a.id}" data-acct-act="login">Log in through the web<span class="hint">Open the login page here and enter its code</span></button>` : ""}
-          <button data-acct="${a.id}" data-acct-act="remove" data-name="${esc(a.name)}">Remove<span class="hint">Its login files are kept</span></button>
+          ${a.implicit ? "" : `<button data-acct="${a.id}" data-acct-act="remove" data-name="${esc(a.name)}">Remove<span class="hint">Its login files are kept</span></button>`}
         </div></details></div>
-      ${meter("5 hours", u.five_hour, "usageFive", `acct-${a.id}-five`)}${meter("week", u.weekly, "usageWeek", `acct-${a.id}-week`)}
+      ${windowRows(a)}
       <div class="foot small"><span class="${bad ? "status-bad" : ""}"${tip("accountStatus", `acct-${a.id}-status`)}>${esc(u.status)}</span>
-        ${u.weekly && until(u.weekly.resets_at) ? `<span>week ${until(u.weekly.resets_at)}</span>` : ""}
         <span${tip("accountTokens", `acct-${a.id}-tokens`)}>${fmtTokens(u.tokens_7d)} tokens in 7 days${u.cost_7d > 0 ? " · $" + u.cost_7d.toFixed(2) : ""}</span>
-        <span${tip("usageSource", `acct-${a.id}-source`, u.note)}>${esc(source)}${u.plan ? " · " + esc(u.plan) : ""}</span></div>
+        <span${tip("usageSource", `acct-${a.id}-source`, u.note)}>${esc(usageSourceText(a))}${u.plan ? " · " + esc(u.plan) : ""}</span>
+        ${u.checked_at ? `<span>refreshed ${ago(u.checked_at)}</span>` : ""}</div>
       ${u.status === "needs login" && a.web_login ? `<div><button type="button" class="primary" data-acct="${a.id}" data-acct-act="login">Log in through the web</button></div>` : ""}
       ${u.status === "needs login" && a.login_command ? `<div class="small">${a.web_login ? "Or log" : "Log"} in on the server's computer: <code class="cmd">${esc(a.login_command)}</code> <button class="link" data-copy="${esc(a.login_command)}">copy</button></div>` : ""}
-      ${u.note && u.source !== "live" && u.status !== "needs login" ? `<div class="small">${esc(u.note)}</div>` : ""}
+      ${u.note && u.status !== "needs login" ? `<div class="small">${esc(u.note)}</div>` : ""}
     </div>`;
-  }).join("") : `<div class="empty">No accounts: every provider uses the current login of this computer.<br>Add several accounts and each run picks the one with the most usage left this week.</div>`);
+  }).join("") : `<div class="empty">No agent CLI is logged in on this computer. Log one in, or add an account.<br>With several accounts, each run picks the one with the most usage left.</div>`);
+  if (scrollToUsage) { showUsageSection(); scrollToUsage = false; }
 }
 
 let providersAt = 0;
@@ -1331,7 +1401,8 @@ async function runUpdate() {
 // ---------------------------------------------------------------- tabs
 // "Work" and "Options" (all configuration). The open one is kept in the URL hash.
 const TABS = ["work", "options"];
-const tabFromHash = () => location.hash === "#options" ? "options" : "work";
+const tabFromHash = () => location.hash.split("/")[0] === "#options" ? "options" : "work";
+const USAGE_HASH = "options/usage"; // deep link to AI providers & usage
 let tab = "work";
 function showTab(name) {
   tab = name;
@@ -1345,10 +1416,13 @@ function selectTab(name) {
   const u = new URL(location.href);
   u.hash = name === "work" ? "" : name;
   try { history.replaceState(null, "", u); } catch {}
-  openTab(name);
+  openTab(name.split("/")[0]);
 }
 function openTab(name) {
   showTab(name);
+  // Content above may still be loading: scroll now and again once the accounts are drawn.
+  scrollToUsage = location.hash === "#" + USAGE_HASH;
+  showUsageSection();
   if (lastOk) { loadProviders(true); loadGithub(true); loadSettings(); }
 }
 
@@ -1392,6 +1466,9 @@ const SETTING_GROUPS = [
   ]],
   ["Server", [
     ["server.poll_seconds", "Scheduler interval (seconds)", 1],
+  ]],
+  ["Agent accounts", [
+    ["accounts.usage_refresh_minutes", "Usage check interval (minutes, 0 = off)", 0],
   ]],
 ];
 let settings = null; // { project, values, options, help } as shown in the form
@@ -1672,6 +1749,12 @@ document.addEventListener("click", (ev) => {
     const id = el.dataset.acct, a = el.dataset.acctAct;
     let req = null;
     if (a === "login") { startLogin(id, accountNames[id] || loginName); return; }
+    if (a === "refresh") {
+      el.disabled = true; el.textContent = "checking…";
+      api(`/api/accounts/${id}/refresh`, { method: "POST", body: "{}" }, 45000).then(refresh).catch(showError)
+        .finally(() => { el.disabled = false; el.textContent = "refresh"; });
+      return;
+    }
     if (a === "login-cancel") { api(`/api/accounts/${id}/login`, { method: "DELETE" }).then(() => { closeLogin(); refresh(); }).catch(showError); return; }
     if (a === "login-close") { closeLogin(); return; }
     if (a === "enable" || a === "disable") req = api(`/api/accounts/${id}`, { method: "POST", body: JSON.stringify({ enabled: a === "enable" }) });
@@ -1747,6 +1830,7 @@ $("views").addEventListener("keydown", (ev) => {
 });
 window.addEventListener("hashchange", () => openTab(tabFromHash()));
 $("updateBtn").onclick = runUpdate;
+$("usageBtn").onclick = () => selectTab(USAGE_HASH);
 $("cleanBtn").onclick = cleanMerged;
 document.addEventListener("click", (ev) => { if (ev.target.id === "checkUpdate") loadUpdate(true); });
 document.querySelectorAll('input[name="aMode"]').forEach(r => r.addEventListener("change", () => {
@@ -1834,6 +1918,7 @@ $("importBtn").onclick = async () => {
 };
 $("trainBtn").onclick = async () => { try { await api("/api/trains", { method: "POST", body: "{}" }); setTimeout(refresh, 300); } catch (e) { showError(e); } };
 showTab(tabFromHash());
+scrollToUsage = location.hash === "#" + USAGE_HASH;
 loop();
 systemLoop();
 </script>

@@ -1166,7 +1166,7 @@ fn account_cmd(command: AccountCommands) -> Result<()> {
                 return Ok(());
             }
             if views.is_empty() {
-                println!("No accounts. Without accounts each provider uses its CLI's current login.");
+                println!("No accounts and no logged in agent CLI. Each provider uses its CLI's current login.");
                 println!("Add one: forgetrain account add work --provider claude");
                 return Ok(());
             }
@@ -1187,8 +1187,21 @@ fn account_cmd(command: AccountCommands) -> Result<()> {
                     u.status,
                     u.note.as_deref().map(|n| format!(" ({n})")).unwrap_or_default()
                 );
+                for m in &u.models {
+                    let long = m.window.minutes.is_none_or(|n| n >= 24 * 60);
+                    let used = pct(Some(m.window.used_pct));
+                    println!("  {:<23} {used:>6} of its {} window", m.model, if long { "weekly" } else { "5-hour" });
+                }
+                if u.models.is_empty() && matches!(u.source.as_str(), "local" | "none") {
+                    for m in &u.model_tokens {
+                        let name = if m.model.is_empty() { "default model" } else { &m.model };
+                        println!("  {name:<23} {} tokens in 7 days", m.tokens);
+                    }
+                }
             }
             println!("\n5H/WEEK = share of the window already used. Each run picks the account with the most left.");
+            println!("SOURCE: live (provider), session (last CLI session), local (ForgeTrain's ledger).");
+            println!("current-PROVIDER = the login that CLI already has on this computer.");
         }
         AccountCommands::Add { name, provider, current, api_key_env, home, weekly_limit } => {
             let api_key = match &api_key_env {

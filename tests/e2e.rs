@@ -14,6 +14,27 @@ fn fixture_agent() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests").join("fixtures").join(name)
 }
 
+/// Keep tests away from the developer's ForgeTrain state, agent logins and Codex CLI.
+trait Isolated {
+    fn isolated(&mut self, ft_home: &Path) -> &mut Self;
+}
+
+impl Isolated for Command {
+    fn isolated(&mut self, ft_home: &Path) -> &mut Self {
+        let user = ft_home.join("user");
+        for var in ["CLAUDE_CONFIG_DIR", "CODEX_HOME", "GEMINI_CLI_HOME", "GROK_HOME"] {
+            self.env_remove(var);
+        }
+        for var in ["ANTHROPIC_API_KEY", "GEMINI_API_KEY", "XAI_API_KEY"] {
+            self.env_remove(var);
+        }
+        self.env("FORGETRAIN_HOME", ft_home)
+            .env("HOME", &user)
+            .env("USERPROFILE", &user)
+            .env("FORGETRAIN_CODEX", ft_home.join("no-codex"))
+    }
+}
+
 fn git(dir: &Path, args: &[&str]) -> String {
     let out = Command::new("git").current_dir(dir).args(args).output().expect("git");
     assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
@@ -25,7 +46,7 @@ fn ft(dir: &Path, args: &[&str]) -> Output {
         .current_dir(dir)
         .args(args)
         .env_remove("FORGETRAIN_TOKEN")
-        .env("FORGETRAIN_HOME", home_for(dir))
+        .isolated(&home_for(dir))
         .env("FORGETRAIN_UPDATE_API", "http://127.0.0.1:9/no-update-checks-in-tests")
         // Never the real GitHub CLI or the developer's GitHub account.
         .env("FORGETRAIN_GH", home_for(dir).join("no-gh"))
@@ -42,7 +63,7 @@ fn ft_gh(dir: &Path, state: &Path, args: &[&str]) -> Output {
         .current_dir(dir)
         .args(args)
         .env_remove("FORGETRAIN_TOKEN")
-        .env("FORGETRAIN_HOME", home_for(dir))
+        .isolated(&home_for(dir))
         .env("FORGETRAIN_UPDATE_API", "http://127.0.0.1:9/no-update-checks-in-tests")
         .env("FORGETRAIN_GH", PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests").join("fixtures").join(name))
         .env("FAKE_GH_STATE", state)
@@ -738,7 +759,7 @@ fn mcp_server_speaks_json_rpc() {
     let r = setup(1, "");
     let mut child = Command::new(BIN)
         .current_dir(&r.root)
-        .env("FORGETRAIN_HOME", home_for(&r.root))
+        .isolated(&home_for(&r.root))
         .arg("mcp")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -1453,7 +1474,7 @@ fn update_installs_a_verified_release() {
     let run = |args: &[&str]| {
         Command::new(&bin)
             .args(args)
-            .env("FORGETRAIN_HOME", &home)
+            .isolated(&home)
             .env("FORGETRAIN_UPDATE_API", format!("{url}/latest.json"))
             .env("FORGETRAIN_DOWNLOAD_BASE", &url)
             .output()
@@ -2638,7 +2659,7 @@ fn server_logs_agent_accounts_in_from_the_dashboard_api() {
         .current_dir(&r.root)
         .args(["serve", "--detach", "--no-scheduler"])
         .env_remove("FORGETRAIN_TOKEN")
-        .env("FORGETRAIN_HOME", home_for(&r.root))
+        .isolated(&home_for(&r.root))
         .env("FORGETRAIN_UPDATE_API", "http://127.0.0.1:9/no-update-checks-in-tests")
         .env("PATH", path)
         .env("FAKE_LOGIN_STATE", state.path())
@@ -2727,4 +2748,87 @@ fn server_logs_agent_accounts_in_from_the_dashboard_api() {
     let providers = call("GET", "/api/providers", None).1;
     let agy = providers.as_array().unwrap().iter().find(|p| p["id"] == "antigravity").unwrap();
     assert!(agy["install_command"].as_str().unwrap().contains("antigravity.google/cli/install"), "{agy}");
+}
+
+#[test]
+fn current_codex_login_reports_live_usage_and_falls_back_to_sessions() {
+    let r = setup(1, "[server]\nbind = \"127.0.0.1:0\"\n");
+    let home = home_for(&r.root);
+    let codex = home.join("user").join(".codex");
+    std::fs::create_dir_all(codex.join("sessions")).unwrap();
+    std::fs::write(codex.join("auth.json"), "{}").unwrap();
+    std::fs::write(
+        codex.join("sessions").join("old.jsonl"),
+        "{\"timestamp\":\"2026-01-01T00:00:00Z\",\"payload\":{\"rate_limits\":{\"primary\":{\"used_percent\":70.0},\
+         \"secondary\":{\"used_percent\":33.0,\"resets_at\":4000000000}}}}\n",
+    )
+    .unwrap();
+    let limits = codex.join("fake-limits.json");
+    std::fs::write(
+        &limits,
+        "{\"id\":2,\"result\":{\"rateLimits\":{\"limitId\":\"codex\",\"planType\":\"plus\",\
+         \"primary\":{\"usedPercent\":4,\"windowDurationMins\":300,\"resetsAt\":4000000000},\
+         \"secondary\":{\"usedPercent\":17,\"windowDurationMins\":10080,\"resetsAt\":4000000000}},\
+         \"rateLimitsByLimitId\":{\"codex_x\":{\"limitId\":\"codex_x\",\"limitName\":\"Spark\",\
+         \"primary\":{\"usedPercent\":50,\"windowDurationMins\":10080}}}}}\n",
+    )
+    .unwrap();
+    let fixture = fixture_agent().with_file_name(if cfg!(windows) { "fake-codex.cmd" } else { "fake-codex.sh" });
+    let run = |args: &[&str]| {
+        let out = Command::new(BIN)
+            .current_dir(&r.root)
+            .args(args)
+            .env_remove("FORGETRAIN_TOKEN")
+            .isolated(&home)
+            .env("FORGETRAIN_CODEX", &fixture)
+            .env("FORGETRAIN_UPDATE_API", "http://127.0.0.1:9/no-update-checks-in-tests")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}: {}", text(&out));
+        String::from_utf8_lossy(&out.stdout).to_string()
+    };
+    let current = || {
+        let list: Value = serde_json::from_str(&run(&["account", "list", "--refresh", "--json"])).unwrap();
+        list.as_array().unwrap().iter().find(|a| a["name"] == "current-codex").expect("implicit account").clone()
+    };
+
+    // Without registering anything, the current login is listed with the app server's limits.
+    let a = current();
+    assert_eq!((a["implicit"].as_bool(), a["login_command"].as_str()), (Some(true), None), "{a}");
+    let u = &a["usage"];
+    assert_eq!((u["source"].as_str(), u["plan"].as_str()), (Some("live"), Some("plus")), "{u}");
+    assert_eq!(u["five_hour"]["used_pct"], 4.0, "{u}");
+    assert_eq!(u["weekly"]["used_pct"], 17.0, "{u}");
+    assert_eq!((u["models"][0]["model"].as_str(), u["models"][0]["used_pct"].as_f64()), (Some("Spark"), Some(50.0)));
+    assert!(u["note"].is_null() && u["checked_at"].is_string(), "{u}");
+
+    // The server lists it too and checks it on request.
+    run(&["serve", "--detach", "--no-scheduler"]);
+    struct Guard(PathBuf);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            ft(&self.0, &["stop", "--all"]);
+        }
+    }
+    let _guard = Guard(r.root.clone());
+    let url = server_url(&r.root);
+    let (code, body) = http(&url, "POST", "/api/accounts/current-codex/refresh", None, Some("{}"));
+    assert_eq!(code, 200, "{body}");
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["usage"]["weekly"]["used_pct"], 17.0, "{body}");
+    let (code, body) = http(&url, "GET", "/api/accounts", None, None);
+    assert!(code == 200 && body.contains("current-codex"), "{body}");
+    run(&["stop", "--all"]);
+
+    // When the app server fails, recent live figures are kept and say why they are not new.
+    std::fs::remove_file(&limits).unwrap();
+    let u = current()["usage"].clone();
+    assert_eq!((u["source"].as_str(), u["weekly"]["used_pct"].as_f64()), (Some("live"), Some(17.0)), "{u}");
+    assert!(u["note"].as_str().unwrap().contains("live check failed"), "{u}");
+
+    // Without any, the last session's figures are shown with their age.
+    std::fs::remove_file(home.join("accounts.sqlite3")).unwrap();
+    let u = current()["usage"].clone();
+    assert_eq!((u["source"].as_str(), u["data_at"].as_str()), (Some("session"), Some("2026-01-01T00:00:00Z")), "{u}");
+    assert_eq!(u["weekly"]["used_pct"], 33.0, "{u}");
+    assert!(u["note"].as_str().unwrap().contains("live check failed"), "{u}");
 }

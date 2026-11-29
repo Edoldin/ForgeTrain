@@ -8,6 +8,13 @@ configuration keys but existing `ForgeTrain.toml` files keep working.
 Makes the pipeline work for large projects (slow test suites, remote-first workflows) without workarounds.
 
 ### Added
+- **Live usage without spending tokens**: Codex limits come from `codex app-server`
+  (`account/rateLimits/read`, what `/status` shows), falling back to the last session's figures with their
+  age; Grok's from `grok usage --json` when available. The logins the installed CLIs already have appear as
+  *Current login* accounts (`current-<provider>`) and are used in account picking without
+  `forgetrain account add`. Usage bars per model (provider windows, else ForgeTrain's ledger), a periodic
+  background check (`accounts.usage_refresh_minutes`, default 5) and after every run, a *refresh* button
+  per account, and a **Usage** button in the top bar showing the fullest window.
 - **Antigravity CLI** (`provider = "antigravity"`, binary `agy`), the replacement of Gemini CLI for personal
   Google accounts: headless runs with JSON output, token counting, usage-limit and no-change handling,
   several accounts, API key accounts (`GEMINI_API_KEY`) and an *Install* button.

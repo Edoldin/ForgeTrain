@@ -72,8 +72,9 @@ ForgeTrain [do that](#landing).
 To start the server automatically when you log in: `forgetrain service install`.
 
 The dashboard's **Work** tab shows the tasks, epics, integration trains and recent activity. All
-configuration is in its **Options** tab (`#options`): agent accounts, agent CLIs, server status and
-updates, and the project and server settings.
+configuration is in its **Options** tab (`#options`): AI providers and usage (agent accounts and CLIs),
+server status and updates, and the project and server settings. The **Usage** button in the top bar shows
+the fullest usage window (e.g. *Claude 68% wk*) and opens `#options/usage`.
 
 **One server for all your repositories.** Run `forgetrain serve --detach` in another repository and it
 joins the server that is already running, under the same address. Every repository keeps its own
@@ -103,16 +104,22 @@ An optional agent skill describing the workflow is in [`skills/forgetrain/SKILL.
 
 | provider | CLI | cost | usage shown |
 |---|---|---|---|
-| `claude` | Claude Code | subscription or API key | live: 5-hour and weekly windows |
-| `codex` | Codex | ChatGPT plan or API key | live: 5-hour and weekly windows |
+| `claude` | Claude Code | subscription or API key | live: 5-hour, weekly and per-model windows |
+| `codex` | Codex | ChatGPT plan or API key | live: 5-hour, weekly and per-model limits |
 | `gemini` | Gemini CLI | API key (no longer serves free personal accounts: use `antigravity`) | tokens counted by ForgeTrain |
 | `antigravity` | Antigravity CLI (`agy`) | free Individual plan with a Google account (weekly limits), or a Gemini API key | tokens counted by ForgeTrain |
-| `grok` | Grok Build (xAI) | free tier with an account, or API key | tokens counted by ForgeTrain |
+| `grok` | Grok Build (xAI) | free tier with an account, or API key | live plan limit when `grok usage` reports it, else tokens counted by ForgeTrain |
 | `opencode` | OpenCode | **free models, no account needed** | tokens counted by ForgeTrain |
 
 `forgetrain provider list` shows which are installed. `forgetrain provider install opencode` (or the
 **Install** button under *Agent CLIs* in the dashboard's *Options* tab) installs one. With `provider = "opencode"` and no
 `model`, ForgeTrain picks one of OpenCode's free models.
+
+**Current logins.** Every installed CLI that is already logged in on this computer is an account without
+adding anything: `current-claude`, `current-codex`... (*Current login* in the dashboard). It shows its
+usage and takes part in picking the account of each run. You can disable it or give it a weekly allowance
+like any other; it cannot be removed, and registering it (`--current`) replaces its row. (With
+`ANTHROPIC_API_KEY` set, Claude Code does not use its login, so there is no `current-claude`.)
 
 **Several accounts per provider.** If you have more than one subscription (two Claude Max accounts, a
 personal and a work ChatGPT plan...), add them all. Each run uses the account with the most usage left:
@@ -120,19 +127,38 @@ personal and a work ChatGPT plan...), add them all. Each run uses the account wi
 ```sh
 forgetrain account add work --provider claude      # own login directory (CLAUDE_CONFIG_DIR)
 forgetrain account login work                      # log it in once
-forgetrain account add main --provider claude --current   # the login this computer already has
+forgetrain account add main --provider claude --current   # optional: name the current login
 forgetrain account add keyed --provider grok --api-key-env XAI_API_KEY --weekly-limit 2000000
 forgetrain account add google --provider antigravity      # own agy configuration directory
 forgetrain account add gkey --provider antigravity --api-key-env GEMINI_API_KEY
 forgetrain account list                            # 5-hour / weekly usage of each account
 ```
 
-Claude and Codex report their own 5-hour and weekly usage. For the others, set a weekly token allowance;
-ForgeTrain counts the tokens of every run against it. When an agent hits a usage limit, its account is
+When a provider does not report usage, set a weekly token allowance; ForgeTrain counts the tokens of every
+run against it, and shows them by model. When an agent hits a usage limit, its account is
 paused until the window resets and the task is requeued on another account. When every account is out of
 usage, tasks wait in `ready`. Accounts belong to the user, so every repository served by the server
-shares them. Without any account, each CLI uses its current login as before. The dashboard shows them under
-*Agent accounts* in its *Options* tab, where you can also add, pause, remove and log them in.
+shares them. When no account of a provider is enabled, its CLI runs as it would on its own. The dashboard
+shows them under *AI providers & usage* in its *Options* tab, where you can also add, pause, remove and log
+them in.
+
+**How usage is read.** Checking usage never spends model tokens: no prompt is sent. ForgeTrain only reads
+local files, asks the CLIs' own status interfaces and calls usage endpoints.
+
+| provider | how | fallback |
+|---|---|---|
+| `claude` | the OAuth usage endpoint behind `/usage` (`api.anthropic.com/api/oauth/usage`), with the token of the account's `.credentials.json`: 5-hour, weekly and `seven_day_<model>` windows | recent live figures, then the ledger |
+| `codex` | `codex app-server` (JSON-RPC over stdio), method `account/rateLimits/read`, what `/status` shows: primary and secondary windows, plus the limits of single models | the rate limits in the newest `sessions/**/*.jsonl`, shown as *from last session 3h ago* |
+| `grok` | `grok usage --json`, when the CLI can report the plan limit | the ledger |
+| `antigravity`, `gemini` | nothing: their CLIs only show quota inside the interactive screen | the ledger |
+
+The *ledger* is ForgeTrain's own count of tokens per run and model over 7 days, compared with the weekly
+allowance if there is one; it does not see usage outside ForgeTrain. API key accounts always use it.
+The server checks every account in the background (`accounts.usage_refresh_minutes`, default 5; 0 turns
+it off) and again after each of its runs. Answers are cached for about 2 minutes; *refresh* on an account
+(or `forgetrain account list --refresh`) checks at once. `FORGETRAIN_CODEX` overrides the Codex CLI used
+for the check. On macOS, Claude Code keeps its login in the keychain, which ForgeTrain does not read: its
+current login is listed, without live figures.
 
 **Log in from the dashboard.** No terminal on the server is needed, so it works from a phone (for example
 over Tailscale). *Add account* with a new login, or *Log in through the web* on an account that
@@ -578,6 +604,9 @@ avoid_overlap = true                 # run other tasks before one touching the s
 bind = "127.0.0.1:7878"               # used by the repository that starts the server; others join it
 token = ""                           # required for non-loopback binds; or env FORGETRAIN_TOKEN
 poll_seconds = 5
+
+[accounts]
+usage_refresh_minutes = 5            # background check of agent usage (spends no tokens); 0 = off
 ```
 
 **Checks per stage.** Task checks run in every task worktree; train checks run once per integration
@@ -645,7 +674,7 @@ All endpoints are JSON. Send `Authorization: Bearer <token>` when a token is con
 | | |
 |---|---|
 | `GET /api/status` | Counts, running tasks, config summary |
-| `GET /api/settings` | Editable settings of the project (`values`, keyed `table.key`: `project.max_parallel`, `project.keep_worktrees`, `agent.provider`, `agent.model`, `agent.permissions`, `agent.timeout_minutes`, `agent.max_budget_usd`, `agent.daily_budget_usd`, `agent.default_execution`, `agent.cloud_environment`, `integration.batch_size`, `integration.auto_train`, `integration.isolation`, `integration.chain`, `integration.land`, `integration.auto_merge`, `integration.union_files` (a list), `integration.conflict_repair`, `integration.repair_model`, `integration.repair_budget_usd`, `validation.flaky_retries`, `scheduler.avoid_overlap`, `server.poll_seconds`) and the allowed `options` of enumerations |
+| `GET /api/settings` | Editable settings of the project (`values`, keyed `table.key`: `project.max_parallel`, `project.keep_worktrees`, `agent.provider`, `agent.model`, `agent.permissions`, `agent.timeout_minutes`, `agent.max_budget_usd`, `agent.daily_budget_usd`, `agent.default_execution`, `agent.cloud_environment`, `integration.batch_size`, `integration.auto_train`, `integration.isolation`, `integration.chain`, `integration.land`, `integration.auto_merge`, `integration.union_files` (a list), `integration.conflict_repair`, `integration.repair_model`, `integration.repair_budget_usd`, `validation.flaky_retries`, `scheduler.avoid_overlap`, `server.poll_seconds`, `accounts.usage_refresh_minutes`) and the allowed `options` of enumerations |
 | `POST /api/settings` `{"project.max_parallel": 3, ...}` | Change any of those settings: validated (400 if invalid), written to `ForgeTrain.toml` keeping comments, and applied by reloading the project; its running tasks are requeued |
 | `GET /api/tasks[?status=S]`, `POST /api/tasks` `{title, description, ready, parent_id?, depends_on?, execution?}` | List (with `parent_id`, `depends_on`, `execution`, `execution_reason`, `ran_on`, `ran_reason`; epics add `derived_status`, `progress`) / add |
 | `GET /api/tasks/{id}`, `GET /api/tasks/{id}/log` | Details + events / log text |
@@ -662,7 +691,8 @@ All endpoints are JSON. Send `Authorization: Bearer <token>` when a token is con
 | `GET /api/update[?refresh=1]`, `POST /api/update` | Latest release (`current`, `latest`, `available`, `supported`, `release_url`, `checked_at`, `error`) / install it and restart the server |
 | `POST /api/hub/restart` | Restart the server |
 | `GET /api/system` | Server resources: `hostname`, `os`, `cpu` (`count`, `usage_percent`, `load_average`, null on Windows), `memory` and `swap`, `server` (`version`, `uptime_seconds`, own `memory`), `projects` (`disk` `total`/`free` of the repository's volume, `worktrees_bytes`, measured in the background at most once a minute and null until the first result) and `agents` (processes, `cpu_percent` of the machine and `memory` of each running task's process tree). Sizes in bytes |
-| `GET /api/accounts[?refresh=1]`, `POST /api/accounts` `{name, provider, mode, api_key?, weekly_limit?}` | Agent accounts with usage / add |
+| `GET /api/accounts[?refresh=1]`, `POST /api/accounts` `{name, provider, mode, api_key?, weekly_limit?}` | Agent accounts, including current logins (`implicit`), with cached usage (`refresh=1`: check now) / add. `usage`: `source` (`live`, `session`, `local`, `none`), `five_hour`, `weekly`, `models` (per-model windows), `model_tokens` (ledger by model), `data_at`, `checked_at` |
+| `POST /api/accounts/{id}/refresh` | Check one account's usage now |
 | `POST /api/accounts/{id}` `{enabled?, weekly_limit?}`, `DELETE /api/accounts/{id}` | Change / remove an account |
 | `POST /api/accounts/{id}/login` `{timeout_secs?}`, `GET /api/accounts/{id}/login`, `DELETE /api/accounts/{id}/login` | Start a web login / poll it (`status`: `running`, `succeeded`, `failed`, `cancelled` or `timed_out`; `url`, `code`, `needs_input`, redacted `output`, `error`, `expires_in_secs`) / cancel. Accounts have `web_login` (possible) and `logging_in` |
 | `POST /api/accounts/{id}/login/input` `{text}` | Pass the code the login page shows to the CLI |

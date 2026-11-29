@@ -6,16 +6,19 @@
 //!
 //! Each account is a separate configuration directory for its CLI (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`,
 //! `GEMINI_CLI_HOME`, `GROK_HOME`, Antigravity's `--gemini_dir`) or an API key (`XAI_API_KEY`...).
-//! Usage comes from the provider when it exposes it (Claude: OAuth usage endpoint; Codex: rate limits
-//! recorded in its session files) and otherwise from ForgeTrain's own ledger of tokens per run,
-//! compared with a weekly limit set by the user.
+//! The login a CLI already has on this computer is an account too (`current-<provider>`), without
+//! registering it.
+//!
+//! Usage comes from the provider when it exposes it (see `usage`) and otherwise from ForgeTrain's own
+//! ledger of tokens per run, compared with a weekly limit set by the user.
 
+use crate::usage;
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
@@ -28,6 +31,12 @@ const FILE_KEY_PROVIDERS: &[&str] = &["antigravity", "grok"];
 
 /// How often live usage is fetched again for an account.
 const LIVE_TTL_SECS: i64 = 120;
+
+/// Live data kept when a later check fails, for at most this long.
+const KEEP_LIVE_SECS: i64 = 6 * 3600;
+
+/// Id and name prefix of the accounts standing for a CLI's current login on this computer.
+const CURRENT: &str = "current-";
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Account {
@@ -46,6 +55,8 @@ pub struct Account {
     pub blocked_until: Option<String>,
     pub blocked_reason: Option<String>,
     pub created_at: String,
+    /// The CLI's current login on this computer, usable without registering it.
+    pub implicit: bool,
 }
 
 /// One usage window reported by the provider.
@@ -53,14 +64,44 @@ pub struct Account {
 pub struct Window {
     pub used_pct: f64,
     pub resets_at: Option<String>,
+    /// Length of the window, when the provider says.
+    pub minutes: Option<i64>,
+}
+
+/// A usage window the provider reports for one model.
+#[derive(Debug, Clone, Serialize)]
+pub struct ModelWindow {
+    pub model: String,
+    #[serde(flatten)]
+    pub window: Window,
+}
+
+/// What ForgeTrain's runs of one model took from an account in the last 7 days.
+#[derive(Debug, Clone, Serialize)]
+pub struct ModelTokens {
+    /// Empty: the CLI's default model.
+    pub model: String,
+    pub tokens: i64,
+    pub cost: f64,
+    pub runs: i64,
+    /// Percent of the weekly allowance, or of all tokens without one.
+    pub used_pct: Option<f64>,
+    pub of_allowance: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Default)]
 pub struct Usage {
-    /// "live" (reported by the provider), "local" (ForgeTrain's ledger vs weekly_limit) or "none".
+    /// "live" (reported by the provider), "session" (recorded by the CLI's last session), "local"
+    /// (ForgeTrain's ledger vs weekly_limit) or "none".
     pub source: String,
     pub five_hour: Option<Window>,
     pub weekly: Option<Window>,
+    /// Windows of single models, as reported by the provider.
+    pub models: Vec<ModelWindow>,
+    /// ForgeTrain's own ledger by model.
+    pub model_tokens: Vec<ModelTokens>,
+    /// When the provider's figures were produced.
+    pub data_at: Option<String>,
     /// Tokens ForgeTrain recorded for this account in the last 7 days.
     pub tokens_7d: i64,
     pub cost_7d: f64,
@@ -72,7 +113,19 @@ pub struct Usage {
     pub status: String,
     pub note: Option<String>,
     pub plan: Option<String>,
+    /// When usage was last checked.
     pub checked_at: Option<String>,
+}
+
+/// How fresh live usage must be.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Fetch {
+    /// Check again when the cached data is older than a couple of minutes.
+    Stale,
+    /// Check again now.
+    Now,
+    /// Answer from the cache at once; check again in the background when it is old.
+    Background,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -88,7 +141,7 @@ pub struct AccountView {
 
 /// The account chosen for a run.
 pub enum Pick {
-    /// No account configured for this provider: use the CLI's default login.
+    /// No account of this provider: use the CLI's default login.
     Default,
     Chosen(Box<(Account, Usage)>),
     /// Accounts exist but none has usage left.
@@ -122,9 +175,25 @@ impl Drop for RunGuard {
     }
 }
 
+/// Checks the usage of an account once dropped: after a run that leaves no ledger entry.
+pub struct CheckAfter(pub Account);
+
+impl Drop for CheckAfter {
+    fn drop(&mut self) {
+        if let Ok(store) = Accounts::open_default() {
+            store.check_in_background(&self.0);
+        }
+    }
+}
+
 pub struct Accounts {
     path: PathBuf,
+    /// Providers whose current login counts as an account.
+    current: Vec<String>,
 }
+
+/// Accounts being checked in the background.
+static CHECKING: Mutex<Option<HashSet<(PathBuf, String)>>> = Mutex::new(None);
 
 fn now() -> String {
     Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
@@ -150,6 +219,7 @@ fn row(r: &rusqlite::Row) -> rusqlite::Result<Account> {
         blocked_until: r.get(7)?,
         blocked_reason: r.get(8)?,
         created_at: r.get(9)?,
+        implicit: false,
     })
 }
 
@@ -168,16 +238,20 @@ pub struct NewAccount {
 }
 
 impl Accounts {
+    /// The user's accounts, including the logins the installed CLIs already have.
     pub fn open_default() -> Result<Self> {
-        Self::open(&crate::server::hub_dir().join("accounts.sqlite3"))
+        let mut a = Self::open(&crate::server::hub_dir().join("accounts.sqlite3"))?;
+        a.current = ACCOUNT_PROVIDERS.iter().filter(|p| has_current_login(p)).map(|p| p.to_string()).collect();
+        Ok(a)
     }
 
     pub fn open(path: &Path) -> Result<Self> {
         if let Some(d) = path.parent() {
             std::fs::create_dir_all(d)?;
         }
-        let a = Accounts { path: path.to_path_buf() };
-        a.conn()?.execute_batch(
+        let a = Accounts { path: path.to_path_buf(), current: vec![] };
+        let c = a.conn()?;
+        c.execute_batch(
             "CREATE TABLE IF NOT EXISTS accounts (
                 id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, provider TEXT NOT NULL, home TEXT,
                 api_key TEXT, weekly_limit INTEGER, enabled INTEGER NOT NULL DEFAULT 1,
@@ -187,6 +261,13 @@ impl Accounts {
                 project TEXT, task TEXT, tokens INTEGER NOT NULL DEFAULT 0, cost REAL NOT NULL DEFAULT 0);
              CREATE INDEX IF NOT EXISTS usage_account_at ON usage(account, at);",
         )?;
+        if c.prepare("SELECT model FROM usage LIMIT 0").is_err() {
+            // Another process may add the column at the same time.
+            let added = c.execute("ALTER TABLE usage ADD COLUMN model TEXT", []);
+            if c.prepare("SELECT model FROM usage LIMIT 0").is_err() {
+                added.context("adding the model column to the usage ledger")?;
+            }
+        }
         restrict_permissions(path);
         Ok(a)
     }
@@ -197,18 +278,41 @@ impl Accounts {
         Ok(c)
     }
 
+    /// Registered accounts, then the current logins of this computer that none of them covers.
     pub fn list(&self) -> Result<Vec<Account>> {
         let c = self.conn()?;
         let mut st = c.prepare(&format!("SELECT {COLS} FROM accounts ORDER BY provider, created_at"))?;
-        Ok(st.query_map([], row)?.map(|a| a.map(|a| self.with_key_file(a))).collect::<rusqlite::Result<_>>()?)
+        let rows: Vec<Account> = st.query_map([], row)?.collect::<rusqlite::Result<_>>()?;
+        // Rows of current logins only keep their state.
+        let (state, registered): (Vec<_>, Vec<_>) = rows.into_iter().partition(|a| a.id.starts_with(CURRENT));
+        let mut list: Vec<Account> = registered.into_iter().map(|a| self.with_key_file(a)).collect();
+        for provider in &self.current {
+            let login = current_login(provider);
+            let covered = list.iter().any(|a| {
+                a.provider == *provider && !a.has_api_key && (a.home.is_none() || config_dir(a) == config_dir(&login))
+            });
+            if !covered {
+                let saved = state.iter().find(|s| s.id == login.id).cloned();
+                list.push(saved.map_or(login, |s| Account { implicit: true, ..s }));
+            }
+        }
+        list.sort_by(|a, b| a.provider.cmp(&b.provider));
+        Ok(list)
     }
 
     pub fn get(&self, key: &str) -> Result<Account> {
-        let c = self.conn()?;
-        c.query_row(&format!("SELECT {COLS} FROM accounts WHERE id=?1 OR name=?1"), [key], row)
-            .optional()?
-            .map(|a| self.with_key_file(a))
-            .with_context(|| format!("no account '{key}'"))
+        self.list()?.into_iter().find(|a| a.id == key || a.name == key).with_context(|| format!("no account '{key}'"))
+    }
+
+    /// Give a current login a row to keep its state in.
+    fn keep_state(&self, id: &str) -> Result<()> {
+        if let Some(provider) = id.strip_prefix(CURRENT) {
+            self.conn()?.execute(
+                "INSERT OR IGNORE INTO accounts (id,name,provider,enabled,created_at) VALUES (?1,?1,?2,1,?3)",
+                params![id, provider, now()],
+            )?;
+        }
+        Ok(())
     }
 
     fn key_file(&self, id: &str) -> PathBuf {
@@ -239,6 +343,9 @@ impl Accounts {
         let name = new.name.trim();
         if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')) {
             bail!("account name must use letters, digits, '-', '_' or '.'");
+        }
+        if name.starts_with(CURRENT) {
+            bail!("account names starting with '{CURRENT}' stand for the current logins of this computer");
         }
         if !ACCOUNT_PROVIDERS.contains(&new.provider.as_str()) {
             bail!("provider '{}' does not support accounts (expected {})", new.provider, ACCOUNT_PROVIDERS.join(", "));
@@ -291,6 +398,7 @@ impl Accounts {
 
     pub fn update(&self, key: &str, enabled: Option<bool>, weekly_limit: Option<Option<i64>>) -> Result<Account> {
         let a = self.get(key)?;
+        self.keep_state(&a.id)?;
         let c = self.conn()?;
         if let Some(e) = enabled {
             c.execute("UPDATE accounts SET enabled=?2 WHERE id=?1", params![a.id, e as i64])?;
@@ -303,6 +411,9 @@ impl Accounts {
 
     pub fn remove(&self, key: &str) -> Result<Account> {
         let a = self.get(key)?;
+        if a.implicit {
+            bail!("'{}' is the current login of this computer, not a registered account; disable it instead", a.name);
+        }
         self.conn()?.execute("DELETE FROM accounts WHERE id=?1", [&a.id])?;
         let _ = std::fs::remove_file(self.key_file(&a.id));
         Ok(a)
@@ -310,6 +421,7 @@ impl Accounts {
 
     /// Do not use this account until `until` (it hit a usage limit).
     pub fn block(&self, id: &str, until: DateTime<Utc>, reason: &str) -> Result<()> {
+        self.keep_state(id)?;
         self.conn()?.execute(
             "UPDATE accounts SET blocked_until=?2, blocked_reason=?3, live_at=NULL WHERE id=?1",
             params![id, until.to_rfc3339_opts(chrono::SecondsFormat::Secs, true), reason],
@@ -317,61 +429,142 @@ impl Accounts {
         Ok(())
     }
 
-    pub fn record(&self, id: &str, project: &str, task: &str, tokens: u64, cost: f64) -> Result<()> {
+    pub fn record(&self, id: &str, project: &str, task: &str, model: &str, tokens: u64, cost: f64) -> Result<()> {
+        self.keep_state(id)?;
         self.conn()?.execute(
-            "INSERT INTO usage (account,at,project,task,tokens,cost) VALUES (?1,?2,?3,?4,?5,?6)",
-            params![id, now(), project, task, tokens as i64, cost],
+            "INSERT INTO usage (account,at,project,task,model,tokens,cost) VALUES (?1,?2,?3,?4,?5,?6,?7)",
+            params![id, now(), project, task, model, tokens as i64, cost],
         )?;
         // Live data is stale after a run.
         self.conn()?.execute("UPDATE accounts SET live_at=NULL WHERE id=?1", [id])?;
         Ok(())
     }
 
-    fn ledger(&self, id: &str) -> Result<(i64, f64, i64)> {
+    fn ledger(&self, id: &str, weekly_limit: Option<i64>) -> Result<Vec<ModelTokens>> {
         let since = (Utc::now() - ChronoDuration::days(7)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-        Ok(self.conn()?.query_row(
-            "SELECT COALESCE(SUM(tokens),0), COALESCE(SUM(cost),0), COUNT(*) FROM usage WHERE account=?1 AND at>=?2",
-            params![id, since],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )?)
+        let c = self.conn()?;
+        let mut st = c.prepare(
+            "SELECT COALESCE(model,''), SUM(tokens), SUM(cost), COUNT(*) FROM usage
+             WHERE account=?1 AND at>=?2 GROUP BY 1 ORDER BY 2 DESC, 1",
+        )?;
+        let mut list: Vec<ModelTokens> = st
+            .query_map(params![id, since], |r| {
+                Ok(ModelTokens {
+                    model: r.get(0)?,
+                    tokens: r.get(1)?,
+                    cost: r.get(2)?,
+                    runs: r.get(3)?,
+                    used_pct: None,
+                    of_allowance: false,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        let limit = weekly_limit.filter(|l| *l > 0);
+        let whole = limit.unwrap_or_else(|| list.iter().map(|m| m.tokens).sum());
+        for m in &mut list {
+            m.of_allowance = limit.is_some();
+            m.used_pct = (whole > 0).then(|| (m.tokens as f64 * 100.0 / whole as f64).min(100.0));
+        }
+        Ok(list)
     }
 
     /// Usage of an account. Live data is cached for a couple of minutes unless `force`.
     pub fn usage(&self, a: &Account, force: bool) -> Result<Usage> {
-        let (tokens_7d, cost_7d, runs_7d) = self.ledger(&a.id)?;
+        self.usage_with(a, if force { Fetch::Now } else { Fetch::Stale })
+    }
+
+    fn cached_live(&self, id: &str) -> Result<(Value, Option<String>)> {
+        let row: Option<(Option<String>, Option<String>)> = self
+            .conn()?
+            .query_row("SELECT live, live_at FROM accounts WHERE id=?1", [id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?;
+        let (live, at) = row.unwrap_or_default();
+        Ok((live.and_then(|l| serde_json::from_str(&l).ok()).unwrap_or(Value::Null), at))
+    }
+
+    /// Ask the provider for the account's usage and cache the answer.
+    fn check_live(&self, a: &Account) -> Result<(Value, Option<String>)> {
+        let new = usage::fetch(a).unwrap_or_else(|e| json!({ "error": format!("{e:#}") }));
+        let (old, _) = self.cached_live(&a.id)?;
+        let live = keep_recent(old, new);
+        self.keep_state(&a.id)?;
+        let at = now();
+        self.conn()?
+            .execute("UPDATE accounts SET live=?2, live_at=?3 WHERE id=?1", params![a.id, live.to_string(), at])?;
+        Ok((live, Some(at)))
+    }
+
+    /// Check the account's usage on another thread, unless that is already happening.
+    pub fn check_in_background(&self, a: &Account) {
+        let key = (self.path.clone(), a.id.clone());
+        if !CHECKING.lock().unwrap().get_or_insert_with(HashSet::new).insert(key.clone()) {
+            return;
+        }
+        let (store, a) = (Accounts { path: self.path.clone(), current: self.current.clone() }, a.clone());
+        std::thread::spawn(move || {
+            if usage::supports_live(&a.provider)
+                && login_ready(&a)
+                && let Err(e) = store.check_live(&a)
+            {
+                eprintln!("[forgetrain] could not check the usage of account '{}': {e:#}", a.name);
+            }
+            if let Some(s) = CHECKING.lock().unwrap().as_mut() {
+                s.remove(&key);
+            }
+        });
+    }
+
+    /// Check the usage of every account now.
+    pub fn refresh_all(&self) -> Result<()> {
+        for a in self.list()? {
+            self.usage(&a, true)?;
+        }
+        Ok(())
+    }
+
+    fn usage_with(&self, a: &Account, fetch: Fetch) -> Result<Usage> {
+        let model_tokens = self.ledger(&a.id, a.weekly_limit)?;
+        let tokens_7d = model_tokens.iter().map(|m| m.tokens).sum();
+        // An empty float sum is -0.0.
+        let cost_7d = model_tokens.iter().fold(0.0, |sum, m| sum + m.cost);
+        let runs_7d = model_tokens.iter().map(|m| m.runs).sum();
         let ready = login_ready(a);
-        let mut u = Usage { tokens_7d, cost_7d, runs_7d, ready, source: "none".into(), ..Default::default() };
-        if supports_live(&a.provider) && ready {
-            let c = self.conn()?;
-            let cached: Option<(Option<String>, Option<String>)> = c
-                .query_row("SELECT live, live_at FROM accounts WHERE id=?1", [&a.id], |r| Ok((r.get(0)?, r.get(1)?)))
-                .optional()?;
-            let fresh = cached
-                .as_ref()
-                .and_then(|(_, at)| at.as_deref().and_then(parse_time))
-                .is_some_and(|t| (Utc::now() - t).num_seconds() < LIVE_TTL_SECS);
-            let live: Value = if fresh && !force {
-                cached.and_then(|(l, _)| l).and_then(|l| serde_json::from_str(&l).ok()).unwrap_or(Value::Null)
-            } else {
-                let v = fetch_live(a).unwrap_or_else(|e| json!({ "error": format!("{e:#}") }));
-                c.execute("UPDATE accounts SET live=?2, live_at=?3 WHERE id=?1", params![a.id, v.to_string(), now()])?;
-                v
-            };
-            u.checked_at = Some(now());
-            if let Some(err) = live.get("error").and_then(Value::as_str) {
-                u.note = Some(err.to_string());
-            } else if !live.is_null() {
-                u.source = "live".into();
-                u.five_hour = window(&live["five_hour"]);
-                u.weekly = window(&live["weekly"]);
+        let mut u =
+            Usage { tokens_7d, cost_7d, runs_7d, model_tokens, ready, source: "none".into(), ..Default::default() };
+        if usage::supports_live(&a.provider) && ready {
+            let (mut live, mut at) = self.cached_live(&a.id)?;
+            let fresh =
+                at.as_deref().and_then(parse_time).is_some_and(|t| (Utc::now() - t).num_seconds() < LIVE_TTL_SECS);
+            match fetch {
+                Fetch::Now => (live, at) = self.check_live(a)?,
+                Fetch::Stale if !fresh => (live, at) = self.check_live(a)?,
+                Fetch::Background if !fresh => self.check_in_background(a),
+                _ => {}
+            }
+            u.checked_at = at;
+            u.note = live["error"].as_str().map(str::to_string);
+            u.five_hour = window(&live["five_hour"]);
+            u.weekly = window(&live["weekly"]);
+            u.models = live["models"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|m| Some(ModelWindow { model: m["model"].as_str()?.into(), window: window(m)? }))
+                .collect();
+            if u.five_hour.is_some() || u.weekly.is_some() || !u.models.is_empty() {
+                u.source = live["source"].as_str().unwrap_or("live").into();
+                u.data_at = live["data_at"].as_str().map(str::to_string).or_else(|| u.checked_at.clone());
                 u.plan = live["plan"].as_str().map(str::to_string);
             }
+        } else {
+            u.checked_at = Some(now());
         }
-        if u.source != "live"
+        if u.source == "none"
             && let Some(limit) = a.weekly_limit.filter(|l| *l > 0)
         {
             u.source = "local".into();
-            u.weekly = Some(Window { used_pct: (tokens_7d as f64 * 100.0 / limit as f64).min(100.0), resets_at: None });
+            let used_pct = (tokens_7d as f64 * 100.0 / limit as f64).min(100.0);
+            u.weekly = Some(Window { used_pct, ..Default::default() });
         }
         let used = [u.five_hour.as_ref(), u.weekly.as_ref()]
             .into_iter()
@@ -397,6 +590,15 @@ impl Accounts {
 
     /// The enabled account of `provider` with the most usage left.
     pub fn pick(&self, provider: &str) -> Result<Pick> {
+        self.pick_with(provider, Fetch::Stale)
+    }
+
+    /// `pick` from cached usage, for status displays: it never waits for a provider.
+    pub fn pick_cached(&self, provider: &str) -> Result<Pick> {
+        self.pick_with(provider, Fetch::Background)
+    }
+
+    fn pick_with(&self, provider: &str, fetch: Fetch) -> Result<Pick> {
         let accounts: Vec<Account> = self.for_provider(provider)?.into_iter().filter(|a| a.enabled).collect();
         if accounts.is_empty() {
             return Ok(Pick::Default);
@@ -404,7 +606,7 @@ impl Accounts {
         let mut best: Option<(f64, Account, Usage)> = None;
         let mut why = vec![];
         for a in accounts {
-            let u = self.usage(&a, false)?;
+            let u = self.usage_with(&a, fetch)?;
             if u.status != "available" {
                 why.push(format!("{}: {}", a.name, u.status));
                 continue;
@@ -422,25 +624,55 @@ impl Accounts {
     }
 
     pub fn views(&self, force: bool) -> Result<Vec<AccountView>> {
-        self.list()?
-            .into_iter()
-            .map(|a| {
-                let usage = self.usage(&a, force)?;
-                Ok(AccountView {
-                    login_command: login_command(&a),
-                    web_login: crate::login::supported(&a),
-                    running: running(&a.id),
-                    account: a,
-                    usage,
-                })
-            })
-            .collect()
+        self.list()?.into_iter().map(|a| self.view(a, if force { Fetch::Now } else { Fetch::Stale })).collect()
+    }
+
+    /// The views from cached usage, never waiting for a provider.
+    pub fn cached_views(&self) -> Result<Vec<AccountView>> {
+        self.list()?.into_iter().map(|a| self.view(a, Fetch::Background)).collect()
+    }
+
+    /// One account with its usage checked now.
+    pub fn refreshed_view(&self, key: &str) -> Result<AccountView> {
+        self.view(self.get(key)?, Fetch::Now)
+    }
+
+    fn view(&self, a: Account, fetch: Fetch) -> Result<AccountView> {
+        let usage = self.usage_with(&a, fetch)?;
+        Ok(AccountView {
+            login_command: login_command(&a).filter(|_| !a.implicit),
+            web_login: !a.implicit && crate::login::supported(&a),
+            running: running(&a.id),
+            account: a,
+            usage,
+        })
+    }
+}
+
+/// The cached answer after a check: a failed one keeps the recent live figures, with its error.
+fn keep_recent(old: Value, new: Value) -> Value {
+    let recent =
+        old["data_at"].as_str().and_then(parse_time).is_some_and(|t| (Utc::now() - t).num_seconds() < KEEP_LIVE_SECS);
+    // A session record no newer than the live data we have is no improvement on it.
+    let older = new["source"] != "live"
+        && new["data_at"].as_str().and_then(parse_time) <= old["data_at"].as_str().and_then(parse_time);
+    match new["error"].clone() {
+        Value::String(e) if recent && old["source"] == "live" && older => {
+            let mut kept = old;
+            kept["error"] = e.into();
+            kept
+        }
+        _ => new,
     }
 }
 
 fn window(v: &Value) -> Option<Window> {
     let used = v.get("used_pct").and_then(Value::as_f64)?;
-    Some(Window { used_pct: used, resets_at: v.get("resets_at").and_then(Value::as_str).map(str::to_string) })
+    Some(Window {
+        used_pct: used,
+        resets_at: v.get("resets_at").and_then(Value::as_str).map(str::to_string),
+        minutes: v.get("minutes").and_then(Value::as_i64),
+    })
 }
 
 #[cfg(unix)]
@@ -451,10 +683,6 @@ fn restrict_permissions(path: &Path) {
 
 #[cfg(not(unix))]
 fn restrict_permissions(_path: &Path) {}
-
-fn supports_live(provider: &str) -> bool {
-    matches!(provider, "claude" | "codex")
-}
 
 fn user_home() -> PathBuf {
     std::env::var_os("HOME")
@@ -477,6 +705,35 @@ pub fn config_dir(a: &Account) -> PathBuf {
         "antigravity" => user_home().join(".gemini"),
         _ => env("GROK_HOME").unwrap_or_else(|| user_home().join(".grok")),
     }
+}
+
+/// The account standing for the login `provider`'s CLI has on this computer.
+fn current_login(provider: &str) -> Account {
+    let id = format!("{CURRENT}{provider}");
+    Account {
+        name: id.clone(),
+        id,
+        provider: provider.to_string(),
+        home: None,
+        api_key: None,
+        has_api_key: false,
+        weekly_limit: None,
+        enabled: true,
+        blocked_until: None,
+        blocked_reason: None,
+        created_at: String::new(),
+        implicit: true,
+    }
+}
+
+/// Whether `provider`'s CLI is installed and logged in on this computer.
+fn has_current_login(provider: &str) -> bool {
+    let a = current_login(provider);
+    // With an API key in the environment, Claude Code does not use its login.
+    let overridden = provider == "claude" && std::env::var_os("ANTHROPIC_API_KEY").is_some_and(|v| !v.is_empty());
+    // The macOS keychain login of Claude cannot be checked: require that the CLI has been set up.
+    let set_up = provider != "claude" || config_dir(&a).exists();
+    !overridden && set_up && login_ready(&a) && usage::cli_path(provider).is_some()
 }
 
 /// Where the Antigravity CLI keeps its login when it does not use the system keyring.
@@ -540,7 +797,8 @@ pub fn env_for(a: &Account) -> Vec<(String, String)> {
             env.push((var.to_string(), h.clone()));
         }
     }
-    if a.provider == "antigravity" && (a.home.is_some() || antigravity_token(&config_dir(a)).exists()) {
+    // Runs on the current login keep the environment as it is.
+    if a.provider == "antigravity" && !a.implicit && (a.home.is_some() || antigravity_token(&config_dir(a)).exists()) {
         env.extend(antigravity_file_login());
     }
     if let Some(k) = a.api_key.as_deref().filter(|k| !k.is_empty()) {
@@ -618,108 +876,6 @@ pub fn login_program(a: &Account) -> (String, Vec<String>) {
         "antigravity" => ("agy".into(), args_for(a)),
         _ => ("grok".into(), vec!["login".into()]),
     }
-}
-
-fn fetch_live(a: &Account) -> Result<Value> {
-    match a.provider.as_str() {
-        "claude" => claude_live(a),
-        "codex" => codex_live(a),
-        _ => Ok(Value::Null),
-    }
-}
-
-/// Claude subscription usage (5-hour and 7-day windows) from the OAuth usage endpoint Claude Code's
-/// /usage command uses. Reads the account's own login; nothing is sent anywhere else.
-fn claude_live(a: &Account) -> Result<Value> {
-    if a.has_api_key {
-        return Ok(Value::Null); // API keys are pay-as-you-go: no subscription windows
-    }
-    let file = config_dir(a).join(".credentials.json");
-    let creds: Value = serde_json::from_str(
-        &std::fs::read_to_string(&file).with_context(|| format!("no Claude login in {}", file.display()))?,
-    )?;
-    let oauth = &creds["claudeAiOauth"];
-    let token = oauth["accessToken"].as_str().context("no access token in the Claude login")?;
-    if let Some(exp) = oauth["expiresAt"].as_i64()
-        && exp < Utc::now().timestamp_millis()
-    {
-        bail!("login token expired; Claude Code renews it on its next run");
-    }
-    let mut resp = ureq::get("https://api.anthropic.com/api/oauth/usage")
-        .header("Authorization", &format!("Bearer {token}"))
-        .header("anthropic-beta", "oauth-2025-04-20")
-        .header("User-Agent", concat!("forgetrain/", env!("CARGO_PKG_VERSION")))
-        .config()
-        .timeout_global(Some(Duration::from_secs(15)))
-        .http_status_as_error(false)
-        .build()
-        .call()
-        .context("contacting the Claude usage endpoint")?;
-    let status = resp.status().as_u16();
-    let body: Value = resp.body_mut().read_json().unwrap_or(Value::Null);
-    if status != 200 {
-        bail!("Claude usage endpoint answered HTTP {status}");
-    }
-    let w = |v: &Value| {
-        v.get("utilization").and_then(Value::as_f64).map(|u| json!({ "used_pct": u, "resets_at": v.get("resets_at") }))
-    };
-    Ok(json!({
-        "five_hour": w(&body["five_hour"]),
-        "weekly": w(&body["seven_day"]),
-        "plan": oauth["subscriptionType"],
-    }))
-}
-
-/// Codex rate limits (primary = 5-hour, secondary = weekly) from the newest session file.
-fn codex_live(a: &Account) -> Result<Value> {
-    let dir = config_dir(a).join("sessions");
-    // Short or failed sessions may carry no rate limits: look back through the recent ones.
-    let limits = newest_jsonl(&dir, 30).into_iter().find_map(|file| {
-        crate::procs::tail(&file, 512 * 1024)
-            .lines()
-            .rev()
-            .filter(|l| l.contains("rate_limits"))
-            .find_map(|l| serde_json::from_str::<Value>(l).ok().and_then(|v| find_key(&v, "rate_limits")))
-            .filter(|v| v.is_object())
-    });
-    let Some(rl) = limits else { return Ok(Value::Null) };
-    let w = |v: &Value| {
-        let used = v.get("used_percent").and_then(Value::as_f64)?;
-        let resets = v.get("resets_at").and_then(Value::as_i64).and_then(|t| DateTime::from_timestamp(t, 0));
-        // An expired window has been reset since the session was recorded.
-        let used = if resets.is_some_and(|t| t < Utc::now()) { 0.0 } else { used };
-        Some(json!({ "used_pct": used, "resets_at": resets.map(|t| t.to_rfc3339()) }))
-    };
-    Ok(json!({ "five_hour": w(&rl["primary"]), "weekly": w(&rl["secondary"]), "plan": rl["plan_type"] }))
-}
-
-fn find_key(v: &Value, key: &str) -> Option<Value> {
-    match v {
-        Value::Object(m) => m.get(key).cloned().or_else(|| m.values().find_map(|x| find_key(x, key))),
-        Value::Array(a) => a.iter().find_map(|x| find_key(x, key)),
-        _ => None,
-    }
-}
-
-/// The `n` most recently modified .jsonl files under `dir`, newest first.
-fn newest_jsonl(dir: &Path, n: usize) -> Vec<PathBuf> {
-    let mut files: Vec<(std::time::SystemTime, PathBuf)> = vec![];
-    let mut stack = vec![dir.to_path_buf()];
-    while let Some(d) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&d) else { continue };
-        for e in entries.flatten() {
-            let p = e.path();
-            if p.is_dir() {
-                stack.push(p);
-            } else if p.extension().is_some_and(|x| x == "jsonl")
-                && let Ok(t) = e.metadata().and_then(|m| m.modified())
-            {
-                files.push((t, p));
-            }
-        }
-    }
-    files.sort_by_key(|f| std::cmp::Reverse(f.0));
-    files.into_iter().take(n).map(|(_, p)| p).collect()
 }
 
 // ---------------------------------------------------------------- provider catalog
@@ -804,7 +960,7 @@ pub fn providers() -> Vec<ProviderInfo> {
             access_note: note,
             install_command: install_command(id).map(str::to_string),
             accounts: ACCOUNT_PROVIDERS.contains(&id),
-            live_usage: supports_live(id),
+            live_usage: usage::supports_live(id),
         })
         .collect()
 }
@@ -891,8 +1047,8 @@ mod tests {
         for x in [&a, &b] {
             std::fs::write(Path::new(x.home.as_ref().unwrap()).join("oauth_creds.json"), "{}").unwrap();
         }
-        s.record(&a.id, "p", "t", 900, 0.0).unwrap();
-        s.record(&b.id, "p", "t", 100, 0.0).unwrap();
+        s.record(&a.id, "p", "t", "m", 900, 0.0).unwrap();
+        s.record(&b.id, "p", "t", "m", 100, 0.0).unwrap();
         match s.pick("gemini").unwrap() {
             Pick::Chosen(c) => {
                 let (acc, u) = *c;
@@ -901,16 +1057,69 @@ mod tests {
             }
             _ => panic!("expected b"),
         }
-        s.record(&b.id, "p", "t", 950, 0.0).unwrap();
+        s.record(&b.id, "p", "t", "m", 950, 0.0).unwrap();
         match s.pick("gemini").unwrap() {
             Pick::Chosen(c) => assert_eq!(c.0.name, "a"),
             _ => panic!("expected a"),
         }
-        s.record(&a.id, "p", "t", 200, 0.0).unwrap();
+        s.record(&a.id, "p", "t", "m", 200, 0.0).unwrap();
         assert!(matches!(s.pick("gemini").unwrap(), Pick::Exhausted(_)));
         assert!(matches!(s.pick("claude").unwrap(), Pick::Default));
         s.block(&a.id, Utc::now() + ChronoDuration::hours(1), "limit").unwrap();
         assert!(s.usage(&s.get("a").unwrap(), false).unwrap().status.starts_with("limit reached"));
+    }
+
+    #[test]
+    fn current_logins_are_accounts_without_being_added() {
+        let (d, mut s) = store();
+        s.current = vec!["gemini".into()];
+        let list = s.list().unwrap();
+        assert_eq!(list.len(), 1);
+        assert!(list[0].implicit && list[0].home.is_none() && list[0].name == "current-gemini");
+        assert_eq!(env_for(&list[0]), [("FORGETRAIN_ACCOUNT".to_string(), "current-gemini".to_string())]);
+        // Its ledger, allowance and pause are kept.
+        s.update("current-gemini", None, Some(Some(1000))).unwrap();
+        s.record("current-gemini", "p", "t", "flash", 100, 0.0).unwrap();
+        s.record("current-gemini", "p", "t", "pro", 300, 0.0).unwrap();
+        let a = s.get("current-gemini").unwrap();
+        assert!(a.implicit);
+        let u = s.usage(&a, false).unwrap();
+        assert_eq!(u.tokens_7d, 400);
+        let models: Vec<_> = u.model_tokens.iter().map(|m| (m.model.as_str(), m.used_pct, m.of_allowance)).collect();
+        assert_eq!(models, [("pro", Some(30.0), true), ("flash", Some(10.0), true)]);
+        assert!(s.remove("current-gemini").is_err());
+        s.update("current-gemini", Some(false), None).unwrap();
+        assert!(matches!(s.pick("gemini").unwrap(), Pick::Default), "disabled: the CLI decides, as without accounts");
+        // A separate login is an additional account; registering the current one replaces its row.
+        let add = |name: &str, mode: &str| {
+            let home = (mode == "login").then(|| d.path().join(name).to_string_lossy().into_owned());
+            let new = NewAccount {
+                name: name.into(),
+                provider: "gemini".into(),
+                mode: mode.into(),
+                home,
+                ..Default::default()
+            };
+            s.add(&new).unwrap()
+        };
+        add("work", "login");
+        assert_eq!(s.list().unwrap().len(), 2);
+        add("main", "default");
+        let names: Vec<String> = s.list().unwrap().into_iter().map(|a| a.name).collect();
+        assert_eq!(names, ["work", "main"]);
+        let reserved = NewAccount { name: "current-codex".into(), provider: "codex".into(), ..Default::default() };
+        assert!(s.add(&reserved).is_err());
+    }
+
+    #[test]
+    fn failed_checks_keep_recent_live_figures() {
+        let old = json!({ "source": "live", "data_at": now(), "weekly": { "used_pct": 5.0 } });
+        let kept = keep_recent(old.clone(), json!({ "error": "HTTP 429" }));
+        assert_eq!((kept["weekly"]["used_pct"].as_f64(), kept["error"].as_str()), (Some(5.0), Some("HTTP 429")));
+        let stale = json!({ "source": "live", "data_at": "2020-01-01T00:00:00Z", "weekly": { "used_pct": 5.0 } });
+        assert!(keep_recent(stale, json!({ "error": "x" }))["weekly"].is_null());
+        let session = json!({ "source": "session", "data_at": "2020-01-01T00:00:00Z", "error": "x" });
+        assert_eq!(keep_recent(old, session)["source"], "live");
     }
 
     #[test]
