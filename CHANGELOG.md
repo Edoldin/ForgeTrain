@@ -52,6 +52,11 @@ Makes the pipeline work for large projects (slow test suites, remote-first workf
   external reason, such as a merge conflict), `task retry --smart|--all-failed`,
   `forgetrain train land <id>`, `forgetrain clean --merged-branches [--dry-run]` and the matching API
   endpoints.
+- **Reviews before redoing** (`integration.review`, on by default): when a task fails or a train rejects it,
+  a cheap read-only agent (`integration.review_model`, `integration.review_budget_usd`, 0.3) decides to fix
+  the existing work with a short targeted prompt, repair the conflict, redo it with notes, run the failed
+  check again, give up or close it as `no_change`. At most 2 reviews per task, within its budget; without
+  a usable answer nothing changes. `task show` and the dashboard show the cost of reviews and fixes.
 - **Automatic landing**: `integration.land = "push"` fast-forwards the target branch with each accepted
   train (never forced; a train whose target moved is rebuilt and checked again), `"pr"` opens a pull
   request and waits until it is merged or closed (`integration.auto_merge` merges it once checks pass).
@@ -216,6 +221,7 @@ Makes the pipeline work for large projects (slow test suites, remote-first workf
 - Dashboard: auto-refresh can no longer stall (requests time out after 8 s, never pile up, and API
   responses are `no-store`), and it recovers on its own.
 - Dashboard: a refresh only re-renders what changed, so focus and open menus survive it.
+- ForgeTrain is no longer killed (`SIGPIPE`) when an agent or `gh` exits without reading its input.
 
 ### Upgrading from 0.1
 No change is required. To replace common 0.1 workarounds:

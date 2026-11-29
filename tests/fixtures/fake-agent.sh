@@ -3,6 +3,29 @@
 # Like Claude Code with --output-format json, it ends with a JSON result line carrying the cost.
 cat > prompt-received.txt
 result() { printf '{"type":"result","total_cost_usd":0.25,"is_error":%s,"result":"%s","usage":{"input_tokens":100,"output_tokens":20}}\n' "$1" "$2"; }
+# Review of a failure: the decision depends on the task title. Any other task gets no decision, so
+# ForgeTrain keeps its behaviour without reviews.
+if head -n 1 prompt-received.txt | grep -q 'You are reviewing a failed ForgeTrain task'; then
+  cat prompt-received.txt; rm -f prompt-received.txt
+  printf '\nmodel=%s budget=%s\n' "$FORGETRAIN_MODEL" "$FORGETRAIN_BUDGET_USD"
+  case "$FORGETRAIN_TASK_TITLE" in
+    *REVIEW-FIX*) result false '{\"action\": \"fix\", \"reason\": \"mostly right\", \"instruction\": \"REVIEWER-NOTES: delete broken.flag\"}' ;;
+    *REVIEW-REDO*) result false '{\"action\": \"redo\", \"reason\": \"wrong approach\", \"instruction\": \"REVIEWER-NOTES: do not create broken.flag\"}' ;;
+    *REVIEW-GIVEUP*) result false '{\"action\": \"give_up\", \"reason\": \"REVIEWER-SAYS the task contradicts itself\"}' ;;
+    *REVIEW-FLAKY*) result false '{\"action\": \"flaky\", \"reason\": \"timing\"}' ;;
+  esac
+  exit 0
+fi
+# Targeted fix: echo the prompt and remove what breaks the check (unless STILLBROKEN).
+if head -n 1 prompt-received.txt | grep -q 'You are fixing a failed ForgeTrain task'; then
+  cat prompt-received.txt; rm -f prompt-received.txt
+  case "$FORGETRAIN_TASK_TITLE" in
+    *STILLBROKEN*) echo tried > attempt.txt ;;
+    *) rm -f broken.flag ;;
+  esac
+  printf '\nmodel=%s budget=%s\n' "$FORGETRAIN_MODEL" "$FORGETRAIN_BUDGET_USD"
+  result false "fake fix"; exit 0
+fi
 # Conflict repair: echo the prompt and keep both sides of shared.txt (unless KEEPMARKERS).
 if grep -q 'You are resolving a merge conflict' prompt-received.txt; then
   cat prompt-received.txt; rm -f prompt-received.txt
@@ -25,6 +48,9 @@ case "$FORGETRAIN_TASK_TITLE" in
   *ALREADY*) rm -f prompt-received.txt; result false 'Checked origin/main.\n`FORGETRAIN: NO_CHANGE` solved by abc1234'; exit 0 ;;
   *FLAG-A*) echo a > a.flag ;;
   *FLAG-B*) echo b > b.flag ;;
+  # Breaks the check until the reviewer's notes reach it.
+  *REVIEW-*) grep -q 'REVIEWER-NOTES' prompt-received.txt || echo x > broken.flag
+     echo done > "work-$FORGETRAIN_TASK_ID.txt" ;;
   *CONFLICT*) echo "$FORGETRAIN_TASK_ID" > shared.txt ;;
   *APPEND*) mkdir -p docs; echo "$FORGETRAIN_TASK_ID" >> CHANGELOG.md; echo "$FORGETRAIN_TASK_ID" >> docs/11-backlog-sim.md ;;
   *) mv prompt-received.txt "task-$FORGETRAIN_TASK_ID.txt"
