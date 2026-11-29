@@ -115,6 +115,8 @@ pub fn event_label(kind: &str) -> &str {
         "flaky_check" => "Flaky check",
         "cancel_requested" => "Cancellation requested",
         "classified" => "Placement decided",
+        "rated" => "Complexity estimated",
+        "auto_model" => "Model chosen automatically",
         "classify_failed" => "Could not decide the placement",
         "cloud_started" => "Cloud session started",
         "cloud_fallback" => "Running locally instead",

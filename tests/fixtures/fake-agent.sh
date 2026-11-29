@@ -3,6 +3,17 @@
 # Like Claude Code with --output-format json, it ends with a JSON result line carrying the cost.
 cat > prompt-received.txt
 result() { printf '{"type":"result","total_cost_usd":0.25,"is_error":%s,"result":"%s","usage":{"input_tokens":100,"output_tokens":20}}\n' "$1" "$2"; }
+# Classification: a task whose title says HARD is hard, any other one standard.
+if head -n 1 prompt-received.txt | grep -q 'You are a classification step'; then
+  cat prompt-received.txt; rm -f prompt-received.txt
+  printf '\nmodel=%s\n' "$FORGETRAIN_MODEL"
+  case "$FORGETRAIN_TASK_TITLE" in
+    *HARD*) c=hard ;;
+    *) c=standard ;;
+  esac
+  result false "{\\\"needs_local\\\": false, \\\"complexity\\\": \\\"$c\\\", \\\"reason\\\": \\\"fake estimate\\\"}"
+  exit 0
+fi
 # Review of a failure: the decision depends on the task title. Any other task gets no decision, so
 # ForgeTrain keeps its behaviour without reviews.
 if head -n 1 prompt-received.txt | grep -q 'You are reviewing a failed ForgeTrain task'; then
@@ -99,6 +110,9 @@ case "$FORGETRAIN_TASK_TITLE" in
   *NOOP*) rm -f prompt-received.txt; exit 0 ;;
   *LIMIT*) rm -f prompt-received.txt; result true "Claude AI usage limit reached"; exit 1 ;;
   *ALREADY*) rm -f prompt-received.txt; result false 'Checked origin/main.\n`FORGETRAIN: NO_CHANGE` solved by abc1234'; exit 0 ;;
+  # Only a model above the simple one gets it right.
+  *ESCALATE*) case "$FORGETRAIN_MODEL" in *simple*) echo x > broken.flag ;; esac
+     echo done > "work-$FORGETRAIN_TASK_ID.txt" ;;
   *FLAG-A*) echo a > a.flag ;;
   *FLAG-B*) echo b > b.flag ;;
   # Breaks the check until the reviewer's notes reach it.

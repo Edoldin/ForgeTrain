@@ -1,7 +1,9 @@
 use crate::agent::AttemptType;
+use crate::automodel::Tier;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
+use std::collections::BTreeMap;
 use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -43,6 +45,8 @@ pub enum SettingKind {
     List,
     /// The `[[agent.route]]` rules.
     Routes,
+    /// The `[agent.tiers.<provider>]` tables.
+    Tiers,
 }
 
 /// This file: the doc comments of the config fields are the setting descriptions shown to users.
@@ -76,6 +80,10 @@ pub const SETTINGS: &[(&str, SettingKind)] = &[
     ("project.keep_worktrees", SettingKind::Text),
     ("agent.provider", SettingKind::Text),
     ("agent.model", SettingKind::Text),
+    ("agent.tiers", SettingKind::Tiers),
+    ("agent.auto_low_quota_pct", SettingKind::Count),
+    ("agent.auto_surplus_pct", SettingKind::Count),
+    ("agent.auto_floor_pct", SettingKind::Count),
     ("agent.permissions", SettingKind::Text),
     ("agent.timeout_minutes", SettingKind::Count),
     ("agent.max_budget_usd", SettingKind::Amount),
@@ -132,6 +140,38 @@ fn set_value(table: &mut dyn toml_edit::TableLike, name: &str, mut value: toml_e
         }
         None => {
             table.insert(name, Item::Value(value));
+        }
+    }
+}
+
+/// Replace the `tiers` tables of `[agent]` with `new`, keeping the comments of lines that stay.
+fn write_tiers(agent: &mut dyn toml_edit::TableLike, new: &BTreeMap<String, TierConfig>) {
+    if !agent.contains_key("tiers") {
+        let mut tiers = toml_edit::Table::new();
+        tiers.set_implicit(true);
+        agent.insert("tiers", Item::Table(tiers));
+    }
+    let Some(tiers) = agent.get_mut("tiers").and_then(Item::as_table_like_mut) else { return };
+    let old: Vec<String> = tiers.iter().map(|(k, _)| k.to_string()).collect();
+    for provider in old.iter().filter(|p| !new.contains_key(*p)) {
+        tiers.remove(provider);
+    }
+    for (provider, models) in new {
+        if *models == TierConfig::default() {
+            tiers.remove(provider);
+            continue;
+        }
+        if !tiers.contains_key(provider) {
+            tiers.insert(provider, Item::Table(toml_edit::Table::new()));
+        }
+        let Some(table) = tiers.get_mut(provider).and_then(Item::as_table_like_mut) else { continue };
+        for tier in Tier::ALL {
+            match models.get(tier) {
+                "" => {
+                    table.remove(tier.name());
+                }
+                model => set_value(table, tier.name(), model.into()),
+            }
         }
     }
 }
@@ -346,8 +386,22 @@ pub struct AgentConfig {
     pub instructions: String,
     /// File (relative to the repository root) whose contents are appended to every task prompt.
     pub prompt_file: String,
-    /// Default model. Empty = the agent's own default (or whatever extra_args says).
+    /// Default model. Empty = the agent's own default (or whatever extra_args says). "auto" = chosen
+    /// per task from its complexity and the usage left (see agent.tiers).
     pub model: String,
+    /// Models "auto" chooses from for simple, standard and hard tasks, per provider
+    /// (`[agent.tiers.<provider>]`). Unset ones use ForgeTrain's defaults.
+    pub tiers: BTreeMap<String, TierConfig>,
+    /// Auto model: a usage window (or the daily budget) is low below this percent left, when that is
+    /// also less than the share of the window still to go. Simple and standard tasks then go one tier
+    /// down, never below simple.
+    pub auto_low_quota_pct: u32,
+    /// Auto model: standard tasks go one tier up when the percent left of the week exceeds the percent
+    /// of the week still to go by this much, as it would be lost at the reset (0 = never).
+    pub auto_surplus_pct: u32,
+    /// Auto model: hard tasks wait, instead of running on a weaker model, while a usage window has less
+    /// than this percent left (0 = never wait).
+    pub auto_floor_pct: u32,
     /// Default spending limit per task, summed over all its attempts (USD, 0 = none). Passed to Claude Code only.
     pub max_budget_usd: f64,
     /// Do not start new attempts once this much was spent in the last 24 hours (USD, 0 = none).
@@ -368,6 +422,25 @@ pub struct AgentConfig {
     pub cloud_poll_seconds: u64,
     /// Model/budget rules by task label and kind of run, first match wins (`[[agent.route]]`).
     pub route: Vec<RouteConfig>,
+}
+
+/// The models of one provider for `agent.model = "auto"`. Empty = the default.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct TierConfig {
+    pub simple: String,
+    pub standard: String,
+    pub hard: String,
+}
+
+impl TierConfig {
+    pub fn get(&self, tier: Tier) -> &str {
+        match tier {
+            Tier::Simple => &self.simple,
+            Tier::Standard => &self.standard,
+            Tier::Hard => &self.hard,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -544,6 +617,10 @@ impl Default for AgentConfig {
             instructions: String::new(),
             prompt_file: String::new(),
             model: String::new(),
+            tiers: Default::default(),
+            auto_low_quota_pct: 25,
+            auto_surplus_pct: 30,
+            auto_floor_pct: 5,
             max_budget_usd: 0.0,
             daily_budget_usd: 0.0,
             budget_banner: true,
@@ -665,6 +742,16 @@ impl Config {
         if !PERMISSIONS.contains(&self.agent.permissions.as_str()) {
             bail!("unknown agent.permissions '{}' (expected edit, auto or full)", self.agent.permissions);
         }
+        let a = &self.agent;
+        for (name, pct) in [
+            ("auto_low_quota_pct", a.auto_low_quota_pct),
+            ("auto_surplus_pct", a.auto_surplus_pct),
+            ("auto_floor_pct", a.auto_floor_pct),
+        ] {
+            if pct > 100 {
+                bail!("agent.{name} is a percentage from 0 to 100, not {pct}");
+            }
+        }
         if !["local", "cloud"].contains(&self.agent.default_execution.as_str()) {
             bail!("unknown agent.default_execution '{}' (expected local or cloud)", self.agent.default_execution);
         }
@@ -784,6 +871,17 @@ impl Config {
             "integration.isolation": ISOLATION,
             "integration.land": LAND,
             "agent.route": AttemptType::ALL.iter().map(|t| t.name()).collect::<Vec<_>>(),
+            // The default models of each provider.
+            "agent.tiers": crate::agent::PROVIDERS
+                .iter()
+                .copied()
+                .chain(["custom"])
+                .map(|p| {
+                    let [simple, standard, hard] = Tier::ALL.map(|t| crate::automodel::default_model(p, t));
+                    let models = serde_json::json!({ "simple": simple, "standard": standard, "hard": hard });
+                    (p.to_string(), models)
+                })
+                .collect::<serde_json::Map<_, _>>(),
         })
     }
 
@@ -816,6 +914,12 @@ impl Config {
                         .with_context(|| format!("{key} must be a list of routing rules"))?;
                     let old: Config = toml::from_str(text).with_context(|| format!("parsing {CONFIG_FILE}"))?;
                     write_routes(table, &old.agent.route, &routes);
+                    continue;
+                }
+                SettingKind::Tiers => {
+                    let tiers: BTreeMap<String, TierConfig> = serde_json::from_value(new.clone())
+                        .with_context(|| format!("{key} must map providers to simple, standard and hard models"))?;
+                    write_tiers(table, &tiers);
                     continue;
                 }
                 SettingKind::Text => new.as_str().with_context(|| format!("{key} must be a text value"))?.into(),
@@ -978,6 +1082,8 @@ prompt_file = ""
 #   file with more prompt text, relative to the repository root
 model = ""
 #   default model, e.g. "opus"; empty = the agent's default
+#   "auto": chosen per task from its complexity (simple | standard | hard) and the usage left; a task's
+#   own --model and [[agent.route]] still win. Retries after failed checks go a tier up.
 #   copilot: its model ids, e.g. "claude-sonnet-5.5", "gpt-5.3-codex" or "auto" (see `copilot help config`)
 max_budget_usd = 0
 #   spending limit per task over all its attempts (Claude Code only), 0 = none
@@ -993,6 +1099,17 @@ default_execution = "local"
 cloud_environment = ""
 #   Codex cloud environment id (see `codex cloud`); Codex only
 cloud_poll_seconds = 30
+auto_low_quota_pct = 25
+#   auto model: usage or daily budget below this percent (and behind the time left): one tier down
+auto_surplus_pct = 30
+#   auto model: percent left exceeding the percent of the week to go by this: standard tasks one tier up
+auto_floor_pct = 5
+#   auto model: hard tasks wait while a usage window has less than this percent left
+# [agent.tiers.claude]
+# simple = "haiku"
+# standard = "sonnet"
+# hard = "opus"
+#   models "auto" chooses from, per provider; these are the defaults for claude
 # [[agent.route]]
 # labels = ["mechanical", "docs"]
 # model = "haiku"
@@ -1146,6 +1263,22 @@ pub fn detect_validation(root: &Path) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tier_models_are_edited_in_place() {
+        let text = "[agent]\nmodel = \"auto\"\n\n[agent.tiers.claude]\nsimple = \"a\" # cheap\nhard = \"b\"\n";
+        let change = |json: &str| serde_json::from_str::<serde_json::Map<String, Json>>(json).unwrap();
+        let new = r#"{"agent.tiers": {"claude": {"simple": "c"}, "codex": {"hard": "d"}}, "agent.auto_floor_pct": 10}"#;
+        let (out, cfg) = Config::edit_settings(text, &change(new)).unwrap();
+        assert!(out.contains("simple = \"c\" # cheap") && !out.contains("hard = \"b\""), "{out}");
+        assert_eq!(cfg.agent.tiers["codex"].hard, "d");
+        assert_eq!(cfg.agent.auto_floor_pct, 10);
+        let (out, cfg) = Config::edit_settings(&out, &change(r#"{"agent.tiers": {}}"#)).unwrap();
+        assert!(cfg.agent.tiers.is_empty(), "{out}");
+        for bad in [r#"{"agent.tiers": {"claude": {"easy": "x"}}}"#, r#"{"agent.auto_low_quota_pct": 101}"#] {
+            assert!(Config::edit_settings(&out, &change(bad)).is_err(), "{bad}");
+        }
+    }
 
     #[test]
     fn template_round_trips() {

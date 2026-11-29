@@ -38,6 +38,8 @@ prompt_file = ""
 #   file with more prompt text, relative to the repository root
 model = ""
 #   default model, e.g. "opus"; empty = the agent's default
+#   "auto": chosen per task from its complexity (simple | standard | hard) and the usage left; a task's
+#   own --model and [[agent.route]] still win. Retries after failed checks go a tier up.
 #   copilot: its model ids, e.g. "claude-sonnet-5.5", "gpt-5.3-codex" or "auto" (see `copilot help config`)
 max_budget_usd = 0
 #   spending limit per task over all its attempts (Claude Code only), 0 = none
@@ -53,6 +55,17 @@ default_execution = "local"
 cloud_environment = ""
 #   Codex cloud environment id (see `codex cloud`); Codex only
 cloud_poll_seconds = 30
+auto_low_quota_pct = 25
+#   auto model: usage or daily budget below this percent (and behind the time left): one tier down
+auto_surplus_pct = 30
+#   auto model: percent left exceeding the percent of the week to go by this: standard tasks one tier up
+auto_floor_pct = 5
+#   auto model: hard tasks wait while a usage window has less than this percent left
+# [agent.tiers.claude]
+# simple = "haiku"
+# standard = "sonnet"
+# hard = "opus"
+#   models "auto" chooses from, per provider; these are the defaults for claude
 # [[agent.route]]
 # labels = ["mechanical", "docs"]
 # model = "haiku"

@@ -3,6 +3,7 @@ rem Fake coding agent for ForgeTrain end-to-end tests. Behaviour depends on the 
 rem Like Claude Code with --output-format json, it ends with a JSON result line carrying the cost.
 more > prompt-received.txt
 set "T=%FORGETRAIN_TASK_TITLE%"
+findstr /c:"You are a classification step" prompt-received.txt >NUL && goto classify
 findstr /c:"You are reviewing a failed ForgeTrain task" prompt-received.txt >NUL && goto review
 findstr /c:"You are repairing an integration failure" prompt-received.txt >NUL && goto integration
 findstr /c:"You are fixing a failed ForgeTrain task" prompt-received.txt >NUL && goto fix
@@ -17,6 +18,7 @@ if not "%T:FAIL=%"=="%T%" goto fail
 if not "%T:NOOP=%"=="%T%" (del prompt-received.txt & exit /b 0)
 if not "%T:ALREADY=%"=="%T%" goto already
 if not "%T:LIMIT=%"=="%T%" goto limit
+if not "%T:ESCALATE=%"=="%T%" goto escalate
 if not "%T:FLAG-A=%"=="%T%" (echo a> a.flag& goto done)
 if not "%T:FLAG-B=%"=="%T%" (echo b> b.flag& goto done)
 if not "%T:REVIEW-=%"=="%T%" goto reviewable
@@ -28,6 +30,19 @@ echo model=%FORGETRAIN_MODEL% budget=%FORGETRAIN_BUDGET_USD% account=%FORGETRAIN
 if exist prompt-received.txt del prompt-received.txt
 echo fake agent done: %T%
 echo {"type":"result","total_cost_usd":0.25,"is_error":false,"result":"fake done","usage":{"input_tokens":100,"output_tokens":20}}
+exit /b 0
+:escalate
+rem Only a model above the simple one gets it right.
+echo %FORGETRAIN_MODEL%| findstr /c:"simple" >NUL && echo x> broken.flag
+echo done> work-%FORGETRAIN_TASK_ID%.txt
+goto done
+:classify
+rem Classification: a task whose title says HARD is hard, any other one standard.
+del prompt-received.txt
+echo model=%FORGETRAIN_MODEL%
+set C=standard
+if not "%T:HARD=%"=="%T%" set C=hard
+echo {"type":"result","total_cost_usd":0.25,"is_error":false,"result":"{\"needs_local\": false, \"complexity\": \"%C%\", \"reason\": \"fake estimate\"}"}
 exit /b 0
 :quotatests
 del prompt-received.txt

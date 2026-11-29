@@ -1,5 +1,6 @@
 //! Orchestration core: task execution, validation, integration trains, recovery and scheduling.
 
+use crate::automodel::{self, AUTO, Choice, Quota, Tier};
 use crate::cloud::{self, Cloud, Poll, Work};
 use crate::config::{AgentConfig, Config, ConnectorConfig, LiveConfig, RouteConfig};
 use crate::connectors::Connector;
@@ -7,7 +8,7 @@ use crate::epics::Progress;
 use crate::gitops::Conflict;
 use crate::overlap::{self, FileRef};
 use crate::review::{self, Action, Case, Decision, Failure, REVIEW_LIMIT};
-use crate::store::{FixStep, NewSubtask, OutboxItem, Session, Store, Task, Train, short_id};
+use crate::store::{AutoRun, FixStep, NewSubtask, OutboxItem, Session, Store, Task, Train, short_id};
 use crate::{accounts, agent, gitops, procs, split};
 use agent::AttemptType;
 use anyhow::{Context, Result, anyhow, bail};
@@ -961,13 +962,30 @@ impl Engine {
         if result.is_err() {
             self.keep_output(id, None)?;
         }
+        // Learn how the automatically chosen model did.
+        let success = match &result {
+            Ok(End::Completed(_) | End::NoChange(_)) => Some(true),
+            Ok(End::Failed(_)) => Some(false),
+            _ => None,
+        };
+        if let Some(success) = success {
+            let t = self.store.task(id)?;
+            if let Some(run) = t.recovery.auto.as_ref().filter(|a| a.run == t.attempts)
+                && let Err(e) = self.store.record_outcome(id, run, success)
+            {
+                procs::log_line(&log, &format!("--- forgetrain: could not record the outcome: {e:#}"));
+            }
+        }
         let result = match result {
             Ok(End::Failed(failure)) => self.handle_failure(id, *failure),
             other => other,
         };
         // The task is done: nothing is left to tell a next attempt, to port or to resume.
         if matches!(result, Ok(End::Completed(_) | End::NoChange(_))) {
-            self.store.update_recovery(id, |r| (r.output, r.port, r.session) = (String::new(), None, None))?;
+            self.store.update_recovery(id, |r| {
+                (r.output, r.port, r.session) = (String::new(), None, None);
+                r.quality_failed = false;
+            })?;
         }
         let final_status = match result {
             Ok(End::Completed(head)) => {
@@ -1044,11 +1062,14 @@ impl Engine {
     pub fn limits_for(&self, task: &Task) -> (agent::RunLimits, Option<f64>) {
         let a = &self.cfg.agent;
         let route = self.route(task, None);
-        let model = task
+        let mut model = task
             .model
             .clone()
             .or_else(|| route.map(|r| r.model.clone()).filter(|m| !m.is_empty()))
             .or_else(|| Some(a.model.clone()).filter(|m| !m.trim().is_empty()));
+        if model.as_deref() == Some(AUTO) {
+            model = self.auto_choice(task, false).model;
+        }
         let total = task
             .max_budget_usd
             .or_else(|| route.map(|r| r.max_budget_usd).filter(|b| *b > 0.0))
@@ -1076,7 +1097,8 @@ impl Engine {
             .filter(|r| r.attempts.iter().any(|a| a == kind.name()))
             .find(|r| r.labels.is_empty() || r.labels.iter().any(|l| task.labels.contains(l)))
             .map(|r| r.model.clone())
-            .filter(|m| !m.is_empty())
+            // Cheap rounds have no use for a choice by complexity: they keep their usual model.
+            .filter(|m| !m.is_empty() && m != AUTO)
     }
 
     /// Limits of a full attempt of type `kind`: as [`Engine::limits_for`], with the model of the
@@ -1086,9 +1108,67 @@ impl Engine {
         if task.model.is_none()
             && let Some(model) = self.route(task, Some(kind)).map(|r| r.model.clone()).filter(|m| !m.is_empty())
         {
-            limits.model = Some(model);
+            limits.model = match model.as_str() {
+                AUTO => self.auto_choice(task, false).model,
+                _ => Some(model),
+            };
         }
         (limits, total)
+    }
+
+    /// The model of `task`, for attempts of type `kind`, is chosen automatically: it is "auto" where
+    /// the task, a route or `agent.model` sets it.
+    pub fn auto_applies(&self, task: &Task, kind: Option<AttemptType>) -> bool {
+        let routed = |kind| self.route(task, kind).map(|r| r.model.as_str()).filter(|m| !m.is_empty());
+        let model = task
+            .model
+            .as_deref()
+            .or_else(|| kind.and_then(|k| routed(Some(k))))
+            .or_else(|| routed(None))
+            .unwrap_or(&self.cfg.agent.model);
+        model == AUTO
+    }
+
+    /// The usage left that automatic choices depend on: the best account of the provider and the daily
+    /// budget. Without `fresh`, from the usage already known, never waiting for a provider.
+    pub fn quota(&self, fresh: bool) -> Quota {
+        let provider = &self.cfg.agent.provider;
+        let usage = accounts::ACCOUNT_PROVIDERS
+            .contains(&provider.as_str())
+            .then(|| {
+                accounts::Accounts::open_default()
+                    .and_then(|a| if fresh { a.pick(provider) } else { a.pick_cached(provider) })
+            })
+            .and_then(|pick| match pick {
+                Ok(accounts::Pick::Chosen(c)) => Some(c.1),
+                _ => None,
+            });
+        let cap = self.cfg.agent.daily_budget_usd;
+        let daily = (cap > 0.0)
+            .then(|| self.store.spend(Some(24)).ok())
+            .flatten()
+            .map(|spent| ((cap - spent) * 100.0 / cap).max(0.0));
+        Quota::new(usage.as_ref(), daily, chrono::Utc::now())
+    }
+
+    /// The model `agent.model = "auto"` gives the next attempt of `task`.
+    pub fn auto_choice(&self, task: &Task, fresh: bool) -> Choice {
+        self.choice_with(task, &self.quota(fresh))
+    }
+
+    /// [`Engine::auto_choice`] for usage already gathered.
+    fn choice_with(&self, task: &Task, quota: &Quota) -> Choice {
+        let complexity =
+            task.complexity.as_deref().and_then(Tier::parse).or_else(|| automodel::heuristic(task).map(|(t, _)| t));
+        let r = &task.recovery;
+        // A failure no attempt has answered yet counts already.
+        let escalation = r.escalation + u32::from(r.quality_failed);
+        automodel::choose(&self.cfg.agent, complexity, escalation, r.recommended, quota)
+    }
+
+    /// Record that the latest attempt failed on the quality of its work.
+    fn quality_failed(&self, id: &str) -> Result<()> {
+        self.store.update_recovery(id, |r| (r.quality_failed, r.recommended) = (true, None))
     }
 
     /// Model of a resumed session: its own, as changing it would lose the prompt cache, unless a
@@ -1477,7 +1557,22 @@ impl Engine {
         let stop = || self.stopping() || self.store.cancel_requested(id);
         let extra = self.prompt_extra();
         // Where this attempt runs; classifying may spend part of the task's budget.
-        let (place, why) = match self.placement(&task, &log, &stop)? {
+        // An automatic model needs the task's complexity first: from heuristics, else from the agent
+        // that also classifies where the task runs.
+        let mut rate = false;
+        if task.complexity.is_none()
+            && task.execution.as_deref() != Some(cloud::CLOUD)
+            && self.auto_applies(&task, None)
+            && self.limits_for(&task).0.budget_usd.is_none_or(|left| left > 0.0)
+        {
+            match automodel::heuristic(&task) {
+                Some((tier, why)) => {
+                    self.store.set_complexity(id, Some((tier, &why)))?;
+                }
+                None => rate = true,
+            }
+        }
+        let (place, why) = match self.placement(&task, &log, &stop, rate)? {
             Placement::Run(place, why) => (place, why),
             Placement::Deferred(why) => return Ok(End::Deferred(why)),
             Placement::Stopped => return Ok(self.stop_reason()),
@@ -1534,7 +1629,39 @@ impl Engine {
             ..=1 => AttemptType::First,
             _ => AttemptType::Redo,
         };
+        // After a failure on quality, this attempt goes a tier up.
+        self.store.update_recovery(id, |r| {
+            if std::mem::take(&mut r.quality_failed) {
+                r.escalation = (r.escalation + 1).min(2);
+            }
+        })?;
+        let task = self.store.task(id)?;
         let (mut limits, total_budget) = self.full_limits(&task, kind);
+        // A resumed session keeps its model.
+        if place == cloud::LOCAL && kind != AttemptType::Port && self.auto_applies(&task, Some(kind)) {
+            let choice = self.auto_choice(&task, true);
+            if let Some(why) = &choice.wait
+                && resume.is_none()
+            {
+                return Ok(End::Deferred(why.clone()));
+            }
+            let model = match &resume {
+                Some(s) => self.warm_model(&task, s),
+                None => choice.model.clone(),
+            };
+            // A resumed run takes the session's model instead; a new one, if it is gone, this one.
+            limits.model = choice.model.clone();
+            let run = AutoRun {
+                run: task.attempts,
+                complexity: choice.complexity,
+                tier: choice.tier,
+                model: model.unwrap_or_default(),
+                label: choice.label(),
+            };
+            procs::log_line(&log, &format!("--- model {}", run.label));
+            self.store.event(Some(id), None, "auto_model", &run.label)?;
+            self.store.update_recovery(id, |r| r.auto = Some(run))?;
+        }
         // Re-applying finished work does not need the task's model.
         if kind == AttemptType::Port {
             limits.model = self.typed_model(&task, kind).or_else(|| self.mid_model(&task));
@@ -1693,6 +1820,7 @@ impl Engine {
             };
             let prompt = agent::resume_prompt(&failure.describe(), checks, self.cfg.agent.auto_commit);
             let Some(run) = self.warm_round(&mut warm, &prompt, &f.why)? else {
+                self.quality_failed(id)?;
                 return Ok(End::Failed(Box::new(failure)));
             };
             match self.finish_run(&mut warm, run)? {
@@ -1705,6 +1833,7 @@ impl Engine {
                         failure.why = format!("{}; warm retry failed: {}", failure.why, retry.why);
                         (failure.work, failure.rerun) = (retry.work, false);
                     }
+                    self.quality_failed(id)?;
                     return Ok(End::Failed(Box::new(failure)));
                 }
             }
@@ -1715,46 +1844,76 @@ impl Engine {
     // ---------------------------------------------------------------- placement and cloud
 
     /// Decide where this attempt of `task` runs. An automatic task not classified yet is classified
-    /// first, but only when the answer matters: the default is cloud and the cloud is usable.
-    fn placement(&self, task: &Task, log: &Path, stop: &dyn Fn() -> bool) -> Result<Placement> {
+    /// first, but only when the answer matters: the default is cloud and the cloud is usable. With
+    /// `rate`, the same classification also estimates the task's complexity.
+    fn placement(&self, task: &Task, log: &Path, stop: &dyn Fn() -> bool, rate: bool) -> Result<Placement> {
         let default = self.cfg.agent.default_execution.as_str();
         let mut task = task.clone();
-        if task.execution.is_none() && task.execution_reason.is_none() && default == cloud::CLOUD {
-            if let Err(why) = Cloud::detect(&self.cfg, &self.root) {
-                self.store.event(Some(&task.id), None, "cloud_fallback", &why)?;
-                procs::log_line(log, &format!("--- cloud unavailable, running locally: {why}"));
-                return Ok(Placement::Run(cloud::LOCAL, format!("fell back from cloud: {why}")));
+        let undecided = task.execution.is_none() && task.execution_reason.is_none();
+        let (mut decide, mut fallback) = (false, None);
+        if undecided && default == cloud::CLOUD {
+            match Cloud::detect(&self.cfg, &self.root) {
+                Ok(_) => decide = true,
+                Err(why) => {
+                    self.store.event(Some(&task.id), None, "cloud_fallback", &why)?;
+                    procs::log_line(log, &format!("--- cloud unavailable, running locally: {why}"));
+                    fallback = Some(why);
+                }
             }
-            match self.classify(&task, log, stop) {
-                Ok(Ok((needs_local, why))) => {
+        }
+        if decide || rate {
+            let answer = match self.classify(&task, log, stop) {
+                Ok(Ok(said)) => Ok(said),
+                Ok(Err(stopped)) => return Ok(stopped),
+                Err(_) if stop() => return Ok(Placement::Stopped),
+                Err(e) => Err(e),
+            };
+            let rated = answer.as_ref().ok().and_then(|said| cloud::parse_complexity(said));
+            if let Some((tier, why)) = &rated {
+                let why = format!("classification: {}", why.as_deref().unwrap_or("no reason given").trim());
+                task = self.store.set_complexity(&task.id, Some((*tier, &why)))?;
+                let note = format!("complexity {}: {why}", tier.name());
+                procs::log_line(log, &format!("--- {note}"));
+                self.store.event(Some(&task.id), None, "rated", &note)?;
+            }
+            match answer.and_then(|said| cloud::parse_classification(&said)) {
+                // Kept even when only the complexity was needed, so one call answers both.
+                Ok((needs_local, why)) if undecided && fallback.is_none() => {
                     let (execution, reason) = cloud::classified("classification", needs_local, why.as_deref());
                     procs::log_line(log, &format!("--- {reason}"));
                     self.store.event(Some(&task.id), None, "classified", &reason)?;
                     task = self.store.set_execution(&task.id, execution, Some(&reason))?;
                 }
-                Ok(Err(stopped)) => return Ok(stopped),
                 // When in doubt, this machine: it can do everything.
-                Err(_) if stop() => return Ok(Placement::Stopped),
-                Err(e) => {
+                Err(e) if decide => {
                     let why = format!("could not classify the task: {e:#}");
                     procs::log_line(log, &format!("--- {why}"));
                     self.store.event(Some(&task.id), None, "classify_failed", &why)?;
                     return Ok(Placement::Run(cloud::LOCAL, why));
                 }
+                Err(e) if rated.is_none() => {
+                    let why = format!("could not estimate the complexity, using standard: {e:#}");
+                    procs::log_line(log, &format!("--- {why}"));
+                    self.store.event(Some(&task.id), None, "classify_failed", &why)?;
+                }
+                _ => {}
             }
+        }
+        if let Some(why) = fallback {
+            return Ok(Placement::Run(cloud::LOCAL, format!("fell back from cloud: {why}")));
         }
         let (place, why) = cloud::route(task.execution.as_deref(), task.execution_reason.as_deref(), default);
         Ok(Placement::Run(place, why))
     }
 
-    /// Ask a cheap read-only agent, in a throwaway worktree, whether the task needs this machine.
-    /// `Ok(Err(_))` means the attempt cannot go on now.
+    /// Ask a cheap read-only agent, in a throwaway worktree, whether the task needs this machine and
+    /// how complex it is: its answer. `Ok(Err(_))` means the attempt cannot go on now.
     fn classify(
         &self,
         task: &Task,
         log: &Path,
         stop: &dyn Fn() -> bool,
-    ) -> Result<std::result::Result<(bool, Option<String>), Placement>> {
+    ) -> Result<std::result::Result<String, Placement>> {
         let prompt = cloud::classify_prompt(task);
         let prompt_file = state_dir(&self.root).join("logs").join(format!("{}.classify.prompt.md", task.id));
         std::fs::write(&prompt_file, &prompt)?;
@@ -1766,8 +1925,8 @@ impl Engine {
         }
         let cfg = agent::read_only(&self.cfg.agent);
         let (mut limits, _) = self.limits_for(task);
-        if let Some(model) = agent::cheap_model(&cfg.provider) {
-            limits.model = Some(model.to_string());
+        if let Some(model) = self.cheap_model(&cfg.provider) {
+            limits.model = Some(model);
         }
         let run = self.run_agent(&cfg, task, &ws, &prompt, &prompt_file, log, limits, None, stop);
         {
@@ -1787,7 +1946,7 @@ impl Engine {
             let output = read_from(log, run.offset);
             split::unwrap_message(&output).unwrap_or(output)
         });
-        Ok(Ok(cloud::parse_classification(&said)?))
+        Ok(Ok(said))
     }
 
     /// Run an attempt in the provider's cloud: publish the task branch, start a session, wait for its
@@ -2214,8 +2373,8 @@ impl Engine {
         let (task_limits, _) = self.limits_for(task);
         let provider = self.cfg.agent.provider.as_str();
         let model = Some(model.trim().to_string())
-            .filter(|m| !m.is_empty())
-            .or_else(|| agent::cheap_model(provider).map(str::to_string))
+            .filter(|m| !m.is_empty() && m != AUTO)
+            .or_else(|| self.cheap_model(provider))
             // OpenCode without a model picks a free one.
             .or_else(|| task_limits.model.filter(|_| provider != "opencode"));
         if task_limits.budget_usd.is_some_and(|left| left <= 0.0) {
@@ -2224,6 +2383,13 @@ impl Engine {
         let cap = Some(cap).filter(|b| *b > 0.0);
         let budget_usd = [cap, task_limits.budget_usd].into_iter().flatten().reduce(f64::min);
         Ok(agent::RunLimits { model, budget_usd, resume: None })
+    }
+
+    /// The cheap model of the provider; with `agent.model = "auto"` and none known, the simple tier's.
+    fn cheap_model(&self, provider: &str) -> Option<String> {
+        agent::cheap_model(provider).map(str::to_string).or_else(|| {
+            (self.cfg.agent.model == AUTO).then(|| automodel::tier_model(&self.cfg.agent, Tier::Simple)).flatten()
+        })
     }
 
     /// Limits of a conflict repair, integration repair or targeted fix: the model of a `repair`
@@ -2237,7 +2403,7 @@ impl Engine {
     /// `integration.mid_model`, else the mid-tier model of the provider, else the task's.
     fn mid_model(&self, task: &Task) -> Option<String> {
         Some(self.cfg.integration.mid_model.trim().to_string())
-            .filter(|m| !m.is_empty())
+            .filter(|m| !m.is_empty() && m != AUTO)
             .or_else(|| agent::mid_model(&self.cfg.agent.provider).map(str::to_string))
             .or_else(|| self.limits_for(task).0.model)
     }
@@ -2407,6 +2573,10 @@ impl Engine {
                 diff: &diff,
                 others,
             });
+            let mut prompt = prompt;
+            if self.auto_applies(task, Some(AttemptType::Redo)) {
+                prompt.push_str(review::TIER_HINT);
+            }
             let prompt_file = state_dir(&self.root).join("logs").join(format!("{id}.review.prompt.md"));
             std::fs::write(&prompt_file, &prompt)?;
             procs::log_line(&log, &format!("\n=== forgetrain: review started {} ===", crate::store::now()));
@@ -2504,6 +2674,10 @@ impl Engine {
             }
             (Action::RepairConflict, Some(work)) => self.store.set_repair(id, Some(work))?,
             (Action::Redo, work) => {
+                // The reviewer found the work wanting: the new attempt goes up, or where it says.
+                if self.cfg.integration.review && !failure.conflict && !failure.repair_failed {
+                    self.store.update_recovery(id, |r| (r.quality_failed, r.recommended) = (true, d.tier))?;
+                }
                 let port = work.clone().filter(|_| failure.repair_failed);
                 self.store.update_recovery(id, |r| r.port = port)?;
             }
@@ -2636,7 +2810,9 @@ impl Engine {
                     }
                     None => (None, None),
                 };
+                let complexity = p.complexity.as_deref().and_then(Tier::parse);
                 NewSubtask {
+                    complexity: complexity.map(|c| (c, "triage estimate".to_string())),
                     execution,
                     execution_reason,
                     title: p.title.clone(),
@@ -3081,6 +3257,10 @@ impl Engine {
                     }),
             };
             self.keep_output(&t.id, Some(&failure))?;
+            // A check of its own work failed: a new attempt goes a tier up.
+            if failure.check.is_some() && !failure.conflict && !failure.combined {
+                self.quality_failed(&t.id)?;
+            }
             let mut decision = self.review(&t.id, &failure, Some(tip), &others);
             let reviews = self.cfg.integration.review;
             // Without reviews, a combined failure is repaired like a conflict is.
@@ -3089,6 +3269,7 @@ impl Engine {
                     action: Action::IntegrationRepair,
                     reason: "the check fails only combined with other work".into(),
                     instruction: String::new(),
+                    tier: None,
                 });
             }
             if let Some(decision) = decision {
@@ -4301,7 +4482,19 @@ impl Engine {
             });
         }
         let mut picked = vec![];
+        let mut quota = None;
         for t in ready {
+            // A hard task waits for quota rather than running on a weaker model.
+            if t.repair.is_none()
+                && t.recovery.fix.is_none()
+                && t.recovery.port.is_none()
+                && t.recovery.session.is_none()
+                && self.auto_applies(&t, None)
+                && let Some(why) = self.choice_with(&t, quota.get_or_insert_with(|| self.quota(false))).wait
+            {
+                self.hold(&t, &why, false)?;
+                continue;
+            }
             if let Some(tip) = tip.as_ref().filter(|_| !t.depends_on.is_empty()) {
                 let mut commits = vec![tip.0.as_str()];
                 commits.extend(t.pending_work().into_iter().chain(t.branch.as_deref()));

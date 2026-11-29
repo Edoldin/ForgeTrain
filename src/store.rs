@@ -1,3 +1,4 @@
+use crate::automodel::Tier;
 use crate::epics::{self, Graph, Progress};
 use anyhow::{Result, anyhow, bail};
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
@@ -52,6 +53,32 @@ pub struct NewSubtask {
     /// See [`Task::execution`] and [`Task::execution_reason`].
     pub execution: Option<&'static str>,
     pub execution_reason: Option<String>,
+    /// Complexity estimated by the triage, and why (see [`Task::complexity`]).
+    pub complexity: Option<(Tier, String)>,
+}
+
+/// The model `agent.model = "auto"` chose for an agent run.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AutoRun {
+    /// The agent run (`attempts`) it was chosen for.
+    pub run: i64,
+    pub complexity: Tier,
+    pub tier: Tier,
+    /// Empty: the CLI's default model.
+    pub model: String,
+    pub label: String,
+}
+
+/// How the attempts of one complexity went on one model.
+#[derive(Debug, Clone, Serialize)]
+pub struct ModelStats {
+    pub complexity: String,
+    pub model: String,
+    pub runs: i64,
+    pub successes: i64,
+    /// Average cost of an attempt (USD).
+    pub avg_cost: f64,
 }
 
 /// What reviews of a task's failures did and left to do.
@@ -90,6 +117,14 @@ pub struct Recovery {
     pub alone_check: Option<String>,
     /// An integration repair was queued since the user last retried the task.
     pub combined_used: bool,
+    /// The latest attempt failed on the quality of its work: the next full one goes a tier up.
+    pub quality_failed: bool,
+    /// Tiers up from the task's complexity (`agent.model = "auto"`).
+    pub escalation: u32,
+    /// Tier the latest review recommended for the next attempt.
+    pub recommended: Option<Tier>,
+    /// The latest model chosen automatically.
+    pub auto: Option<AutoRun>,
 }
 
 /// A session of an agent CLI that a later run can resume.
@@ -186,6 +221,11 @@ pub struct Task {
     /// Where its latest attempt ran, and why.
     pub ran_on: Option<String>,
     pub ran_reason: Option<String>,
+    /// How complex it is (simple | standard | hard), which `agent.model = "auto"` chooses the model
+    /// from; None until estimated.
+    pub complexity: Option<String>,
+    /// Who estimated `complexity` and why.
+    pub complexity_reason: Option<String>,
     /// Tasks with subtasks only: status computed from them (see [`crate::epics::derived_status`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub derived_status: Option<String>,
@@ -317,7 +357,7 @@ pub struct Store {
     path: PathBuf,
 }
 
-const TASK_COLS: &str = "id,title,description,status,branch,workspace,head_commit,train_id,attempts,last_error,cancel_requested,created_at,updated_at,started_at,finished_at,start_commit,source,ext_id,ext_url,model,max_budget_usd,labels,cost_usd,account,priority,parent_id,(SELECT json_group_array(depends_on) FROM task_deps WHERE task_id=tasks.id),repair,repairs,files,touched_files,execution,execution_reason,ran_on,ran_reason,recovery,waiting,waiting_since";
+const TASK_COLS: &str = "id,title,description,status,branch,workspace,head_commit,train_id,attempts,last_error,cancel_requested,created_at,updated_at,started_at,finished_at,start_commit,source,ext_id,ext_url,model,max_budget_usd,labels,cost_usd,account,priority,parent_id,(SELECT json_group_array(depends_on) FROM task_deps WHERE task_id=tasks.id),repair,repairs,files,touched_files,execution,execution_reason,ran_on,ran_reason,recovery,waiting,waiting_since,complexity,complexity_reason";
 
 fn map_task(r: &Row<'_>) -> rusqlite::Result<Task> {
     Ok(Task {
@@ -359,6 +399,8 @@ fn map_task(r: &Row<'_>) -> rusqlite::Result<Task> {
         recovery: r.get::<_, Option<String>>(35)?.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default(),
         waiting: r.get(36)?,
         waiting_since: r.get(37)?,
+        complexity: r.get(38)?,
+        complexity_reason: r.get(39)?,
         derived_status: None,
         progress: None,
     })
@@ -402,10 +444,15 @@ pub struct TaskEdit<'a> {
     /// Zero clears the budget.
     pub max_budget_usd: Option<f64>,
     pub labels: Option<Vec<String>>,
+    /// simple | standard | hard; "auto" or empty has it estimated again.
+    pub complexity: Option<&'a str>,
     /// Some(None) detaches the task from its parent.
     pub parent: Option<Option<&'a str>>,
     pub depends_on: Option<Vec<String>>,
 }
+
+/// `complexity_reason` of a complexity the user chose.
+pub const SET_BY_USER: &str = "set by the user";
 
 /// Full id of the task matching `id` (a full id or unique prefix).
 fn resolve_id(c: &Connection, id: &str) -> Result<String> {
@@ -588,6 +635,8 @@ impl Store {
             ("tasks", "recovery", "TEXT"),
             ("tasks", "waiting", "TEXT"),
             ("tasks", "waiting_since", "TEXT"),
+            ("tasks", "complexity", "TEXT"),
+            ("tasks", "complexity_reason", "TEXT"),
             ("events", "train_id", "TEXT"),
             ("trains", "parent", "TEXT"),
         ];
@@ -615,6 +664,10 @@ impl Store {
              CREATE TABLE IF NOT EXISTS conflicts (
                 path TEXT NOT NULL, head TEXT NOT NULL, task_id TEXT NOT NULL, additive INTEGER NOT NULL,
                 created_at TEXT NOT NULL, PRIMARY KEY(path, head));
+             CREATE TABLE IF NOT EXISTS outcomes (
+                task_id TEXT NOT NULL, attempt INTEGER NOT NULL, complexity TEXT NOT NULL, model TEXT NOT NULL,
+                success INTEGER NOT NULL, cost_usd REAL NOT NULL, created_at TEXT NOT NULL,
+                PRIMARY KEY(task_id, attempt));
              CREATE TABLE IF NOT EXISTS task_deps (
                 task_id TEXT NOT NULL, depends_on TEXT NOT NULL, PRIMARY KEY(task_id, depends_on));",
         )?;
@@ -691,8 +744,9 @@ impl Store {
         }
         for (id, s) in ids.iter().zip(subtasks) {
             tx.execute(
-                "INSERT INTO tasks(id,title,description,status,priority,created_at,updated_at,execution,execution_reason)
-                 VALUES(?1,?2,?3,?4,?5,?6,?6,?7,?8)",
+                "INSERT INTO tasks(id,title,description,status,priority,created_at,updated_at,execution,execution_reason,
+                    complexity,complexity_reason)
+                 VALUES(?1,?2,?3,?4,?5,?6,?6,?7,?8,?9,?10)",
                 params![
                     id,
                     s.title.trim(),
@@ -701,7 +755,9 @@ impl Store {
                     s.priority,
                     stamp,
                     s.execution,
-                    s.execution_reason
+                    s.execution_reason,
+                    s.complexity.as_ref().map(|c| c.0.name()),
+                    s.complexity.as_ref().map(|c| c.1.as_str())
                 ],
             )?;
         }
@@ -1202,6 +1258,48 @@ impl Store {
         self.task(&t.id)
     }
 
+    /// Cache the complexity of a task and why; None has it estimated again.
+    pub fn set_complexity(&self, id: &str, complexity: Option<(Tier, &str)>) -> Result<Task> {
+        let t = self.task(id)?;
+        self.conn()?.execute(
+            "UPDATE tasks SET complexity=?2, complexity_reason=?3, updated_at=?4 WHERE id=?1",
+            params![t.id, complexity.map(|c| c.0.name()), complexity.map(|c| c.1), now()],
+        )?;
+        self.task(&t.id)
+    }
+
+    /// Learn from an attempt run on an automatically chosen model; its cost is what that model took.
+    pub fn record_outcome(&self, task: &str, run: &AutoRun, success: bool) -> Result<()> {
+        self.conn()?.execute(
+            "INSERT OR REPLACE INTO outcomes(task_id,attempt,complexity,model,success,cost_usd,created_at)
+             VALUES(?1,?2,?3,?4,?5,
+                (SELECT COALESCE(SUM(cost_usd), 0.0) FROM costs
+                 WHERE task_id=?1 AND attempt=?2 AND COALESCE(model, '')=?4), ?6)",
+            params![task, run.run, run.complexity.name(), run.model, success, now()],
+        )?;
+        Ok(())
+    }
+
+    /// Success rate and average cost by complexity and model.
+    pub fn model_stats(&self) -> Result<Vec<ModelStats>> {
+        let c = self.conn()?;
+        let mut st = c.prepare(
+            "SELECT complexity, model, COUNT(*), SUM(success), AVG(cost_usd) FROM outcomes
+             GROUP BY complexity, model
+             ORDER BY CASE complexity WHEN 'simple' THEN 0 WHEN 'standard' THEN 1 ELSE 2 END, model",
+        )?;
+        let rows = st.query_map([], |r| {
+            Ok(ModelStats {
+                complexity: r.get(0)?,
+                model: r.get(1)?,
+                runs: r.get(2)?,
+                successes: r.get(3)?,
+                avg_cost: r.get(4)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// Record where the current attempt runs.
     pub fn set_ran(&self, id: &str, ran_on: &str, reason: &str) -> Result<()> {
         self.conn()?.execute(
@@ -1394,6 +1492,19 @@ impl Store {
             }
             None => None,
         };
+        let complexity = match change.complexity.map(str::trim) {
+            None => None,
+            Some("" | "auto") => t.complexity.is_some().then_some(None),
+            Some(c) => {
+                let new = Tier::parse(c)
+                    .ok_or_else(|| anyhow!("unknown complexity '{c}' (expected simple, standard, hard or auto)"))?;
+                (t.complexity.as_deref() != Some(new.name())).then_some(Some(new))
+            }
+        };
+        // An estimate made from the old text no longer holds; one set by the user does.
+        let stale = complexity.is_none()
+            && (title.is_some() || description.is_some() || labels.is_some())
+            && t.complexity_reason.as_deref().is_some_and(|r| r != SET_BY_USER);
         let changed: Vec<&str> = [
             ("title", title.is_some()),
             ("description", description.is_some()),
@@ -1403,6 +1514,7 @@ impl Store {
             ("labels", labels.is_some()),
             ("parent", parent.is_some()),
             ("dependencies", depends_on.is_some()),
+            ("complexity", complexity.is_some()),
         ]
         .into_iter()
         .filter_map(|(name, changed)| changed.then_some(name))
@@ -1426,6 +1538,21 @@ impl Store {
         }
         if let Some(l) = &labels {
             tx.execute("UPDATE tasks SET labels=?2 WHERE id=?1", params![id, serde_json::to_string(l)?])?;
+        }
+        if complexity.is_some() || stale {
+            let new = complexity.flatten();
+            tx.execute(
+                "UPDATE tasks SET complexity=?2, complexity_reason=?3 WHERE id=?1",
+                params![id, new.map(Tier::name), new.map(|_| SET_BY_USER)],
+            )?;
+        }
+        if complexity.is_some() {
+            // The user's word replaces what failures and reviews added to it.
+            tx.execute(
+                "UPDATE tasks SET recovery=json_remove(recovery, '$.escalation', '$.recommended', '$.quality_failed')
+                 WHERE id=?1",
+                [&id],
+            )?;
         }
         let linked = parent.is_some() || depends_on.is_some();
         if linked {

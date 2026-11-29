@@ -20,6 +20,8 @@ pub struct Point {
     /// The subtask needs this machine (see [`crate::cloud::NEEDS_LOCAL_RULE`]), and why.
     pub needs_local: Option<bool>,
     pub local_reason: Option<String>,
+    /// simple | standard | hard, for `agent.model = "auto"`.
+    pub complexity: Option<String>,
 }
 
 impl Point {
@@ -46,6 +48,7 @@ pub fn prompt(task: &Task, sha: &str, provider: &str, extra: &str) -> String {
          first. No cycles.\n\
          - \"priority\" is an optional integer, 0 or more; lower runs first.\n\
          - Set \"needs_local\" on every subtask, with a short \"local_reason\" when true. {rule}\n\
+         - Set \"complexity\" on every subtask. {complexity}\n\
          - Each description is self-contained and follows this template:\n\
          Context: <why this point exists>\n\
          Where (files): <paths>\n\
@@ -56,11 +59,13 @@ pub fn prompt(task: &Task, sha: &str, provider: &str, extra: &str) -> String {
          object per point:\n\
          [{{\"title\": <string>, \"description\": <string>, \"priority\": <optional integer>, \
          \"depends_on\": [<positions>], \"done_in\": <commit, only for points already done>, \
-         \"needs_local\": <true or false>, \"local_reason\": <string, when true>}}]\n",
+         \"needs_local\": <true or false>, \"local_reason\": <string, when true>, \
+         \"complexity\": <\"simple\", \"standard\" or \"hard\">}}]\n",
         id = task.id,
         title = task.title,
         guidance = crate::agent::guidance_rule(provider),
         rule = crate::cloud::NEEDS_LOCAL_RULE,
+        complexity = crate::cloud::COMPLEXITY_RULE,
     );
     if !extra.trim().is_empty() {
         p.push_str(&format!(

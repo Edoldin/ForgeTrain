@@ -34,7 +34,7 @@ fn tools() -> Value {
                     "ready": { "type": "boolean", "description": "Queue for execution immediately (default true)" },
                     "model": { "type": "string", "description": "Model for this task, e.g. a cheaper one for mechanical work" },
                     "max_budget_usd": { "type": "number", "description": "Spending limit over all attempts" },
-                    "labels": { "type": "array", "items": { "type": "string" }, "description": "Labels matched by [[agent.route]] rules" },
+                    "labels": { "type": "array", "items": { "type": "string" }, "description": "Labels matched by [[agent.route]] rules (with agent.model = \"auto\", mechanical and docs make it simple)" },
                     "priority": { "type": "integer", "description": "Lower runs first (0 = most urgent); omit for normal order" },
                     "parent_id": { "type": "string", "description": "Epic this is a subtask of. An epic (a task with subtasks) is never run itself; its derived_status and progress follow them" },
                     "depends_on": { "type": "array", "items": { "type": "string" }, "description": "Task ids that must be validated, landed or have nothing to do (integrable, merged, no_change) before this one starts" },
@@ -50,7 +50,7 @@ fn tools() -> Value {
         },
         {
             "name": "forgetrain_task_action",
-            "description": "Change a task: ready (queue it), backlog, retry (smart, the default: re-validates without an agent, keeps the branch or starts fresh, whichever fits the failure; the answer says what it chose), retry-keep-branch (the agent continues from its previous work), retry-fresh (discard branch), retry-dependency (retry the failed dependencies that block this task), budget (set max_budget_usd), reintegrate (no agent: rebase a branch that failed for an external reason, such as a merge conflict, and mark it checked), cancel (also: Close a failed task), resolve (Close as not needed, e.g. already solved; optional reason), execution-local / execution-cloud / execution-auto (Runs on), edit (change title and/or description of a backlog, ready, running, failed or cancelled task; on a running task it applies to the next attempt).",
+            "description": "Change a task: ready (queue it), backlog, retry (smart, the default: re-validates without an agent, keeps the branch or starts fresh, whichever fits the failure; the answer says what it chose), retry-keep-branch (the agent continues from its previous work), retry-fresh (discard branch), retry-dependency (retry the failed dependencies that block this task), budget (set max_budget_usd), reintegrate (no agent: rebase a branch that failed for an external reason, such as a merge conflict, and mark it checked), cancel (also: Close a failed task), resolve (Close as not needed, e.g. already solved; optional reason), execution-local / execution-cloud / execution-auto (Runs on), edit (change title, description and/or complexity of a backlog, ready, running, failed or cancelled task; on a running task it applies to the next attempt).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -59,7 +59,8 @@ fn tools() -> Value {
                     "reason": { "type": "string", "description": "For resolve (Close as not needed): why no change is needed" },
                     "max_budget_usd": { "type": "number", "description": "For budget: the task's spending limit over all attempts (0 clears it)" },
                     "title": { "type": "string", "description": "For edit: the new title" },
-                    "description": { "type": "string", "description": "For edit: the new description, replacing the whole old one" }
+                    "description": { "type": "string", "description": "For edit: the new description, replacing the whole old one" },
+                    "complexity": { "type": "string", "enum": ["simple", "standard", "hard", "auto"], "description": "For edit: how complex the task is, which agent.model = \"auto\" chooses the model from (auto: estimate it again)" }
                 },
                 "required": ["id", "action"]
             }

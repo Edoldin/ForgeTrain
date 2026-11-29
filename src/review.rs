@@ -1,6 +1,7 @@
 //! Reviewing a failed task before paying for it again: the prompt of the read-only reviewer and the
 //! parsing of the decision it answers with (see [`crate::engine::Engine::review`]).
 
+use crate::automodel::Tier;
 use crate::gitops;
 use crate::store::Task;
 use serde_json::Value;
@@ -112,7 +113,13 @@ pub struct Decision {
     pub reason: String,
     /// What to change (fix), or notes for the agent that does it again (redo).
     pub instruction: String,
+    /// Tier of model recommended for doing the task again (`agent.model = "auto"`).
+    pub tier: Option<Tier>,
 }
+
+/// Added to the prompt when the next attempt's model is chosen automatically.
+pub const TIER_HINT: &str = "With \"redo\" you may add \"tier\": \"simple\", \"standard\" or \"hard\" to the \
+    object, the class of model the new attempt needs (without it, one tier up from the last).\n";
 
 /// The decision in the reviewer's answer: its last JSON object with an `action`. None if there is
 /// none, the action is unknown, or a fix comes without an instruction.
@@ -130,7 +137,8 @@ pub fn parse(text: &str) -> Option<Decision> {
     if action == Action::Fix && instruction.is_empty() {
         return None;
     }
-    Some(Decision { action, reason, instruction })
+    let tier = Tier::parse(&field("tier"));
+    Some(Decision { action, reason, instruction, tier })
 }
 
 /// Everything the reviewer is told.
