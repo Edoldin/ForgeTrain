@@ -552,6 +552,32 @@ What remains is handled according to what the task conflicts with:
     `conflict_repair = false` the task is redone from scratch and told which files conflicted. Without
     retries left it fails and its branch keeps the previous work.
 
+### Warm retries
+
+When the task checks fail at the end of a run, ForgeTrain does not start over: it resumes the same agent
+session right away, while its prompt cache is warm, with just the failing check and the last lines of its
+output (`claude -p --resume <id>`). A run stopped by `timeout_minutes` or by its budget is continued the same
+way. An attempt gets up to `agent.fix_rounds` (2; 0 = never) of these rounds, within the task's budget and the
+daily budget; conflict repairs and fixes get them too, within their own limit. If the budget is spent, the
+session is kept: once you raise the budget and `task retry` (keeping the branch), the next attempt continues
+it instead of starting cold (unless the title or description changed). Only after the rounds is the failure
+[reviewed](#reviews).
+
+Resuming works with Claude Code, Codex (`codex exec resume`), Grok (`--resume`), Antigravity
+(`--conversation`) and OpenCode (`--session`); Copilot, Gemini, custom agents and cloud runs start as before.
+Sessions stay with the account that started them. Claude Code reports the cost of a whole resumed session:
+only what each run added is counted. A resumed run keeps the model of its session, as changing it loses the
+cache, unless a `warm_fix` [route](#configuration) says otherwise.
+
+### Combined failures
+
+A task can pass alone and still break a train check together with other work; its branch cannot reproduce
+that. When a train rejects such a task (it passes the check when tried alone, or it did before being
+re-integrated), the review picks an **integration repair** (`integration.combined_repair`, on by default):
+the work is merged into the integration tip, the repair model gets the failing check's output, and the result
+is validated with the task checks and that train check. With reviews off it is queued directly. A task gets
+one until you `task retry` it.
+
 ### Reviews
 
 Redoing a task costs a full agent run, so before that happens ForgeTrain asks a cheap **read-only**
@@ -570,6 +596,7 @@ the conflicted files) and the base commit. It answers with a JSON object naming 
 |---|---|
 | `fix` | The work is mostly right: the next run merges it into the integration tip and the repair model gets a short prompt (the reviewer's instruction and the failure) instead of the task prompt. The task checks run as usual. |
 | `repair_conflict` | The [conflict repair](#merge-conflicts) above (conflicts only). |
+| `integration_repair` | The [integration repair](#combined-failures) above, offered instead of `fix` when a train check fails only in combination. |
 | `redo` | The task is done again from scratch with its normal model, which is given the reviewer's notes. After a failed conflict repair, the work is [ported](#merge-conflicts) instead. |
 | `flaky` | The failed check runs once more without changes: right away for a task check, in a later train for a train check. Possible once per task. |
 | `give_up` | The task fails with the reviewer's reason. |
@@ -586,7 +613,7 @@ again, `forgetrain run` needs another call to run it (the server picks it up by 
   daily budget is spent.
 - **Without a decision** (reviews off, skipped, the reviewer failed, or its answer cannot be parsed or is
   not possible for that failure), ForgeTrain does what it does without reviews: the task fails, or after a
-  merge conflict it is repaired or redone.
+  merge conflict it is repaired or redone (and with reviews off, a combined failure is repaired).
 
 Each decision is recorded in the task history (`review`, `review_failed`, `review_skipped`); the
 reviewer's output is in `.forgetrain/logs/review-<id>.log`. If the agent of a failed run left uncommitted
@@ -698,6 +725,7 @@ model = "opus"                       # default model (empty = the agent's defaul
 max_budget_usd = 5                   # per task, over all attempts (0 = no limit)
 daily_budget_usd = 100               # no new attempts once this was spent in 24h
 budget_banner = true                 # dashboard banner at that cap, to raise or remove it
+fix_rounds = 2                       # resume the session to fix failing checks or go on after a stop
 default_execution = "local"          # local | cloud, for tasks that do not need this machine
 cloud_environment = ""               # Codex cloud environment id (Codex only)
 cloud_poll_seconds = 30              # how often a cloud session is checked
@@ -706,6 +734,10 @@ cloud_poll_seconds = 30              # how often a cloud session is checked
 labels = ["mechanical", "docs"]
 model = "haiku"
 max_budget_usd = 0.5
+
+# [[agent.route]]                    # by kind of run: first | warm_fix | repair | port | redo
+# attempts = ["repair", "port"]
+# model = "sonnet"
 
 [validation]
 commands = []                        # default for both stages
@@ -724,6 +756,7 @@ isolation_checks = ["cargo test --workspace --lib"]  # default: only the train c
 isolation_workers = 2                # worktrees used at the same time by isolation = "parallel"
 conflict_retries = 1                 # requeue a conflicting task from scratch on top of the candidate
 conflict_repair = true               # first let an agent resolve only the conflict markers
+combined_repair = true               # repair a train check failing only on a combination of tasks
 repair_model = ""                    # empty = the cheapest model of the agent provider
 repair_budget_usd = 0.5              # spending limit of one repair, 0 = none
 mid_model = ""                       # second repair and porting; empty = sonnet for claude, else the task's
@@ -786,7 +819,23 @@ reject the batch and retry the tasks individually later.
 
 **Models and budgets.** The model for an attempt comes from the task (`task add/edit --model`), else the
 first `[[agent.route]]` whose labels match (labels come from `--label` or from imported tickets), else
-`agent.model`. A model chosen this way replaces any `--model` in `extra_args`. The budget follows the same
+`agent.model`. A model chosen this way replaces any `--model` in `extra_args`.
+
+A route with `attempts` chooses the model by kind of run (its `labels` are then optional, and it takes no
+`max_budget_usd`):
+
+| Attempt type | Run | Model without a route |
+|---|---|---|
+| `first` | The first full attempt. | task, route by label, `agent.model` |
+| `redo` | A later full attempt. | the same |
+| `warm_fix` | A [resumed session](#warm-retries). | the session's own |
+| `repair` | A conflict repair, integration repair or targeted fix. | `repair_model`, else a cheap one |
+| `port` | Re-applying unrepaired work on the current code. | `mid_model` |
+
+For `first`, `redo` and `warm_fix` a model set on the task wins; rules are tried in order, so put those
+with `attempts` before the general ones. The second conflict repair keeps `mid_model`.
+
+ The budget follows the same
 precedence (`--budget`, route, `agent.max_budget_usd`) and covers all attempts of the task: each attempt
 gets what is left, and no attempt starts once it is spent. Claude Code reports its cost
 (`--output-format stream-json`) and stops itself at `--max-budget-usd`, checking after each step, so a run can
@@ -833,7 +882,7 @@ All endpoints are JSON. Send `Authorization: Bearer <token>` when a token is con
 | | |
 |---|---|
 | `GET /api/status` | Counts, running tasks, config summary; `unlanded` (`{count, max, train, reason}`) while `integration.max_unlanded` pauses new runs, `budget_paused` at the daily budget |
-| `GET /api/settings` | Editable settings of the project (`values`, keyed `table.key`: `project.max_parallel`, `project.keep_worktrees`, `agent.provider`, `agent.model`, `agent.permissions`, `agent.timeout_minutes`, `agent.max_budget_usd`, `agent.daily_budget_usd`, `agent.budget_banner`, `agent.default_execution`, `agent.cloud_environment`, `integration.max_batch`, `integration.auto_train`, `integration.isolation`, `integration.chain`, `integration.land`, `integration.auto_merge`, `integration.union_files` (a list), `integration.suggest_union_files`, `integration.max_unlanded`, `integration.auto_reintegrate`, `integration.conflict_repair`, `integration.repair_model`, `integration.repair_budget_usd`, `integration.mid_model`, `integration.second_repair_budget_usd`, `integration.review`, `integration.review_model`, `integration.review_budget_usd`, `validation.flaky_retries`, `scheduler.avoid_overlap`, `scheduler.overlap_max_wait_minutes`, `scheduler.fresh_on_stale_start`, `scheduler.skip_blocked`, `server.poll_seconds`, `accounts.usage_refresh_minutes`) and the allowed `options` of enumerations; `union_suggestions` lists `{path, conflicts}` worth adding to `integration.union_files` |
+| `GET /api/settings` | Editable settings of the project (`values`, keyed `table.key`: `project.max_parallel`, `project.keep_worktrees`, `agent.provider`, `agent.model`, `agent.permissions`, `agent.timeout_minutes`, `agent.max_budget_usd`, `agent.daily_budget_usd`, `agent.budget_banner`, `agent.fix_rounds`, `agent.default_execution`, `agent.cloud_environment`, `integration.max_batch`, `integration.auto_train`, `integration.isolation`, `integration.chain`, `integration.land`, `integration.auto_merge`, `integration.union_files` (a list), `integration.suggest_union_files`, `integration.max_unlanded`, `integration.auto_reintegrate`, `integration.conflict_repair`, `integration.combined_repair`, `integration.repair_model`, `integration.repair_budget_usd`, `integration.mid_model`, `integration.second_repair_budget_usd`, `integration.review`, `integration.review_model`, `integration.review_budget_usd`, `validation.flaky_retries`, `scheduler.avoid_overlap`, `scheduler.overlap_max_wait_minutes`, `scheduler.fresh_on_stale_start`, `scheduler.skip_blocked`, `server.poll_seconds`, `accounts.usage_refresh_minutes`) and the allowed `options` of enumerations; `union_suggestions` lists `{path, conflicts}` worth adding to `integration.union_files` |
 | `POST /api/settings` `{"project.max_parallel": 3, ...}` | Change any of those settings: validated (400 if invalid), written to `ForgeTrain.toml` keeping comments, and applied by reloading the project; its running tasks are requeued |
 | `GET /api/tasks[?status=S]`, `POST /api/tasks` `{title, description, ready, parent_id?, depends_on?, execution?}` | List (with `parent_id`, `depends_on`, `execution`, `execution_reason`, `ran_on`, `ran_reason`; epics add `derived_status`, `progress`) / add |
 | `GET /api/tasks/{id}`, `GET /api/tasks/{id}/log` | Details + events / log text |

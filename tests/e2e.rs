@@ -618,6 +618,155 @@ fn reviews_are_limited_and_can_be_turned_off() {
     assert!(events_of(&r.root, &id, "review").is_empty());
 }
 
+/// A repository whose task check fails while broken.flag exists, running the fake agent as the
+/// claude provider (whose sessions can be resumed).
+fn warm_repo(extra: &str) -> Repo {
+    let r = broken_check("task", extra);
+    let toml = std::fs::read_to_string(r.root.join("ForgeTrain.toml")).unwrap();
+    let toml = toml.replace("provider = \"custom\"", "provider = \"claude\"\nmodel = \"base-model\"");
+    std::fs::write(r.root.join("ForgeTrain.toml"), toml).unwrap();
+    r
+}
+
+#[test]
+fn failing_checks_are_fixed_by_resuming_the_session() {
+    let r = warm_repo("");
+    let id = add(&r.root, "WARM-CHECK change");
+    ft_ok(&r.root, &["run"]);
+    assert_eq!(status_of(&r.root, &id), "completed");
+    assert_eq!(field(&r.root, &id, "attempts"), 1);
+    let log = ft_ok(&r.root, &["task", "log", &id]);
+    // The first run starts a session; the retry resumes it, with its model.
+    assert!(log.contains("resumed= model=base-model"), "{log}");
+    assert!(log.contains("\"--resume\", \"sess-1\"") && log.contains("resumed=sess-1 model=base-model"), "{log}");
+    let prompt = prompt_of(&r.root, &format!("{id}.warm"));
+    assert!(prompt.contains("broken.flag") && prompt.contains("failed with exit code"), "{prompt}");
+    assert!(!prompt.contains("autonomous coding agent"), "{prompt}");
+    assert_eq!(events_of(&r.root, &id, "warm_retry").len(), 1);
+    assert!(events_of(&r.root, &id, "review").is_empty() && events_of(&r.root, &id, "review_failed").is_empty());
+    // The resumed run reports the cost of the whole session: it is counted once.
+    let cost = field(&r.root, &id, "cost_usd").as_f64().unwrap();
+    assert!((cost - 0.4).abs() < 1e-9, "{cost}");
+    let files = git(&r.root, &["ls-tree", "--name-only", &format!("forgetrain/task-{id}")]);
+    assert!(files.contains("work.txt") && !files.contains("broken.flag"), "{files}");
+}
+
+#[test]
+fn warm_retries_are_limited_routed_and_can_be_turned_off() {
+    let route = "[integration]\nreview = false\n\n[[agent.route]]\nattempts = [\"warm_fix\"]\nmodel = \"warm-m\"\n";
+    let r = warm_repo(route);
+    let id = add(&r.root, "WARM-NEVER change");
+    ft(&r.root, &["run"]);
+    assert_eq!(status_of(&r.root, &id), "failed");
+    assert_eq!(events_of(&r.root, &id, "warm_retry").len(), 2);
+    let log = ft_ok(&r.root, &["task", "log", &id]);
+    assert!(log.contains("resumed= model=base-model"), "{log}");
+    assert_eq!(log.matches("resumed=sess-1 model=warm-m").count(), 2, "{log}");
+    assert_eq!(log.matches("--- task check:").count(), 3, "{log}");
+
+    let r = warm_repo("[integration]\nreview = false\n");
+    let toml = std::fs::read_to_string(r.root.join("ForgeTrain.toml")).unwrap();
+    let toml = toml.replace("timeout_minutes = 5\n", "timeout_minutes = 5\nfix_rounds = 0\n");
+    std::fs::write(r.root.join("ForgeTrain.toml"), toml).unwrap();
+    let id = add(&r.root, "WARM-CHECK change");
+    ft(&r.root, &["run"]);
+    assert_eq!(status_of(&r.root, &id), "failed");
+    assert!(events_of(&r.root, &id, "warm_retry").is_empty());
+}
+
+#[test]
+fn a_budget_stop_continues_the_session() {
+    // With budget left (the run's own limit stopped it), it goes on at once.
+    let r = warm_repo("");
+    let id = add(&r.root, "WARM-STOP change");
+    ft_ok(&r.root, &["run"]);
+    assert_eq!(status_of(&r.root, &id), "completed");
+    assert_eq!(field(&r.root, &id, "attempts"), 1);
+    assert_eq!(events_of(&r.root, &id, "warm_retry").len(), 1);
+    assert!(prompt_of(&r.root, &format!("{id}.warm")).contains("Continue the task"));
+
+    // With the task's budget spent, the next attempt continues once the budget was raised.
+    let out = ft_ok(&r.root, &["task", "add", "WARM-STOP capped", "--ready", "--budget", "0.5"]);
+    let id = out.split_whitespace().nth(2).unwrap().to_string();
+    ft(&r.root, &["run"]);
+    assert_eq!(status_of(&r.root, &id), "failed");
+    assert!(events_of(&r.root, &id, "warm_retry").is_empty());
+    assert_eq!(field(&r.root, &id, "recovery")["session"]["id"], "sess-1");
+    ft_ok(&r.root, &["task", "edit", &id, "--budget", "3"]);
+    ft_ok(&r.root, &["task", "retry", &id]);
+    ft_ok(&r.root, &["run"]);
+    assert_eq!(status_of(&r.root, &id), "completed");
+    let log = ft_ok(&r.root, &["task", "log", &id]);
+    let second = log.split("attempt 2 started").nth(1).unwrap();
+    assert!(second.contains("continuing session sess-1") && second.contains("resumed=sess-1"), "{second}");
+    let prompt = prompt_of(&r.root, &id);
+    assert!(prompt.contains("Continue the task") && !prompt.contains("autonomous coding agent"), "{prompt}");
+    assert!(field(&r.root, &id, "recovery")["session"].is_null());
+    let cost = field(&r.root, &id, "cost_usd").as_f64().unwrap();
+    assert!((cost - 0.75).abs() < 1e-9, "{cost}");
+}
+
+/// FLAG-A and FLAG-B only fail together, in a train check: the second task passes alone.
+fn combined_failure(extra: &str) -> (Repo, String, String) {
+    let r = setup(1, extra);
+    write_config(&r.root, 1, &format!("task = []\ntrain = {}", cmds(&[flag_check().to_string()])), extra);
+    let a = add(&r.root, "FLAG-A change");
+    let b = add(&r.root, "FLAG-B REVIEW-COMBINED");
+    ft_ok(&r.root, &["run", "--limit", "2"]);
+    (r, a, b)
+}
+
+/// Run the queued integration repair of `b` and land it.
+fn repair_combined(r: &Repo, a: &str, b: &str) {
+    assert_eq!(status_of(&r.root, b), "ready");
+    assert!(!field(&r.root, b, "recovery")["fix"]["check"].is_null());
+    ft_ok(&r.root, &["run"]);
+    assert_eq!(status_of(&r.root, b), "completed");
+    let prompt = prompt_of(&r.root, &format!("{b}.integration"));
+    assert!(prompt.contains("You are repairing an integration failure") && prompt.contains(flag_check()), "{prompt}");
+    assert!(prompt.contains("failed with exit code"), "{prompt}");
+    // The repair started at the integration tip and was validated with the train check.
+    let log = ft_ok(&r.root, &["task", "log", b]);
+    let repair = log.split("attempt 2 started").nth(1).unwrap();
+    assert!(repair.contains("integration: worktree from candidate of train"), "{repair}");
+    assert!(repair.contains("--- train check:"), "{repair}");
+    assert!(events_of(&r.root, b, "integration_repaired")[0].contains("($0.25)"));
+    let files = git(&r.root, &["ls-tree", "--name-only", &format!("forgetrain/task-{b}")]);
+    assert!(files.contains("a.flag") && files.contains("b-repaired.txt") && !files.contains("b.flag"), "{files}");
+    let out = ft_ok(&r.root, &["train"]);
+    assert!(out.contains("passed"), "{out}");
+    assert_eq!((status_of(&r.root, a), status_of(&r.root, b)), ("integrable".into(), "integrable".into()));
+}
+
+#[test]
+fn a_combined_failure_is_repaired_on_the_integration_tip() {
+    let (r, a, b) = combined_failure("");
+    // First it is re-integrated without an agent, as it passes alone.
+    let out = ft_ok(&r.root, &["train"]);
+    assert!(out.contains("1 accepted, 1 rejected, 1 re-integrated"), "{out}");
+    // Its branch now holds the other work too, but the review still knows that it passed without it.
+    let out = ft_ok(&r.root, &["train"]);
+    assert!(out.contains("1 requeued by a review"), "{out}");
+    let review = prompt_of(&r.root, &format!("{b}.review"));
+    assert!(review.contains("only combined with other work") && review.contains("\"integration_repair\""), "{review}");
+    assert!(!review.contains("- \"fix\""), "{review}");
+    repair_combined(&r, &a, &b);
+
+    // Rejected the first time, without re-integration: the branch is tried alone.
+    let (r, a, b) = combined_failure("[integration]\nauto_reintegrate = false\n");
+    let out = ft_ok(&r.root, &["train"]);
+    assert!(out.contains("1 accepted, 1 rejected, 1 requeued by a review"), "{out}");
+    let log = ft_ok(&r.root, &["task", "log", &b]);
+    assert!(log.contains("on the task's branch alone"), "{log}");
+    repair_combined(&r, &a, &b);
+
+    // Without reviews it is repaired like a conflict.
+    let (r, a, b) = combined_failure("[integration]\nauto_reintegrate = false\nreview = false\n");
+    let out = ft_ok(&r.root, &["train"]);
+    assert!(out.contains("1 queued for an integration repair"), "{out}");
+    repair_combined(&r, &a, &b);
+}
+
 #[test]
 fn tasks_appending_to_a_union_file_both_land() {
     let r = setup(2, "[integration]\nunion_files = [\"CHANGELOG.md\", \"docs/*backlog*.md\"]\n");

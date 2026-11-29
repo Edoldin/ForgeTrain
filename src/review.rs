@@ -37,6 +37,8 @@ pub struct Failure {
     pub rerun: bool,
     /// It is a conflict repair that failed: a redo ports the work instead of starting over.
     pub repair_failed: bool,
+    /// A train check failed that the task passes alone: only the combination with other work fails.
+    pub combined: bool,
 }
 
 impl Failure {
@@ -53,6 +55,7 @@ impl Failure {
 pub enum Action {
     Fix,
     RepairConflict,
+    IntegrationRepair,
     Redo,
     Flaky,
     GiveUp,
@@ -60,13 +63,21 @@ pub enum Action {
 }
 
 impl Action {
-    pub const ALL: [Action; 6] =
-        [Action::Fix, Action::RepairConflict, Action::Redo, Action::Flaky, Action::GiveUp, Action::NoChange];
+    pub const ALL: [Action; 7] = [
+        Action::Fix,
+        Action::RepairConflict,
+        Action::IntegrationRepair,
+        Action::Redo,
+        Action::Flaky,
+        Action::GiveUp,
+        Action::NoChange,
+    ];
 
     pub fn name(self) -> &'static str {
         match self {
             Action::Fix => "fix",
             Action::RepairConflict => "repair_conflict",
+            Action::IntegrationRepair => "integration_repair",
             Action::Redo => "redo",
             Action::Flaky => "flaky",
             Action::GiveUp => "give_up",
@@ -80,6 +91,10 @@ impl Action {
                 "the work is mostly right: a cheap agent applies your short, concrete \"instruction\" on top of it"
             }
             Action::RepairConflict => "only the merge conflict is wrong: a cheap agent resolves the conflict markers",
+            Action::IntegrationRepair => {
+                "a cheap agent gets the work merged into the current code and the failing check, and makes them \
+                 work together (your \"instruction\" helps it)"
+            }
             Action::Redo => {
                 "the approach is wrong or the base changed too much: the task is done again from scratch, and the \
                  agent reads your \"instruction\""
@@ -153,6 +168,13 @@ pub fn prompt(case: &Case) -> String {
     }
     if !f.output.is_empty() {
         p.push_str(&format!("\nLast lines of its output:\n{}\n", f.output));
+    }
+    if f.combined {
+        p.push_str(
+            "\nThis check passes on the task's work alone: it fails only combined with other work, so the \
+             task's branch alone cannot reproduce it. Choose \"integration_repair\" unless the task has to be \
+             done again or given up.\n",
+        );
     }
     if !case.others.is_empty() {
         p.push_str(&format!("\nOther tasks integrated in the same train:\n{}\n", case.others));

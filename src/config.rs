@@ -1,3 +1,4 @@
+use crate::agent::AttemptType;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
@@ -61,6 +62,7 @@ pub const SETTINGS: &[(&str, SettingKind)] = &[
     ("agent.max_budget_usd", SettingKind::Amount),
     ("agent.daily_budget_usd", SettingKind::Amount),
     ("agent.budget_banner", SettingKind::Flag),
+    ("agent.fix_rounds", SettingKind::Count),
     ("agent.default_execution", SettingKind::Text),
     ("agent.cloud_environment", SettingKind::Text),
     ("integration.max_batch", SettingKind::Count),
@@ -74,6 +76,7 @@ pub const SETTINGS: &[(&str, SettingKind)] = &[
     ("integration.max_unlanded", SettingKind::Count),
     ("integration.auto_reintegrate", SettingKind::Flag),
     ("integration.conflict_repair", SettingKind::Flag),
+    ("integration.combined_repair", SettingKind::Flag),
     ("integration.repair_model", SettingKind::Text),
     ("integration.repair_budget_usd", SettingKind::Amount),
     ("integration.mid_model", SettingKind::Text),
@@ -197,6 +200,10 @@ pub struct AgentConfig {
     pub max_budget_usd: f64,
     /// Do not start new attempts once this much was spent in the last 24 hours (USD, 0 = none).
     pub daily_budget_usd: f64,
+    /// Warm retries: how many times an attempt may resume its agent session to fix failing checks, or to
+    /// go on after a timeout or budget stop, while the prompt cache is warm (0 = never). Needs a provider
+    /// whose CLI resumes sessions.
+    pub fix_rounds: u32,
     /// Dashboard: while the daily budget is reached, show a banner with the spend, what is paused and
     /// buttons to raise or remove the cap.
     pub budget_banner: bool,
@@ -207,7 +214,7 @@ pub struct AgentConfig {
     pub cloud_environment: String,
     /// Seconds between checks on a task running in the cloud.
     pub cloud_poll_seconds: u64,
-    /// Model/budget rules by task label, first match wins (`[[agent.route]]`).
+    /// Model/budget rules by task label and kind of run, first match wins (`[[agent.route]]`).
     pub route: Vec<RouteConfig>,
 }
 
@@ -216,7 +223,11 @@ pub struct AgentConfig {
 pub struct RouteConfig {
     /// The rule applies when a task has any of these labels.
     pub labels: Vec<String>,
+    /// The rule applies to these kinds of runs only: first | warm_fix | repair | port | redo
+    /// (empty = full attempts).
+    pub attempts: Vec<String>,
     pub model: String,
+    /// Spending limit per task; not allowed with `attempts`.
     pub max_budget_usd: f64,
 }
 
@@ -258,6 +269,9 @@ pub struct IntegrationConfig {
     pub conflict_retries: u32,
     /// Before redoing a task that conflicts, let an agent resolve just the conflict markers.
     pub conflict_repair: bool,
+    /// When a train check fails only because a task is combined with other work, let an agent repair the
+    /// combination (on top of the integration tip, validated with that check); chosen by the review.
+    pub combined_repair: bool,
     /// Model of conflict repairs. Empty = the cheapest model of the agent provider.
     pub repair_model: String,
     /// Spending limit of one conflict repair (USD, 0 = none).
@@ -380,6 +394,7 @@ impl Default for AgentConfig {
             max_budget_usd: 0.0,
             daily_budget_usd: 0.0,
             budget_banner: true,
+            fix_rounds: 2,
             default_execution: "local".into(),
             cloud_environment: String::new(),
             cloud_poll_seconds: 30,
@@ -403,6 +418,7 @@ impl Default for IntegrationConfig {
             isolation_workers: 2,
             conflict_retries: 1,
             conflict_repair: true,
+            combined_repair: true,
             repair_model: String::new(),
             repair_budget_usd: 0.5,
             mid_model: String::new(),
@@ -531,8 +547,21 @@ impl Config {
         if budgets.into_iter().any(|b| !b.is_finite() || b < 0.0) {
             bail!("budgets must be zero (no limit) or positive amounts in USD");
         }
-        if let Some(r) = self.agent.route.iter().find(|r| r.labels.is_empty()) {
-            bail!("every [[agent.route]] needs labels (model = \"{}\")", r.model);
+        for r in &self.agent.route {
+            let model = &r.model;
+            if r.labels.is_empty() && r.attempts.is_empty() {
+                bail!("every [[agent.route]] needs labels or attempts (model = \"{model}\")");
+            }
+            if let Some(a) = r.attempts.iter().find(|a| AttemptType::ALL.iter().all(|t| t.name() != a.as_str())) {
+                let names: Vec<&str> = AttemptType::ALL.iter().map(|t| t.name()).collect();
+                bail!("unknown attempt type '{a}' in [[agent.route]] (expected {})", names.join(", "));
+            }
+            if !r.attempts.is_empty() && r.max_budget_usd > 0.0 {
+                bail!(
+                    "an [[agent.route]] with attempts only chooses the model; max_budget_usd is the budget of a \
+                     whole task (model = \"{model}\")"
+                );
+            }
         }
         if self.project.max_parallel == 0 {
             bail!("project.max_parallel must be at least 1");
@@ -725,6 +754,9 @@ daily_budget_usd = 0
 #   stop starting attempts once this was spent in the last 24 hours, 0 = none
 budget_banner = true
 #   dashboard banner while that cap is reached, with buttons to raise or remove it
+fix_rounds = 2
+#   resume the agent session up to this many times per attempt to fix failing checks, or to go on after
+#   a timeout or budget stop, while the prompt cache is warm (0 = never; not copilot, gemini or custom)
 default_execution = "local"
 #   local | cloud: where tasks that do not need this machine run (cloud needs a GitHub remote)
 cloud_environment = ""
@@ -735,6 +767,10 @@ cloud_poll_seconds = 30
 # model = "haiku"
 # max_budget_usd = 1.0
 #   first rule whose labels match the task wins; task-level --model / --budget override it
+# [[agent.route]]
+# attempts = ["repair", "port"]
+# model = "sonnet"
+#   model by kind of run: first | warm_fix | repair | port | redo (labels optional; no budget here)
 
 [validation]
 commands = [{commands}]
@@ -766,6 +802,9 @@ conflict_retries = 1
 #   requeue a task rejected for a merge conflict, from scratch on top of the current code
 conflict_repair = true
 #   first let an agent resolve only the conflict markers; redo the task if that fails
+combined_repair = true
+#   a train check failing only on the combination of tasks: an agent repairs it on top of the
+#   integration tip, validated with that check (the review picks this)
 repair_model = ""
 #   empty = the cheapest model of the agent provider, e.g. "haiku" for claude
 repair_budget_usd = 0.5
@@ -974,9 +1013,13 @@ mod tests {
         assert_eq!(cfg.agent.max_budget_usd, 5.0, "integers are accepted as amounts");
         assert_eq!(cfg.agent.route[0].model, "haiku");
         assert_eq!(cfg.project.env["CARGO_TARGET_DIR"], "/tmp/t");
+        let typed: Config = toml::from_str("[[agent.route]]\nattempts = [\"warm_fix\", \"port\"]\n").unwrap();
+        typed.check().unwrap();
         for bad in [
             "[agent]\nmax_budget_usd = -1\n",
             "[[agent.route]]\nmodel = \"x\"\n",
+            "[[agent.route]]\nattempts = [\"second\"]\n",
+            "[[agent.route]]\nattempts = [\"repair\"]\nmax_budget_usd = 1\n",
             "[project]\nkeep_worktrees = \"some\"\n",
             "[integration]\nisolation_workers = 0\n",
         ] {

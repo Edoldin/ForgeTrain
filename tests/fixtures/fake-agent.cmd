@@ -4,8 +4,10 @@ rem Like Claude Code with --output-format json, it ends with a JSON result line 
 more > prompt-received.txt
 set "T=%FORGETRAIN_TASK_TITLE%"
 findstr /c:"You are reviewing a failed ForgeTrain task" prompt-received.txt >NUL && goto review
+findstr /c:"You are repairing an integration failure" prompt-received.txt >NUL && goto integration
 findstr /c:"You are fixing a failed ForgeTrain task" prompt-received.txt >NUL && goto fix
 findstr /c:"You are resolving a merge conflict" prompt-received.txt >NUL && goto repair
+if not "%T:WARM=%"=="%T%" goto warm
 if not "%T:SPLIT-BAD=%"=="%T%" goto splitbad
 if not "%T:SPLIT=%"=="%T%" goto split
 if not "%T:QUOTA-TESTS=%"=="%T%" goto quotatests
@@ -90,6 +92,7 @@ echo model=%FORGETRAIN_MODEL% budget=%FORGETRAIN_BUDGET_USD%
 if not "%T:REVIEW-FIX=%"=="%T%" echo {"type":"result","total_cost_usd":0.25,"is_error":false,"result":"{\"action\": \"fix\", \"reason\": \"mostly right\", \"instruction\": \"REVIEWER-NOTES: delete broken.flag\"}"}
 if not "%T:REVIEW-REDO=%"=="%T%" echo {"type":"result","total_cost_usd":0.25,"is_error":false,"result":"{\"action\": \"redo\", \"reason\": \"wrong approach\", \"instruction\": \"REVIEWER-NOTES: do not create broken.flag\"}"}
 if not "%T:REVIEW-GIVEUP=%"=="%T%" echo {"type":"result","total_cost_usd":0.25,"is_error":false,"result":"{\"action\": \"give_up\", \"reason\": \"REVIEWER-SAYS the task contradicts itself\"}"}
+if not "%T:REVIEW-COMBINED=%"=="%T%" echo {"type":"result","total_cost_usd":0.25,"is_error":false,"result":"{\"action\": \"integration_repair\", \"reason\": \"combined\", \"instruction\": \"REVIEWER-NOTES: rename your flag\"}"}
 if not "%T:REVIEW-FLAKY=%"=="%T%" echo {"type":"result","total_cost_usd":0.25,"is_error":false,"result":"{\"action\": \"flaky\", \"reason\": \"timing\"}"}
 exit /b 0
 :fix
@@ -106,3 +109,40 @@ rem Breaks the check until the reviewer's notes reach it.
 findstr /c:"REVIEWER-NOTES" prompt-received.txt >NUL || echo x> broken.flag
 echo done> work-%FORGETRAIN_TASK_ID%.txt
 goto done
+:integration
+rem Integration repair: echo the prompt and make both tasks' flags compatible.
+type prompt-received.txt
+del prompt-received.txt
+move /Y b.flag b-repaired.txt >NUL
+echo.
+echo model=%FORGETRAIN_MODEL% budget=%FORGETRAIN_BUDGET_USD%
+echo {"type":"result","total_cost_usd":0.25,"is_error":false,"result":"fake integration repair"}
+exit /b 0
+:warm
+rem Warm retries (run as the claude provider): every result names the session, and a resumed run
+rem reports the cost of the whole session.
+type prompt-received.txt
+del prompt-received.txt
+set "RESUMED="
+echo %* | findstr /c:"--resume sess-1" >NUL && set "RESUMED=sess-1"
+echo.
+echo resumed=%RESUMED% model=%FORGETRAIN_MODEL% budget=%FORGETRAIN_BUDGET_USD%
+if not "%T:WARM-STOP=%"=="%T%" goto warmstop
+if defined RESUMED goto warmfix
+echo x> broken.flag
+echo done> work.txt
+echo {"type":"result","subtype":"success","session_id":"sess-1","total_cost_usd":0.25,"is_error":false,"result":"fake warm"}
+exit /b 0
+:warmfix
+if not "%T:NEVER=%"=="%T%" (echo tried>> attempt.txt) else (if exist broken.flag del broken.flag)
+echo {"type":"result","subtype":"success","session_id":"sess-1","total_cost_usd":0.4,"is_error":false,"result":"fake warm"}
+exit /b 0
+:warmstop
+if defined RESUMED goto warmdone
+echo half> partial.txt
+echo {"type":"result","subtype":"error_max_budget_usd","session_id":"sess-1","total_cost_usd":0.5,"is_error":true,"result":"fake warm"}
+exit /b 1
+:warmdone
+echo done> done.txt
+echo {"type":"result","subtype":"success","session_id":"sess-1","total_cost_usd":0.75,"is_error":false,"result":"fake warm"}
+exit /b 0

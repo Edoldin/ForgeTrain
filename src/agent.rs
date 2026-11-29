@@ -86,6 +86,8 @@ pub struct RunLimits {
     pub model: Option<String>,
     /// Remaining budget for this attempt (USD).
     pub budget_usd: Option<f64>,
+    /// Session of an earlier run to continue (see [`resumable`]).
+    pub resume: Option<String>,
 }
 
 fn model_flags(provider: &str) -> &'static [&'static str] {
@@ -126,7 +128,98 @@ pub fn effective_args(cfg: &AgentConfig, limits: &RunLimits) -> Vec<String> {
     if let (Some(b), "claude") = (limits.budget_usd, cfg.provider.as_str()) {
         out.extend(["--max-budget-usd".to_string(), format!("{b:.4}")]);
     }
+    if let Some(id) = &limits.resume {
+        add_resume(&cfg.provider, &mut out, id);
+    }
     out
+}
+
+/// Providers whose CLI continues a given session headless: `claude --resume <id>`,
+/// `codex exec resume <id>`, `grok --resume <id>`, `agy --conversation <id>` and
+/// `opencode run --session <id>`.
+pub fn resumable(provider: &str) -> bool {
+    matches!(provider, "claude" | "codex" | "grok" | "antigravity" | "opencode")
+}
+
+fn add_resume(provider: &str, args: &mut Vec<String>, id: &str) {
+    let flag = match provider {
+        "claude" | "grok" => "--resume",
+        "antigravity" => "--conversation",
+        "opencode" => "--session",
+        // A subcommand of `exec`, followed by `-` to read the prompt from stdin.
+        "codex" => {
+            let at = args.iter().position(|a| a == "-").unwrap_or(args.len());
+            args.splice(at..at, ["resume".to_string(), id.to_string()]);
+            return;
+        }
+        _ => return,
+    };
+    args.extend([flag.to_string(), id.to_string()]);
+}
+
+/// The id of the session a run of `provider` used, as its output reports it.
+pub fn session_id(provider: &str, output: &str) -> Option<String> {
+    use serde_json::Value;
+    // Ids end up on a command line: nothing that could be taken for an option.
+    let valid = |id: &str| {
+        !id.starts_with('-')
+            && (1..=128).contains(&id.len())
+            && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    };
+    // The value of the last `"key": "value"` of the output.
+    let last = |key: &str| {
+        let key = format!("\"{key}\"");
+        output.rmatch_indices(&key).find_map(|(at, _)| {
+            let rest = output[at + key.len()..].trim_start().strip_prefix(':')?;
+            let id = rest.trim_start().strip_prefix('"')?.split('"').next()?;
+            valid(id).then(|| id.to_string())
+        })
+    };
+    match provider {
+        // Only the stream's own events: tool results may carry such a field too.
+        "claude" => output.lines().rev().map(str::trim).filter(|l| l.starts_with('{')).find_map(|l| {
+            let v: Value = serde_json::from_str(l).ok()?;
+            v["session_id"].as_str().filter(|id| valid(id)).map(str::to_string)
+        }),
+        // Printed in the header, before anything the agent says.
+        "codex" => output
+            .lines()
+            .find_map(|l| l.trim().strip_prefix("session id:").map(str::trim).filter(|id| valid(id)))
+            .map(str::to_string),
+        "grok" => last("sessionId"),
+        "antigravity" => last("conversation_id"),
+        "opencode" => last("sessionID"),
+        _ => None,
+    }
+}
+
+/// Kinds of agent runs, which `[[agent.route]]` rules can choose a model for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AttemptType {
+    /// The first full attempt at a task.
+    First,
+    /// A resumed session: fixing failing checks, or going on after a timeout or budget stop.
+    WarmFix,
+    /// A conflict repair, an integration repair or a targeted fix.
+    Repair,
+    /// Re-applying finished work on the current code.
+    Port,
+    /// Another full attempt.
+    Redo,
+}
+
+impl AttemptType {
+    pub const ALL: [AttemptType; 5] = [Self::First, Self::WarmFix, Self::Repair, Self::Port, Self::Redo];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::First => "first",
+            Self::WarmFix => "warm_fix",
+            Self::Repair => "repair",
+            Self::Port => "port",
+            Self::Redo => "redo",
+        }
+    }
 }
 
 /// `cfg` restricted to reading: Claude runs in plan mode and Codex in its read-only sandbox. Other
@@ -921,6 +1014,87 @@ pub fn repair_prompt(task: &Task, files: &[String], ctx: &PromptContext) -> Stri
     p
 }
 
+/// The prompt of a warm retry: the session already knows the task, so only the failure is told.
+pub fn resume_prompt(failure: &str, checks: &[String], auto_commit: bool) -> String {
+    let mut p = format!(
+        "ForgeTrain ran the checks on your work and they failed:\n{failure}\n\n\
+         Fix this in the same worktree. The rules given before still apply: never weaken, skip or delete tests or \
+         validation to make them pass.\n"
+    );
+    finish_resume(&mut p, checks, auto_commit);
+    p
+}
+
+/// The prompt that continues a session stopped by `why` (a timeout or the budget).
+pub fn continue_prompt(why: &str, checks: &[String], auto_commit: bool) -> String {
+    let mut p = format!(
+        "Your previous run was stopped before you finished: {why}.\n\n\
+         Continue the task from where you left off; what you changed is still in the worktree (it may have been \
+         committed). Do not start over. The rules given before still apply.\n"
+    );
+    finish_resume(&mut p, checks, auto_commit);
+    p
+}
+
+fn finish_resume(p: &mut String, checks: &[String], auto_commit: bool) {
+    if !checks.is_empty() {
+        p.push_str(&format!("Make sure these checks pass. {QUIET_CHECKS}\n{}\n", bullet_list(checks)));
+    }
+    if auto_commit {
+        p.push_str("Leave your changes in the working tree or commit them; ForgeTrain commits what is left.\n");
+    } else {
+        p.push_str("Commit all your changes before finishing.\n");
+    }
+}
+
+/// The short prompt of an integration repair: the worktree holds the task's work merged into the current
+/// code, and a train check fails on the combination.
+pub fn integration_prompt(task: &Task, fix: &FixStep, check: &str, files: &[String], ctx: &PromptContext) -> String {
+    let mut p = format!(
+        "You are repairing an integration failure in an isolated git worktree managed by ForgeTrain.\n\n\
+         Task {id}: {title}\n\n\
+         The work of this task passes alone, but fails combined with other work. The worktree holds it merged \
+         (`git merge --no-ff`) into the current code, which includes that other work.\n\n\
+         This check fails on the combination:\n  {check}\n\n\
+         What failed:\n{failure}\n\n",
+        id = task.id,
+        title = task.title,
+        failure = fix.failure,
+    );
+    if !fix.instruction.is_empty() {
+        p.push_str(&format!("A reviewer says:\n{}\n\n", fix.instruction));
+    }
+    p.push_str(
+        "Rules:\n\
+         - Make the smallest change that makes both work together, keeping the intent of this task and of the \
+         current code. Do not redo the task or make unrelated edits.\n\
+         - Never weaken, skip or delete tests or validation to make them pass.\n\
+         - Do not push, rebase, switch branches, abort a merge or change git configuration.\n\
+         - If you cannot fix it, stop and explain why.\n",
+    );
+    if !files.is_empty() {
+        p.push_str(&format!(
+            "- The merge is unfinished: resolve the conflict markers (zdiff3: current code, common ancestor, task) \
+             in these files, keeping the intent of both sides:\n{}\n",
+            bullet_list(files)
+        ));
+    }
+    let mut checks = ctx.task_checks.to_vec();
+    if !checks.iter().any(|c| c == check) {
+        checks.push(check.to_string());
+    }
+    p.push_str(&format!("- Make sure these checks pass. {QUIET_CHECKS}\n{}\n", bullet_list(&checks)));
+    if ctx.auto_commit {
+        p.push_str("- Leave your changes in the working tree or commit them; ForgeTrain commits what is left.\n");
+    } else {
+        p.push_str("- Commit all your changes (and the merge, if unfinished) before finishing.\n");
+    }
+    if !ctx.extra.trim().is_empty() {
+        p.push_str(&format!("\nProject instructions:\n{}\n", ctx.extra.trim()));
+    }
+    p
+}
+
 /// The short prompt of a targeted fix: the worktree holds the task's work merged into the current code,
 /// with conflict markers left in `files`.
 pub fn fix_prompt(task: &Task, fix: &FixStep, files: &[String], ctx: &PromptContext) -> String {
@@ -1001,7 +1175,10 @@ mod tests {
         assert!(a("grok", "full").contains("-p {prompt}") && a("grok", "full").contains("--always-approve"));
         assert!(!a("grok", "edit").contains("--always-approve"));
         let cfg = AgentConfig { provider: "gemini".into(), ..Default::default() };
-        let args = effective_args(&cfg, &RunLimits { model: Some("gemini-2.5-pro".into()), budget_usd: Some(1.0) });
+        let args = effective_args(
+            &cfg,
+            &RunLimits { model: Some("gemini-2.5-pro".into()), budget_usd: Some(1.0), resume: None },
+        );
         assert!(args.join(" ").ends_with("-m gemini-2.5-pro"), "{args:?}");
     }
 
@@ -1014,7 +1191,7 @@ mod tests {
         assert!(a("full").contains("--output-format json") && !a("full").contains(PROMPT_ARG));
         let cfg =
             AgentConfig { provider: "copilot".into(), extra_args: vec!["--model=old".into()], ..Default::default() };
-        let limits = RunLimits { model: Some("claude-sonnet-5.5".into()), budget_usd: Some(1.0) };
+        let limits = RunLimits { model: Some("claude-sonnet-5.5".into()), budget_usd: Some(1.0), resume: None };
         let args = effective_args(&cfg, &limits).join(" ");
         assert!(args.ends_with("--model claude-sonnet-5.5") && !args.contains("old"), "{args}");
 
@@ -1079,7 +1256,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(default_executable(&cfg), "agy");
-        let limits = RunLimits { model: Some("gemini-3.8-flash-low".into()), budget_usd: Some(1.0) };
+        let limits = RunLimits { model: Some("gemini-3.8-flash-low".into()), budget_usd: Some(1.0), resume: None };
         let args = effective_args(&cfg, &limits).join(" ");
         assert!(args.ends_with("--model gemini-3.8-flash-low") && !args.contains("old"), "{args}");
 
@@ -1191,6 +1368,35 @@ mod tests {
     }
 
     #[test]
+    fn resume_arguments_and_session_ids() {
+        let resumed = |provider: &str| {
+            let cfg = AgentConfig { provider: provider.into(), ..Default::default() };
+            let limits = RunLimits { resume: Some("abc-1".into()), ..Default::default() };
+            effective_args(&cfg, &limits).join(" ")
+        };
+        assert!(resumed("claude").starts_with("-p ") && resumed("claude").ends_with("--resume abc-1"));
+        assert!(resumed("codex").ends_with("resume abc-1 -"), "{}", resumed("codex"));
+        assert!(resumed("grok").ends_with("--resume abc-1"));
+        assert!(resumed("antigravity").ends_with("--conversation abc-1"));
+        assert!(resumed("opencode").ends_with("--session abc-1"));
+        for provider in ["gemini", "copilot", "custom"] {
+            assert!(!resumable(provider) && !resumed(provider).contains("abc-1"), "{provider}");
+        }
+
+        let claude = "--- agent: claude\n{\"type\":\"system\",\"session_id\":\"s-1\"}\n\
+             {\"type\":\"user\",\"tool_use_result\":{\"session_id\":\"other\"}}";
+        assert_eq!(session_id("claude", claude).as_deref(), Some("s-1"));
+        assert_eq!(session_id("claude", "{\"session_id\":\"--help\"}"), None, "never an option");
+        let codex = "OpenAI Codex\nsession id: 0199-ab\nuser\nsession id: echoed";
+        assert_eq!(session_id("codex", codex).as_deref(), Some("0199-ab"));
+        let grok = "{\n  \"text\": \"a \\\"sessionId\\\": x\",\n  \"sessionId\": \"g1\"\n}";
+        assert_eq!(session_id("grok", grok).as_deref(), Some("g1"));
+        assert_eq!(session_id("antigravity", "{\"conversation_id\":\"c_1\"}").as_deref(), Some("c_1"));
+        assert_eq!(session_id("opencode", "{\"sessionID\":\"ses_1\"}").as_deref(), Some("ses_1"));
+        assert_eq!(session_id("custom", claude), None);
+    }
+
+    #[test]
     fn model_and_budget_flags() {
         let cfg =
             AgentConfig { extra_args: vec!["--model".into(), "opus".into(), "--verbose".into()], ..Default::default() };
@@ -1199,7 +1405,7 @@ mod tests {
             effective_args(&cfg, &none).join(" ").contains("--model opus --verbose"),
             "no override keeps extra_args"
         );
-        let haiku = RunLimits { model: Some("haiku".into()), budget_usd: Some(0.5) };
+        let haiku = RunLimits { model: Some("haiku".into()), budget_usd: Some(0.5), resume: None };
         let a = effective_args(&cfg, &haiku).join(" ");
         assert!(!a.contains("opus") && a.contains("--verbose"), "{a}");
         assert!(a.ends_with("--model haiku --max-budget-usd 0.5000"), "{a}");

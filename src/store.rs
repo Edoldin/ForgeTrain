@@ -63,6 +63,30 @@ pub struct Recovery {
     pub second_repair: bool,
     /// Commit holding work that could not be repaired or rebased: the next full attempts port it.
     pub port: Option<String>,
+    /// Agent session stopped by a timeout or the budget: the next full attempt continues it.
+    pub session: Option<Session>,
+    /// The check a train failed on although the task passed it alone, before the task was
+    /// re-integrated automatically (for the run in `reintegrated_run`).
+    pub alone_check: Option<String>,
+    /// An integration repair was queued since the user last retried the task.
+    pub combined_used: bool,
+}
+
+/// A session of an agent CLI that a later run can resume.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Session {
+    pub id: String,
+    pub provider: String,
+    /// Id of the agent account holding it (None: the CLI's current login).
+    pub account: Option<String>,
+    pub model: Option<String>,
+    /// Cost the CLI reported for the whole session so far (USD): a resumed run reports it again.
+    pub reported_usd: f64,
+    /// Why it was stopped (empty if it ended by itself).
+    pub stopped: String,
+    /// The task's title and description it was given.
+    pub text: String,
 }
 
 /// A targeted fix a review asked for.
@@ -77,6 +101,9 @@ pub struct FixStep {
     pub failure: String,
     /// The work has a merge conflict, so a failed fix may still be followed by a redo.
     pub conflict: bool,
+    /// Set for an integration repair: the train check that fails when the work is combined with
+    /// other work, which validates the repair.
+    pub check: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -962,7 +989,7 @@ impl Store {
     pub fn reset_branch(&self, id: &str) -> Result<()> {
         self.conn()?.execute(
             "UPDATE tasks SET branch=NULL, workspace=NULL, head_commit=NULL, start_commit=NULL, repair=NULL,
-             recovery=json_remove(recovery, '$.fix'), updated_at=?2 WHERE id=?1",
+             recovery=json_remove(recovery, '$.fix', '$.session'), updated_at=?2 WHERE id=?1",
             params![id, now()],
         )?;
         Ok(())

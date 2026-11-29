@@ -555,7 +555,7 @@ const HELP = {
   progress: "Epic progress over its direct subtasks. Merged: landed in the base or needing no change. Integrable: passed a train, not landed yet. The epic's status is derived from its subtasks.",
   priority: "Priority: P0 is the most urgent and lower numbers run first. Tasks without a priority run last.",
   repair: "Repair: this run only resolves a merge conflict.",
-  fix: "Fix: a review asked for a targeted fix; this run applies it to the existing work. The reviewer said:",
+  fix: "Fix: this run changes the existing work instead of redoing it: a targeted fix a review asked for, or the repair of a check failing only combined with other work.",
   recovery: "Part of the cost spent on reviews of failures and on the targeted fixes they asked for.",
   execution: "Where the task runs: local (this computer) or cloud (the provider's cloud agent, from the GitHub remote). Tasks that need this computer run local.",
   cancelling: "Cancellation was requested; the agent is being stopped.",
@@ -879,7 +879,7 @@ function taskRow(t, tree) {
   return `<tr${tree.depth ? ` class="nested" style="--depth:${Math.min(tree.depth, 4)}"` : ""}>
     <td class="id">${t.id}</td>
     <td class="main"><div class="tree"><div class="title">${esc(t.title)}</div>${desc}${why}${held}${waits}${sub ? `<div class="sub">${sub}</div>` : ""}${epic}</div></td>
-    <td class="st">${statusChip(state, state === "running", `task-${t.id}-status`, state === "failed" && t.last_error ? `Last error: ${t.last_error.slice(0, 400)}${t.last_error.length > 400 ? "…" : ""}` : "")}${t.priority != null ? ` <span class="chip"${tip("priority", `task-${t.id}-priority`)}>P${t.priority}</span>` : ""}${t.repair && ["ready","running"].includes(state) ? ` <span class="chip"${tip("repair", `task-${t.id}-repair`)}>repair</span>` : ""}${fix && ["ready","running"].includes(state) ? ` <span class="chip"${tip("fix", `task-${t.id}-fix`, fix.instruction)}>fix</span>` : ""}${executionChip(t)}${t.cancel_requested ? `<div class="small"${tip("cancelling", `task-${t.id}-cancelling`)}>cancelling…</div>` : ""}<div class="small">${ago(t.updated_at)}</div></td>
+    <td class="st">${statusChip(state, state === "running", `task-${t.id}-status`, state === "failed" && t.last_error ? `Last error: ${t.last_error.slice(0, 400)}${t.last_error.length > 400 ? "…" : ""}` : "")}${t.priority != null ? ` <span class="chip"${tip("priority", `task-${t.id}-priority`)}>P${t.priority}</span>` : ""}${t.repair && ["ready","running"].includes(state) ? ` <span class="chip"${tip("repair", `task-${t.id}-repair`)}>repair</span>` : ""}${fix && ["ready","running"].includes(state) ? ` <span class="chip"${tip("fix", `task-${t.id}-fix`, fix.check ? `Failing combined: ${fix.check}` : fix.instruction)}>fix</span>` : ""}${executionChip(t)}${t.cancel_requested ? `<div class="small"${tip("cancelling", `task-${t.id}-cancelling`)}>cancelling…</div>` : ""}<div class="small">${ago(t.updated_at)}</div></td>
     <td class="num small">${t.progress && !t.attempts ? "" : `<div${tip("tries", `task-${t.id}-tries`)}>${t.attempts} ${t.attempts === 1 ? "try" : "tries"}</div>`}${cost}${recovery}${t.model ? `<div class="mono"${tip("model", `task-${t.id}-model`)}>${esc(t.model)}</div>` : ""}${t.account ? `<div${tip("account", `task-${t.id}-account`)}>${esc(t.account)}</div>` : ""}</td>
     <td class="act"><div class="actions">${actionsFor(t, tree.waits)}</div></td></tr>`;
 }
@@ -1677,6 +1677,7 @@ const SETTING_GROUPS = [
     ["agent.max_budget_usd", "Budget per task (USD)", 0],
     ["agent.daily_budget_usd", "Daily budget (USD)", 0],
     ["agent.budget_banner", "Banner when the daily budget is reached"],
+    ["agent.fix_rounds", "Warm retries per attempt (0 = none)", 0],
     ["agent.default_execution", "Where tasks run by default"],
     ["agent.cloud_environment", "Codex cloud environment"],
   ]],
@@ -1694,6 +1695,7 @@ const SETTING_GROUPS = [
     ["integration.max_unlanded", "Most tasks waiting to land (0 = no limit)", 0],
     ["integration.auto_reintegrate", "Re-integrate rejected tasks"],
     ["integration.conflict_repair", "Repair conflicts"],
+    ["integration.combined_repair", "Repair combined failures"],
     ["integration.repair_model", "Repair model"],
     ["integration.repair_budget_usd", "Budget per repair (USD)", 0],
     ["integration.mid_model", "Mid-tier model"],

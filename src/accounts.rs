@@ -610,6 +610,15 @@ impl Accounts {
         self.pick_with(provider, Fetch::Background)
     }
 
+    /// The account `id` of `provider`, if it is enabled and has usage left.
+    pub fn available(&self, provider: &str, id: &str) -> Result<Option<(Account, Usage)>> {
+        let Some(a) = self.for_provider(provider)?.into_iter().find(|a| a.id == id && a.enabled) else {
+            return Ok(None);
+        };
+        let u = self.usage_with(&a, Fetch::Stale)?;
+        Ok((u.status == "available").then_some((a, u)))
+    }
+
     fn pick_with(&self, provider: &str, fetch: Fetch) -> Result<Pick> {
         let accounts: Vec<Account> = self.for_provider(provider)?.into_iter().filter(|a| a.enabled).collect();
         if accounts.is_empty() {
