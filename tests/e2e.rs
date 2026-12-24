@@ -4875,3 +4875,72 @@ fn chat_project_actions_wait_for_confirmation() {
 fn api_task(s: &Chats, title: &str) -> String {
     s.ok("POST", "/api/tasks", Some(json!({ "title": title })))["id"].as_str().unwrap().to_string()
 }
+
+/// An ntfy server that keeps the (headers, JSON body) of what is published to it.
+fn fake_ntfy() -> (String, std::sync::mpsc::Receiver<(String, Value)>) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = BufReader::new(stream.unwrap());
+            let (mut head, mut line) = (String::new(), String::new());
+            while stream.read_line(&mut line).unwrap() > 2 {
+                head.push_str(&line.to_ascii_lowercase());
+                line.clear();
+            }
+            let len = head.lines().find_map(|l| l.strip_prefix("content-length: ")).unwrap().trim().parse().unwrap();
+            let mut body = vec![0; len];
+            stream.read_exact(&mut body).unwrap();
+            stream.get_mut().write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}").unwrap();
+            if tx.send((head, serde_json::from_slice(&body).unwrap())).is_err() {
+                return;
+            }
+        }
+    });
+    (url, rx)
+}
+
+#[test]
+fn server_notifies_a_phone_about_failures() {
+    let r = setup(1, "[integration]\nauto_train = false\n\n[server]\nbind = \"127.0.0.1:0\"\npoll_seconds = 1\n");
+    ft_ok(&r.root, &["serve", "--detach"]);
+    struct Guard(PathBuf);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let _ = ft(&self.0, &["stop"]);
+        }
+    }
+    let _guard = Guard(r.root.clone());
+    let url = server_url(&r.root);
+    let (ntfy, sent) = fake_ntfy();
+    let post = |path: &str, body: Value| {
+        let (code, text) = http(&url, "POST", path, None, Some(&body.to_string()));
+        (code, serde_json::from_str::<Value>(&text).unwrap())
+    };
+    assert_eq!(post("/api/notify/test", json!({})).0, 400, "off by default");
+    let settings =
+        json!({ "enabled": true, "server": ntfy, "token": "tk_secret", "events": ["failed"], "details": true });
+    let (code, saved) = post("/api/notify", settings);
+    assert_eq!(code, 200, "{saved}");
+    assert!(!saved.to_string().contains("tk_secret"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(home_for(&r.root).join("notify.json")).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+
+    assert_eq!(post("/api/notify/test", json!({})).0, 200);
+    let (head, test) = sent.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert!(head.starts_with("post / ") && head.contains("authorization: bearer tk_secret"), "{head}");
+    assert_eq!(test["topic"], saved["topic"]);
+
+    let (code, task) = post("/api/tasks", json!({ "title": "please FAIL_AGENT", "ready": true }));
+    assert_eq!(code, 200, "{task}");
+    let (_, m) = sent.recv_timeout(Duration::from_secs(60)).unwrap();
+    assert!(m["title"].as_str().unwrap().starts_with("Task failed · "), "{m}");
+    assert!(m["message"].as_str().unwrap().starts_with("please FAIL_AGENT\n"), "{m}");
+    // The phone cannot open an address of this computer only.
+    assert!(m.get("click").is_none(), "{m}");
+}

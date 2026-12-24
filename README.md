@@ -178,6 +178,29 @@ when it restarts: add `--restart` (running agents are requeued).
 
 The server speaks plain HTTP: reach it over a network you trust or an encrypted one such as Tailscale.
 
+## Phone notifications
+
+ForgeTrain can tell your phone when something needs you, through the free [ntfy](https://ntfy.sh) app
+(Android and iPhone). In the dashboard's *Settings* tab, under **Phone notifications**:
+
+1. Tick *Notify my phone* and **Save**. ForgeTrain makes up a topic that nobody can guess.
+2. Install the ntfy app and subscribe to that topic (**Copy topic**, or its QR code).
+3. **Send a test**.
+
+You choose what is notified: failures (a task, or a train that cannot land), work ready to land or a pull
+request ready to merge, pauses (budget, usage limits, too much waiting to land) and, off by default, landed
+work. What happens at the same time arrives as one notification, and a lasting pause is notified once.
+Tapping one opens the task or project in the dashboard, if the phone can reach it (see
+[remote access](#remote-access)).
+
+Notifications pass through `ntfy.sh`, and whoever knows the topic can read them. Untick *Include project and
+task names* to send only how many tasks failed or are ready, or set the address (and access token) of your
+[own ntfy server](https://docs.ntfy.sh/install/). **New topic** replaces a topic that leaked.
+
+The settings cover every project of the server and are kept in `notify.json` in the per-user ForgeTrain
+directory, readable by your user only: never in `ForgeTrain.toml`, which is committed. Only a running server
+(`forgetrain serve`) sends notifications; what cannot be delivered is tried five times.
+
 ## Use it from your agent (MCP)
 
 ```sh
@@ -1132,6 +1155,8 @@ All endpoints are JSON. Send `Authorization: Bearer <token>` when a token is con
 | `POST /api/hub/restart` | Restart the server; it reads the configuration, listen address and token anew |
 | `GET /api/remote`, `POST /api/remote` `{mode, address?}` | [Remote access](#remote-access): `listen`, the `bind` and `mode` of the next start, `tailscale_ip`, `urls` and `next_urls` (`url`, `label`, `qr` as SVG), `token` (`required`, `source`, `external`, `pending`; never the token itself) and `restart_needed` / save the address (`mode`: `local`, `all`, `tailscale` or `custom`), applied on restart |
 | `GET /api/remote/token`, `POST /api/remote/token` `{}` | The token in force after a restart and QR codes that include it (403 on a server without token) / generate or rotate it, applied on restart (409 when `FORGETRAIN_TOKEN` or `server.token` set it) |
+| `GET /api/notify`, `POST /api/notify` `{enabled, events, details, server?, token?, new_topic?}` | [Phone notifications](#phone-notifications): the settings, `topic`, `subscribe` address and `qr`, `has_token` (never the token), `last_sent` and `last_error` / save them |
+| `POST /api/notify/test` `{}` | Send a test notification with the saved settings (400 with the reason if it cannot be sent) |
 | `GET /api/system` | Server resources: `hostname`, `os`, `cpu` (`count`, `usage_percent`, `load_average`, null on Windows), `memory` and `swap`, `server` (`version`, `uptime_seconds`, own `memory`), `projects` (`disk` `total`/`free` of the repository's volume, `worktrees_bytes`, measured in the background at most once a minute and null until the first result) and `agents` (processes, `cpu_percent` of the machine and `memory` of each running task's process tree). Sizes in bytes |
 | `GET /api/accounts[?refresh=1]`, `POST /api/accounts` `{name, provider, mode, api_key?, weekly_limit?}` | Agent accounts, including current logins (`implicit`), with cached usage (`refresh=1`: check now) / add. `usage`: `source` (`live`, `session`, `local`, `none`), `five_hour`, `weekly`, `models` (per-model windows), `model_tokens` (ledger by model), `data_at`, `checked_at` |
 | `POST /api/accounts/{id}/refresh` | Check one account's usage now |

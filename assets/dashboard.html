@@ -291,6 +291,8 @@ select { font: inherit; color: var(--ink); background: var(--field); border: 1px
 .seg { display: flex; flex-wrap: wrap; gap: 4px 12px; font-size: 12px; color: var(--muted); }
 .remote { display: flex; flex-direction: column; gap: 8px; font-size: 13px; }
 .remote .url { display: flex; flex-wrap: wrap; gap: 4px 10px; align-items: baseline; overflow-wrap: anywhere; }
+.notify fieldset { border: 1px solid var(--line); border-radius: 6px; margin: 0; padding: 4px 10px; }
+.notify .check { display: flex; gap: 8px; align-items: center; font-size: 13px; }
 .remote .qr { flex-basis: 100%; } .remote .qr svg { display: block; width: min(220px, 100%); height: auto; aspect-ratio: 1; border-radius: 6px; }
 .prov { display: grid; grid-template-columns: 1fr auto; gap: 2px 8px; align-items: center; padding: 7px 0; border-bottom: 1px solid var(--line); font-size: 13px; }
 .prov:last-child { border-bottom: 0; }
@@ -729,7 +731,8 @@ body.typing :is(header, .tabbar, #savers) { display: none; }
   .chat-card summary, .tool summary { min-height: 44px; align-content: center; }
   .seg label, label.small, :is(#settingsFields, #npFields) label.check, .picker label { display: flex; align-items: center; gap: 8px; min-height: 44px; }
   input[type=checkbox], input[type=radio] { width: 20px; height: 20px; flex: none; }
-  .sub a, .remote .url a, .list .item > div > a, #loginInfo a, #githubLogin a { display: inline-flex; align-items: center; min-height: 44px; }
+  .notify .check, .notify input[type="password"] { min-height: 44px; }
+  .sub a, .notify .get a, .remote .url a, .list .item > div > a, #loginInfo a, #githubLogin a { display: inline-flex; align-items: center; min-height: 44px; }
   .status[tabindex], .live { min-height: 44px; min-width: 44px; }
   /* In a row the legend explains the states: its line stays compact, without info icons. */
   .state .status[tabindex] { min-height: 0; min-width: 0; }
@@ -892,6 +895,23 @@ body.typing :is(header, .tabbar, #savers) { display: none; }
         <div id="remoteUrls"></div>
         <div class="row" style="align-items:center"><span class="small" id="remotePending"></span><div class="spacer"></div><button type="button" id="restartBtn">Restart server</button></div>
       </div>
+    </section>
+    <section id="notify" aria-labelledby="notifyHead">
+      <div class="section-head"><h2 id="notifyHead">Phone notifications</h2><span class="small" id="notifyNote" role="status"></span></div>
+      <div class="section-error" id="err-notify" role="alert" hidden></div>
+      <form class="acct-form notify" id="notifyForm" hidden>
+        <label class="check"><input type="checkbox" id="nEnabled"> Notify my phone, for every project of this server</label>
+        <div id="notifySubscribe" class="remote"></div>
+        <fieldset><legend class="small">When</legend><div id="nEvents"></div></fieldset>
+        <label class="check"><input type="checkbox" id="nDetails"> Include project and task names, and why they failed</label>
+        <div class="small">Notifications pass through the server below, <span class="mono">ntfy.sh</span> unless you run your own. Whoever knows the topic can read them.</div>
+        <details class="panel" id="nServerPanel">
+          <summary>ntfy server</summary>
+          <label class="field">Address <input type="text" inputmode="url" id="nServer" placeholder="https://ntfy.sh" autocomplete="off" autocapitalize="off" spellcheck="false"></label>
+          <label class="field">Access token <input type="password" id="nToken" autocomplete="off" spellcheck="false"></label>
+        </details>
+        <div class="row" style="align-items:center"><button type="button" data-notify="test" data-tip-id="notify-test">Send a test</button><div class="spacer"></div><button class="primary" type="submit" id="notifySave">Save</button></div>
+      </form>
     </section>
     <section aria-labelledby="sysHead">
       <div class="section-head"><h2 id="sysHead">Server</h2><span class="small" id="sysNote"></span></div>
@@ -1399,7 +1419,7 @@ function patchRow(tr, fresh) {
 }
 
 // A section that could not be loaded says so, with a button to try again.
-const SECTIONS = { tasks: "the tasks", trains: "the trains", events: "the activity", accounts: "the accounts", providers: "the agent CLIs", github: "GitHub", connectors: "the connectors", remote: "remote access", system: "the server resources", settings: "the settings", chats: "the conversations", chat: "the conversation" };
+const SECTIONS = { tasks: "the tasks", trains: "the trains", events: "the activity", accounts: "the accounts", providers: "the agent CLIs", github: "GitHub", connectors: "the connectors", remote: "remote access", notify: "the notification settings", system: "the server resources", settings: "the settings", chats: "the conversations", chat: "the conversation" };
 function sectionError(name, message) {
   const id = "err-" + name;
   render(id, message ? `<span>Could not load ${SECTIONS[name]}: ${esc(message)}</span><button type="button" data-retry="${name}">Retry</button>` : "");
@@ -1407,7 +1427,7 @@ function sectionError(name, message) {
 }
 function retrySection(el) {
   const name = el.dataset.retry;
-  const lazy = { log: loadLog, providers: loadProviders, github: loadGithub, remote: loadRemote, system: loadSystem, settings: loadSettings, connectors: loadConnectors, chats: loadChat, chat: loadChat }[name];
+  const lazy = { log: loadLog, providers: loadProviders, github: loadGithub, remote: loadRemote, notify: loadNotify, system: loadSystem, settings: loadSettings, connectors: loadConnectors, chats: loadChat, chat: loadChat }[name];
   setBusy(el, true);
   Promise.resolve(lazy ? lazy(true) : refresh()).finally(() => setBusy(el, false));
 }
@@ -2164,6 +2184,7 @@ async function refresh() {
     loadProviders(false);
     loadGithub(false);
     loadRemote(false);
+    loadNotify(false);
     loadSettings(false);
     loadConnectors(false);
     loadProjects();
@@ -2611,6 +2632,67 @@ async function restartServer() {
   }
 }
 
+// ---------------------------------------------------------------- phone notifications
+let phone = null, phoneAt = 0, notifyDirty = false;
+async function loadNotify(force) {
+  if (tab !== "options" || (!force && Date.now() - phoneAt < 15000)) return;
+  phoneAt = Date.now();
+  try {
+    phone = await api("/api/notify");
+    renderNotify();
+    sectionError("notify", "");
+  } catch (e) { sectionError("notify", e.message); }
+}
+function renderNotify() {
+  const n = phone;
+  $("notifyForm").hidden = false;
+  // Edits that are not saved yet are kept.
+  if (!notifyDirty) {
+    render("nEvents", n.kinds.map(k => `<label class="check"><input type="checkbox" name="nEvent" value="${esc(k.id)}"> ${esc(k.label)}</label>`).join(""));
+    for (const box of document.querySelectorAll('input[name="nEvent"]')) box.checked = n.events.includes(box.value);
+    $("nEnabled").checked = n.enabled;
+    $("nDetails").checked = n.details;
+    $("nServer").value = n.server;
+    $("nToken").value = "";
+    $("nToken").placeholder = n.has_token ? "stored; type to replace it" : "only if the server asks for one";
+    render("notifyNote", n.last_error ? `<span class="status-bad">Not sent: ${esc(n.last_error)}</span>` : n.last_sent ? `last sent ${ago(n.last_sent)}` : n.enabled ? "on" : "off");
+  }
+  render("notifySubscribe", n.enabled ? `<div class="get"><a href="https://ntfy.sh/#subscribe" target="_blank" rel="noopener noreferrer">Get the ntfy app</a></div><div>Install it on the phone and subscribe to this topic${n.server === "https://ntfy.sh" ? "" : ` on <span class="mono">${esc(n.server)}</span>`}:</div>
+    <div class="url"><span class="mono">${esc(n.topic)}</span></div>
+    <div class="row"><button type="button" data-notify="copy" data-tip-id="notify-copy">Copy topic</button><button type="button" data-notify="topic" data-tip-id="notify-topic">New topic</button></div>
+    ${n.qr ? `<details class="panel"><summary>QR code of the topic</summary><div class="url"><div class="qr">${n.qr}</div><a href="${esc(n.subscribe)}" target="_blank" rel="noopener noreferrer">Open it in a browser</a></div></details>` : ""}` : "");
+}
+async function saveNotify(newTopic = false) {
+  const body = {
+    enabled: $("nEnabled").checked, server: $("nServer").value.trim(), token: $("nToken").value.trim(), details: $("nDetails").checked,
+    events: [...document.querySelectorAll('input[name="nEvent"]:checked')].map(b => b.value), new_topic: newTopic,
+  };
+  phone = await api("/api/notify", { method: "POST", body: JSON.stringify(body) });
+  notifyDirty = false;
+  renderNotify();
+  $("notifyNote").textContent = "Saved";
+}
+async function notifyAction(el) {
+  const action = el.dataset.notify;
+  if (action === "copy") {
+    copyText(phone.topic).then(() => { el.textContent = "Copied"; setTimeout(() => { el.textContent = "Copy topic"; }, 1500); })
+      .catch(() => prompt("Copy the topic:", phone.topic));
+    return;
+  }
+  if (action === "topic" && !confirm("Move to a new topic? Phones subscribed to the current one stop receiving notifications until they subscribe to the new one.")) return;
+  setBusy(el, true);
+  try {
+    if (action === "topic") { await saveNotify(true); return; }
+    if (!$("nEnabled").checked) throw new Error("Turn on \u201cNotify my phone\u201d first.");
+    if (notifyDirty) await saveNotify();
+    phone = await api("/api/notify/test", { method: "POST", body: "{}" });
+    renderNotify();
+    notify("Test sent. If the phone shows nothing, check that it is subscribed to the topic."
+      + (phone.opens_dashboard ? "" : " Tapping it will not open the dashboard: this server only listens on this computer (see Remote access)."), "success");
+  } catch (e) { showError(e); loadNotify(true); }
+  finally { setBusy(el, false); }
+}
+
 // ---------------------------------------------------------------- server resources
 const SYSTEM_MS = 5000;
 let snapHost = "";
@@ -2729,7 +2811,7 @@ function openTab(name) {
   // Content above may still be loading: scroll now and again once the accounts are drawn.
   scrollToUsage = location.hash === "#" + USAGE_HASH;
   showUsageSection();
-  if (lastOk) { loadProviders(true); loadGithub(true); loadRemote(true); loadSettings(true); loadConnectors(true); }
+  if (lastOk) { loadProviders(true); loadGithub(true); loadRemote(true); loadNotify(true); loadSettings(true); loadConnectors(true); }
   if (name === "projects") { loadProjects(); browse(); }
   if (name === "chat") chatOpen();
   if (name === "work") { pendingTask = taskFromHash(); showPendingTask(); }
@@ -4498,7 +4580,7 @@ $("legendClose").onclick = () => $("legendDlg").close();
 document.addEventListener("click", (ev) => {
   // Close an open action menu when clicking elsewhere.
   document.querySelectorAll("details.menu[open]").forEach(m => { if (!m.contains(ev.target) || ev.target === m) m.open = false; }); // the menu itself: its scrim on phones
-  const el = ev.target.closest("[data-act],[data-stage],[data-facts],[data-new],[data-log],[data-trainlog],[data-droptrain],[data-chip],[data-showall],[data-acct],[data-install],[data-github],[data-copy],[data-epic],[data-edit],[data-remote],[data-landtrain],[data-bulk],[data-budget],[data-union],[data-landalways],[data-retry],[data-ctest],[data-addroute],[data-removeroute],[data-proj],[data-chat]");
+  const el = ev.target.closest("[data-act],[data-stage],[data-facts],[data-new],[data-log],[data-trainlog],[data-droptrain],[data-chip],[data-showall],[data-acct],[data-install],[data-github],[data-copy],[data-epic],[data-edit],[data-remote],[data-notify],[data-landtrain],[data-bulk],[data-budget],[data-union],[data-landalways],[data-retry],[data-ctest],[data-addroute],[data-removeroute],[data-proj],[data-chat]");
   // A button whose request is under way ignores clicks.
   if (!el || el.getAttribute("aria-disabled") === "true") return;
   if (el.dataset.retry) { retrySection(el); return; }
@@ -4516,6 +4598,7 @@ document.addEventListener("click", (ev) => {
   if (el.dataset.copy) { copyText(el.dataset.copy).then(() => { el.textContent = "copied"; setTimeout(() => el.textContent = "copy", 1500); }).catch(() => {}); return; }
   if (el.dataset.github) { githubAction(el); return; }
   if (el.dataset.remote) { remoteAction(el); return; }
+  if (el.dataset.notify) { notifyAction(el); return; }
   if (el.dataset.install) {
     if (confirm(`Install ${PROVIDER_NAMES[el.dataset.install] || el.dataset.install} on the server's computer by running:\n\n${el.dataset.cmd}`)) {
       api(`/api/providers/${el.dataset.install}/install`, { method: "POST", body: "{}" })
@@ -4685,6 +4768,8 @@ window.addEventListener("popstate", () => {
 $("restartBtn").onclick = restartServer;
 $("remoteForm").addEventListener("submit", saveRemote);
 $("remoteForm").addEventListener("input", () => { remoteDirty = true; $("rAddressWrap").hidden = remoteMode() !== "custom"; });
+$("notifyForm").addEventListener("submit", (ev) => { ev.preventDefault(); saveNotify().catch(showError); });
+$("notifyForm").addEventListener("input", () => { notifyDirty = true; $("notifyNote").textContent = "Not saved yet"; });
 $("updateBtn").onclick = runUpdate;
 $("usageBtn").onclick = () => selectTab(USAGE_HASH);
 $("cleanBtn").onclick = cleanMerged;

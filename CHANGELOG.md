@@ -10,6 +10,8 @@ configuration keys but existing `ForgeTrain.toml` files keep working.
 - **Easier from a phone**: navigation and *New task* at the bottom, shorter task cards with the rest under
   *Details*, one-line banners, a full-screen new task form, a folded chat composer, and Back closes dialogs and
   returns to the previous tab. The dashboard can be added to the home screen.
+- **Phone notifications** through [ntfy](https://ntfy.sh): failures, work ready to land and paused queues, set up in
+  *Settings* and linking to the task. Off by default; works with an ntfy server of your own.
 - Tasks that need attention are listed first by default. Stopping a running agent asks first, and landing names
   the tasks it lands.
 - Fixed: the *Add task* row covered the title while typing on a phone, and the chat had almost no room in

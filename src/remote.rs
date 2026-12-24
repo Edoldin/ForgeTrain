@@ -73,7 +73,7 @@ pub fn activate_token() -> Result<()> {
 }
 
 /// Atomically write a file only this user can read: mode 0600, or a user-only ACL on Windows.
-fn write_private(path: &Path, text: &str) -> Result<()> {
+pub(crate) fn write_private(path: &Path, text: &str) -> Result<()> {
     use std::io::Write;
     std::fs::create_dir_all(hub_dir())?;
     let name = path.file_name().unwrap_or_default().to_string_lossy();
@@ -291,7 +291,7 @@ pub fn urls(addr: SocketAddr, tailscale: Option<Ipv4Addr>, token: Option<&str>) 
         .collect()
 }
 
-fn percent_encode(s: &str) -> String {
+pub(crate) fn percent_encode(s: &str) -> String {
     s.bytes()
         .map(|b| match b {
             b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => (b as char).to_string(),
@@ -330,7 +330,7 @@ pub fn qr_terminal(text: &str, color: bool) -> Option<String> {
 }
 
 /// `text` as a QR code in a standalone SVG (black on white with the required quiet zone).
-fn qr_svg(text: &str) -> Option<String> {
+pub(crate) fn qr_svg(text: &str) -> Option<String> {
     const BORDER: i32 = 4;
     let qr = QrCode::encode_text(text, QrCodeEcc::Medium).ok()?;
     let dim = qr.size() + 2 * BORDER;

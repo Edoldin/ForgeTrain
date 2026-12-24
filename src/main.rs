@@ -13,6 +13,7 @@ mod github;
 mod gitops;
 mod login;
 mod mcp;
+mod notify;
 mod overlap;
 mod procs;
 mod projects;

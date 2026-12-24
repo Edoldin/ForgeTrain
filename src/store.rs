@@ -1752,28 +1752,32 @@ impl Store {
 
     pub fn events(&self, task: Option<&str>, limit: usize) -> Result<Vec<Event>> {
         let c = self.conn()?;
-        let map = |r: &Row<'_>| {
-            Ok(Event {
-                id: r.get(0)?,
-                task_id: r.get(1)?,
-                train_id: r.get(2)?,
-                kind: r.get(3)?,
-                details: r.get(4)?,
-                created_at: r.get(5)?,
-            })
-        };
         let cols = "id,task_id,train_id,event,details,created_at";
         let rows = match task {
             Some(t) => c
                 .prepare(&format!("SELECT {cols} FROM events WHERE task_id=?1 ORDER BY id DESC LIMIT ?2"))?
-                .query_map(params![t, limit as i64], map)?
+                .query_map(params![t, limit as i64], event_row)?
                 .collect::<rusqlite::Result<Vec<_>>>()?,
             None => c
                 .prepare(&format!("SELECT {cols} FROM events ORDER BY id DESC LIMIT ?1"))?
-                .query_map(params![limit as i64], map)?
+                .query_map(params![limit as i64], event_row)?
                 .collect::<rusqlite::Result<Vec<_>>>()?,
         };
         Ok(rows)
+    }
+
+    /// Id of the newest event (0 without any).
+    pub fn last_event(&self) -> Result<i64> {
+        Ok(self.conn()?.query_row("SELECT COALESCE(MAX(id), 0) FROM events", [], |r| r.get(0))?)
+    }
+
+    /// The first `limit` events after event `id`, oldest first.
+    pub fn events_after(&self, id: i64, limit: usize) -> Result<Vec<Event>> {
+        let c = self.conn()?;
+        let mut q = c.prepare(
+            "SELECT id,task_id,train_id,event,details,created_at FROM events WHERE id>?1 ORDER BY id LIMIT ?2",
+        )?;
+        Ok(q.query_map(params![id, limit as i64], event_row)?.collect::<rusqlite::Result<_>>()?)
     }
 
     pub fn create_train(&self, id: &str, branch: &str, base: &str, parent: Option<&str>) -> Result<()> {
@@ -1883,6 +1887,18 @@ impl Store {
             .conn()?
             .execute("UPDATE trains SET status='interrupted', finished_at=?1 WHERE status='running'", params![now()])?)
     }
+}
+
+/// An event from the columns `id,task_id,train_id,event,details,created_at`.
+fn event_row(r: &Row<'_>) -> rusqlite::Result<Event> {
+    Ok(Event {
+        id: r.get(0)?,
+        task_id: r.get(1)?,
+        train_id: r.get(2)?,
+        kind: r.get(3)?,
+        details: r.get(4)?,
+        created_at: r.get(5)?,
+    })
 }
 
 #[cfg(test)]

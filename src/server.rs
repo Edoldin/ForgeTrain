@@ -8,6 +8,7 @@ use crate::connectors::{self, Connector};
 use crate::engine::{self, Engine, RunnerLock, SHUTDOWN};
 use crate::failure;
 use crate::gitops;
+use crate::notify;
 use crate::procs;
 use crate::projects::{self, OutsideHome, Source};
 use crate::remote;
@@ -80,6 +81,8 @@ pub struct Hub {
     cli_bind: Option<String>,
     /// A listen address was saved from the dashboard since this server started.
     bind_saved: std::sync::atomic::AtomicBool,
+    /// How the last phone notifications went.
+    notified: Mutex<notify::Last>,
     scheduler: bool,
 }
 
@@ -156,6 +159,7 @@ async fn auth(State(hub): State<Arc<Hub>>, headers: HeaderMap, mut req: Request,
         || path.starts_with("/api/providers")
         || path.starts_with("/api/github")
         || path.starts_with("/api/remote")
+        || path.starts_with("/api/notify")
         || path.starts_with("/api/update");
     if api && !hub_wide {
         // Pick the project: ?project=NAME or the X-ForgeTrain-Project header; default: the first one.
@@ -1121,6 +1125,41 @@ async fn remote_rotate(State(hub): State<Arc<Hub>>, Json(_): Json<Value>) -> Api
     blocking(|| Ok(Json(json!({ "token": remote::generate_token()?, "restart_needed": true })))).await
 }
 
+/// Notifications on a phone: settings and how the last ones went.
+async fn notify_info(State(hub): State<Arc<Hub>>) -> ApiResult {
+    blocking(move || Ok(Json(notify::Settings::load()?.json(&hub.notified.lock().unwrap())))).await
+}
+
+async fn notify_save(State(hub): State<Arc<Hub>>, Json(body): Json<notify::Change>) -> ApiResult {
+    blocking(move || {
+        let _changes = hub.lock_changes();
+        let new = notify::Settings::load()?.changed(body)?;
+        new.save()?;
+        Ok(Json(new.json(&hub.notified.lock().unwrap())))
+    })
+    .await
+}
+
+/// Send a notification now, with the saved settings.
+async fn notify_test(State(hub): State<Arc<Hub>>, Json(_): Json<Value>) -> ApiResult {
+    blocking(move || {
+        let s = notify::Settings::load()?;
+        if !s.enabled {
+            bail!("turn notifications on and save first");
+        }
+        let dashboard = notify::dashboard(hub.addr);
+        let sent = notify::send(&s, &notify::test_message(), dashboard.as_deref()).map_err(|e| e.into_inner());
+        let mut last = hub.notified.lock().unwrap();
+        notify::record(&mut last, &sent);
+        sent?;
+        let mut v = s.json(&last);
+        // Without an address the phone can open, a tap on a notification leads nowhere.
+        v["opens_dashboard"] = json!(dashboard.is_some());
+        Ok(Json(v))
+    })
+    .await
+}
+
 async fn hub_restart() -> ApiResult {
     RESTART.store(true, Ordering::SeqCst);
     SHUTDOWN.store(true, Ordering::SeqCst);
@@ -1297,6 +1336,8 @@ fn router(hub: Arc<Hub>) -> Router {
         .route("/api/hub/shutdown", post(hub_shutdown))
         .route("/api/hub/restart", post(hub_restart))
         .route("/api/remote", get(remote_info).post(remote_save))
+        .route("/api/notify", get(notify_info).post(notify_save))
+        .route("/api/notify/test", post(notify_test))
         .route("/api/remote/token", get(remote_token).post(remote_rotate))
         .route("/api/update", get(update_info).post(update_now))
         .route("/api/accounts", get(list_accounts).post(add_account))
@@ -1601,6 +1642,38 @@ impl Hub {
                 }
             }
             std::thread::sleep(Duration::from_secs(1));
+        }
+    }
+
+    /// Tell the user's phone about what needs them, until the server stops.
+    fn notify_phones(&self) {
+        let mut watcher = notify::Watcher::default();
+        let mut complained = false;
+        while !engine::shutting_down() {
+            match notify::Settings::load() {
+                Ok(s) => {
+                    complained = false;
+                    let projects = self.projects.read().unwrap().clone();
+                    for p in projects {
+                        let e = &p.engine;
+                        if let Err(err) = watcher.look(&s, &p.name, &e.root, &e.store, &e.cfg) {
+                            eprintln!("[forgetrain] {}: notifications: {err:#}", e.root.display());
+                        }
+                    }
+                    if let Some(sent) = watcher.deliver(&s, || notify::dashboard(self.addr)) {
+                        if let Err(err) = &sent {
+                            eprintln!("[forgetrain] notification not sent: {err:#}");
+                        }
+                        notify::record(&mut self.notified.lock().unwrap(), &sent);
+                    }
+                }
+                Err(err) if !complained => {
+                    complained = true;
+                    eprintln!("[forgetrain] notifications: {err:#}");
+                }
+                Err(_) => {}
+            }
+            std::thread::sleep(Duration::from_secs(2));
         }
     }
 
@@ -1931,6 +2004,7 @@ pub fn serve(root: &Path, opts: ServeOptions) -> Result<()> {
         token_source,
         cli_bind: opts.bind.clone(),
         bind_saved: Default::default(),
+        notified: Default::default(),
         scheduler: opts.scheduler,
     });
     let remembered = load_registry(); // read before attaching rewrites it
@@ -1966,6 +2040,8 @@ pub fn serve(root: &Path, opts: ServeOptions) -> Result<()> {
 
     let usage_hub = Arc::clone(&hub);
     std::thread::spawn(move || usage_hub.refresh_usage());
+    let notify_hub = Arc::clone(&hub);
+    std::thread::spawn(move || notify_hub.notify_phones());
     let app = router(Arc::clone(&hub));
     let idle_hub = Arc::clone(&hub);
     let login_hub = Arc::clone(&hub);
@@ -2077,6 +2153,7 @@ mod tests {
         for id in [
             "remote",
             "remoteForm",
+            "notifyForm",
             "restartBtn",
             "usage",
             "accounts",
@@ -2181,7 +2258,8 @@ mod tests {
         let live = DASHBOARD.split_once(r#"<span class="live""#).unwrap().1.split_once('>').unwrap().0;
         assert!(!live.contains("aria-live") && !live.contains("role="), "{live}");
         assert!(function("updateLive").contains("if (state !== liveState)"));
-        for section in ["tasks", "trains", "events", "accounts", "providers", "github", "remote", "system", "settings"]
+        for section in
+            ["tasks", "trains", "events", "accounts", "providers", "github", "remote", "notify", "system", "settings"]
         {
             assert!(DASHBOARD.contains(&format!("id=\"err-{section}\"")), "{section} cannot show that it failed");
         }
