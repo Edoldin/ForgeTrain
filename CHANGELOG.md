@@ -3,6 +3,18 @@
 ForgeTrain follows [semantic versioning](https://semver.org). Within 0.x, minor versions may add
 configuration keys but existing `ForgeTrain.toml` files keep working.
 
+## Unreleased
+
+- **New look**: the dashboard opens with a signal board of the line from backlog to landed, with the tasks at
+  each station; clicking one lists only its tasks. Tasks show their state as a semaphore, and trains as wagons.
+- **Easier from a phone**: navigation and *New task* at the bottom, shorter task cards with the rest under
+  *Details*, one-line banners, a full-screen new task form, a folded chat composer, and Back closes dialogs and
+  returns to the previous tab. The dashboard can be added to the home screen.
+- Tasks that need attention are listed first by default. Stopping a running agent asks first, and landing names
+  the tasks it lands.
+- Fixed: the *Add task* row covered the title while typing on a phone, and the chat had almost no room in
+  landscape.
+
 ## 0.3.0 - 2026-11-29
 
 Less supervision and fewer tokens: validated work can land by itself, failures are reviewed and resumed

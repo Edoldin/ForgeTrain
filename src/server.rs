@@ -31,6 +31,11 @@ use std::sync::{Arc, Mutex, RwLock, mpsc};
 use std::time::{Duration, Instant};
 
 const DASHBOARD: &str = include_str!("../assets/dashboard.html");
+// What a phone needs to keep the dashboard on its home screen.
+const MANIFEST: &[u8] = include_bytes!("../assets/manifest.webmanifest");
+const ICON_SVG: &[u8] = include_bytes!("../assets/icon.svg");
+const ICON_180: &[u8] = include_bytes!("../assets/icon-180.png");
+const ICON_512: &[u8] = include_bytes!("../assets/icon-512.png");
 
 /// API paths that concern the whole server rather than one project.
 const HUB_PATHS: &[&str] = &["/api/health", "/api/projects", "/api/system", "/api/hub/shutdown", "/api/hub/restart"];
@@ -212,6 +217,10 @@ async fn with_etag(resp: Response, known: Option<header::HeaderValue>) -> Respon
         return Response::from_parts(parts, Body::empty());
     }
     Response::from_parts(parts, Body::from(bytes))
+}
+
+async fn asset(content_type: &'static str, bytes: &'static [u8]) -> impl IntoResponse {
+    ([(header::CONTENT_TYPE, content_type), (header::CACHE_CONTROL, "max-age=86400")], bytes)
 }
 
 async fn dashboard() -> impl IntoResponse {
@@ -1276,6 +1285,10 @@ async fn list_dirs(Query(q): Query<DirsQuery>) -> ApiResult {
 fn router(hub: Arc<Hub>) -> Router {
     Router::new()
         .route("/", get(dashboard))
+        .route("/manifest.webmanifest", get(|| asset("application/manifest+json", MANIFEST)))
+        .route("/icon.svg", get(|| asset("image/svg+xml", ICON_SVG)))
+        .route("/icon-180.png", get(|| asset("image/png", ICON_180)))
+        .route("/icon-512.png", get(|| asset("image/png", ICON_512)))
         .route("/api/health", get(health))
         .route("/api/projects", get(list_projects).post(create_project))
         .route("/api/projects/{name}", delete(delete_project))
@@ -2198,6 +2211,46 @@ mod tests {
             assert!(function(chip).contains(r#"class="status" tabindex="0""#), "{chip}");
         }
         assert!(DASHBOARD.contains(r#"if (tipPointer === "touch" && control"#));
+    }
+
+    #[test]
+    fn dashboard_board_shows_every_stage() {
+        let board = DASHBOARD.split_once("$(\"mainLine\").innerHTML").unwrap().1;
+        let board = board.split_once("$(\"filterBtn\")").unwrap().0;
+        for status in crate::store::STATUSES {
+            assert!(board.contains(&format!("\"{status}\"")), "the board lacks {status}");
+            assert!(DASHBOARD.contains(&format!(".is-{status}")), "{status} has no signal");
+        }
+        assert!(function("renderChips").contains("data-stage"));
+        // Stopping an agent and landing ask first.
+        assert!(DASHBOARD.contains("confirm(\"Stop the agent working on this task?"));
+        assert!(function("landTrain").contains("if (!confirm("));
+    }
+
+    #[test]
+    fn dashboard_is_reachable_with_one_hand_on_phones() {
+        let phone = DASHBOARD.split_once("@media (max-width: 600px) {").unwrap().1;
+        assert!(phone.contains(".tabbar {") && phone.contains("position: fixed; z-index: 8; top: auto; bottom: 0;"));
+        assert!(DASHBOARD.contains(r#"id="navNew" data-new aria-label="New task""#));
+        assert!(function("chatSize").contains("navHeight()"), "the chat must end above the navigation");
+        // Back moves between tabs and closes dialogs instead of leaving the page.
+        assert!(function("selectTab").contains("pushState") && function("showDialog").contains("pushState"));
+        for dialog in ["logDlg", "editDlg", "newDlg", "legendDlg"] {
+            assert!(DASHBOARD.contains(&format!("showDialog($(\"{dialog}\"))")), "{dialog}");
+        }
+    }
+
+    #[test]
+    fn dashboard_can_be_kept_on_the_home_screen() {
+        let manifest: serde_json::Value = serde_json::from_slice(super::MANIFEST).unwrap();
+        assert_eq!(manifest["display"], "standalone");
+        assert_eq!(manifest["icons"].as_array().unwrap().len(), 3);
+        for link in ["/manifest.webmanifest", "/icon.svg", "/icon-180.png"] {
+            assert!(DASHBOARD.contains(&format!("href=\"{link}\"")), "{link}");
+        }
+        for png in [super::ICON_180, super::ICON_512] {
+            assert!(png.starts_with(b"\x89PNG"));
+        }
     }
 
     #[test]

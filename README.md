@@ -91,10 +91,17 @@ integration, usage...) without touching its agents. Only a change of provider or
 edited the file, of the base, target branch or `work_dir`) reloads the project; the dashboard asks first
 while agents run.
 
+**The board.** The top of the Work tab draws the line a task travels (backlog, ready, running, checked,
+validated, landed) with how many tasks stand at each station, and the failed, unneeded and cancelled ones on a
+siding. Click a station to list only its tasks, and again to go back. Each task shows its state as a signal,
+its title and why it is there; **Details** has its description, branch, files, attempts, cost and model.
+Tasks that need attention are listed first; *Filter* combines several statuses.
+
 **Any screen size.** The dashboard adapts to phones (600px and narrower), tablets, desktops and wide screens
-(1600px and up) without scrolling the page sideways. Phones get a header menu, task cards, row menus as bottom
-sheets, full-screen dialogs and 44px touch targets; on phones and tablets the chat's conversation list is a
-drawer. To open it from a phone, set up [remote access](#remote-access).
+(1600px and up) without scrolling the page sideways. Phones get the navigation and the *New task* button at the
+bottom, within reach of the thumb, task cards, row menus as bottom sheets, full-screen dialogs that the Back
+button closes, and 44px touch targets; on phones and tablets the chat's conversation list is a drawer. The
+browser's *Add to Home Screen* opens it like an app (it may ask for the token once more). To open it from a phone, set up [remote access](#remote-access).
 
 **Why isn't it running?** The dashboard row, `task list`, `task show` and the MCP tools say it for every
 task: a dependency that is not done, or failed (the task shows as **blocked**, with *Retry dependency*), an
@@ -103,7 +110,7 @@ waiting to land), no free agent slot, or being split. `status` prints those paus
 
 A failed task shows what kind of failure it was (agent error, task check, broke the train checks, fails
 only combined with other work, merge conflict, budget, timeout or usage limit), the cause in one line, the
-last 20 lines of the failing check and a button with the recommended action.
+last 20 lines of the failing check (under *Details*) and a button with the recommended action.
 
 **One server for all your repositories.** Run `forgetrain serve --detach` in another repository and it
 joins the server that is already running, under the same address. Every repository keeps its own
