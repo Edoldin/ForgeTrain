@@ -50,12 +50,13 @@ fn tools() -> Value {
         },
         {
             "name": "forgetrain_task_action",
-            "description": "Change a task: ready (queue it), backlog, retry (smart, the default: re-validates without an agent, keeps the branch or starts fresh, whichever fits the failure; the answer says what it chose), retry-keep-branch (the agent continues from its previous work), retry-fresh (discard branch), retry-dependency (retry the failed dependencies that block this task), budget (set max_budget_usd), reintegrate (no agent: rebase a branch that failed for an external reason, such as a merge conflict, and mark it checked), cancel (also: Close a failed task), resolve (Close as not needed, e.g. already solved; optional reason), execution-local / execution-cloud / execution-auto (Runs on), edit (change title, description and/or complexity of a backlog, ready, running, failed or cancelled task; on a running task it applies to the next attempt).",
+            "description": "Change a task: ready (queue it), backlog, retry (smart, the default: re-validates without an agent, keeps the branch or starts fresh, whichever fits the failure; the answer says what it chose), retry-keep-branch (the agent continues from its previous work), retry-fresh (discard branch), retry-dependency (retry the failed dependencies that block this task), answer (what its agent asked the user, shown as waiting_kind \"question\": only with what the user decided), budget (set max_budget_usd), reintegrate (no agent: rebase a branch that failed for an external reason, such as a merge conflict, and mark it checked), cancel (also: Close a failed task), resolve (Close as not needed, e.g. already solved; optional reason), execution-local / execution-cloud / execution-auto (Runs on), edit (change title, description and/or complexity of a backlog, ready, running, failed or cancelled task; on a running task it applies to the next attempt).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "id": { "type": "string" },
-                    "action": { "type": "string", "enum": ["ready", "backlog", "retry", "retry-keep-branch", "retry-fresh", "retry-dependency", "budget", "reintegrate", "cancel", "resolve", "edit", "execution-local", "execution-cloud", "execution-auto"] },
+                    "action": { "type": "string", "enum": ["ready", "backlog", "retry", "retry-keep-branch", "retry-fresh", "retry-dependency", "budget", "answer", "reintegrate", "cancel", "resolve", "edit", "execution-local", "execution-cloud", "execution-auto"] },
+                    "answer": { "type": "string", "description": "For answer: the user's answer" },
                     "reason": { "type": "string", "description": "For resolve (Close as not needed): why no change is needed" },
                     "max_budget_usd": { "type": "number", "description": "For budget: the task's spending limit over all attempts (0 clears it)" },
                     "title": { "type": "string", "description": "For edit: the new title" },

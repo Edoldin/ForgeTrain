@@ -10,6 +10,7 @@ findstr /c:"You are repairing an integration failure" prompt-received.txt >NUL &
 findstr /c:"You are fixing a failed ForgeTrain task" prompt-received.txt >NUL && goto fix
 findstr /c:"You are resolving a merge conflict" prompt-received.txt >NUL && goto repair
 if not "%T:WARM=%"=="%T%" goto warm
+if not "%T:ASK=%"=="%T%" goto ask
 if not "%T:SPLIT-BAD=%"=="%T%" goto splitbad
 if not "%T:SPLIT=%"=="%T%" goto split
 if not "%T:QUOTA-TESTS=%"=="%T%" goto quotatests
@@ -46,6 +47,13 @@ if not "%T:JUDGE-NEVER=%"=="%T%" set V=unmet
 if not "%T:JUDGE-LACKS=%"=="%T%" if not exist fix.txt set V=unmet
 if %V%==met (echo {"type":"result","total_cost_usd":0.25,"is_error":false,"result":"{\"verdict\": \"met\", \"reason\": \"all there\"}"}& exit /b 0)
 echo {"type":"result","total_cost_usd":0.25,"is_error":false,"result":"{\"verdict\": \"unmet\", \"reason\": \"JUDGE-SAYS no flag\", \"missing\": [\"the --json flag\"], \"instruction\": \"JUDGE-NOTES: add it\"}"}
+exit /b 0
+:ask
+rem Asks until the answer reaches it.
+findstr /b /c:"Answer: " prompt-received.txt >NUL && (echo done> done.txt& goto done)
+del prompt-received.txt
+echo half> partial.txt
+echo {"type":"result","total_cost_usd":0.25,"is_error":false,"result":"Looked around.\n\nFORGETRAIN: QUESTION CSV or JSON?\n- CSV\n- JSON (recommended)"}
 exit /b 0
 :escalate
 rem Only a model above the simple one gets it right.
@@ -160,6 +168,7 @@ echo %* | findstr /c:"--resume sess-1" >NUL && set "RESUMED=sess-1"
 echo.
 echo resumed=%RESUMED% model=%FORGETRAIN_MODEL% budget=%FORGETRAIN_BUDGET_USD%
 if not "%T:WARM-STOP=%"=="%T%" goto warmstop
+if not "%T:WARM-ASK=%"=="%T%" goto warmask
 if defined RESUMED goto warmfix
 echo x> broken.flag
 echo done> work.txt
@@ -167,6 +176,15 @@ echo {"type":"result","subtype":"success","session_id":"sess-1","total_cost_usd"
 exit /b 0
 :warmfix
 if not "%T:NEVER=%"=="%T%" (echo tried>> attempt.txt) else (if exist broken.flag del broken.flag)
+echo {"type":"result","subtype":"success","session_id":"sess-1","total_cost_usd":0.4,"is_error":false,"result":"fake warm"}
+exit /b 0
+:warmask
+if defined RESUMED goto warmanswered
+echo half> partial.txt
+echo {"type":"result","subtype":"success","session_id":"sess-1","total_cost_usd":0.25,"is_error":false,"result":"FORGETRAIN: QUESTION CSV or JSON?"}
+exit /b 0
+:warmanswered
+echo done> done.txt
 echo {"type":"result","subtype":"success","session_id":"sess-1","total_cost_usd":0.4,"is_error":false,"result":"fake warm"}
 exit /b 0
 :warmstop

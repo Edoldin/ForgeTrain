@@ -583,13 +583,17 @@ pub fn task_action(e: &Engine, id: &str, action: &str, args: &Value) -> Result<(
         }
         "reintegrate" => e.reintegrate(id),
         "cancel" => e.store.request_cancel(id),
+        "answer" => match text("answer")? {
+            Some(answer) => e.store.answer(id, answer),
+            None => bail!("pass answer: what to tell the agent"),
+        },
         "resolve" => e.resolve(id, args.get("reason").and_then(Value::as_str)),
         "execution-local" | "execution-cloud" | "execution-auto" => {
             crate::cli::set_execution(&e.store, id, action.trim_start_matches("execution-"))
         }
         other => bail!(
             "unknown action '{other}' (ready, backlog, retry, retry-keep-branch, retry-fresh, retry-dependency, \
-             reintegrate, cancel, resolve, edit, budget, execution-local, execution-cloud, execution-auto)"
+             answer, reintegrate, cancel, resolve, edit, budget, execution-local, execution-cloud, execution-auto)"
         ),
     };
     Ok((task?, None))

@@ -86,6 +86,14 @@ case "$FORGETRAIN_TASK_TITLE" in
     printf '\nresumed=%s model=%s budget=%s\n' "$resumed" "$FORGETRAIN_MODEL" "$FORGETRAIN_BUDGET_USD"
     session() { printf '{"type":"result","subtype":"%s","session_id":"sess-1","total_cost_usd":%s,"is_error":%s,"result":"fake warm"}\n' "$1" "$2" "$3"; }
     case "$FORGETRAIN_TASK_TITLE" in
+      # Asks until resumed.
+      *WARM-ASK*)
+        if [ -z "$resumed" ]; then
+          echo half > partial.txt
+          printf '%s\n' '{"type":"result","subtype":"success","session_id":"sess-1","total_cost_usd":0.25,"is_error":false,"result":"FORGETRAIN: QUESTION CSV or JSON?"}'
+          exit 0
+        fi
+        echo done > done.txt; session success 0.4 false ;;
       # Stopped by its budget until resumed.
       *WARM-STOP*)
         if [ -z "$resumed" ]; then echo half > partial.txt; session error_max_budget_usd 0.5 true; exit 1; fi
@@ -106,6 +114,13 @@ case "$FORGETRAIN_TASK_TITLE" in
   *SPLIT*) rm -f prompt-received.txt; echo changed > README.md
      printf '%s\n' '{"type":"result","total_cost_usd":0.25,"is_error":false,"result":"```json\n[{\"title\":\"Part one\",\"description\":\"Context: x\",\"priority\":1},{\"title\":\"Old part\",\"done_in\":\"abc1234\"},{\"title\":\"Part two\",\"description\":\"Context: y\",\"depends_on\":[0,1]}]\n```"}'
      exit 0 ;;
+  # Asks until the answer reaches it.
+  *ASK*)
+     if ! grep -q '^Answer: ' prompt-received.txt; then
+       rm -f prompt-received.txt; echo half > partial.txt
+       result false 'Looked around.\n\nFORGETRAIN: QUESTION CSV or JSON?\n- CSV\n- JSON (recommended)'; exit 0
+     fi
+     echo done > done.txt ;;
   *SLEEP*) sleep 120 ;;
   # Test output naming rate limits, then the agent giving up.
   *QUOTA-TESTS*) rm -f prompt-received.txt

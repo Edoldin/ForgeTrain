@@ -187,7 +187,7 @@ ForgeTrain can tell your phone when something needs you, through the free [ntfy]
 2. Install the ntfy app and subscribe to that topic (**Copy topic**, or its QR code).
 3. **Send a test**.
 
-You choose what is notified: failures (a task, or a train that cannot land), work that the
+You choose what is notified: [questions from an agent](#questions-from-the-agent), failures (a task, or a train that cannot land), work that the
 [judge](#judging-finished-work) finds lacking, work ready to land or a pull
 request ready to merge, pauses (budget, usage limits, too much waiting to land) and, off by default, landed
 work. What happens at the same time arrives as one notification, and a lasting pause is notified once.
@@ -762,6 +762,23 @@ the work is merged into the integration tip, the repair model gets the failing c
 is validated with the task checks and that train check. With reviews off it is queued directly. A task gets
 one until you `task retry` it.
 
+### Questions from the agent
+
+When something essential is yours to decide and a wrong guess would waste the work, an agent can ask instead of
+failing (`agent.questions`, on by default). It ends its answer with `FORGETRAIN: QUESTION <question>`, and:
+
+1. The task shows **needs your answer** at the top of the dashboard, and your [phone](#phone-notifications) is told.
+   Its work is kept, it takes no agent slot and other tasks go on. Tasks that depend on it wait.
+2. You answer with **Answer** in the dashboard, or `forgetrain task answer <id> "..."`. *Let the agent decide* tells
+   it to take the option it considers best.
+3. The task is started again when a slot is free. The agent goes on in the **same session** if its CLI can resume
+   one (see *warm retries*); otherwise a new one starts from the work so far, with the question and the answer.
+
+Asking does not count as an attempt; what it cost does count. The answers stay with the task: later attempts and the
+[judge](#judging-finished-work) get them too. Closing or cancelling the task drops the open question. Conflict
+repairs and targeted fixes cannot ask. For runs nobody attends, set `questions = false`: agents then decide by
+themselves or fail. The history has `asked` and `answered`.
+
 ### Judging finished work
 
 Passing the checks does not mean that the work does what you asked. So before a train takes a finished task,
@@ -890,6 +907,7 @@ environment, push or session start), the task runs local with a `cloud_fallback`
 | `forgetrain task list [--status S] [--json]` | List tasks, subtasks indented under their epic |
 | `forgetrain task show ID` / `task log ID` | Details, dependencies, subtasks with progress, history / full log |
 | `forgetrain task ready\|backlog\|cancel ID` | Queue, unqueue, cancel (also stops a running agent, or closes a failed task) |
+| `forgetrain task answer ID TEXT` | Answer [what its agent asked](#questions-from-the-agent); the task goes on |
 | `forgetrain task resolve ID [--reason TEXT]` | Close as not needed: the task needs no change (already solved, obsolete) |
 | `forgetrain task retry ID [--keep-branch\|--fresh]` / `task retry --all-failed` | Retry a failed, cancelled or no_change task the way that [fits the failure](#retrying-re-validating-and-cleaning-up), or keeping / discarding its branch |
 | `forgetrain task reintegrate ID` / `task reintegrate --all-conflicts` | Without an agent, rebase a failed task's branch and mark it checked again |
@@ -939,6 +957,7 @@ args = []                            # explicit args override `permissions`
 extra_args = ["--model", "sonnet"]
 timeout_minutes = 60
 auto_commit = true
+questions = true                     # agents may ask you what only you can decide
 retriage = false                     # subtasks first verify their point is still open on the base
 instructions = "Do not run the GPU tests; ForgeTrain runs them during integration."
 prompt_file = ""                     # more prompt text from a file in the repo
@@ -1167,7 +1186,7 @@ All endpoints are JSON. Send `Authorization: Bearer <token>` when a token is con
 | `POST /api/settings` `{"project.max_parallel": 3, ...}` | Change any of those settings: validated (400 if invalid), written to `ForgeTrain.toml` keeping comments, and applied to the running project. A new `agent.provider` or `agent.permissions` reloads it instead (`reloaded: true`), requeueing its running tasks: 409 while any runs, unless `?confirm=true` |
 | `GET /api/tasks[?status=S]`, `POST /api/tasks` `{title, description, ready, parent_id?, depends_on?, execution?}` | List (with `parent_id`, `depends_on`, `execution`, `execution_reason`, `ran_on`, `ran_reason`; epics add `derived_status`, `progress`; waiting tasks `waiting_reason`, `waiting_kind`, `waiting_until`, `blocked_by`; failed ones `failure`: `{kind, label, cause, output, action, action_label}`) / add |
 | `GET /api/tasks/{id}`, `GET /api/tasks/{id}/log[?offset=N]` | Details + events / log text (its last 256 KiB). With `offset`, only what was written since that byte: continue from the `X-Log-Offset` header, and replace what you have when `X-Log-Reset` is `1` |
-| `POST /api/tasks/{id}/{ready\|backlog\|retry\|retry-keep-branch\|retry-fresh\|retry-dependency\|reintegrate\|cancel\|resolve\|edit\|budget\|execution-local\|execution-cloud\|execution-auto}` | Actions; `retry` chooses by the failure (`retry-smart` is the same) and retries answer with `chosen`; `budget` takes `{max_budget_usd}`; `edit` takes any of `{title, description, priority, model, max_budget_usd, labels, parent_id, depends_on}` (null clears `priority` and `parent_id`, `""` the model, `0` the budget), all applied or none. Failed, cancelled and no_change tasks listed by `GET /api/tasks` carry `retry`: `{action, reason, conflict, can_reintegrate}`, the suggested way to retry them |
+| `POST /api/tasks/{id}/{ready\|backlog\|retry\|retry-keep-branch\|retry-fresh\|retry-dependency\|reintegrate\|cancel\|resolve\|edit\|budget\|answer\|execution-local\|execution-cloud\|execution-auto}` | Actions; `retry` chooses by the failure (`retry-smart` is the same) and retries answer with `chosen`; `budget` takes `{max_budget_usd}`; `answer` takes `{answer}`; `edit` takes any of `{title, description, priority, model, max_budget_usd, labels, parent_id, depends_on}` (null clears `priority` and `parent_id`, `""` the model, `0` the budget), all applied or none. Failed, cancelled and no_change tasks listed by `GET /api/tasks` carry `retry`: `{action, reason, conflict, can_reintegrate}`, the suggested way to retry them |
 | `POST /api/tasks/bulk` `{action, ids}` | `retry-smart` or `reintegrate` for several tasks; `results` has `{id, ok, action, message}` for each |
 | `POST /api/tasks/{id}/split` `{ready?}` | Split into subtasks in the background; the result is in the task's history and log |
 | `GET /api/trains`, `POST /api/trains` `{batch?}`, `GET /api/trains/{id}/log` | Trains |

@@ -21,7 +21,7 @@ pub const FAILED: &str = "error";
 
 /// Most tasks one action creates.
 const TASKS_MAX: usize = 50;
-const TASK_ACTIONS: [&str; 14] = [
+const TASK_ACTIONS: [&str; 15] = [
     "ready",
     "backlog",
     "retry",
@@ -29,6 +29,7 @@ const TASK_ACTIONS: [&str; 14] = [
     "retry-fresh",
     "retry-dependency",
     "budget",
+    "answer",
     "reintegrate",
     "cancel",
     "resolve",
@@ -373,12 +374,18 @@ impl Engine {
                 if action == "budget" && args.get("max_budget_usd").and_then(Value::as_f64).is_none() {
                     bail!("pass max_budget_usd");
                 }
+                let open = t.recovery.open_question();
+                if action == "answer" && (open.is_none() || text_of(args, "answer").is_none_or(|a| a.trim().is_empty()))
+                {
+                    bail!("pass answer, for a task that is waiting for one");
+                }
                 let mut args = args.clone();
                 args["id"] = json!(t.id);
                 let summary = format!("{} task {}: {}", action_words(&action), t.id, t.title);
                 let preview = json!({
                     "task": { "id": t.id, "title": t.title, "status": t.status }, "action": action,
                     "changes": changes, "reason": args.get("reason"), "max_budget_usd": args.get("max_budget_usd"),
+                    "question": open.filter(|_| action == "answer").map(|q| &q.question), "answer": args.get("answer"),
                 });
                 ("task_action", summary, args, preview)
             }
@@ -583,6 +590,7 @@ fn action_words(action: &str) -> &'static str {
         "retry-fresh" => "Retry from scratch",
         "retry-dependency" => "Retry the dependencies of",
         "budget" => "Set the budget of",
+        "answer" => "Answer the question of",
         "reintegrate" => "Re-validate",
         "cancel" => "Cancel",
         "resolve" => "Close as not needed",

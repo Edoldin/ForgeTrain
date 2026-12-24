@@ -13,7 +13,7 @@ use std::collections::{HashMap, HashSet};
 /// Why a backlog or ready task does not run now.
 #[derive(Debug, Clone, Serialize)]
 pub struct Waiting {
-    /// blocked | splitting | epic | dependency | overlap | unlanded | budget | accounts | slot
+    /// question | blocked | splitting | epic | dependency | overlap | unlanded | budget | accounts | slot
     pub kind: &'static str,
     pub reason: String,
     /// When a pause is expected to end (RFC 3339), if known.
@@ -147,6 +147,11 @@ impl Engine {
             }
             if self.store.is_splitting(&t.id) {
                 found.insert(t.id.clone(), Waiting::new("splitting", "being split into subtasks".into()));
+                continue;
+            }
+            if let Some(q) = t.recovery.open_question() {
+                let why = format!("waiting for your answer: {}", q.question);
+                found.insert(t.id.clone(), Waiting::new("question", why));
                 continue;
             }
             let mut roots = vec![];

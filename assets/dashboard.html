@@ -27,7 +27,7 @@
   --accent: #bd3800; --accent-ink: #ffffff; --focus: #1557c9; --warn-bg: #ffe9c7;
   --s-backlog: #566866; --s-ready: #1557c9; --s-running: #b83700; --s-completed: #815300;
   --s-integrable: #08713a; --s-merged: #6a3cc0; --s-no_change: #0b6a80; --s-failed: #b3141f; --s-cancelled: #5f6b6a;
-  --s-blocked: var(--s-failed);
+  --s-blocked: var(--s-failed); --s-question: var(--s-merged);
   /* The signal board (header and stages) is the same enamel green in both themes. */
   --board: #0b3b3a; --board-ink: #f2fbf9; --board-muted: #a9cbc7; --rail: #5f9a95;
   /* Signage: counts, stations and states. Only faces the device already has. */
@@ -125,7 +125,7 @@ button.update:hover:not(:disabled) { border-color: var(--s-integrable); backgrou
 /* A semaphore says the state of a task by the position of its arm, not only by its colour. */
 .is-backlog { --c: var(--s-backlog); } .is-ready { --c: var(--s-ready); --arm: -40deg; } .is-running { --c: var(--s-running); }
 .is-completed { --c: var(--s-completed); --arm: -40deg; } .is-integrable { --c: var(--s-integrable); --arm: -78deg; } .is-merged { --c: var(--s-merged); --arm: -78deg; }
-.is-no_change { --c: var(--s-no_change); } .is-failed, .is-blocked { --c: var(--s-failed); } .is-cancelled { --c: var(--s-cancelled); }
+.is-no_change { --c: var(--s-no_change); } .is-failed, .is-blocked { --c: var(--s-failed); } .is-question { --c: var(--s-question); } .is-cancelled { --c: var(--s-cancelled); }
 .sig { position: relative; display: block; width: 26px; height: 26px; margin: 0 auto; color: var(--c); }
 .sig::before { content: ""; position: absolute; left: 4px; top: 1px; bottom: 0; width: 3px; border-radius: 1px; background: currentColor; opacity: .55; }
 .sig::after { content: ""; position: absolute; left: 4px; top: 9px; width: 21px; height: 7px; border-radius: 1px; background: currentColor; transform-origin: 2px 50%; transform: rotate(var(--arm, 0deg)); }
@@ -197,6 +197,7 @@ button.more[aria-expanded="true"]::after { transform: translateY(1px) rotate(225
 .desc { font-size: 12px; color: var(--muted); margin-top: 2px; overflow-wrap: anywhere; }
 .err { color: var(--s-failed); font-size: 13px; margin-top: 4px; overflow-wrap: anywhere; }
 .doubt { background: var(--warn-bg); border-radius: 6px; padding: 6px 10px; font-size: 13px; margin-top: 6px; overflow-wrap: anywhere; }
+.asks { border-left: 4px solid var(--s-question); padding: 4px 0 4px 10px; margin-top: 6px; white-space: pre-wrap; overflow-wrap: anywhere; }
 .note { color: var(--s-no_change); font-size: 12px; margin-top: 4px; overflow-wrap: anywhere; }
 .sub { display: flex; flex-wrap: wrap; gap: 2px 12px; margin-top: 4px; align-items: center; }
 .status { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; white-space: nowrap; }
@@ -384,9 +385,9 @@ button.help { flex: none; width: 18px; height: 18px; padding: 0; border-radius: 
 .notice.error { border-color: var(--s-failed); color: var(--s-failed); }
 .section-error { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 6px 0; font-size: 12px; color: var(--s-failed); overflow-wrap: anywhere; }
 .section-error:not([hidden]) + * .loading { display: none; }
-#tokenDlg, #legendDlg, #newDlg { height: auto; }
-#newDlg { width: min(640px, 94vw); max-height: 90vh; }
-#newDlg[open] { display: flex; flex-direction: column; }
+#tokenDlg, #legendDlg, #newDlg, #answerDlg { height: auto; }
+#newDlg, #answerDlg { width: min(640px, 94vw); max-height: 90vh; }
+#newDlg[open], #answerDlg[open] { display: flex; flex-direction: column; }
 #tokenDlg { width: min(420px, 94vw); }
 #tokenForm { display: grid; gap: 10px; padding: 16px; }
 #logDlg[open] { display: flex; flex-direction: column; }
@@ -698,7 +699,7 @@ body.typing :is(header, .tabbar, #savers) { display: none; }
 
 /* Dialogs on phones: full-screen sheets, their actions in a footer. */
 @media (max-width: 600px), (max-height: 500px) {
-  dialog:is(#tokenDlg, #legendDlg, #logDlg, #editDlg, #newDlg) { width: 100%; max-width: 100%; height: 100%; height: 100dvh; max-height: 100dvh; margin: 0; border: 0; border-radius: 0; padding: var(--safe-t) var(--safe-r) 0 var(--safe-l); }
+  dialog:is(#tokenDlg, #legendDlg, #logDlg, #editDlg, #newDlg, #answerDlg) { width: 100%; max-width: 100%; height: 100%; height: 100dvh; max-height: 100dvh; margin: 0; border: 0; border-radius: 0; padding: var(--safe-t) var(--safe-r) 0 var(--safe-l); }
   dialog .head { flex-wrap: wrap; }
   .dlg-actions { position: fixed; z-index: 2; left: 0; right: 0; bottom: 0; padding: 10px calc(14px + var(--safe-r)) calc(10px + var(--safe-b)) calc(14px + var(--safe-l)); background: var(--panel); border-top: 1px solid var(--line); }
   .dlg-actions > button { flex: 1; min-height: 44px; }
@@ -713,7 +714,7 @@ body.typing :is(header, .tabbar, #savers) { display: none; }
 @media (min-width: 1600px) {
   main { max-width: 1600px; }
   .view { grid-template-columns: minmax(0, 1fr) 420px; }
-  .desc, .err, .doubt, .note, .waiting { max-width: 90ch; }
+  .desc, .err, .asks, .doubt, .note, .waiting { max-width: 90ch; }
   #settingsFields > fieldset { grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; }
   #settingsFields > fieldset > * { grid-column: 1 / -1; }
   #settingsFields > fieldset > .setting:not(:has(textarea, .routes, .row)) { grid-column: auto; }
@@ -1097,6 +1098,17 @@ body.typing :is(header, .tabbar, #savers) { display: none; }
     </details>
   </form>
 </dialog>
+<dialog id="answerDlg" aria-labelledby="answerHeading">
+  <div class="head"><b id="answerHeading">The agent asks</b><div class="spacer"></div><div class="dlg-actions"><button type="button" id="answerClose">Cancel</button><button class="primary" type="submit" form="answerForm" id="answerBtn">Answer</button></div></div>
+  <form class="new" id="answerForm">
+    <div class="err" id="answerError" role="alert" hidden></div>
+    <div><b id="answerTask"></b><div class="asks" id="answerQuestion"></div></div>
+    <label class="field">Your answer
+      <textarea id="answerText" rows="4" maxlength="10000" required placeholder="The agent goes on with it"></textarea>
+    </label>
+    <div><button type="button" id="answerDecide">Let the agent decide</button></div>
+  </form>
+</dialog>
 <dialog id="editDlg" aria-labelledby="editHeading">
   <div class="head"><b id="editHeading">Edit task</b><div class="spacer"></div><div class="dlg-actions"><button type="button" id="editClose">Cancel</button><button type="submit" form="editForm" class="primary" id="editSave">Save</button></div></div>
   <form id="editForm" novalidate>
@@ -1125,7 +1137,7 @@ body.typing :is(header, .tabbar, #savers) { display: none; }
 </dialog>
 <script>
 const STATUSES = ["backlog","ready","running","completed","integrable","merged","no_change","failed","cancelled"];
-const LABELS = { completed: "checked", integrable: "validated (not landed)", merged: "landed", no_change: "nothing to do" };
+const LABELS = { completed: "checked", integrable: "validated (not landed)", merged: "landed", no_change: "nothing to do", question: "needs your answer" };
 const POLL_MS = 2500, TIMEOUT_MS = 8000, LONG_TIMEOUT_MS = 120000, STALE_MS = 10000, SETTINGS_MS = 15000;
 const NOTICE_MS = 8000, LOG_KEEP_CHARS = 1 << 20;
 const $ = (id) => document.getElementById(id);
@@ -1275,6 +1287,7 @@ const HELP = {
   "task:failed": "Failed: the agent, the checks or a train rejected it.",
   "task:cancelled": "Cancelled: stopped or closed by the user. It does not run unless retried.",
   "task:blocked": "Blocked: it cannot progress. A dependency (or, for an epic, what is left of it) failed, was cancelled, or waits for something that did.",
+  "task:question": "Needs your answer: its agent asked something only you can decide. Its work is kept, and it goes on when you answer.",
   "train:running": "Running: the train is being assembled and checked.",
   "train:passed": "Passed: no task was rejected. The candidate branch passed the train checks and has not landed yet.",
   "train:partial": "Passed, with rejections: some tasks were accepted into the candidate and others rejected. Not landed yet.",
@@ -1587,6 +1600,7 @@ const MENU = {
   reintegrate: ["Re-validate without agent", "No agent: rebase the branch on the integration tip, for the next train"],
   cancel: ["Close", "Keep it in the history; it is not retried"],
   resolve: ["Close as not needed", "Already solved or not needed: nothing to do"],
+  backlog: ["Unqueue", "Move it back to the backlog"],
   split: ["Split", "An agent breaks it into subtasks"],
   plan: ["Plan this", "A chat agent writes a plan for it"],
   "execution-local": ["Run on this computer", "For tasks that need its programs, hardware or files"],
@@ -1600,9 +1614,10 @@ function actionsFor(t, waits) {
   const log = t.attempts > 0 || t.cost_usd > 0 || t.progress ? `<button type="button" data-log="${t.id}" data-name="${esc(t.title)}" aria-label="View the log of ${esc(t.title)}">Log</button>` : "";
   if (t.status === "running" && log) main.push(log);
   const blocked = waits.length && ["backlog","ready"].includes(t.status);
+  if (t.waiting_kind === "question") main.push(b("answer", "Answer", "Answer what the agent asked; the task then goes on."));
   if (t.waiting_kind === "blocked") main.push(b("retry-dependency", "Retry dependency", `Retry ${(t.blocked_by || []).join(", ")}, each the way that fits its failure.`));
   if (t.status === "backlog") { if (blocked) more.push("ready"); else main.push(b("ready", "Queue", "Queue it: an agent starts when a slot is free.")); }
-  if (t.status === "ready") main.push(b("backlog", "Unqueue", "Move it back to the backlog."));
+  if (t.status === "ready") (t.waiting_kind === "question" ? more : main).push(t.waiting_kind === "question" ? "backlog" : b("backlog", "Unqueue", "Move it back to the backlog."));
   if (["backlog","ready","running"].includes(t.status)) main.push(b("cancel", "Cancel", "Stop or dequeue it."));
   if (["failed","cancelled","no_change"].includes(t.status)) {
     // The main button does what the server advises for this failure; the menu has every choice.
@@ -1845,6 +1860,7 @@ function taskFacts(t) {
   const fact = (name, html) => html ? `<dt>${name}</dt><dd>${html}</dd>` : "";
   return `<dl class="facts">` + (t.description ? `<dd class="full">${esc(t.description)}</dd>` : "") +
     (f?.output ? `<dt>Last lines of the failing check</dt><dd><pre class="failout" tabindex="0">${esc(f.output)}</pre></dd>` : "") +
+    fact("Answered", (t.recovery?.questions || []).filter(q => q.answer).map(q => `${esc(q.question)}<br><b>${esc(q.answer)}</b>`).join("<br>")) +
     fact("Judge", judgement?.verdict ? esc(`${JUDGED[judgement.verdict]}${judgement.reason ? `: ${judgement.reason}` : ""}`) : "") +
     fact("Tests", judgement?.tests?.length ? judgement.tests.map(esc).join("<br>") : "") +
     fact("Task", `<span class="mono">${t.id}</span>`) +
@@ -1864,17 +1880,18 @@ function taskRow(t, tree) {
     ? `<a href="${esc(t.ext_url)}" target="_blank" rel="noopener">${esc(t.source)} #${esc(t.ext_id)}</a>`
     : `<span>${esc(t.source)} #${esc(t.ext_id)}</span>`) : "";
   const f = t.failure;
-  const why = f ? `<div class="err"><b>${esc(f.label)}:</b> ${esc(f.cause)}</div>`
+  const asks = t.waiting_kind === "question";
+  const why = asks ? `<div class="asks">${esc(t.recovery.questions.at(-1).question)}</div>` : f ? `<div class="err"><b>${esc(f.label)}:</b> ${esc(f.cause)}</div>`
     : !t.last_error ? "" : t.status === "no_change" ? `<div class="note">${esc(t.last_error)}</div>`
     : ["cancelled","ready"].includes(t.status) ? `<div class="err">${esc(t.last_error)}</div>` : "";
-  const held = t.waiting_reason ? `<div class="small waiting">${t.waiting_kind === "blocked" ? "" : "waiting: "}${esc(t.waiting_reason)}</div>` : "";
+  const held = t.waiting_reason && !asks ? `<div class="small waiting">${t.waiting_kind === "blocked" ? "" : "waiting: "}${esc(t.waiting_reason)}</div>` : "";
   const fix = t.recovery?.fix, open = factsOpen.has(t.id);
   const waits = tree.waits.length ? `<div class="waits small">waits for ${tree.waits.map(id => {
     const d = tree.byId.get(id);
     return `<span${tip("waits", `task-${t.id}-waits-${id}`, `${id}${d ? ` (${label(stateOf(d))})` : ""}`)}>${esc(d?.title || id)}</span>`;
   }).join(", ")}</div>` : "";
   const epic = t.progress ? progressBar(t.progress, t.id) + disclosure(t, tree) : "";
-  const state = t.waiting_kind === "blocked" ? "blocked" : stateOf(t);
+  const state = ["blocked", "question"].includes(t.waiting_kind) ? t.waiting_kind : stateOf(t);
   return `<tr class="is-${state}${tree.depth ? " nested" : ""}"${tree.depth ? ` style="--depth:${Math.min(tree.depth, 4)}"` : ""}>
     <td class="post"><span class="sig" aria-hidden="true"></span></td>
     <td class="main"><div class="tree"><div class="state">${statusChip(state, false, `task-${t.id}-status`, state === "failed" && t.last_error ? `Last error: ${t.last_error.slice(0, 400)}${t.last_error.length > 400 ? "…" : ""}` : "")}${t.priority != null ? `<span class="chip"${tip("priority", `task-${t.id}-priority`)}>P${t.priority}</span>` : ""}${t.repair && ["ready","running"].includes(state) ? `<span class="chip"${tip("repair", `task-${t.id}-repair`)}>repair</span>` : ""}${fix && ["ready","running"].includes(state) ? `<span class="chip"${tip("fix", `task-${t.id}-fix`, fix.check ? `Failing combined: ${fix.check}` : fix.instruction)}>fix</span>` : ""}${t.cancel_requested ? `<span${tip("cancelling", `task-${t.id}-cancelling`)}>cancelling…</span>` : ""}<span>${ago(t.updated_at)}</span>${t.cost_usd > 0 ? `<span>${money(t.cost_usd)}</span>` : ""}<button type="button" class="more" data-facts="${t.id}" aria-expanded="${open}" aria-label="Details of ${esc(t.title)}">Details</button></div>
@@ -1888,7 +1905,7 @@ const DEFAULT_STATUSES = ["backlog","ready","running","integrable","failed"];
 // What a person can move forward comes first: failures, then running and validated work.
 const ATTENTION = ["failed","running","integrable","completed","ready","backlog","no_change","merged","cancelled"];
 const SORTS = {
-  attention: (a, b) => ATTENTION.indexOf(filterState(a)) - ATTENTION.indexOf(filterState(b)) || SORTS.priority(a, b),
+  attention: (a, b) => (b.waiting_kind === "question") - (a.waiting_kind === "question") || ATTENTION.indexOf(filterState(a)) - ATTENTION.indexOf(filterState(b)) || SORTS.priority(a, b),
   // The API lists tasks oldest first and sorting is stable, so ties keep creation order.
   priority: (a, b) => (a.priority == null) - (b.priority == null) || a.priority - b.priority,
   oldest: () => 0,
@@ -2002,7 +2019,11 @@ function renderChips(tasks) {
     stage.classList.toggle("zero", !n);
     stage.classList.toggle("hot", s === "running" && n > 0);
     stage.classList.toggle("alert", s === "failed" && n > 0);
-    if (s === "failed") { $("workBadge").hidden = !n; $("workBadge").innerHTML = `${n}<span class="sr-only"> failed</span>`; }
+    if (s === "failed") {
+      const asking = (allTasks || []).filter(t => t.waiting_kind === "question").length;
+      $("workBadge").hidden = !(n + asking);
+      $("workBadge").innerHTML = `${n + asking}<span class="sr-only"> need you: ${n} failed, ${asking} waiting for your answer</span>`;
+    }
   }
 }
 // Actions over the failed tasks the filters list.
@@ -2854,6 +2875,7 @@ const SETTING_GROUPS = [
     ["chat.max_budget_usd", "Budget per chat conversation (USD)", 0],
     ["agent.budget_banner", "Banner when the daily budget is reached"],
     ["agent.fix_rounds", "Warm retries per attempt (0 = none)", 0],
+    ["agent.questions", "Agents may ask you"],
     ["agent.default_execution", "Runs on (default for tasks)"],
     ["agent.cloud_environment", "Codex cloud environment"],
     ["agent.instructions", "Instructions added to every prompt"],
@@ -4064,7 +4086,7 @@ function chatPreview(a) {
   }
   if (a.kind === "task_action") {
     const changes = (p.changes || []).map(c => `<div class="small">${esc(c.field)}</div><pre tabindex="0"><span class="del">- ${value(c.from)}</span>\n<span class="add">+ ${value(c.to)}</span></pre>`).join("");
-    return `<div class="small">Task is ${esc(p.task?.status)}${p.max_budget_usd != null ? ` · budget ${value(p.max_budget_usd)}` : ""}${p.reason ? ` · ${value(p.reason)}` : ""}</div>${changes}`;
+    return `<div class="small">Task is ${esc(p.task?.status)}${p.max_budget_usd != null ? ` · budget ${value(p.max_budget_usd)}` : ""}${p.reason ? ` · ${value(p.reason)}` : ""}</div>${p.answer ? `<div class="asks">${esc(p.question)}</div><div>${esc(p.answer)}</div>` : ""}${changes}`;
   }
   if (a.kind === "start_train") return list((p.tasks || []).map(t => `<li>${esc(t.id)}: ${esc(t.title)}</li>`));
   if (a.kind === "split_task") return `<div class="small">The subtasks are ${p.ready ? "queued" : "left in the backlog"}.</div>`;
@@ -4585,7 +4607,7 @@ function showLegend() {
     `<dt><span class="status"><span class="dot" style="background:var(--s-${chip(s)})"></span>${esc(label(s))}</span></dt>` +
     `<dd>${esc(about(`${kind}:${s}`))}</dd>`).join("")}</dl>`;
   const trains = Object.keys(HELP).filter(k => k.startsWith("train:")).map(k => k.slice(6));
-  render("legendBody", `<h3>Task statuses</h3>${list("task", [...STATUSES, "blocked"], s => s)}` +
+  render("legendBody", `<h3>Task statuses</h3>${list("task", [...STATUSES, "blocked", "question"], s => s)}` +
     `<h3>Train statuses</h3>${list("train", trains, s => TRAIN_COLORS[s] || "failed")}`);
   hideTip();
   showDialog($("legendDlg"));
@@ -4659,7 +4681,8 @@ document.addEventListener("click", (ev) => {
     const menu = el.closest("details.menu");
     // The focus stays on the row when its menu closes.
     if (menu) { menu.open = false; menu.querySelector("summary").focus({ preventScroll: true }); }
-    if (el.dataset.act === "resolve") {
+    if (el.dataset.act === "answer") openAnswer(el.dataset.id);
+    else if (el.dataset.act === "resolve") {
       const reason = prompt("Close as not needed. Why does this task need no change? (kept with the task and sent to its ticket)", "already solved");
       if (reason !== null) act(el.dataset.id, "resolve", { reason });
     } else if (el.dataset.act === "cancel" && el.closest(".pop")) {
@@ -4697,6 +4720,36 @@ const stage = (s, short) => `<button type="button" data-stage="${s}" class="zero
 $("mainLine").innerHTML = ["backlog","ready","running","completed"].map(s => stage(s)).join("") + stage("integrable", "validated") + stage("merged");
 $("siding").innerHTML = ["failed","no_change","cancelled"].map(s => stage(s)).join("");
 $("filterBtn").onclick = () => $("filterBtn").setAttribute("aria-expanded", $("filters").classList.toggle("open"));
+// ---------------------------------------------------------------- answering an agent
+let answering = null;
+function openAnswer(id) {
+  const t = allTasks?.find(x => x.id === id), asked = t?.recovery?.questions?.at(-1);
+  if (!asked) return;
+  // What was typed stays for the same question.
+  const key = `${id}:${t.recovery.questions.length}`;
+  if (answering?.key !== key) $("answerText").value = "";
+  answering = { id, key };
+  $("answerTask").textContent = t.title;
+  $("answerQuestion").textContent = asked.question;
+  $("answerError").hidden = true;
+  showDialog($("answerDlg"));
+  $("answerText").focus();
+}
+async function sendAnswer(answer) {
+  const { id } = answering, buttons = [$("answerBtn"), $("answerDecide")];
+  $("answerError").hidden = true;
+  for (const b of buttons) b.disabled = true;
+  try {
+    await api(`/api/tasks/${id}/answer`, { method: "POST", body: JSON.stringify({ answer }) });
+    $("answerText").value = "";
+    $("answerDlg").close();
+    await refresh();
+  } catch (e) { $("answerError").textContent = e.message; $("answerError").hidden = false; }
+  finally { for (const b of buttons) b.disabled = false; }
+}
+$("answerForm").addEventListener("submit", (ev) => { ev.preventDefault(); sendAnswer($("answerText").value); });
+$("answerDecide").onclick = () => sendAnswer("Decide it yourself: take the option you consider best, and say in your final message which one and why.");
+$("answerClose").onclick = () => $("answerDlg").close();
 function openNew() { newError(""); showDialog($("newDlg")); $("title").focus(); }
 function newError(message) { $("newError").textContent = message; $("newError").hidden = !message; }
 $("newBtn").onclick = openNew;
@@ -4770,7 +4823,7 @@ function showDialog(dialog) {
   backDialog = dialog;
   try { history.pushState(null, "", location.href); } catch { backDialog = null; }
 }
-for (const id of ["logDlg", "editDlg", "newDlg", "legendDlg"]) $(id).addEventListener("close", () => {
+for (const id of ["logDlg", "editDlg", "newDlg", "legendDlg", "answerDlg"]) $(id).addEventListener("close", () => {
   if (backDialog === $(id)) { backDialog = null; history.back(); }
 });
 window.addEventListener("popstate", () => {

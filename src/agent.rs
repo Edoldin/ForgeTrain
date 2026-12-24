@@ -310,27 +310,49 @@ pub struct AgentResult {
 pub const NO_CHANGE_MARKER: &str = "FORGETRAIN: NO_CHANGE";
 
 /// Reason given with the no-change marker, if `output` contains it (the last occurrence wins).
-/// Markdown decoration around the marker (`code`, **bold**, list bullets) is tolerated.
 pub fn no_change_reason(output: &str) -> Option<String> {
-    output.lines().rev().find_map(|line| {
+    let (_, reason) = marked(output, NO_CHANGE_MARKER, "<reason>")?;
+    Some(if reason.is_empty() { "the agent found nothing to change".to_string() } else { reason })
+}
+
+/// Start of what an agent asks the user when only they can decide something.
+pub const QUESTION_MARKER: &str = "FORGETRAIN: QUESTION";
+/// Longest question kept, in characters.
+const QUESTION_MAX: usize = 4000;
+
+/// What the agent asks the user, if `output` ends with a question (the last marker wins). With
+/// `message`, `output` is the agent's final message, so the question goes on to its end, options
+/// included; otherwise it is a log, where only the marker's line is known to belong to it.
+pub fn question(output: &str, message: bool) -> Option<String> {
+    let (after, mut text) = marked(output, QUESTION_MARKER, "<question>")?;
+    if message {
+        text = format!("{text}\n{}", output.lines().skip(after).collect::<Vec<_>>().join("\n"));
+    }
+    let text = text.trim();
+    (!text.is_empty()).then(|| text.chars().take(QUESTION_MAX).collect())
+}
+
+/// The last line of `output` starting with `marker`: the number of the line after it and what follows
+/// the marker. Markdown decoration around the marker (`code`, **bold**, list bullets) is tolerated;
+/// `placeholder` is what the prompt shows there, echoed by some agent CLIs.
+fn marked(output: &str, marker: &str, placeholder: &str) -> Option<(usize, String)> {
+    let lines: Vec<&str> = output.lines().collect();
+    lines.iter().enumerate().rev().find_map(|(i, line)| {
         let l = line.trim().trim_start_matches(['-', '>', ' ']);
         // Markdown wrapped around the marker itself: `FORGETRAIN: NO_CHANGE` or **...**
         let deco = &l[..l.len() - l.trim_start_matches(['*', '`']).len()];
         let l = &l[deco.len()..];
-        let head = l.get(..NO_CHANGE_MARKER.len()).filter(|h| h.eq_ignore_ascii_case(NO_CHANGE_MARKER))?;
+        let head = l.get(..marker.len()).filter(|h| h.eq_ignore_ascii_case(marker))?;
         let mut rest = &l[head.len()..];
         let closed = !deco.is_empty() && rest.starts_with(deco);
         if closed {
             rest = &rest[deco.len()..];
         }
-        let mut reason = rest.trim_start_matches(|c: char| c.is_whitespace() || matches!(c, ':' | '-')).trim_end();
+        let mut text = rest.trim_start_matches(|c: char| c.is_whitespace() || matches!(c, ':' | '-')).trim_end();
         if !closed && !deco.is_empty() {
-            reason = reason.strip_suffix(deco).unwrap_or(reason).trim_end();
+            text = text.strip_suffix(deco).unwrap_or(text).trim_end();
         }
-        if reason.starts_with("<reason>") {
-            return None; // the rule from the prompt, echoed by the agent CLI
-        }
-        Some(if reason.is_empty() { "the agent found nothing to change".to_string() } else { reason.to_string() })
+        (!text.starts_with(placeholder)).then(|| (i + 1, text.to_string()))
     })
 }
 
@@ -880,6 +902,8 @@ pub struct PromptContext<'a> {
     pub task_checks: &'a [String],
     pub train_checks: &'a [String],
     pub auto_commit: bool,
+    /// The agent may ask the user (`agent.questions`).
+    pub questions: bool,
     /// Project-specific instructions (`agent.instructions` + `agent.prompt_file`).
     pub extra: &'a str,
     /// The worktree was created from scratch (no previous attempt's work in it).
@@ -912,6 +936,15 @@ pub fn prompt(task: &Task, ctx: &PromptContext) -> String {
         title = task.title,
         desc = if task.description.trim().is_empty() { "(no further description)" } else { task.description.trim() },
     );
+    if ctx.questions {
+        p.push_str(&format!(
+            "- Decide by yourself what the task, the code or its conventions settle, and whatever is easy to change \
+             later. Only if something essential is the user's to decide and a wrong guess would waste the work, stop \
+             and end your final message with `{QUESTION_MARKER} <question>`: all you need to know at once, \
+             understandable without reading the code, with the options you see and the one you recommend. Your work \
+             so far is kept, and you go on when they answer.\n"
+        ));
+    }
     if ctx.retriage {
         p.push_str(&format!(
             "- This is a subtask split from a larger task. Before changing anything, verify that its point is \
@@ -948,6 +981,7 @@ pub fn prompt(task: &Task, ctx: &PromptContext) -> String {
     if !ctx.extra.trim().is_empty() {
         p.push_str(&format!("\nProject instructions:\n{}\n", ctx.extra.trim()));
     }
+    p.push_str(&answers(task));
     if let Some(err) = task.previous_failure().filter(|_| task.attempts > 1) {
         let state = match (ctx.fresh, ctx.port) {
             (true, Some(_)) => "Its work is kept: port it to the current code as described below.",
@@ -1034,6 +1068,33 @@ pub fn continue_prompt(why: &str, checks: &[String], auto_commit: bool) -> Strin
     );
     finish_resume(&mut p, checks, auto_commit);
     p
+}
+
+/// The prompt that continues a session that ended with a question, now answered.
+pub fn answer_prompt(answer: &str, checks: &[String], auto_commit: bool) -> String {
+    let mut p = format!(
+        "The user answered your question:\n{answer}\n\n\
+         Go on with the task from where you left off; what you changed is still in the worktree (it may have been \
+         committed). Do not start over. The rules given before still apply.\n"
+    );
+    finish_resume(&mut p, checks, auto_commit);
+    p
+}
+
+/// What agents asked the user about `task` and the answers, which are part of what is asked for.
+/// Empty if there are none.
+pub fn answers(task: &Task) -> String {
+    let answered: Vec<String> = task
+        .recovery
+        .questions
+        .iter()
+        .filter(|q| !q.answer.is_empty())
+        .map(|q| format!("Question: {}\nAnswer: {}\n", q.question, q.answer))
+        .collect();
+    if answered.is_empty() {
+        return String::new();
+    }
+    format!("\nThe user already answered these questions about the task; follow the answers:\n{}", answered.join("\n"))
 }
 
 fn finish_resume(p: &mut String, checks: &[String], auto_commit: bool) {
@@ -1301,6 +1362,23 @@ mod tests {
     }
 
     #[test]
+    fn question_marker() {
+        use super::question as q;
+        let said = "I looked.\n\n**FORGETRAIN: QUESTION** CSV or JSON?\n- CSV\n- JSON (recommended)\n";
+        assert_eq!(q(said, true).as_deref(), Some("CSV or JSON?\n- CSV\n- JSON (recommended)"));
+        assert_eq!(q(said, false).as_deref(), Some("CSV or JSON?"));
+        assert_eq!(q("FORGETRAIN: QUESTION\nWhich one?", true).as_deref(), Some("Which one?"));
+        for none in [
+            "Which one?",
+            "end with `FORGETRAIN: QUESTION <question>`",
+            "FORGETRAIN: QUESTION <question>`: all",
+            "FORGETRAIN: QUESTION",
+        ] {
+            assert_eq!(q(none, true), None, "{none}");
+        }
+    }
+
+    #[test]
     fn no_change_marker() {
         use super::no_change_reason as r;
         assert_eq!(r("Checked.\nFORGETRAIN: NO_CHANGE fixed by abc123").as_deref(), Some("fixed by abc123"));
@@ -1552,6 +1630,7 @@ mod tests {
                 task_checks: &task_checks,
                 train_checks: &train_checks,
                 auto_commit: true,
+                questions: false,
                 extra: "Never touch the GPU code.",
                 fresh: true,
                 retriage: false,
@@ -1570,6 +1649,7 @@ mod tests {
                 task_checks: &task_checks,
                 train_checks: &task_checks,
                 auto_commit: true,
+                questions: false,
                 extra: "",
                 fresh: false,
                 retriage: true,
@@ -1591,6 +1671,7 @@ mod tests {
             task_checks: &checks,
             train_checks: &checks,
             auto_commit: true,
+            questions: false,
             extra: "",
             fresh: true,
             retriage: false,

@@ -31,6 +31,9 @@ pub fn state_label(details: &str) -> String {
 /// Statuses in which a task's title and description can be edited.
 const EDITABLE: &[&str] = &["backlog", "ready", "running", "failed", "cancelled"];
 
+/// Longest answer to an agent's question, in characters.
+const ANSWER_MAX: usize = 10_000;
+
 /// Shown after editing the title or description of a running task.
 pub const RUNNING_EDIT_NOTE: &str = "The task is running: the change applies to its next attempt.";
 
@@ -133,6 +136,25 @@ pub struct Recovery {
     pub recommended: Option<Tier>,
     /// The latest model chosen automatically.
     pub auto: Option<AutoRun>,
+    /// What its agents asked the user, oldest first. Only the last one can be unanswered: the task
+    /// then waits for the answer.
+    pub questions: Vec<Question>,
+}
+
+impl Recovery {
+    /// The question the task is waiting for the user to answer.
+    pub fn open_question(&self) -> Option<&Question> {
+        self.questions.last().filter(|q| q.answer.is_empty())
+    }
+}
+
+/// A question of an agent to the user, see [`crate::agent::QUESTION_MARKER`].
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Question {
+    pub question: String,
+    /// Empty until the user answers.
+    pub answer: String,
 }
 
 /// A session of an agent CLI that a later run can resume.
@@ -920,7 +942,7 @@ impl Store {
     }
 
     /// Ready tasks an agent may start now, in queue order: epics are never run, and tasks wait for
-    /// their dependencies.
+    /// their dependencies and for the answer to what they asked.
     pub fn runnable(&self) -> Result<Vec<Task>> {
         let ready = self.tasks(Some("ready"))?;
         if ready.is_empty() {
@@ -929,6 +951,7 @@ impl Store {
         let mut graph = load_graph(&self.conn()?)?;
         Ok(ready
             .into_iter()
+            .filter(|t| t.recovery.open_question().is_none())
             .filter(|t| !graph.is_container(&t.id) && graph.dependencies_satisfied(&t.id) && !self.is_splitting(&t.id))
             .collect())
     }
@@ -1139,8 +1162,46 @@ impl Store {
             Some(e) => format!("{} -> {}: {}", t.status, to, e),
             None => format!("{} -> {}", t.status, to),
         };
+        // Out of the queue nobody waits for an answer any more: a later run starts without one.
+        if !matches!(to, "ready" | "backlog") && t.recovery.open_question().is_some() {
+            self.update_recovery(&t.id, |r| drop(r.questions.pop()))?;
+        }
         self.event(Some(&t.id), None, "state", &detail)?;
         self.enqueue_report(&t.id, to)?;
+        self.task(&t.id)
+    }
+
+    /// Send a running task back to the queue until the user answers `question`. As with
+    /// [`Store::put_off`], the attempt is given back: the next run goes on with it.
+    pub fn ask(&self, id: &str, question: &str) -> Result<Task> {
+        // Before it is ready again, so that it is never started without the answer.
+        let asked = Question { question: question.to_string(), answer: String::new() };
+        self.update_recovery(id, |r| r.questions.push(asked))?;
+        self.put_off(id, "the agent asked a question")?;
+        self.event(Some(id), None, "asked", question)?;
+        self.task(id)
+    }
+
+    /// The user's answer to what the agent of task `id` asked.
+    pub fn answer(&self, id: &str, answer: &str) -> Result<Task> {
+        let t = self.task(id)?;
+        let answer = answer.trim();
+        if t.recovery.open_question().is_none() {
+            bail!("task {} is not waiting for an answer", t.id);
+        }
+        if answer.is_empty() {
+            bail!("the answer is empty");
+        }
+        if answer.chars().count() > ANSWER_MAX {
+            bail!("the answer is too long (at most {ANSWER_MAX} characters)");
+        }
+        self.update_recovery(&t.id, |r| {
+            if let Some(q) = r.questions.last_mut() {
+                q.answer = answer.to_string();
+            }
+        })?;
+        self.conn()?.execute("UPDATE tasks SET last_error=NULL WHERE id=?1", [&t.id])?;
+        self.event(Some(&t.id), None, "answered", answer)?;
         self.task(&t.id)
     }
 
@@ -1172,7 +1233,7 @@ impl Store {
 
     /// Atomically claim a ready task for execution.
     pub fn claim(&self, id: &str) -> Result<bool> {
-        if self.is_splitting(id) {
+        if self.is_splitting(id) || self.task(id)?.recovery.open_question().is_some() {
             return Ok(false);
         }
         let stamp = now();

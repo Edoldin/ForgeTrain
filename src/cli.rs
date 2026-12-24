@@ -325,6 +325,8 @@ pub enum TaskCommands {
     },
     /// Cancel a queued or running task, or Close a failed one so it is not retried
     Cancel { id: String },
+    /// Answer what the agent of a task asked; the task then goes on
+    Answer { id: String, answer: String },
     /// Close as not needed: the task needs no change (already solved, obsolete); it is not retried
     Resolve {
         id: String,
@@ -534,7 +536,15 @@ pub fn main(cli: Cli) -> Result<()> {
             if results.is_empty() && e.store.runnable()?.is_empty() {
                 match e.store.count("ready")? {
                     0 => println!("No ready tasks. Add one with: forgetrain task add \"...\""),
-                    n => println!("{n} ready task(s) cannot start yet: epics, or waiting for their dependencies."),
+                    n => println!(
+                        "{n} ready task(s) cannot start yet: epics, or waiting for their dependencies or your answer."
+                    ),
+                }
+            }
+            for t in e.store.tasks(Some("ready"))? {
+                if let Some(q) = t.recovery.open_question() {
+                    println!("\nTask {} ({}) asks:\n{}", t.id, t.title, q.question);
+                    println!("Answer with: forgetrain task answer {} \"...\"", t.id);
                 }
             }
             if train && !engine::shutting_down() {
@@ -1234,6 +1244,9 @@ fn task(root: &Path, command: TaskCommands) -> Result<()> {
             }
             if let Some(w) = e.waiting_reasons(std::slice::from_ref(&t))?.get(&t.id) {
                 println!("Waiting:   {}", w.reason);
+                if w.kind == "question" {
+                    println!("Next:      forgetrain task answer {} \"...\"", t.id);
+                }
                 if w.kind == "blocked" {
                     println!("Next:      forgetrain task retry {}  (retry the dependency)", w.blocked_by[0]);
                 }
@@ -1325,6 +1338,7 @@ fn task(root: &Path, command: TaskCommands) -> Result<()> {
                 println!("No server running; start one with 'forgetrain serve --detach' or run 'forgetrain run'.");
             }
         }
+        TaskCommands::Answer { id, answer } => report(e.store.answer(&id, &answer)?),
         TaskCommands::Resolve { id, reason } => report(e.resolve(&id, reason.as_deref())?),
         TaskCommands::Cancel { id } => {
             let was_failed = e.store.task(&id)?.status == "failed";

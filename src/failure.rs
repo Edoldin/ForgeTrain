@@ -100,6 +100,8 @@ pub fn event_label(kind: &str) -> &str {
         "requeued" => "Queued again",
         "recovered" => "Recovered after a restart",
         "deferred" => "Postponed",
+        "asked" => "The agent asks you",
+        "answered" => "Question answered",
         "waiting" => "Waiting",
         "skipped" => "Moved to the backlog",
         "merged" => "Landed",

@@ -42,6 +42,8 @@ pub fn state_dir(root: &Path) -> PathBuf {
 const FETCH_INTERVAL: Duration = Duration::from_secs(30);
 /// How often the server checks whether integrated tasks landed in the base.
 const SYNC_INTERVAL: Duration = Duration::from_secs(60);
+/// Why a session kept for the user's answer ended, see [`Session::stopped`].
+const ASKED: &str = "it asked the user a question";
 /// Rounds of rebuilding and pushing before a target that keeps moving is left for later.
 const LAND_ATTEMPTS: usize = 3;
 
@@ -93,6 +95,8 @@ enum End {
     Completed(String),
     /// The agent reported that the task needs no change (reason).
     NoChange(String),
+    /// The agent asks the user something it needs to go on.
+    Asked(String),
     /// Not run now (no agent account has usage left); back to ready.
     Deferred(String),
     /// Back to the queue, for another kind of run: (why, note for the history).
@@ -1017,6 +1021,11 @@ impl Engine {
                 procs::log_line(&log, &format!("=== forgetrain: nothing to do: {reason} ==="));
                 "no_change"
             }
+            Ok(End::Asked(question)) => {
+                self.store.ask(id, &question)?;
+                procs::log_line(&log, &format!("=== forgetrain: waiting for the user's answer to: {question} ==="));
+                "ready"
+            }
             Ok(End::Deferred(why)) => {
                 self.store.put_off(id, &why)?;
                 self.store.event(Some(id), None, "deferred", &why)?;
@@ -1504,13 +1513,33 @@ impl Engine {
         }
     }
 
-    /// Keep the session of a full attempt stopped by `limit`, so that the next one continues it.
+    /// Keep the session of a full attempt stopped by `limit` or a question, so that the next one continues it.
     fn keep_session(&self, w: &Warm, limit: Option<String>) -> Result<()> {
         if let (Some(why), Some(session)) = (limit, &w.session) {
             let session = Session { stopped: why, text: task_text(w.task), ..session.clone() };
             self.store.update_recovery(&w.task.id, |r| r.session = Some(session))?;
         }
         Ok(())
+    }
+
+    /// If a full attempt ended with a question for the user (in `said`, or else in the log from
+    /// `offset`), keep its work and its session for when they answer.
+    fn asked(&self, w: &Warm, said: Option<&str>, offset: u64) -> Result<Option<End>> {
+        if !self.cfg.agent.questions {
+            return Ok(None);
+        }
+        let question = match said {
+            Some(said) => agent::question(said, true),
+            None => agent::question(&read_from(w.log, offset), false),
+        };
+        let Some(question) = question else { return Ok(None) };
+        // Without auto_commit it stays uncommitted in the worktree, which is kept.
+        if self.cfg.agent.auto_commit {
+            let message = format!("WIP: {}\n\nForgeTrain task {}", w.task.title, w.task.id);
+            self.commit_leftovers(w.ws, &message, "the work done before asking", w.log)?;
+        }
+        self.keep_session(w, Some(ASKED.into()))?;
+        Ok(Some(End::Asked(question)))
     }
 
     /// Commit what an agent left uncommitted, an unfinished merge included.
@@ -1631,6 +1660,7 @@ impl Engine {
             task_checks: self.cfg.validation.task_checks(),
             train_checks: self.cfg.validation.train_checks(),
             auto_commit: self.cfg.agent.auto_commit,
+            questions: self.cfg.agent.questions,
             extra: &extra,
             fresh,
             retriage: self.cfg.agent.retriage && task.parent_id.is_some(),
@@ -1645,7 +1675,7 @@ impl Engine {
         if ahead_before {
             cold.push_str(&kept_work_rule);
         }
-        // A session stopped by a timeout or the budget goes on instead of starting cold.
+        // A session stopped by a timeout, the budget or a question goes on instead of starting cold.
         let mut resume = None;
         if let Some(s) = &task.recovery.session
             && place == cloud::LOCAL
@@ -1658,7 +1688,11 @@ impl Engine {
         }
         let prompt = match &resume {
             Some(s) => {
-                let mut p = agent::continue_prompt(&s.stopped, ctx.task_checks, ctx.auto_commit);
+                let answered = task.recovery.questions.last().filter(|q| s.stopped == ASKED && !q.answer.is_empty());
+                let mut p = match answered {
+                    Some(q) => agent::answer_prompt(&q.answer, ctx.task_checks, ctx.auto_commit),
+                    None => agent::continue_prompt(&s.stopped, ctx.task_checks, ctx.auto_commit),
+                };
                 if ahead_before {
                     p.push_str(&kept_work_rule);
                 }
@@ -1811,6 +1845,9 @@ impl Engine {
             }
         };
 
+        if let Some(end) = self.asked(&warm, said.as_deref(), offset)? {
+            return Ok(end);
+        }
         let message = format!("{}\n\nForgeTrain task {}", task.title, task.id);
         self.commit_leftovers(&ws, &message, "changes left in the worktree", &log)?;
         let ahead = gitops::commits_ahead(&ws, &start, "HEAD")?;
@@ -1868,7 +1905,13 @@ impl Engine {
                 return Ok(End::Failed(Box::new(failure)));
             };
             match self.finish_run(&mut warm, run)? {
-                Finished::Done(_) => self.commit_leftovers(&ws, &message, "the warm retry", &log)?,
+                Finished::Done(run) => {
+                    let said = run.result.and_then(|r| r.text);
+                    if let Some(end) = self.asked(&warm, said.as_deref(), run.offset)? {
+                        return Ok(end);
+                    }
+                    self.commit_leftovers(&ws, &message, "the warm retry", &log)?;
+                }
                 Finished::Stopped => return Ok(self.stop_reason()),
                 Finished::Failed { error, offset, limit } => {
                     self.keep_session(&warm, limit)?;
@@ -2320,6 +2363,7 @@ impl Engine {
                 task_checks: self.cfg.validation.task_checks(),
                 train_checks: self.cfg.validation.train_checks(),
                 auto_commit: self.cfg.agent.auto_commit,
+                questions: false,
                 extra: &extra,
                 fresh: false,
                 retriage: false,

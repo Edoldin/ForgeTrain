@@ -5039,3 +5039,71 @@ fn weakened_tests_are_pointed_out_and_the_judge_looks_at_them() {
     assert!(prompt_of(&r.root, &format!("{id}.judge")).contains(found));
     assert_eq!(status_of(&r.root, &id), "ready", "the tests have to come back");
 }
+
+#[test]
+fn a_task_that_asks_waits_for_the_answer_and_goes_on() {
+    let r = setup(1, "");
+    let id = add(&r.root, "ASK about the export");
+    let out = ft_ok(&r.root, &["run"]);
+    assert!(out.contains("CSV or JSON?\n- CSV\n- JSON (recommended)"), "{out}");
+    assert!(out.contains(&format!("forgetrain task answer {id}")), "{out}");
+    assert!(prompt_of(&r.root, &id).contains("FORGETRAIN: QUESTION <question>"));
+    let t = task_of(&r.root, &id);
+    assert_eq!((&t["status"], &t["waiting_kind"]), (&"ready".into(), &"question".into()));
+    assert_eq!(t["attempts"], 0, "asking is no attempt");
+    assert_eq!(events_of(&r.root, &id, "asked").len(), 1);
+
+    // It does not run without an answer.
+    ft_ok(&r.root, &["run"]);
+    assert_eq!(field(&r.root, &id, "cost_usd"), 0.25);
+    assert!(!ft(&r.root, &["task", "answer", &id, "  "]).status.success());
+
+    ft_ok(&r.root, &["task", "answer", &id, "CSV, with a header"]);
+    assert!(!ft(&r.root, &["task", "answer", &id, "again"]).status.success(), "answered already");
+    ft_ok(&r.root, &["run"]);
+    let t = task_of(&r.root, &id);
+    assert_eq!((&t["status"], &t["attempts"]), (&"completed".into(), &1.into()));
+    let prompt = prompt_of(&r.root, &id);
+    assert!(
+        prompt.contains("Question: CSV or JSON?\n- CSV") && prompt.contains("Answer: CSV, with a header"),
+        "{prompt}"
+    );
+    let files = git(&r.root, &["ls-tree", "--name-only", &format!("forgetrain/task-{id}")]);
+    assert!(files.contains("partial.txt") && files.contains("done.txt"), "{files}");
+}
+
+#[test]
+fn an_answer_resumes_the_session_that_asked() {
+    let r = warm_repo("");
+    let id = add(&r.root, "WARM-ASK about the export");
+    ft_ok(&r.root, &["run"]);
+    assert_eq!(field(&r.root, &id, "waiting_kind"), "question");
+    ft_ok(&r.root, &["task", "answer", &id, "CSV"]);
+    ft_ok(&r.root, &["run"]);
+    assert_eq!(status_of(&r.root, &id), "completed");
+    let log = ft_ok(&r.root, &["task", "log", &id]);
+    assert!(log.contains("resumed=sess-1"), "{log}");
+    let prompt = prompt_of(&r.root, &id);
+    assert!(prompt.starts_with("The user answered your question:\nCSV\n"), "{prompt}");
+    assert!(!prompt.contains("autonomous coding agent"), "{prompt}");
+    let cost = field(&r.root, &id, "cost_usd").as_f64().unwrap();
+    assert!((cost - 0.4).abs() < 1e-9, "{cost}");
+}
+
+#[test]
+fn questions_can_be_turned_off_and_end_with_a_cancelled_task() {
+    let r = setup(1, "");
+    let id = add(&r.root, "ASK about the export");
+    ft_ok(&r.root, &["run"]);
+    ft_ok(&r.root, &["task", "cancel", &id]);
+    ft_ok(&r.root, &["task", "retry", &id, "--fresh"]);
+    let t = task_of(&r.root, &id);
+    assert_eq!((&t["recovery"]["questions"], &t["waiting_kind"]), (&serde_json::json!([]), &Value::Null));
+
+    let toml = std::fs::read_to_string(r.root.join("ForgeTrain.toml")).unwrap();
+    let toml = toml.replace("provider = \"custom\"", "provider = \"custom\"\nquestions = false");
+    std::fs::write(r.root.join("ForgeTrain.toml"), toml).unwrap();
+    ft_ok(&r.root, &["run"]);
+    assert_eq!(status_of(&r.root, &id), "completed", "what it did is taken as finished");
+    assert!(!prompt_of(&r.root, &id).contains("QUESTION"));
+}

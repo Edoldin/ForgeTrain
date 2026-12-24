@@ -108,6 +108,10 @@ pub fn prompt(repo: &Path, task: &Task, start: &str, head: &str, checks: &[Strin
         title = task.title,
         desc = if task.description.trim().is_empty() { "(no further description)" } else { task.description.trim() },
     );
+    let answers = crate::agent::answers(task);
+    if !answers.is_empty() {
+        p.push_str(&format!("{}\n", answers.trim_start()));
+    }
     if checks.is_empty() {
         p.push_str("No check was run on this work.\n");
     } else {

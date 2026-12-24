@@ -19,6 +19,7 @@ const DEFAULT_SERVER: &str = "https://ntfy.sh";
 const TIMEOUT: Duration = Duration::from_secs(10);
 /// What can be notified: (id, what the dashboard calls it, on by default).
 pub const KINDS: &[(&str, &str, bool)] = &[
+    ("question", "An agent asks you something and its task waits for the answer", true),
     ("failed", "A task fails or a train cannot land", true),
     ("judged", "The judge finds that finished work falls short of the task", true),
     ("ready", "Work is ready for you to land or merge", true),
@@ -46,6 +47,9 @@ pub struct Settings {
     /// Access token of a server that asks for one.
     pub token: String,
     pub events: Vec<String>,
+    /// The kinds there were when `events` was chosen: newer ones follow their default.
+    #[serde(default = "first_kinds")]
+    known: Vec<String>,
     /// Name projects and tasks and say why they failed; otherwise only how many.
     pub details: bool,
 }
@@ -58,9 +62,19 @@ impl Default for Settings {
             topic: String::new(),
             token: String::new(),
             events: KINDS.iter().filter(|k| k.2).map(|k| k.0.to_string()).collect(),
+            known: all_kinds(),
             details: true,
         }
     }
+}
+
+fn all_kinds() -> Vec<String> {
+    KINDS.iter().map(|k| k.0.to_string()).collect()
+}
+
+/// The kinds of the versions that did not store them.
+fn first_kinds() -> Vec<String> {
+    ["failed", "judged", "ready", "paused", "landed"].map(String::from).to_vec()
 }
 
 /// What the dashboard sends to change the settings.
@@ -89,10 +103,18 @@ impl Settings {
     pub fn load() -> Result<Self> {
         let path = file();
         match std::fs::read_to_string(&path) {
-            Ok(text) => serde_json::from_str(&text).with_context(|| format!("reading {}", path.display())),
+            Ok(text) => Self::parse(&text).with_context(|| format!("reading {}", path.display())),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
             Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
         }
+    }
+
+    fn parse(text: &str) -> Result<Self> {
+        let mut s: Self = serde_json::from_str(text)?;
+        let new = KINDS.iter().filter(|k| k.2 && !s.known.iter().any(|known| known == k.0));
+        s.events.extend(new.map(|k| k.0.to_string()));
+        s.known = all_kinds();
+        Ok(s)
     }
 
     pub fn save(&self) -> Result<()> {
@@ -123,7 +145,8 @@ impl Settings {
         } else {
             self.topic.clone()
         };
-        Ok(Self { enabled: change.enabled, server, topic, token, events: change.events, details: change.details })
+        let (events, known) = (change.events, all_kinds());
+        Ok(Self { enabled: change.enabled, server, topic, token, events, known, details: change.details })
     }
 
     /// As the dashboard shows them; the access token itself is not given back.
@@ -267,6 +290,17 @@ impl Watcher {
             return Ok(());
         }
         let wants = |kind: &str| s.events.iter().any(|e| e == kind);
+        if wants("question") {
+            for e in events.iter().filter(|e| e.kind == "asked") {
+                let Some(t) = e.task_id.as_deref().and_then(|id| store.task(id).ok()) else { continue };
+                // Already answered, or asked again since.
+                if t.recovery.open_question().is_none_or(|q| q.question != e.details) {
+                    continue;
+                }
+                let body = format!("{}\n{}", t.title, e.details);
+                self.push(message(s, name, "An agent asks you".into(), body, 4, "question", Some(&t.id)));
+            }
+        }
         if wants("paused") {
             for e in &events {
                 let Some(title) = pause_title(&e.kind) else { continue };
@@ -535,6 +569,31 @@ mod tests {
         f.cfg.integration.auto_merge = true;
         f.store.event(None, Some("tr"), "pr_requested", "https://example.com/pull/2").unwrap();
         assert!(f.look().is_empty());
+    }
+
+    #[test]
+    fn a_question_is_notified_until_it_is_answered() {
+        let mut f = Fixture::new();
+        let id = f.task("Export", &[]);
+        f.store.ask(&id, "CSV or JSON?").unwrap();
+        let m = f.look();
+        assert_eq!((m.len(), m[0].body.as_str()), (1, "Export\nCSV or JSON?"));
+        assert!(m[0].place.ends_with(&format!("#work/task/{id}")));
+
+        f.store.answer(&id, "CSV").unwrap();
+        assert!(f.store.claim(&id).unwrap());
+        f.store.ask(&id, "Which separator?").unwrap();
+        f.store.answer(&id, "commas").unwrap();
+        assert!(f.look().is_empty(), "answered in the meantime");
+    }
+
+    #[test]
+    fn new_kinds_follow_their_default_in_stored_settings() {
+        let s = Settings::parse(r#"{"enabled": true, "topic": "t", "events": ["failed"]}"#).unwrap();
+        assert_eq!(s.events, ["failed", "question"]);
+        // Once stored, a kind that was not chosen stays off.
+        let off = Settings { events: vec!["failed".into()], ..s };
+        assert_eq!(Settings::parse(&serde_json::to_string(&off).unwrap()).unwrap().events, ["failed"]);
     }
 
     #[test]

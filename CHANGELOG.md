@@ -17,6 +17,9 @@ configuration keys but existing `ForgeTrain.toml` files keep working.
   fixed, and `off` turns it off.
 - **Weakened tests** (`validation.test_guard`): work that removes or skips tests, drops assertions or changes the checks
   is pointed out, without spending tokens.
+- **Questions from the agent** (`agent.questions`, on by default): an agent that needs a decision of yours asks instead
+  of failing. The task keeps its work, waits for your answer (*Answer* in the dashboard, `forgetrain task answer`) and
+  goes on in the same session where the agent CLI can resume one. Your phone is notified.
 - Tasks that need attention are listed first by default. Stopping a running agent asks first, and landing names
   the tasks it lands.
 - Fixed: the *Add task* row covered the title while typing on a phone, and the chat had almost no room in
