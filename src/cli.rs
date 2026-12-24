@@ -1198,6 +1198,17 @@ fn task(root: &Path, command: TaskCommands) -> Result<()> {
                     engine::usd(r.fix_cost_usd)
                 );
             }
+            if let Some(j) = &r.judgement {
+                let cost = if r.judge_cost_usd > 0.0 {
+                    format!(" (cost {})", engine::usd(r.judge_cost_usd))
+                } else {
+                    String::new()
+                };
+                println!("Judge:     {}{cost}", j.note());
+                if !j.tests.is_empty() {
+                    println!("Tests:     may be weaker: {}", j.tests.join("; "));
+                }
+            }
             if let Some(fix) = &r.fix {
                 match &fix.check {
                     Some(check) => println!("Next run:  integration repair of '{check}'"),

@@ -198,11 +198,13 @@ fn init_repo(root: &Path, max_parallel: usize, extra: &str) {
 }
 
 /// ForgeTrain.toml with the fake agent; `validation` is the body of the [validation] table.
+/// Without a judge, which would add a run to every task, unless `validation` says otherwise.
 fn write_config(root: &Path, max_parallel: usize, validation: &str, extra: &str) {
+    let judge = if validation.contains("judge") { "" } else { "\njudge = \"off\"" };
     let cfg = format!(
         "[project]\ntarget_branch = \"main\"\nmax_parallel = {max_parallel}\n\n\
          [agent]\nprovider = \"custom\"\nexecutable = {}\ntimeout_minutes = 5\n\n\
-         [validation]\n{validation}\n\n{extra}",
+         [validation]\n{validation}{judge}\n\n{extra}",
         toml_str(&fixture_agent()),
     );
     std::fs::write(root.join("ForgeTrain.toml"), cfg).unwrap();
@@ -2885,7 +2887,7 @@ fn execution_placement_routes_between_this_machine_and_the_cloud() {
         "[project]\ntarget_branch = \"main\"\nmax_parallel = 1\n\n\
          [agent]\nprovider = \"claude\"\nexecutable = {}\ntimeout_minutes = 5\n\
          default_execution = \"cloud\"\ncloud_poll_seconds = 1\n\n\
-         [validation]\ncommands = [{:?}]\n",
+         [validation]\ncommands = [{:?}]\njudge = \"off\"\n",
         toml_str(&fake),
         flag_check()
     );
@@ -4943,4 +4945,97 @@ fn server_notifies_a_phone_about_failures() {
     assert!(m["message"].as_str().unwrap().starts_with("please FAIL_AGENT\n"), "{m}");
     // The phone cannot open an address of this computer only.
     assert!(m.get("click").is_none(), "{m}");
+}
+
+/// A repository with a test, whose tasks are judged in `mode`.
+fn judged_repo(mode: &str) -> Repo {
+    let r = setup(1, "");
+    std::fs::create_dir(r.root.join("tests")).unwrap();
+    std::fs::write(r.root.join("tests/test_a.py"), "def test_a():\n    assert True\n").unwrap();
+    git(&r.root, &["add", "tests"]);
+    git(&r.root, &["commit", "-q", "-m", "a test"]);
+    write_config(&r.root, 1, &format!("commands = []\njudge = {mode:?}"), "[integration]\nauto_reintegrate = false\n");
+    r
+}
+
+#[test]
+fn judge_reports_work_that_falls_short_without_holding_it() {
+    let r = judged_repo("report");
+    let out = ft_ok(&r.root, &["task", "add", "JUDGE-LACKS", "--description", "Support --json", "--ready"]);
+    let id = out.split_whitespace().nth(2).unwrap().to_string();
+    let fine = add(&r.root, "JUDGE fine");
+    let mute = add(&r.root, "JUDGE-MUTE");
+    ft_ok(&r.root, &["run", "--limit", "10"]);
+    for id in [&id, &fine, &mute] {
+        assert_eq!(status_of(&r.root, id), "completed");
+    }
+    let prompt = prompt_of(&r.root, &format!("{id}.judge"));
+    for part in ["Support --json", "No check was run", &format!("task-{id}.txt")] {
+        assert!(prompt.contains(part), "{part}: {prompt}");
+    }
+    assert!(!prompt.contains("may weaken"), "{prompt}");
+    let log = std::fs::read_to_string(r.root.join(format!(".forgetrain/logs/judge-{id}.log"))).unwrap();
+    assert!(log.contains("budget=0.3000"), "{log}");
+    assert!(!r.root.join(".forgetrain/worktrees").join(format!("judge-{id}")).exists());
+
+    let t = task_of(&r.root, &id);
+    let j = &t["recovery"]["judgement"];
+    assert_eq!((&j["verdict"], &j["missing"][0]), (&"unmet".into(), &"the --json flag".into()));
+    assert_eq!((&t["cost_usd"], &t["recovery"]["judge_cost_usd"]), (&0.5.into(), &0.25.into()));
+    assert!(events_of(&r.root, &id, "judged_unmet")[0].contains("JUDGE-SAYS no flag; missing: the --json flag"));
+    assert_eq!(events_of(&r.root, &fine, "judged").len(), 1);
+    assert!(events_of(&r.root, &mute, "judge_failed")[0].contains("no usable JSON verdict"));
+    assert!(ft_ok(&r.root, &["train"]).contains("3 accepted"));
+}
+
+#[test]
+fn enforcing_judge_has_the_work_fixed() {
+    let r = judged_repo("enforce");
+    let id = add(&r.root, "JUDGE-LACKS");
+    ft_ok(&r.root, &["run"]);
+    assert_eq!(status_of(&r.root, &id), "ready", "a fix is queued");
+    ft_ok(&r.root, &["run"]);
+    assert_eq!(status_of(&r.root, &id), "completed");
+    let fix = prompt_of(&r.root, &format!("{id}.fix"));
+    assert!(fix.contains("JUDGE-NOTES: add it") && fix.contains("- the --json flag"), "{fix}");
+    let t = task_of(&r.root, &id);
+    assert_eq!((&t["recovery"]["judgement"]["verdict"], &t["cost_usd"]), (&"met".into(), &1.0.into()));
+    // No failure was reviewed for this.
+    assert!(events_of(&r.root, &id, "review").is_empty());
+}
+
+#[test]
+fn enforcing_judge_gives_up_and_the_user_can_overrule_it() {
+    let r = judged_repo("enforce");
+    let id = add(&r.root, "JUDGE-NEVER");
+    for expected in ["ready", "ready", "failed"] {
+        let _ = ft(&r.root, &["run"]);
+        assert_eq!(status_of(&r.root, &id), expected);
+    }
+    let t = task_of(&r.root, &id);
+    let error = t["last_error"].as_str().unwrap();
+    assert!(error.starts_with("the work does not do what was asked: JUDGE-SAYS"), "{error}");
+    ft_ok(&r.root, &["task", "reintegrate", &id]);
+    assert_eq!(status_of(&r.root, &id), "completed", "taken as it is");
+    let files = git(&r.root, &["ls-tree", "--name-only", &format!("forgetrain/task-{id}")]);
+    assert!(files.contains("fix.txt") && files.contains(&format!("task-{id}.txt")), "{files}");
+    assert!(ft_ok(&r.root, &["train"]).contains("1 accepted"));
+}
+
+#[test]
+fn weakened_tests_are_pointed_out_and_the_judge_looks_at_them() {
+    let r = judged_repo("off");
+    let id = add(&r.root, "WEAKEN");
+    ft_ok(&r.root, &["run"]);
+    assert_eq!(status_of(&r.root, &id), "completed");
+    let found = "1 test fewer: tests/test_a.py (deleted)";
+    assert!(events_of(&r.root, &id, "tests_weakened")[0].contains(found));
+    let t = task_of(&r.root, &id);
+    assert_eq!((&t["recovery"]["judgement"]["verdict"], &t["cost_usd"]), (&Value::Null, &0.25.into()));
+
+    let r = judged_repo("enforce");
+    let id = add(&r.root, "WEAKEN");
+    ft_ok(&r.root, &["run"]);
+    assert!(prompt_of(&r.root, &format!("{id}.judge")).contains(found));
+    assert_eq!(status_of(&r.root, &id), "ready", "the tests have to come back");
 }

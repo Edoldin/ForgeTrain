@@ -20,6 +20,7 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 /// What can be notified: (id, what the dashboard calls it, on by default).
 pub const KINDS: &[(&str, &str, bool)] = &[
     ("failed", "A task fails or a train cannot land", true),
+    ("judged", "The judge finds that finished work falls short of the task", true),
     ("ready", "Work is ready for you to land or merge", true),
     ("paused", "New runs are paused (budget, usage limits, too much waiting to land)", true),
     ("landed", "Work lands", false),
@@ -307,6 +308,14 @@ impl Watcher {
                 self.push(message(s, name, title.into(), e.details.clone(), 4, "x", None));
             }
         }
+        // With "enforce" the work is fixed by itself; if that does not help, the failure is notified.
+        if wants("judged") && cfg.validation.judge == "report" {
+            for e in events.iter().filter(|e| e.kind == "judged_unmet") {
+                let Some(t) = e.task_id.as_deref().and_then(|id| store.task(id).ok()) else { continue };
+                let body = format!("{}\n{}", t.title, e.details);
+                self.push(message(s, name, "Work falls short".into(), body, 3, "mag", Some(&t.id)));
+            }
+        }
         if wants("ready") {
             match cfg.integration.land.as_str() {
                 "manual" => {
@@ -526,6 +535,17 @@ mod tests {
         f.cfg.integration.auto_merge = true;
         f.store.event(None, Some("tr"), "pr_requested", "https://example.com/pull/2").unwrap();
         assert!(f.look().is_empty());
+    }
+
+    #[test]
+    fn work_that_falls_short_is_notified_unless_it_is_fixed_by_itself() {
+        let mut f = Fixture::new();
+        let id = f.task("Add --json", &["completed"]);
+        for (mode, expected) in [("report", 1), ("enforce", 0)] {
+            f.cfg.validation.judge = mode.into();
+            f.store.event(Some(&id), None, "judged_unmet", "does not do what was asked: no flag").unwrap();
+            assert_eq!(f.look().len(), expected, "{mode}");
+        }
     }
 
     #[test]

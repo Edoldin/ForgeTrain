@@ -7,6 +7,7 @@ use crate::config::{AgentConfig, Config, ConnectorConfig, LiveConfig, RouteConfi
 use crate::connectors::Connector;
 use crate::epics::Progress;
 use crate::gitops::Conflict;
+use crate::judge::{self, FIX_LIMIT, Judgement, Verdict::Unmet};
 use crate::overlap::{self, FileRef};
 use crate::review::{self, Action, Case, Decision, Failure, REVIEW_LIMIT};
 use crate::store::{AutoRun, FixStep, NewSubtask, OutboxItem, Session, Store, Task, Train, short_id};
@@ -957,7 +958,11 @@ impl Engine {
         if !self.store.claim(id)? {
             return Ok(self.store.task(id)?.status);
         }
-        let result = self.execute(id);
+        let before = self.store.task(id)?;
+        if before.repair.is_none() && before.recovery.judgement.is_some() {
+            self.store.update_recovery(id, |r| r.judgement = None)?;
+        }
+        let mut result = self.execute(id);
         let log = self.log_path(id);
         // Failed attempts count too: they tell what the next one is likely to touch.
         if let Err(e) = self.record_files(id) {
@@ -966,8 +971,13 @@ impl Engine {
         if result.is_err() {
             self.keep_output(id, None)?;
         }
+        let mut unmet = false;
+        if let Ok(End::Completed(head)) = result {
+            (result, unmet) = self.accept(id, head, &before)?;
+        }
         // Learn how the automatically chosen model did.
         let success = match &result {
+            _ if unmet => Some(false),
             Ok(End::Completed(_) | End::NoChange(_)) => Some(true),
             Ok(End::Failed(_)) => Some(false),
             _ => None,
@@ -981,7 +991,11 @@ impl Engine {
             }
         }
         let result = match result {
-            Ok(End::Failed(failure)) => self.handle_failure(id, *failure),
+            Ok(End::Failed(failure)) => match self.handle_failure(id, *failure) {
+                // Its checks passed after all.
+                Ok(End::Completed(head)) => self.accept(id, head, &before)?.0,
+                other => other,
+            },
             other => other,
         };
         // The task is done: nothing is left to tell a next attempt, to port or to resume.
@@ -2444,6 +2458,97 @@ impl Engine {
         Ok(agent::RunLimits { model: self.mid_model(task), ..limits })
     }
 
+    // ---------------------------------------------------------------- judging
+
+    /// Look at the finished work `head` of task `id` before a train takes it: did it weaken its tests,
+    /// and does it do what was asked? Returns what follows and whether the judge found it lacking.
+    /// With `validation.judge = "report"`, and whenever the judge cannot run, the work goes on.
+    /// `before` is the task as this run found it.
+    fn accept(&self, id: &str, head: String, before: &Task) -> Result<(Result<End>, bool)> {
+        let v = &self.cfg.validation;
+        let r = &before.recovery;
+        // Repairs put work already judged together with other work; a saved file is what the user wrote.
+        let judged = before.repair.is_some() || r.fix.as_ref().is_some_and(|f| f.check.is_some());
+        let task = self.store.task(id)?;
+        let (Some(start), false) = (task.start_commit.clone(), judged || r.save.is_some()) else {
+            return Ok((Ok(End::Completed(head)), false));
+        };
+        let log = self.log_path(id);
+        let record = |kind: &str, note: &str| {
+            procs::log_line(&log, &format!("--- {kind}: {note}"));
+            self.store.event(Some(id), None, kind, note)
+        };
+        let checks = v.task_checks();
+        let mut j = Judgement::default();
+        if v.test_guard {
+            let mut all = checks.to_vec();
+            all.extend_from_slice(v.train_checks());
+            match judge::weakened(&self.root, &start, &head, &all) {
+                Ok(found) => j.tests = found,
+                Err(e) => procs::log_line(&log, &format!("--- could not look for weakened tests: {e:#}")),
+            }
+            if !j.tests.is_empty() {
+                record("tests_weakened", &j.tests.join("; "))?;
+            }
+        }
+        if v.judge != "off" {
+            let skip = match self.limits_for(&task).0.budget_usd {
+                Some(left) if left <= 0.0 => Some("the task's budget is exhausted".to_string()),
+                _ => self.daily_budget_reached()?,
+            };
+            match skip {
+                Some(why) => record("judge_skipped", &why)?,
+                None => {
+                    let said = self.small_limits(&task, &v.judge_model, v.judge_budget_usd).and_then(|limits| {
+                        let model = match v.judge_model.trim() {
+                            "" => self.mid_model(&task),
+                            _ => limits.model.clone(),
+                        };
+                        let prompt = judge::prompt(&self.root, &task, &start, &head, checks, &j.tests);
+                        let said = self.ask(&task, "judge", &head, &prompt, agent::RunLimits { model, ..limits })?;
+                        judge::parse(&said).context("the judge's answer has no usable JSON verdict")
+                    });
+                    let spent = self.store.task(id)?.cost_usd - task.cost_usd;
+                    let cost = if spent > 0.0 { format!(" ({})", usd(spent)) } else { String::new() };
+                    self.store.update_recovery(id, |r| r.judge_cost_usd += spent.max(0.0))?;
+                    match said {
+                        Ok(said) => {
+                            j = Judgement { tests: j.tests, ..said };
+                            let kind = if j.verdict == Some(Unmet) { "judged_unmet" } else { "judged" };
+                            record(kind, &format!("{}{cost}", j.note()))?;
+                        }
+                        Err(e) => record("judge_failed", &format!("no verdict{cost}: {e:#}"))?,
+                    }
+                }
+            }
+        }
+        let unmet = j.verdict == Some(Unmet);
+        self.store.update_recovery(id, |r| r.judgement = Some(j.clone()))?;
+        if self.store.cancel_requested(id) {
+            return Ok((Ok(End::Cancelled), unmet));
+        }
+        if !unmet || v.judge != "enforce" {
+            return Ok((Ok(End::Completed(head)), unmet));
+        }
+        // Kept as the task's work, so that the user can take it as it is (re-validate without an agent).
+        self.store.set_head(id, &head)?;
+        self.keep_output(id, None)?;
+        let why = format!("the work {}", j.note());
+        if task.recovery.judge_fixes >= FIX_LIMIT {
+            self.quality_failed(id)?;
+            return Ok((Err(anyhow!("{why} (after {FIX_LIMIT} fixes)")), true));
+        }
+        self.store.update_recovery(id, |r| r.judge_fixes += 1)?;
+        let failure = Failure { why, work: Some(head), ..Default::default() };
+        let fix = Decision { action: Action::Fix, reason: j.reason.clone(), instruction: j.notes(), tier: None };
+        let end = self.apply(id, &failure, &fix, "judge: ").and_then(|verdict| match verdict {
+            Verdict::Requeue(why, note) => Ok(End::Requeue(why, note)),
+            Verdict::Fail(why) => bail!("{why}"),
+            _ => bail!("{}", failure.why),
+        });
+        Ok((end, true))
+    }
+
     // ---------------------------------------------------------------- reviews
 
     /// Deal with a failed run: ask a reviewer what to do and do it. Without a usable decision the
@@ -2459,7 +2564,7 @@ impl Engine {
             }
             let Some(decision) = decision else { return self.without_review(id, failure) };
             let verdict = self
-                .apply(id, &failure, &decision)
+                .apply(id, &failure, &decision, "review: ")
                 .with_context(|| format!("{}; applying the review's decision", failure.why))?;
             match verdict {
                 Verdict::Requeue(why, note) => return Ok(End::Requeue(why, note)),
@@ -2563,7 +2668,6 @@ impl Engine {
     /// One run of the reviewer, in a throwaway worktree of the base. Its output goes to a log of its
     /// own (`review-<id>`), apart from the task's.
     fn run_review(&self, task: &Task, failure: &Failure, base: Option<&str>, others: &str) -> Result<Decision> {
-        let id = &task.id;
         let i = &self.cfg.integration;
         let limits = self.small_limits(task, &i.review_model, i.review_budget_usd)?;
         let has_work = failure.work.is_some();
@@ -2580,72 +2684,81 @@ impl Engine {
                 Action::Redo | Action::GiveUp | Action::NoChange => true,
             })
             .collect();
-        let ws = self.cfg.work_root(&self.root).join(format!("review-{id}"));
-        let base = {
-            let _g = self.git_lock.lock().unwrap();
-            let base = match base {
-                Some(b) => b.to_string(),
-                None => self.integration_tip()?.0,
-            };
-            gitops::remove_worktree(&self.root, &ws)?;
-            gitops::add_detached_worktree(&self.root, &ws, &base).context("creating review worktree")?;
-            base
-        };
-        let log = self.log_path(&format!("review-{id}"));
-        let result = (|| {
-            let diff = review::diff_summary(&self.root, &base, failure.work.as_deref());
-            let prompt = review::prompt(&Case {
-                task,
-                failure,
-                actions: &actions,
-                base_ref: self.cfg.project.base_ref(),
-                base: &base,
-                diff: &diff,
-                others,
-            });
-            let mut prompt = prompt;
-            if self.auto_applies(task, Some(AttemptType::Redo)) {
-                prompt.push_str(review::TIER_HINT);
+        let base = match base {
+            Some(b) => b.to_string(),
+            None => {
+                let _g = self.git_lock.lock().unwrap();
+                self.integration_tip()?.0
             }
-            let prompt_file = state_dir(&self.root).join("logs").join(format!("{id}.review.prompt.md"));
-            std::fs::write(&prompt_file, &prompt)?;
-            procs::log_line(&log, &format!("\n=== forgetrain: review started {} ===", crate::store::now()));
-            self.store.update_recovery(id, |r| r.reviews += 1)?;
+        };
+        let diff = review::diff_summary(&self.root, &base, failure.work.as_deref());
+        let mut prompt = review::prompt(&Case {
+            task,
+            failure,
+            actions: &actions,
+            base_ref: self.cfg.project.base_ref(),
+            base: &base,
+            diff: &diff,
+            others,
+        });
+        if self.auto_applies(task, Some(AttemptType::Redo)) {
+            prompt.push_str(review::TIER_HINT);
+        }
+        let said = self.ask(task, "review", &base, &prompt, limits)?;
+        let mut decision = review::parse(&said).context("the reviewer's answer has no usable JSON decision")?;
+        if failure.combined && decision.action == Action::Fix {
+            decision.action = Action::IntegrationRepair;
+        }
+        if !actions.contains(&decision.action) {
+            bail!("'{}' is not possible for this failure", decision.action.name());
+        }
+        Ok(decision)
+    }
+
+    /// Ask a read-only agent something about `task`, in a throwaway worktree of commit `at`: a "review"
+    /// or a "judge". Its output goes to a log of its own (`<what>-<id>`), apart from the task's.
+    fn ask(&self, task: &Task, what: &str, at: &str, prompt: &str, limits: agent::RunLimits) -> Result<String> {
+        let id = &task.id;
+        let ws = self.cfg.work_root(&self.root).join(format!("{what}-{id}"));
+        {
+            let _g = self.git_lock.lock().unwrap();
+            gitops::remove_worktree(&self.root, &ws)?;
+            gitops::add_detached_worktree(&self.root, &ws, at).with_context(|| format!("creating {what} worktree"))?;
+        }
+        let log = self.log_path(&format!("{what}-{id}"));
+        let result = (|| {
+            let prompt_file = state_dir(&self.root).join("logs").join(format!("{id}.{what}.prompt.md"));
+            std::fs::write(&prompt_file, prompt)?;
+            procs::log_line(&log, &format!("\n=== forgetrain: {what} started {} ===", crate::store::now()));
+            if what == "review" {
+                self.store.update_recovery(id, |r| r.reviews += 1)?;
+            }
             let cfg = agent::read_only(&self.cfg.agent);
             let stop = || self.stopping() || self.store.cancel_requested(id);
-            let run = match self.run_agent(&cfg, task, &ws, &prompt, &prompt_file, &log, limits, None, &stop)? {
+            let run = match self.run_agent(&cfg, task, &ws, prompt, &prompt_file, &log, limits, None, &stop)? {
                 AgentRun::Deferred(why) | AgentRun::LimitHit(why) => bail!("{why}"),
                 AgentRun::Ran(run) => run,
             };
             if !run.check(&log, cfg.timeout_minutes)? {
-                bail!("the review was stopped");
+                bail!("the {what} was stopped");
             }
-            let said = run.result.and_then(|r| r.text).unwrap_or_else(|| {
+            Ok(run.result.and_then(|r| r.text).unwrap_or_else(|| {
                 let output = read_from(&log, run.offset);
                 split::unwrap_message(&output).unwrap_or(output)
-            });
-            let mut decision = review::parse(&said).context("the reviewer's answer has no usable JSON decision")?;
-            if failure.combined && decision.action == Action::Fix {
-                decision.action = Action::IntegrationRepair;
-            }
-            if !actions.contains(&decision.action) {
-                bail!("'{}' is not possible for this failure", decision.action.name());
-            }
-            Ok(decision)
+            }))
         })();
         {
             let _g = self.git_lock.lock().unwrap();
             if let Err(e) = gitops::remove_worktree(&self.root, &ws) {
-                procs::log_line(&log, &format!("--- forgetrain: could not remove the review worktree: {e:#}"));
+                procs::log_line(&log, &format!("--- forgetrain: could not remove the {what} worktree: {e:#}"));
             }
         }
         result
     }
 
     /// Prepare what a review decided (or what follows without one, if reviews are off); the caller
-    /// changes the task's status accordingly.
-    fn apply(&self, id: &str, failure: &Failure, d: &Decision) -> Result<Verdict> {
-        let by = if self.cfg.integration.review { "review: " } else { "" };
+    /// changes the task's status accordingly. `by` says who decided.
+    fn apply(&self, id: &str, failure: &Failure, d: &Decision, by: &str) -> Result<Verdict> {
         let task = self.store.task(id)?;
         let why = &failure.why;
         let reason = if d.reason.is_empty() { "(no reason given)" } else { &d.reason };
@@ -2938,6 +3051,7 @@ impl Engine {
         let fresh = fresh || self.set_aside_stale_branch(&t)?;
         self.store.update_recovery(&t.id, |r| {
             (r.reviews, r.flaky_used, r.second_repair, r.combined_used) = (0, false, false, false);
+            r.judge_fixes = 0;
             if fresh {
                 r.port = None;
             }
@@ -3303,7 +3417,8 @@ impl Engine {
                 });
             }
             if let Some(decision) = decision {
-                let verdict = self.apply(&t.id, &failure, &decision).unwrap_or_else(|e| {
+                let by = if reviews { "review: " } else { "" };
+                let verdict = self.apply(&t.id, &failure, &decision, by).unwrap_or_else(|e| {
                     Verdict::Fail(format!("{why}; the review's decision could not be applied: {e:#}"))
                 });
                 match verdict {

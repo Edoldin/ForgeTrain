@@ -98,9 +98,14 @@ pub struct Recovery {
     pub fix_runs: i64,
     /// Set while the task's next run is a targeted fix instead of a full attempt.
     pub fix: Option<FixStep>,
-    /// Part of the task's cost spent on reviews and on targeted fixes (USD).
+    /// Part of the task's cost spent on reviews, on targeted fixes and on judging its work (USD).
     pub review_cost_usd: f64,
     pub fix_cost_usd: f64,
+    pub judge_cost_usd: f64,
+    /// What is known about its latest finished work.
+    pub judgement: Option<crate::judge::Judgement>,
+    /// Fixes the judge asked for since the user last retried the task.
+    pub judge_fixes: u32,
     /// The latest run was put off (deferred or interrupted): `last_error` only says why.
     pub put_off: bool,
     /// While `put_off`: how the last run that counted ended, if one did.

@@ -28,6 +28,23 @@ if head -n 1 prompt-received.txt | grep -q 'You are reviewing a failed ForgeTrai
   esac
   exit 0
 fi
+# Judging finished work: a JUDGE-LACKS task falls short until a targeted fix adds fix.txt, a
+# JUDGE-NEVER one always, and JUDGE-MUTE gets no verdict. Work with signs of weaker tests falls short too.
+if head -n 1 prompt-received.txt | grep -q 'You are judging the finished work'; then
+  weak=$(grep -c 'may weaken the tests' prompt-received.txt)
+  cat prompt-received.txt; rm -f prompt-received.txt
+  printf '\nmodel=%s budget=%s\n' "$FORGETRAIN_MODEL" "$FORGETRAIN_BUDGET_USD"
+  verdict=met
+  case "$FORGETRAIN_TASK_TITLE" in
+    *JUDGE-MUTE*) result false 'I cannot say'; exit 0 ;;
+    *JUDGE-NEVER*) verdict=unmet ;;
+    *JUDGE-LACKS*) test -f fix.txt || verdict=unmet ;;
+  esac
+  if [ "$weak" != 0 ]; then verdict=unmet; fi
+  if [ $verdict = met ]; then result false '{\"verdict\": \"met\", \"reason\": \"all there\"}'; exit 0; fi
+  result false '{\"verdict\": \"unmet\", \"reason\": \"JUDGE-SAYS no flag\", \"missing\": [\"the --json flag\"], \"instruction\": \"JUDGE-NOTES: add it\"}'
+  exit 0
+fi
 # Integration repair: echo the prompt and make both tasks' flags compatible.
 if head -n 1 prompt-received.txt | grep -q 'You are repairing an integration failure'; then
   cat prompt-received.txt; rm -f prompt-received.txt
@@ -40,6 +57,7 @@ if head -n 1 prompt-received.txt | grep -q 'You are fixing a failed ForgeTrain t
   cat prompt-received.txt; rm -f prompt-received.txt
   case "$FORGETRAIN_TASK_TITLE" in
     *STILLBROKEN*) echo tried > attempt.txt ;;
+    *JUDGE-*) echo fix >> fix.txt ;;
     *) rm -f broken.flag ;;
   esac
   printf '\nmodel=%s budget=%s\n' "$FORGETRAIN_MODEL" "$FORGETRAIN_BUDGET_USD"
@@ -106,6 +124,7 @@ case "$FORGETRAIN_TASK_TITLE" in
      echo half > partial.txt; rm -f prompt-received.txt
      printf '%s\n' '{"type":"assistant","message":{"id":"m1","model":"claude-sonnet-x","content":[],"usage":{"input_tokens":1000,"output_tokens":2000}}}'
      exit 1 ;;
+  *WEAKEN*) rm -f prompt-received.txt tests/test_a.py ;;
   *FAIL*) echo "fake agent failing on purpose"; rm -f prompt-received.txt; result true "fake agent failing on purpose"; exit 4 ;;
   *NOOP*) rm -f prompt-received.txt; exit 0 ;;
   *LIMIT*) rm -f prompt-received.txt; result true "Claude AI usage limit reached"; exit 1 ;;

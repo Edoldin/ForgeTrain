@@ -213,7 +213,7 @@ pub fn tail(text: &str) -> String {
 }
 
 /// The first lines of `text`, saying how many were left out.
-fn head(text: &str, max: usize) -> String {
+pub(crate) fn head(text: &str, max: usize) -> String {
     let lines: Vec<&str> = text.lines().collect();
     let cut = |l: &&str| l.chars().take(LINE_CHARS).collect::<String>();
     let mut out = lines.iter().take(max).map(cut).collect::<Vec<_>>().join("\n");

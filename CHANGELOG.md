@@ -12,6 +12,11 @@ configuration keys but existing `ForgeTrain.toml` files keep working.
   returns to the previous tab. The dashboard can be added to the home screen.
 - **Phone notifications** through [ntfy](https://ntfy.sh): failures, work ready to land and paused queues, set up in
   *Settings* and linking to the task. Off by default; works with an ntfy server of your own.
+- **Judge of finished work** (`validation.judge`): a read-only agent checks that a task does what was asked before a
+  train takes it. It only reports by default, which adds one run per task (at most $0.30); `enforce` has the work
+  fixed, and `off` turns it off.
+- **Weakened tests** (`validation.test_guard`): work that removes or skips tests, drops assertions or changes the checks
+  is pointed out, without spending tokens.
 - Tasks that need attention are listed first by default. Stopping a running agent asks first, and landing names
   the tasks it lands.
 - Fixed: the *Add task* row covered the title while typing on a phone, and the chat had almost no room in

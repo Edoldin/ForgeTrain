@@ -11,6 +11,7 @@ mod epics;
 mod failure;
 mod github;
 mod gitops;
+mod judge;
 mod login;
 mod mcp;
 mod notify;

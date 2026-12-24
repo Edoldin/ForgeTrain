@@ -11,7 +11,7 @@ const OUTPUT_LINES: usize = 20;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Explanation {
-    /// agent | task_check | train_check | combined | conflict | budget | timeout | usage_limit
+    /// agent | judge | task_check | train_check | combined | conflict | budget | timeout | usage_limit
     pub kind: &'static str,
     pub label: &'static str,
     /// The cause, in one line.
@@ -34,7 +34,9 @@ fn head(error: &str) -> &str {
 fn kind(head: &str, combined: bool) -> (&'static str, &'static str) {
     let h = head.to_ascii_lowercase();
     let has = |words: &[&str]| words.iter().any(|w| h.contains(w));
-    if has(&["usage limit"]) {
+    if h.starts_with("the work does not do what was asked") {
+        ("judge", "Falls short of the task")
+    } else if has(&["usage limit"]) {
         ("usage_limit", "Usage limit")
     } else if has(&["budget exhausted", "budget is exhausted", "spending limit", "max_budget"])
         || has(&["over the"]) && has(&["budget"])
@@ -112,6 +114,10 @@ pub fn event_label(kind: &str) -> &str {
         "resumed" => "Agent session resumed",
         "review" => "Failure reviewed",
         "review_failed" => "Review unavailable",
+        "tests_weakened" => "Tests may be weaker",
+        "judged" => "Work judged",
+        "judged_unmet" => "Work falls short",
+        "judge_failed" | "judge_skipped" => "Work not judged",
         "flaky_check" => "Flaky check",
         "cancel_requested" => "Cancellation requested",
         "classified" => "Placement decided",
@@ -172,6 +178,7 @@ mod tests {
             ("check 'cargo test' failed with exit code 1; by review: give up, the budget is exhausted", "task_check"),
             ("check 'cargo test' timed out after 30 minutes", "timeout"),
             ("agent timed out after 60 minutes", "timeout"),
+            ("the work does not do what was asked: no budget exhausted message; missing: it", "judge"),
             ("agent exited with exit code 1: boom", "agent"),
             ("the agent changed nothing", "agent"),
             ("rejected by train ab12: check 'make' failed with exit code 2", "train_check"),

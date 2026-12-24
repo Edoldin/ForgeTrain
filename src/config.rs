@@ -117,6 +117,10 @@ pub const SETTINGS: &[(&str, SettingKind)] = &[
     ("validation.task", SettingKind::List),
     ("validation.train", SettingKind::List),
     ("validation.flaky_retries", SettingKind::Count),
+    ("validation.judge", SettingKind::Text),
+    ("validation.judge_model", SettingKind::Text),
+    ("validation.judge_budget_usd", SettingKind::Amount),
+    ("validation.test_guard", SettingKind::Flag),
     ("scheduler.avoid_overlap", SettingKind::Flag),
     ("scheduler.overlap_max_wait_minutes", SettingKind::Count),
     ("scheduler.fresh_on_stale_start", SettingKind::Flag),
@@ -472,6 +476,16 @@ pub struct ValidationConfig {
     pub timeout_minutes: u64,
     /// Re-run a failing command this many times before treating it as a real failure.
     pub flaky_retries: u32,
+    /// Ask a read-only agent whether finished work does what the task asked, before a train takes it:
+    /// off | report (only say it) | enforce (work that falls short is fixed, and fails if that does not help).
+    pub judge: String,
+    /// Model of the judge. Empty = the mid-tier model (`integration.mid_model`).
+    pub judge_model: String,
+    /// Spending limit of one judgement (USD, 0 = none).
+    pub judge_budget_usd: f64,
+    /// Point out work with fewer or skipped tests, fewer assertions or changed checks. The judge, when on,
+    /// decides whether the task justifies it. Costs nothing.
+    pub test_guard: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -644,7 +658,18 @@ impl Default for AgentConfig {
 }
 impl Default for ValidationConfig {
     fn default() -> Self {
-        Self { commands: vec![], task: None, train: None, shell: vec![], timeout_minutes: 30, flaky_retries: 0 }
+        Self {
+            commands: vec![],
+            task: None,
+            train: None,
+            shell: vec![],
+            timeout_minutes: 30,
+            flaky_retries: 0,
+            judge: "report".into(),
+            judge_model: String::new(),
+            judge_budget_usd: 0.3,
+            test_guard: true,
+        }
     }
 }
 impl Default for IntegrationConfig {
@@ -774,6 +799,9 @@ impl Config {
         if !LAND.contains(&self.integration.land.as_str()) {
             bail!("unknown integration.land '{}' (expected manual, push or pr)", self.integration.land);
         }
+        if !crate::judge::MODES.contains(&self.validation.judge.as_str()) {
+            bail!("unknown validation.judge '{}' (expected off, report or enforce)", self.validation.judge);
+        }
         if self.integration.isolation_workers == 0 {
             bail!("integration.isolation_workers must be at least 1");
         }
@@ -800,6 +828,7 @@ impl Config {
                 self.integration.repair_budget_usd,
                 self.integration.second_repair_budget_usd,
                 self.integration.review_budget_usd,
+                self.validation.judge_budget_usd,
             ])
             .chain(self.agent.route.iter().map(|r| r.max_budget_usd));
         if budgets.into_iter().any(|b| !b.is_finite() || b < 0.0) {
@@ -880,6 +909,7 @@ impl Config {
             "agent.default_execution": ["local", "cloud"],
             "integration.isolation": ISOLATION,
             "integration.land": LAND,
+            "validation.judge": crate::judge::MODES,
             "agent.route": AttemptType::ALL.iter().map(|t| t.name()).collect::<Vec<_>>(),
             // The default models of each provider.
             "agent.tiers": crate::agent::PROVIDERS
@@ -1142,6 +1172,16 @@ shell = []
 timeout_minutes = 30
 flaky_retries = 0
 #   re-run a failing command this many times before blaming a task
+judge = "report"
+#   ask a read-only agent whether finished work does what the task asked, before a train takes it:
+#   off | report (only say it) | enforce (work that falls short is fixed; it fails if that does not help)
+judge_model = ""
+#   empty = the mid-tier model (integration.mid_model), e.g. sonnet for claude
+judge_budget_usd = 0.3
+#   spending limit of one judgement, 0 = none
+test_guard = true
+#   point out work with fewer or skipped tests, fewer assertions or changed checks (no agent, no cost);
+#   the judge, when on, decides whether the task justifies it
 
 [integration]
 max_batch = 10

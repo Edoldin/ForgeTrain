@@ -187,7 +187,8 @@ ForgeTrain can tell your phone when something needs you, through the free [ntfy]
 2. Install the ntfy app and subscribe to that topic (**Copy topic**, or its QR code).
 3. **Send a test**.
 
-You choose what is notified: failures (a task, or a train that cannot land), work ready to land or a pull
+You choose what is notified: failures (a task, or a train that cannot land), work that the
+[judge](#judging-finished-work) finds lacking, work ready to land or a pull
 request ready to merge, pauses (budget, usage limits, too much waiting to land) and, off by default, landed
 work. What happens at the same time arrives as one notification, and a lasting pause is notified once.
 Tapping one opens the task or project in the dashboard, if the phone can reach it (see
@@ -506,6 +507,7 @@ The values themselves never change, so scripts and connectors keep working. `bac
    task already done ends its answer with a line `FORGETRAIN: NO_CHANGE <reason>` (the prompt asks for
    it): the task becomes `no_change` with that reason, which is not a failure and is not retried.
    Before a failed task is paid for again, a cheap [review](#reviews) decides what to do with it.
+   Work that passes is [judged](#judging-finished-work): does it do what was asked, and did it weaken the tests?
 3. **Integrate.** A train takes every completed task, up to `max_batch`, in queue order and merges them onto the
    base in a fresh candidate branch. Conflicts are [resolved mechanically](#merge-conflicts) when possible.
    A task that still conflicts with the base is rejected right away, with no tests needed, and requeued
@@ -760,6 +762,41 @@ the work is merged into the integration tip, the repair model gets the failing c
 is validated with the task checks and that train check. With reviews off it is queued directly. A task gets
 one until you `task retry` it.
 
+### Judging finished work
+
+Passing the checks does not mean that the work does what you asked. So before a train takes a finished task,
+ForgeTrain looks at it twice.
+
+**Weakened tests** (`validation.test_guard`, on by default). The diff is searched, without an agent, for
+fewer tests, skipped or singled-out ones (`#[ignore]`, `it.skip`, `@pytest.mark.skip`...), fewer assertions,
+deleted test files and changes to the checks (a script they name, CI workflows, test runner settings,
+`ForgeTrain.toml`). It knows the usual ways of writing tests in Rust, Python, JavaScript and TypeScript, Go,
+Java, Kotlin, Scala, C#, Ruby, PHP, Swift, C++ and Bats. These are signs to look at, never a reason to fail by
+themselves.
+
+**The judge** (`validation.judge`). A **read-only** agent gets the task, the diff and those signs, in a
+throwaway worktree with the work applied, and answers whether the work does what was asked, what is missing
+and whether the task justifies the changes to the tests.
+
+| `judge` | Work that falls short |
+|---|---|
+| `off` | There is no judge; weakened tests are still pointed out. |
+| `report` (default) | Goes on as usual. The dashboard says on the task what is missing. With `land = "push"` or `auto_merge` it lands all the same. |
+| `enforce` | Gets a [targeted fix](#reviews) with the judge's instruction and is judged again. After 2 fixes the task fails. |
+
+Start with `report` and see how often you agree with it before choosing `enforce`. To take work that the judge
+rejected as it is, use *Re-validate* in the task's menu (`forgetrain task reintegrate <id>`).
+
+- **Cost.** One more run per finished task, with `judge_model` (empty = the mid-tier model, `mid_model`) and at
+  most `judge_budget_usd` (0.3; 0 = no limit). It counts against the task's budget and the daily budget.
+- **Without a verdict** (no budget left, the agent failed or its answer cannot be used) the work goes on, also
+  with `enforce`; the history says so.
+- **What is judged.** Full attempts and targeted fixes. Not repairs, which put work already judged together with
+  other work, nor files saved from a chat.
+
+The history has `tests_weakened`, `judged`, `judged_unmet`, `judge_failed` and `judge_skipped`; the judge's
+output is in `.forgetrain/logs/judge-<id>.log`.
+
 ### Reviews
 
 Redoing a task costs a full agent run, so before that happens ForgeTrain asks a cheap **read-only**
@@ -930,6 +967,10 @@ train = ["cargo test --workspace", "./scripts/gpu-parity.sh"]  # every train: fu
 shell = []                           # default: sh -c / cmd /C. e.g. ["pwsh", "-NoProfile", "-Command"]
 timeout_minutes = 120
 flaky_retries = 1                    # re-run a failing check once before blaming a task
+judge = "report"                     # does finished work do what was asked? off | report | enforce
+judge_model = ""                     # empty = the mid-tier model (integration.mid_model)
+judge_budget_usd = 0.3               # spending limit of one judgement, 0 = none
+test_guard = true                    # point out removed or skipped tests and changed checks (no cost)
 
 [integration]
 max_batch = 10                       # most tasks per train; one starts as soon as a task is completed

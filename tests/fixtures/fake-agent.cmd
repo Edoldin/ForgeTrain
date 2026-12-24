@@ -5,6 +5,7 @@ more > prompt-received.txt
 set "T=%FORGETRAIN_TASK_TITLE%"
 findstr /c:"You are a classification step" prompt-received.txt >NUL && goto classify
 findstr /c:"You are reviewing a failed ForgeTrain task" prompt-received.txt >NUL && goto review
+findstr /c:"You are judging the finished work" prompt-received.txt >NUL && goto judge
 findstr /c:"You are repairing an integration failure" prompt-received.txt >NUL && goto integration
 findstr /c:"You are fixing a failed ForgeTrain task" prompt-received.txt >NUL && goto fix
 findstr /c:"You are resolving a merge conflict" prompt-received.txt >NUL && goto repair
@@ -14,6 +15,7 @@ if not "%T:SPLIT=%"=="%T%" goto split
 if not "%T:QUOTA-TESTS=%"=="%T%" goto quotatests
 if not "%T:PARTIAL=%"=="%T%" goto partial
 if not "%T:SLEEP=%"=="%T%" (ping -n 121 127.0.0.1 >NUL & goto done)
+if not "%T:WEAKEN=%"=="%T%" (del tests\test_a.py & goto done)
 if not "%T:FAIL=%"=="%T%" goto fail
 if not "%T:NOOP=%"=="%T%" (del prompt-received.txt & exit /b 0)
 if not "%T:ALREADY=%"=="%T%" goto already
@@ -30,6 +32,20 @@ echo model=%FORGETRAIN_MODEL% budget=%FORGETRAIN_BUDGET_USD% account=%FORGETRAIN
 if exist prompt-received.txt del prompt-received.txt
 echo fake agent done: %T%
 echo {"type":"result","total_cost_usd":0.25,"is_error":false,"result":"fake done","usage":{"input_tokens":100,"output_tokens":20}}
+exit /b 0
+:judge
+rem A JUDGE-LACKS task falls short until a targeted fix adds fix.txt, a JUDGE-NEVER one always, and
+rem JUDGE-MUTE gets no verdict. Work with signs of weaker tests falls short too.
+set V=met
+findstr /c:"may weaken the tests" prompt-received.txt >NUL && set V=unmet
+type prompt-received.txt
+del prompt-received.txt
+echo model=%FORGETRAIN_MODEL% budget=%FORGETRAIN_BUDGET_USD%
+if not "%T:JUDGE-MUTE=%"=="%T%" (echo {"type":"result","total_cost_usd":0.25,"is_error":false,"result":"I cannot say"}& exit /b 0)
+if not "%T:JUDGE-NEVER=%"=="%T%" set V=unmet
+if not "%T:JUDGE-LACKS=%"=="%T%" if not exist fix.txt set V=unmet
+if %V%==met (echo {"type":"result","total_cost_usd":0.25,"is_error":false,"result":"{\"verdict\": \"met\", \"reason\": \"all there\"}"}& exit /b 0)
+echo {"type":"result","total_cost_usd":0.25,"is_error":false,"result":"{\"verdict\": \"unmet\", \"reason\": \"JUDGE-SAYS no flag\", \"missing\": [\"the --json flag\"], \"instruction\": \"JUDGE-NOTES: add it\"}"}
 exit /b 0
 :escalate
 rem Only a model above the simple one gets it right.
@@ -115,6 +131,7 @@ rem Targeted fix: echo the prompt and remove what breaks the check (unless STILL
 type prompt-received.txt
 del prompt-received.txt
 if not "%T:STILLBROKEN=%"=="%T%" (echo tried> attempt.txt) else (if exist broken.flag del broken.flag)
+if not "%T:JUDGE-=%"=="%T%" echo fix>> fix.txt
 echo.
 echo model=%FORGETRAIN_MODEL% budget=%FORGETRAIN_BUDGET_USD%
 echo {"type":"result","total_cost_usd":0.25,"is_error":false,"result":"fake fix"}
