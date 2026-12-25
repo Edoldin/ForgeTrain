@@ -1428,6 +1428,7 @@ impl Engine {
         self.store.set_account(&task.id, account.as_ref().map(|(a, _)| a.name.as_str()))?;
         let mut spec = agent::spec(cfg, &self.root, ws, task, prompt, prompt_file, log, &limits)?;
         spec.env.extend(self.cfg.project.env.iter().map(|(k, v)| (k.clone(), v.clone())));
+        spec.args.extend(agent::check_args(cfg, self.cfg.validation.task_checks()).into_iter().map(Into::into));
         if let Some((a, u)) = &account {
             spec.env_remove.extend(accounts::env_remove_for(a));
             spec.env.extend(accounts::env_for(a));

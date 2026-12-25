@@ -134,6 +134,22 @@ pub fn effective_args(cfg: &AgentConfig, limits: &RunLimits) -> Vec<String> {
     out
 }
 
+/// What lets the agent run `checks` where the preset lets it edit files only. ForgeTrain runs the same
+/// commands on its work right after, so this gives it no new power, and spares it working blind.
+pub fn check_args(cfg: &AgentConfig, checks: &[String]) -> Vec<String> {
+    if cfg.provider != "claude" || cfg.permissions != "edit" || !cfg.args.is_empty() {
+        return vec![];
+    }
+    // Characters that mean something in a permission rule could allow more than the command.
+    let exact =
+        |c: &&String| !c.trim().is_empty() && !c.contains(['*', '(', ')', ',', '\\', '\n']) && !c.contains(":*");
+    let mut args = vec![];
+    for check in checks.iter().filter(exact) {
+        args.extend(["--allowedTools".to_string(), format!("Bash({})", check.trim())]);
+    }
+    args
+}
+
 /// Providers whose CLI continues a given session headless: `claude --resume <id>`,
 /// `codex exec resume <id>`, `grok --resume <id>`, `agy --conversation <id>` and
 /// `opencode run --session <id>`.
@@ -1591,6 +1607,18 @@ mod tests {
         // A finished run reports its own cost.
         let done = stream + "{\"type\":\"result\",\"total_cost_usd\":0.5,\"result\":\"done\"}\n";
         assert_eq!(parse_result(&done).unwrap().cost_usd, Some(0.5));
+    }
+
+    #[test]
+    fn agents_that_only_edit_may_run_the_checks() {
+        let checks = ["cargo test", "npm run *", "sh -c (x)", "make a, b"].map(String::from);
+        let cfg = AgentConfig { provider: "claude".into(), permissions: "edit".into(), ..Default::default() };
+        assert_eq!(check_args(&cfg, &checks), ["--allowedTools", "Bash(cargo test)"]);
+        assert!(check_args(&read_only(&cfg), &checks).is_empty(), "a read-only agent runs nothing");
+        for (provider, permissions) in [("claude", "auto"), ("codex", "edit")] {
+            let cfg = AgentConfig { provider: provider.into(), permissions: permissions.into(), ..Default::default() };
+            assert!(check_args(&cfg, &checks).is_empty());
+        }
     }
 
     #[test]

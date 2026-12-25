@@ -23,7 +23,7 @@ provider = "claude"
 executable = ""
 #   empty = the provider's CLI from PATH
 permissions = "edit"
-#   edit: change files only | auto: may run commands (tests, tools) | full: no approvals at all
+#   edit: change files (claude also runs the task checks) | auto: may run commands (tests, tools) | full: no approvals at all
 args = []
 #   empty = provider defaults for `permissions`; the prompt is always sent on stdin
 extra_args = []

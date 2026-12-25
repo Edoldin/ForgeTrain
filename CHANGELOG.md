@@ -20,6 +20,8 @@ configuration keys but existing `ForgeTrain.toml` files keep working.
 - **Questions from the agent** (`agent.questions`, on by default): an agent that needs a decision of yours asks instead
   of failing. The task keeps its work, waits for your answer (*Answer* in the dashboard, `forgetrain task answer`) and
   goes on in the same session where the agent CLI can resume one. Your phone is notified.
+- Claude Code agents with `permissions = "edit"` (the default) may run the task checks, which ForgeTrain runs on their
+  work anyway: they no longer work blind.
 - **Rules learned from failures** (`agent.learn_rules`, on by default): reviews and the judge may propose a rule that
   would have prevented a failure, at no extra run. It reaches agents only once you accept it, in the dashboard or with
   `forgetrain rules`.

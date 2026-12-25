@@ -1142,7 +1142,7 @@ complete with `FORGETRAIN: NO_CHANGE <reason>`. Other agents can report cost by 
 
 | `permissions` | Claude Code | Codex |
 |---|---|---|
-| `edit` (default) | `-p --permission-mode acceptEdits`: edits files, no commands | `exec --full-auto -` (sandboxed) |
+| `edit` (default) | `-p --permission-mode acceptEdits`: edits files and runs the task checks, no other commands | `exec --full-auto -` (sandboxed) |
 | `auto` | `-p --permission-mode auto`: may run commands it judges safe (tests, builds, tools) | `exec --full-auto -` (sandboxed) |
 | `full` | `-p --permission-mode bypassPermissions` | `exec --dangerously-bypass-approvals-and-sandbox -` |
 

@@ -382,7 +382,7 @@ pub struct AgentConfig {
     pub provider: String,
     /// Executable to run. Empty = provider default ("claude" / "codex").
     pub executable: String,
-    /// What the agent may do without approval: edit (change files only) | auto (may also run commands) |
+    /// What the agent may do without approval: edit (change files, and run the task checks with Claude Code) | auto (may also run commands) |
     /// full (no approvals at all). Ignored when `args` is set.
     pub permissions: String,
     /// Full argument list. Empty = provider defaults. The prompt is always sent on stdin.
@@ -1144,7 +1144,7 @@ provider = "claude"
 executable = ""
 #   empty = the provider's CLI from PATH
 permissions = "edit"
-#   edit: change files only | auto: may run commands (tests, tools) | full: no approvals at all
+#   edit: change files (claude also runs the task checks) | auto: may run commands (tests, tools) | full: no approvals at all
 args = []
 #   empty = provider defaults for `permissions`; the prompt is always sent on stdin
 extra_args = []

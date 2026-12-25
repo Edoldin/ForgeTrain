@@ -2057,6 +2057,9 @@ fn doctor(root: &Path) -> Result<()> {
     let args = crate::agent::effective_args(&cfg.agent, &default_limits).join(" ");
     if cfg.agent.args.is_empty() {
         let what = match cfg.agent.permissions.as_str() {
+            "edit" if !crate::agent::check_args(&cfg.agent, cfg.validation.task_checks()).is_empty() => {
+                "may edit files and run the task checks, but no other commands"
+            }
             "edit" => "may edit files but not run commands (cannot run tests or tools itself)",
             "auto" => "may run commands the agent considers safe (tests, builds, tools)",
             _ => "runs without any permission checks",
