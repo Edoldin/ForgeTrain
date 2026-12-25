@@ -503,6 +503,12 @@ async fn show_task(Extension(st): Extension<Arc<Project>>, UrlPath(id): UrlPath<
     .await
 }
 
+/// What a running task's agent is doing, and the messages sent to it.
+async fn task_messages(Extension(st): Extension<Arc<Project>>, UrlPath(id): UrlPath<String>) -> ApiResult {
+    let e = Arc::clone(&st.engine);
+    blocking(move || Ok(Json(e.conversation(&id)?))).await
+}
+
 #[derive(Deserialize)]
 struct LogQuery {
     /// Only what the log gained since this byte (see the `X-Log-Offset` header of the answer).
@@ -673,6 +679,10 @@ pub fn task_action(e: &Engine, id: &str, action: &str, args: &Value) -> Result<(
             }
             None => bail!("pass answer: what to tell the agent"),
         },
+        "message" => match text("message")? {
+            Some(message) => e.store.tell_agent(id, message),
+            None => bail!("pass message: what to tell the agent"),
+        },
         "approve" | "send-back" => {
             if let Some(shown) = text("question")?
                 && e.store.task(id)?.recovery.open_question().is_some_and(|q| q.question != shown)
@@ -699,7 +709,7 @@ pub fn task_action(e: &Engine, id: &str, action: &str, args: &Value) -> Result<(
         }
         other => bail!(
             "unknown action '{other}' (ready, backlog, retry, retry-keep-branch, retry-fresh, retry-dependency, \
-             answer, approve, send-back, fix, refine, refine-accept, refine-discard, reintegrate, cancel, resolve, edit, budget, execution-local, execution-cloud, execution-auto)"
+             answer, message, approve, send-back, fix, refine, refine-accept, refine-discard, reintegrate, cancel, resolve, edit, budget, execution-local, execution-cloud, execution-auto)"
         ),
     };
     Ok((task?, None))
@@ -1635,6 +1645,7 @@ fn router(hub: Arc<Hub>) -> Router {
         .route("/api/tasks/{id}", get(show_task))
         .route("/api/tasks/{id}/log", get(task_log))
         .route("/api/tasks/{id}/diff", get(task_diff))
+        .route("/api/tasks/{id}/messages", get(task_messages))
         .route("/api/tasks/{id}/split", post(split_task))
         .route("/api/tasks/{id}/refine", post(refine_task))
         .route("/api/tasks/{id}/scenarios", get(get_scenarios).post(set_scenarios))

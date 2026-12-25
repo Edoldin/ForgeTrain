@@ -39,6 +39,9 @@ const ANSWER_MAX: usize = 10_000;
 /// The `step` of a [`Question`] that only holds what the user asked to change in the work.
 pub const COMMENTS: &str = "your comments";
 
+/// Refusal of [`Store::tell_agent`] once the run of a task is ending.
+const HUNG_UP: &str = "its agent has just finished; see how the task ends first";
+
 /// Shown after editing the title or description of a running task.
 pub const RUNNING_EDIT_NOTE: &str = "The task is running: the change applies to its next attempt.";
 
@@ -144,6 +147,12 @@ pub struct Recovery {
     /// What its agents asked the user, oldest first. Only the last one can be unanswered: the task
     /// then waits for the answer.
     pub questions: Vec<Question>,
+    /// What the user told its agent while it worked, oldest first.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub messages: Vec<Message>,
+    /// The current run ends and takes no more messages.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub hung_up: bool,
     /// A better text for the task, until the user accepts or discards it.
     pub proposal: Option<crate::refine::Proposal>,
     /// Why the latest try to improve its text gave none.
@@ -168,6 +177,27 @@ impl Recovery {
     pub fn open_question(&self) -> Option<&Question> {
         self.questions.last().filter(|q| q.answer.is_empty())
     }
+
+    /// The messages of the user that no agent has read yet.
+    pub fn unread(&self) -> impl Iterator<Item = &Message> {
+        self.messages.iter().filter(|m| m.delivered.is_none())
+    }
+
+    pub fn unread_ids(&self) -> Vec<String> {
+        self.unread().map(|m| m.id.clone()).collect()
+    }
+}
+
+/// What the user told the agent of a running task.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Message {
+    /// A UUID, which Claude repeats when it has read the message.
+    pub id: String,
+    pub text: String,
+    pub sent: String,
+    /// When an agent got it.
+    pub delivered: Option<String>,
 }
 
 /// A question of an agent to the user, see [`crate::agent::QUESTION_MARKER`].
@@ -1374,6 +1404,100 @@ impl Store {
         self.task(&t.id)
     }
 
+    /// Something the user tells the agent of task `id` while it works. It waits here until an agent
+    /// gets it (see [`Store::read_messages`]), in this run or in the next one.
+    pub fn tell_agent(&self, id: &str, text: &str) -> Result<Task> {
+        let text = text.trim();
+        if text.is_empty() {
+            bail!("the message is empty");
+        }
+        if text.chars().count() > ANSWER_MAX {
+            bail!("the message is too long (at most {ANSWER_MAX} characters)");
+        }
+        let id = self.task(id)?.id;
+        let mut c = self.conn()?;
+        // With its status checked in the same transaction, a run never ends without having seen it.
+        let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let t = tx.query_row(&format!("SELECT {TASK_COLS} FROM tasks WHERE id=?1"), [&id], map_task)?;
+        let mut r = t.recovery;
+        let refuse = |why: &str| Err(anyhow!("task {id} cannot get a message: {why}"));
+        if r.open_question().is_some_and(|q| q.step.is_empty()) {
+            return refuse("its agent asked you something; answer that instead");
+        }
+        if r.open_question().is_some() {
+            return refuse("it waits for your approval; send it back saying what to change");
+        }
+        match t.status.as_str() {
+            "running" if t.cancel_requested => return refuse("it is being cancelled"),
+            "running" if r.save.is_some() => return refuse("no agent works on it"),
+            "running" if t.ran_on.as_deref() == Some(crate::cloud::CLOUD) => {
+                return refuse(
+                    "its agent runs in the cloud, where ForgeTrain cannot reach it; write in its session there",
+                );
+            }
+            "running" if r.hung_up => return refuse(HUNG_UP),
+            "running" => {}
+            // Queued again for an earlier message: the next run gets both.
+            "ready" if r.unread().next().is_some() => {}
+            "backlog" | "ready" => return refuse("no agent works on it now; edit its text instead"),
+            other => {
+                let status = status_label(other);
+                return refuse(&format!(
+                    "no agent works on it now (it is {status}); edit its text or add another task"
+                ));
+            }
+        }
+        let stamp = now();
+        let id_of = uuid::Uuid::new_v4().to_string();
+        r.messages.push(Message { id: id_of, text: text.into(), sent: stamp.clone(), delivered: None });
+        tx.execute(
+            "UPDATE tasks SET recovery=?2, updated_at=?3 WHERE id=?1",
+            params![id, serde_json::to_string(&r)?, stamp],
+        )?;
+        tx.execute(
+            "INSERT INTO events(task_id,event,details,created_at) VALUES(?1,'message_sent',?2,?3)",
+            params![id, text, stamp],
+        )?;
+        tx.commit()?;
+        self.task(&id)
+    }
+
+    /// Whether messages of the user wait for an agent of task `id`.
+    pub fn has_messages(&self, id: &str) -> bool {
+        // Asked a few times per second for each running agent.
+        let found = "SELECT EXISTS(SELECT 1 FROM tasks t, json_each(t.recovery, '$.messages') m
+                     WHERE t.id=?1 AND json_extract(m.value, '$.delivered') IS NULL)";
+        self.conn().and_then(|c| Ok(c.query_row(found, [id], |r| r.get(0))?)).unwrap_or(false)
+    }
+
+    /// Note that an agent got these messages of task `id`, or (`read` false) that it did not after all.
+    pub fn read_messages(&self, id: &str, ids: &[String], read: bool) -> Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let mut changed = vec![];
+        self.update_recovery(id, |r| {
+            for m in r.messages.iter_mut().filter(|m| ids.contains(&m.id) && m.delivered.is_none() == read) {
+                m.delivered = read.then(now);
+                changed.push(m.text.clone());
+            }
+        })?;
+        for text in changed {
+            self.event(Some(id), None, if read { "message_read" } else { "message_unread" }, &text)?;
+        }
+        Ok(())
+    }
+
+    /// Take no more messages for the current run of task `id`. False if one waits: the run may not end yet.
+    pub fn hang_up(&self, id: &str) -> Result<bool> {
+        let mut done = false;
+        self.update_recovery(id, |r| {
+            done = r.unread().next().is_none();
+            r.hung_up = done;
+        })?;
+        Ok(done)
+    }
+
     /// The user approves what task `id` waits for, or sends it back saying what to change.
     pub fn decide(&self, id: &str, changes: Option<&str>) -> Result<Task> {
         use crate::flow::State;
@@ -1512,7 +1636,8 @@ impl Store {
         }
         let stamp = now();
         let n = self.conn()?.execute(
-            "UPDATE tasks SET status='running', attempts=attempts+1, started_at=?2, updated_at=?2, finished_at=NULL, cancel_requested=0, waiting=NULL, waiting_since=NULL
+            "UPDATE tasks SET status='running', attempts=attempts+1, started_at=?2, updated_at=?2, finished_at=NULL, cancel_requested=0, waiting=NULL, waiting_since=NULL,
+                ran_on=NULL, ran_reason=NULL, recovery=json_remove(recovery, '$.hung_up')
              WHERE id=?1 AND status='ready' AND NOT EXISTS (SELECT 1 FROM tasks c WHERE c.parent_id=?1)",
             params![id, stamp],
         )?;
@@ -2341,6 +2466,49 @@ mod tests {
         assert!(s.ask_changes(&id, "completed", "again", true, |_| ()).is_err());
         // Only this way back: a checked task is not queued again as it is.
         assert!(!transition_allowed("completed", "ready"));
+    }
+
+    #[test]
+    fn a_message_is_taken_only_while_an_agent_can_still_get_it() {
+        let (_d, s) = store();
+        let id = s.add_task("t", "", true).unwrap().id;
+        let refused = |why: &str| {
+            let e = s.tell_agent(&id, "x").unwrap_err().to_string();
+            assert!(e.contains(why), "{e}");
+        };
+        refused("no agent works on it now");
+        assert!(s.claim(&id).unwrap());
+        s.set_ran(&id, crate::cloud::CLOUD, "").unwrap();
+        refused("in the cloud");
+        s.set_ran(&id, "local", "").unwrap();
+        s.tell_agent(&id, " one ").unwrap();
+        assert!(s.has_messages(&id) && !s.hang_up(&id).unwrap(), "it cannot be done now");
+        let ids = s.task(&id).unwrap().recovery.unread_ids();
+        s.read_messages(&id, &ids, true).unwrap();
+        assert!(!s.has_messages(&id) && s.hang_up(&id).unwrap());
+        refused(HUNG_UP);
+        // The next run takes messages again.
+        s.put_off(&id, "x").unwrap();
+        assert!(s.claim(&id).unwrap());
+        s.tell_agent(&id, "two").unwrap();
+        let t = s.task(&id).unwrap();
+        assert_eq!((t.recovery.messages[0].text.as_str(), t.recovery.unread().count()), ("one", 1));
+        s.ask(&id, "CSV or JSON?").unwrap();
+        refused("answer that instead");
+    }
+
+    #[test]
+    fn a_run_ends_or_gets_the_message_never_neither() {
+        let (_d, s) = store();
+        for _ in 0..25 {
+            let id = s.add_task("t", "", true).unwrap().id;
+            assert!(s.claim(&id).unwrap());
+            let (sent, ended) = std::thread::scope(|scope| {
+                let sent = scope.spawn(|| s.tell_agent(&id, "x").is_ok());
+                (scope.spawn(|| s.hang_up(&id).unwrap()).join().unwrap(), sent.join().unwrap())
+            });
+            assert_ne!(sent, ended);
+        }
     }
 
     #[test]

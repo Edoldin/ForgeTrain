@@ -702,7 +702,7 @@ Tasks that change the same files in parallel tend to conflict in the train, so t
   released when that task fails or its work lands (or enters the candidate new work starts from), or after
   `scheduler.overlap_max_wait_minutes` (120; 0 = no limit). `task show`, `task list` and the dashboard say
   "waiting: overlaps 1a2b3c4d on src/engine.rs", and the history gets a `waiting` event. Files merged with
-  `merge=union` (see `union_files`) do not count. Conflict repairs never wait.
+  `merge=union` (see `union_files`) do not count. Conflict repairs and tasks with a message of yours to read never wait.
 - When a train lands, the branches of `completed` tasks are rebased onto the new base, without an agent. A
   branch is left as it is if the rebase conflicts (the train handles that, see below), if it contains merge
   commits, or if it builds on a candidate that has not landed.
@@ -812,6 +812,29 @@ Asking does not count as an attempt; what it cost does count. The answers stay w
 [judge](#judging-finished-work) get them too. Closing or cancelling the task drops the open question. Conflict
 repairs and targeted fixes cannot ask. For runs nobody attends, set `questions = false`: agents then decide by
 themselves or fail. The history has `asked` and `answered`.
+
+### Messages to a working agent
+
+While an agent works on a task you can write to it ("use the existing helper", "leave the tests alone"): **Message**
+in the dashboard, or `forgetrain task message <id> "..."`. The dialog shows what it is doing and which messages it got.
+Nothing it did is lost, and a message is neither an attempt nor a fix. How it gets there depends on the agent:
+
+| Agent | What happens |
+|---|---|
+| Claude Code with the preset arguments | It reads the message while it works, after the tool call it is making |
+| Codex, OpenCode, and Claude Code behind a script or with your own `args` | It is stopped and its session goes on with the message (needs `agent.fix_rounds` above 0) |
+| Grok, Antigravity | Their session goes on with it when the current run ends |
+| Gemini, Copilot and custom agents | The run ends as usual, then the task goes back to the queue and its next run gets the message with the work so far |
+
+- A message during the task checks, the judge or a step of a [process](#processes) is followed before the task is
+  done: plans are made again with it, and what was checked or reviewed before it is checked again.
+- A task is never finished while a message waits. Once it is finishing, a message is refused, and you are told.
+- If the task fails or is cancelled first, the message stays with it, shown as not read, until you retry it.
+- Messages stay part of what you asked: the judge, reviews and later attempts get them too. They cost what the agent
+  spends on them, within the budgets of the task and the day.
+- Tasks running [in the cloud](#local-or-cloud) cannot get messages: write in their session there.
+
+The history has `message_sent`, `message_read` and `message_unread` (it could not be delivered, and waits again).
 
 ### Rules learned from failures
 
@@ -1150,6 +1173,7 @@ environment, push or session start), the task runs local with a `cloud_fallback`
 | `forgetrain task ready\|backlog\|cancel ID` | Queue, unqueue, cancel (also stops a running agent, or closes a failed task) |
 | `forgetrain task scenarios ID [--set TEXT]... [--file FILE] [--clear \| --propose \| --accept \| --discard]` | Show, change or have written its [hidden scenarios](#hidden-scenarios), and how they went (`task add --scenario TEXT` sets them from the start) |
 | `forgetrain task refine ID [--accept [--replace] \| --discard]` | Have a read-only agent [propose a clearer text](#improving-a-request-first), then use it or not |
+| `forgetrain task message ID TEXT` | Tell the agent of a running task something [while it works](#messages-to-a-working-agent) |
 | `forgetrain task answer ID TEXT` | Answer [what its agent asked](#questions-from-the-agent); the task goes on |
 | `forgetrain task resolve ID [--reason TEXT]` | Close as not needed: the task needs no change (already solved, obsolete) |
 | `forgetrain task retry ID [--keep-branch\|--fresh]` / `task retry --all-failed` | Retry a failed, cancelled or no_change task the way that [fits the failure](#retrying-re-validating-and-cleaning-up), or keeping / discarding its branch |
@@ -1441,7 +1465,7 @@ All endpoints are JSON. Send `Authorization: Bearer <token>` when a token is con
 | `POST /api/settings` `{"project.max_parallel": 3, ...}` | Change any of those settings: validated (400 if invalid), written to `ForgeTrain.toml` keeping comments, and applied to the running project. A new `agent.provider` or `agent.permissions` reloads it instead (`reloaded: true`), requeueing its running tasks: 409 while any runs, unless `?confirm=true` |
 | `GET /api/tasks[?status=S]`, `POST /api/tasks` `{title, description, ready, parent_id?, depends_on?, execution?}` | List (with `parent_id`, `depends_on`, `execution`, `execution_reason`, `ran_on`, `ran_reason`; epics add `derived_status`, `progress`; waiting tasks `waiting_reason`, `waiting_kind`, `waiting_until`, `blocked_by`; failed ones `failure`: `{kind, label, cause, output, action, action_label}`) / add |
 | `GET /api/tasks/{id}`, `GET /api/tasks/{id}/log[?offset=N&step=ID]` | Details + events / log text (its last 256 KiB; with `step`, that of a step of its process). With `offset`, only what was written since that byte: continue from the `X-Log-Offset` header, and replace what you have when `X-Log-Reset` is `1` |
-| `POST /api/tasks/{id}/{ready\|backlog\|retry\|retry-keep-branch\|retry-fresh\|retry-dependency\|reintegrate\|cancel\|resolve\|edit\|budget\|answer\|approve\|send-back\|execution-local\|execution-cloud\|execution-auto}` | Actions; `retry` chooses by the failure (`retry-smart` is the same) and retries answer with `chosen`; `budget` takes `{max_budget_usd}`; `answer` takes `{answer, question?}` (with `question`, only if that is still what the agent asks); `edit` takes any of `{title, description, priority, model, max_budget_usd, labels, parent_id, depends_on}` (null clears `priority` and `parent_id`, `""` the model, `0` the budget), all applied or none. Failed, cancelled and no_change tasks listed by `GET /api/tasks` carry `retry`: `{action, reason, conflict, can_reintegrate}`, the suggested way to retry them |
+| `POST /api/tasks/{id}/{ready\|backlog\|retry\|retry-keep-branch\|retry-fresh\|retry-dependency\|reintegrate\|cancel\|resolve\|edit\|budget\|answer\|message\|approve\|send-back\|execution-local\|execution-cloud\|execution-auto}` | Actions; `retry` chooses by the failure (`retry-smart` is the same) and retries answer with `chosen`; `budget` takes `{max_budget_usd}`; `answer` takes `{answer, question?}` (with `question`, only if that is still what the agent asks); `edit` takes any of `{title, description, priority, model, max_budget_usd, labels, parent_id, depends_on}` (null clears `priority` and `parent_id`, `""` the model, `0` the budget), all applied or none. Failed, cancelled and no_change tasks listed by `GET /api/tasks` carry `retry`: `{action, reason, conflict, can_reintegrate}`, the suggested way to retry them |
 | `POST /api/tasks/bulk` `{action, ids}` | `retry-smart` or `reintegrate` for several tasks; `results` has `{id, ok, action, message}` for each |
 | `GET/POST /api/tasks/{id}/scenarios` | Its [hidden scenarios](#hidden-scenarios), proposed ones and latest results; `{list}` replaces them and settles a proposal. `POST /api/tasks` also takes `scenarios` |
 | `POST /api/tasks/{id}/scenarios/propose`, `.../discard` | Have some written in the background; drop them |

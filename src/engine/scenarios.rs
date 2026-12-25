@@ -234,7 +234,8 @@ impl Engine {
         };
         // Two sandboxes cannot share a worktree there.
         let by_agent = cfg!(target_os = "macos") && self.must_sandbox(Some(id), ws)?;
-        let stopped = || self.stopping() || self.store.cancel_requested(id);
+        // What the user just told the agent also makes trying the old work pointless.
+        let stopped = || self.interrupted(id);
         let over = AtomicBool::new(false);
         let app_log = self.log_path(&format!("app-{}-{id}", step.id));
         let run = std::thread::scope(|scope| -> Result<AgentRun> {
@@ -253,7 +254,9 @@ impl Engine {
                     spec.env.push(("PORT".into(), own.to_string()));
                     let over = &over;
                     let stop = move || over.load(Ordering::SeqCst) || stopped();
-                    let running = scope.spawn(move || self.run_spec(spec, Some(id), &sandbox::Needs::default(), &stop));
+                    let running = scope.spawn(move || {
+                        self.run_spec(spec, Some(id), &sandbox::Needs::default(), &stop, &mut || procs::Say::End)
+                    });
                     let since = Instant::now();
                     let up = loop {
                         // Its own end decides first: something else may answer at a fixed port.

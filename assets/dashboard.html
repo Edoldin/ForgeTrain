@@ -394,8 +394,8 @@ button.help { flex: none; width: 18px; height: 18px; padding: 0; border-radius: 
 .notice.error { border-color: var(--s-failed); color: var(--s-failed); }
 .section-error { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 6px 0; font-size: 12px; color: var(--s-failed); overflow-wrap: anywhere; }
 .section-error:not([hidden]) + * .loading { display: none; }
-#tokenDlg, #legendDlg, #newDlg, #answerDlg, #approveDlg, #refineDlg, #rulesDlg, #procDlg, #scenDlg { height: auto; }
-#newDlg, #answerDlg, #approveDlg, #refineDlg, #rulesDlg, #procDlg, #scenDlg { width: min(640px, 94vw); max-height: 90vh; }
+#tokenDlg, #legendDlg, #newDlg, #answerDlg, #tellDlg, #approveDlg, #refineDlg, #rulesDlg, #procDlg, #scenDlg { height: auto; }
+#newDlg, #answerDlg, #tellDlg, #approveDlg, #refineDlg, #rulesDlg, #procDlg, #scenDlg { width: min(640px, 94vw); max-height: 90vh; }
 #refineDlg, #procDlg, #scenDlg { width: min(760px, 94vw); }
 #refineDesc { min-height: min(320px, 40vh); }
 #scenList { min-height: min(180px, 30vh); }
@@ -411,7 +411,14 @@ button.help { flex: none; width: 18px; height: 18px; padding: 0; border-radius: 
 .rules { overflow-y: auto; padding: 0 16px 16px; }
 .rule { border-bottom: 1px solid var(--line); padding: 10px 0; display: grid; gap: 8px; }
 .rules form.new { padding: 14px 0 0; }
-#newDlg[open], #answerDlg[open], #approveDlg[open], #refineDlg[open], #rulesDlg[open], #procDlg[open], #scenDlg[open] { display: flex; flex-direction: column; }
+#newDlg[open], #answerDlg[open], #tellDlg[open], #approveDlg[open], #refineDlg[open], #rulesDlg[open], #procDlg[open], #scenDlg[open] { display: flex; flex-direction: column; }
+#tellBtn { min-height: 44px; }
+/* Short, so that Send stays above the keyboard of a phone. */
+#tellDoing, #tellTask { overflow-wrap: anywhere; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; max-height: 3em; }
+#tellForm { grid-auto-rows: max-content; }
+.told { list-style: none; margin: 0; padding: 0; display: grid; gap: 10px; }
+.told li { white-space: pre-wrap; overflow-wrap: anywhere; border-left: 4px solid var(--s-running); padding: 2px 0 2px 10px; }
+.told li.unread { border-color: var(--s-ready); }
 #tokenDlg { width: min(420px, 94vw); }
 #tokenForm { display: grid; gap: 10px; padding: 16px; }
 #logDlg[open] { display: flex; flex-direction: column; }
@@ -788,12 +795,12 @@ body.typing :is(header, .tabbar, #savers) { display: none; }
 
 /* Dialogs on phones: full-screen sheets, their actions in a footer. */
 @media (max-width: 600px), (max-height: 500px) {
-  dialog:is(#tokenDlg, #legendDlg, #logDlg, #editDlg, #newDlg, #answerDlg, #approveDlg, #refineDlg, #rulesDlg, #procDlg, #diffDlg, #scenDlg) { width: 100%; max-width: 100%; height: 100%; height: 100dvh; max-height: 100dvh; margin: 0; border: 0; border-radius: 0; padding: var(--safe-t) var(--safe-r) 0 var(--safe-l); }
+  dialog:is(#tokenDlg, #legendDlg, #logDlg, #editDlg, #newDlg, #answerDlg, #tellDlg, #approveDlg, #refineDlg, #rulesDlg, #procDlg, #diffDlg, #scenDlg) { width: 100%; max-width: 100%; height: 100%; height: 100dvh; max-height: 100dvh; margin: 0; border: 0; border-radius: 0; padding: var(--safe-t) var(--safe-r) 0 var(--safe-l); }
   dialog .head { flex-wrap: wrap; }
   .dlg-actions { position: fixed; z-index: 2; left: 0; right: 0; bottom: 0; padding: 10px calc(14px + var(--safe-r)) calc(10px + var(--safe-b)) calc(14px + var(--safe-l)); background: var(--panel); border-top: 1px solid var(--line); }
   .dlg-actions > button { flex: 1; min-height: 44px; }
   #newTask, #refineForm, #procForm, #scenForm { flex: 1; min-height: 0; }
-  #editForm, #newTask, #refineForm, #legendBody, #answerForm, #approveForm, #procForm, #scenForm, .rules { padding-bottom: calc(76px + var(--safe-b)); }
+  #editForm, #newTask, #refineForm, #legendBody, #answerForm, #tellForm, #approveForm, #procForm, #scenForm, .rules { padding-bottom: calc(76px + var(--safe-b)); }
   #tokenForm { display: flex; flex-direction: column; min-height: 100%; }
   #tokenSave { position: sticky; bottom: 0; margin-top: auto; margin-bottom: var(--safe-b); min-height: 44px; }
   #logBody { padding-bottom: calc(80px + var(--safe-b)); }
@@ -1229,6 +1236,20 @@ body.typing :is(header, .tabbar, #savers) { display: none; }
       <textarea id="answerText" rows="4" maxlength="10000" required placeholder="The agent goes on with it"></textarea>
     </label>
     <div><button type="button" id="answerDecide">Let the agent decide</button></div>
+  </form>
+</dialog>
+<dialog id="tellDlg" aria-labelledby="tellHeading">
+  <div class="head"><b id="tellHeading">Message to the agent</b><div class="spacer"></div><div class="dlg-actions"><button type="button" id="tellClose">Close</button></div></div>
+  <form class="new" id="tellForm">
+    <b id="tellTask"></b>
+    <div class="small" id="tellDoing"></div>
+    <div class="err" id="tellError" role="alert" hidden></div>
+    <label class="field">Your message
+      <textarea id="tellText" rows="3" maxlength="10000" required placeholder="For example: use the existing helper, do not touch the tests"></textarea>
+    </label>
+    <button class="primary" type="submit" id="tellBtn">Send</button>
+    <div class="small" id="tellNote"></div>
+    <ul class="told" id="tellList" aria-label="Messages sent" aria-live="polite"></ul>
   </form>
 </dialog>
 <dialog id="approveDlg" aria-labelledby="approveHeading">
@@ -1825,6 +1846,7 @@ function actionsFor(t, waits) {
   const main = [], more = [];
   const log = t.attempts > 0 || t.cost_usd > 0 || t.progress ? `<button type="button" data-log="${t.id}" data-name="${esc(t.title)}" aria-label="View the log of ${esc(t.title)}">Log</button>` : "";
   if (t.status === "running" && log) main.push(log);
+  if (t.status === "running" && t.ran_on !== "cloud") main.push(b("message", "Message", "Tell its agent something while it works. It keeps its work, and it is no new attempt."));
   const blocked = waits.length && ["backlog","ready"].includes(t.status);
   const drafts = commentsOn(t.id);
   const changes = hasWork(t) ? `<button type="button" data-diff="open" data-id="${t.id}" aria-label="See the changes of ${esc(t.title)}${drafts ? `, ${count(drafts, "comment")} not sent` : ""}">Changes${drafts ? ` (${drafts})` : ""}</button>` : "";
@@ -2104,6 +2126,7 @@ function taskFacts(t) {
     flowFacts(t) +
     fact("Scenarios", t.scenarios?.count ? `${triedText(t.scenarios)} <button type="button" class="link" data-act="scenarios" data-id="${t.id}">See them</button>` : "") +
     fact("Answered", (t.recovery?.questions || []).filter(q => q.answer).map(q => `${esc(q.question)}<br><b>${esc(q.answer)}</b>`).join("<br>")) +
+    ((t.recovery?.messages || []).length ? `<dt>Your messages</dt><dd><ul class="told">${toldItems(t.recovery.messages, t.status)}</ul></dd>` : "") +
     fact("Judge", judgement?.verdict ? esc(`${JUDGED[judgement.verdict]}${judgement.reason ? `: ${judgement.reason}` : ""}`) : "") +
     fact("Tests", judgement?.tests?.length ? judgement.tests.map(esc).join("<br>") : "") +
     fact("Delicate", t.recovery?.risk?.found?.map(s => `${esc(s.what)}: <span class="mono">${s.files.map(esc).join(", ")}${s.count > s.files.length ? ` and ${s.count - s.files.length} more` : ""}</span>`).join("<br>")) +
@@ -4391,7 +4414,7 @@ function chatPreview(a) {
   }
   if (a.kind === "task_action") {
     const changes = (p.changes || []).map(c => `<div class="small">${esc(c.field)}</div><pre tabindex="0"><span class="del">- ${value(c.from)}</span>\n<span class="add">+ ${value(c.to)}</span></pre>`).join("");
-    return `<div class="small">Task is ${esc(p.task?.status)}${p.max_budget_usd != null ? ` · budget ${value(p.max_budget_usd)}` : ""}${p.reason ? ` · ${value(p.reason)}` : ""}</div>${p.answer ? `<div class="asks">${esc(p.question)}</div><div>${esc(p.answer)}</div>` : ""}${changes}`;
+    return `<div class="small">Task is ${esc(p.task?.status)}${p.max_budget_usd != null ? ` · budget ${value(p.max_budget_usd)}` : ""}${p.reason ? ` · ${value(p.reason)}` : ""}</div>${p.answer ? `<div class="asks">${esc(p.question)}</div><div>${esc(p.answer)}</div>` : ""}${p.message ? `<div class="asks">${esc(p.message)}</div>` : ""}${changes}`;
   }
   if (a.kind === "start_train") return list((p.tasks || []).map(t => `<li>${esc(t.id)}: ${esc(t.title)}</li>`));
   if (a.kind === "split_task") return `<div class="small">The subtasks are ${p.ready ? "queued" : "left in the backlog"}.</div>`;
@@ -4994,6 +5017,7 @@ document.addEventListener("click", (ev) => {
     // The focus stays on the row when its menu closes.
     if (menu) { menu.open = false; menu.querySelector("summary").focus({ preventScroll: true }); }
     if (el.dataset.act === "answer") openAnswer(el.dataset.id);
+    else if (el.dataset.act === "message") openTell(el.dataset.id);
     else if (el.dataset.act === "approve") openApproval(el.dataset.id);
     else if (el.dataset.act === "proposal") openProposal(el.dataset.id);
     else if (el.dataset.act === "refine") refine(el.dataset.id);
@@ -5098,6 +5122,51 @@ async function sendAnswer(answer) {
 $("answerForm").addEventListener("submit", (ev) => { ev.preventDefault(); sendAnswer($("answerText").value); });
 $("answerDecide").onclick = () => sendAnswer("Decide it yourself: take the option you consider best, and say in your final message which one and why.");
 $("answerClose").onclick = () => $("answerDlg").close();
+// ---------------------------------------------------------------- writing to a working agent
+let telling = null; // the task written to, and what is typed for it
+function toldItems(messages, status) {
+  const waits = { running: "waiting for the agent", ready: "goes to its next run" }[status] || "not read: the agent gets it if you retry the task";
+  return messages.toReversed().map(m => `<li${m.delivered ? "" : ` class="unread"`}>${esc(m.text)}<div class="small">${m.delivered ? `the agent got it ${ago(m.delivered)}` : waits}</div></li>`).join("");
+}
+async function loadTold() {
+  const at = telling;
+  if (!at || !$("tellDlg").open) return;
+  try {
+    const c = await api(`/api/tasks/${at.id}/messages`);
+    if (at !== telling) return;
+    $("tellDoing").textContent = c.status !== "running" ? `No agent works on it now: it is ${label(c.status)}.` : c.doing ? `Now: ${c.doing}` : "";
+    $("tellNote").textContent = c.note;
+    render("tellList", toldItems(c.messages, c.status));
+  } catch (e) { if (at === telling) tellError(e.message); }
+}
+function tellError(message) { $("tellError").textContent = message; $("tellError").hidden = !message; }
+function openTell(id) {
+  const t = allTasks?.find(x => x.id === id);
+  if (!t) return;
+  // What was typed stays for the same task.
+  if (telling?.id !== id) { $("tellText").value = ""; for (const x of ["tellDoing", "tellNote"]) $(x).textContent = ""; render("tellList", ""); }
+  telling = { id };
+  $("tellTask").textContent = t.title;
+  tellError("");
+  showDialog($("tellDlg"));
+  $("tellText").focus();
+  loadTold();
+}
+setInterval(() => { if (!document.hidden) loadTold(); }, 2500);
+$("tellForm").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  const { id } = telling, message = $("tellText").value, button = $("tellBtn");
+  if (button.disabled) return;
+  tellError(""); button.disabled = true;
+  try {
+    await api(`/api/tasks/${id}/message`, { method: "POST", body: JSON.stringify({ message }) });
+    if (telling.id === id) $("tellText").value = "";
+    await loadTold();
+    refresh();
+  } catch (e) { tellError(e.message); }
+  finally { button.disabled = false; }
+});
+$("tellClose").onclick = () => $("tellDlg").close();
 // ---------------------------------------------------------------- approving
 let approving = null;
 function openApproval(id) {
@@ -5904,7 +5973,7 @@ function showDialog(dialog) {
   dialog.showModal();
   try { history.pushState(null, "", location.href); backDialogs.push(dialog); } catch {}
 }
-for (const id of ["logDlg", "editDlg", "newDlg", "legendDlg", "answerDlg", "approveDlg", "refineDlg", "rulesDlg", "procDlg", "diffDlg", "scenDlg"]) $(id).addEventListener("close", () => {
+for (const id of ["logDlg", "editDlg", "newDlg", "legendDlg", "answerDlg", "tellDlg", "approveDlg", "refineDlg", "rulesDlg", "procDlg", "diffDlg", "scenDlg"]) $(id).addEventListener("close", () => {
   const at = backDialogs.lastIndexOf($(id));
   if (at < 0) return;
   backDialogs.splice(at, 1);

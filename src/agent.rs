@@ -150,6 +150,121 @@ pub fn check_args(cfg: &AgentConfig, checks: &[String]) -> Vec<String> {
     args
 }
 
+/// What makes Claude take messages while it works, and repeat each in its output once it read it.
+const LIVE_ARGS: [&str; 3] = ["--input-format", "stream-json", "--replay-user-messages"];
+
+/// Whether a run of `cfg` as `program` can get messages on its stdin while it works. Only Claude itself
+/// with the arguments of a preset: a script around it, or a mode the user chose, may wait for the end of
+/// its input.
+fn listens(cfg: &AgentConfig, program: &Path) -> bool {
+    let own =
+        |a: &String| a.starts_with("--input-format") || a.starts_with("--output-format") || a.contains(PROMPT_ARG);
+    cfg.provider == "claude"
+        && cfg.args.is_empty()
+        && !cfg.extra_args.iter().any(own)
+        && program.file_stem().is_some_and(|n| n.eq_ignore_ascii_case("claude"))
+}
+
+/// What becomes of a message to an agent of `cfg` that is working, for the user.
+pub fn message_note(cfg: &AgentConfig) -> &'static str {
+    if listens(cfg, Path::new(&default_executable(cfg))) {
+        "The agent reads it while it works, after what it is doing now."
+    } else if matches!(cfg.provider.as_str(), "claude" | "codex" | "opencode") && cfg.fix_rounds > 0 {
+        "The agent is stopped and goes on with it from where it was."
+    } else {
+        "This agent cannot be interrupted: it gets it as soon as its current run ends, before the task is done."
+    }
+}
+
+/// What an agent (or a check) is doing, from the end of its log.
+pub fn doing(log: &str) -> Option<String> {
+    let clip = |s: &str| {
+        let s = s.trim().lines().next().unwrap_or_default().trim();
+        (!s.is_empty()).then(|| s.chars().take(200).collect::<String>())
+    };
+    for line in log.lines().rev().map(str::trim) {
+        if let Some(ours) = line.strip_prefix("--- ") {
+            // A check is under way, or nothing came from the agent yet.
+            return ours.contains("check: ").then(|| clip(ours)).flatten();
+        }
+        if !line.starts_with('{') {
+            match clip(line) {
+                Some(text) => return Some(text),
+                None => continue,
+            }
+        }
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else { continue };
+        // Codex says it in `item`, Claude in the parts of a message.
+        let item = &v["item"];
+        let said = item["command"].as_str().or(item["text"].as_str()).and_then(clip);
+        let parts = v["message"]["content"].as_array().filter(|_| v["type"] == "assistant");
+        let part = |c: &serde_json::Value| match c["type"].as_str()? {
+            "text" => clip(c["text"].as_str()?),
+            "tool_use" => {
+                let what = ["command", "file_path", "pattern", "description", "url"];
+                let what = what.iter().find_map(|k| c["input"][*k].as_str()).unwrap_or_default();
+                clip(&format!("{} {what}", c["name"].as_str()?))
+            }
+            _ => None,
+        };
+        if let Some(text) = said.or_else(|| parts?.iter().rev().find_map(part)) {
+            return Some(text);
+        }
+    }
+    None
+}
+
+/// Let the run `s` of `cfg` with `prompt` get messages on its stdin while it works, if it can.
+pub fn take_messages(s: &mut Spec, cfg: &AgentConfig, prompt: &str) {
+    if listens(cfg, Path::new(&s.program)) {
+        s.args.extend(LIVE_ARGS.map(Into::into));
+        s.stdin = Some(live_message(None, prompt));
+        s.live = true;
+    }
+}
+
+/// A message to a Claude run as its input takes it: one line.
+pub fn live_message(id: Option<&str>, text: &str) -> String {
+    let mut m = serde_json::json!({ "type": "user", "message": { "role": "user", "content": text } });
+    if let Some(id) = id {
+        m["uuid"] = id.into();
+    }
+    format!("{m}\n")
+}
+
+/// What a line of Claude's output says about its input.
+#[derive(Debug, PartialEq)]
+pub enum Heard {
+    /// It read the message with this id.
+    Read(String),
+    /// It is done with all it read so far; `failed`: it takes no more.
+    Done { failed: bool },
+}
+
+pub fn heard(line: &str) -> Option<Heard> {
+    let line = line.trim();
+    // Most lines are not worth parsing.
+    if !line.starts_with('{') || !(line.contains("\"isReplay\"") || line.contains("\"result\"")) {
+        return None;
+    }
+    let v: serde_json::Value = serde_json::from_str(line).ok()?;
+    match v["type"].as_str()? {
+        "user" if v["isReplay"] == true => Some(Heard::Read(v["uuid"].as_str()?.to_string())),
+        "result" => Some(Heard::Done { failed: v["is_error"] == true }),
+        _ => None,
+    }
+}
+
+/// Whether a run can be stopped now and its session go on: the session has the prompt by then, and
+/// `output` names it.
+pub fn under_way(provider: &str, output: &str, ran_for: Duration) -> bool {
+    let started = match provider {
+        "claude" => output.contains("\"type\":\"assistant\""),
+        _ => ran_for >= Duration::from_secs(10),
+    };
+    resumable(provider) && started && session_id(provider, output).is_some()
+}
+
 /// Providers whose CLI continues a given session headless: `claude --resume <id>`,
 /// `codex exec resume <id>`, `grok --resume <id>`, `agy --conversation <id>` and
 /// `opencode run --session <id>`.
@@ -1113,8 +1228,38 @@ pub fn answer_prompt(answer: &str, checks: &[String], auto_commit: bool) -> Stri
     p
 }
 
-/// What agents asked the user about `task` and the answers, which are part of what is asked for.
-/// Empty if there are none.
+/// What an agent is told when the user writes to it while it works, or right after.
+pub fn message_prompt(messages: &[&str]) -> String {
+    let (what, them) = match messages {
+        [_] => ("this message", "it"),
+        _ => ("these messages, oldest first,", "them"),
+    };
+    format!(
+        "The user sent you {what} about the task you are working on:\n\n{}\n\n\
+         Follow {them}: it is part of the task and wins over what you were told before. Go on from where you are; what \
+         you changed is still in the worktree (it may have been committed). The other rules still apply. End with a \
+         final message about the whole task, as you were asked to.\n",
+        messages.join("\n\n")
+    )
+}
+
+/// The messages the user sent while agents worked on `task`, for those that were not told them then.
+pub fn messages(task: &Task) -> String {
+    if task.recovery.messages.is_empty() {
+        return String::new();
+    }
+    let mut p =
+        "\nWhile the work was under way, the user added this, which is part of the task and wins over the text \
+                 above (the last one first, if they disagree):\n"
+            .to_string();
+    for m in &task.recovery.messages {
+        p.push_str(&format!("- {}\n", m.text));
+    }
+    p
+}
+
+/// What agents asked the user about `task` and the answers, and what the user told them, which are part of what is asked for.
+/// Empty if there is nothing.
 pub fn answers(task: &Task) -> String {
     let (mut answered, mut asked_for) = (Vec::new(), Vec::new());
     for q in task.recovery.questions.iter().filter(|q| !q.answer.is_empty()) {
@@ -1133,6 +1278,7 @@ pub fn answers(task: &Task) -> String {
         p.push_str("\nThe user looked at an earlier plan or version of the work and asked for these changes, which are part of the task:\n");
         p.push_str(&asked_for.concat());
     }
+    p.push_str(&messages(task));
     p
 }
 
@@ -1163,6 +1309,9 @@ pub fn integration_prompt(task: &Task, fix: &FixStep, check: &str, files: &[Stri
     );
     if !fix.instruction.is_empty() {
         p.push_str(&format!("A reviewer says:\n{}\n\n", fix.instruction));
+    }
+    if !task.recovery.messages.is_empty() {
+        p.push_str(&format!("{}\n", messages(task).trim_start()));
     }
     p.push_str(
         "Rules:\n\
@@ -1216,7 +1365,7 @@ pub fn fix_prompt(task: &Task, fix: &FixStep, files: &[String], ctx: &PromptCont
          task merged into the current code.\n\n\
          Task {id}: {title}\n\n\
          {by} Do this:\n{instruction}\n\n\
-         {failure}\
+         {failure}{messages}\
          Rules:\n\
          - Make only this targeted fix. Do not redo the task or make unrelated edits.\n\
          - Never weaken, skip or delete tests or validation to make them pass.\n\
@@ -1225,6 +1374,7 @@ pub fn fix_prompt(task: &Task, fix: &FixStep, files: &[String], ctx: &PromptCont
         id = task.id,
         title = task.title,
         instruction = fix.instruction,
+        messages = messages(task),
     );
     if !files.is_empty() {
         p.push_str(&format!(
@@ -1277,6 +1427,45 @@ mod tests {
         assert!(!r.is_error);
         assert!(is_usage_limit("claude", "Claude AI usage limit reached|1700000000"));
         assert!(!is_usage_limit("claude", "tests failed"));
+    }
+
+    #[test]
+    fn messages_to_a_working_claude() {
+        // One line, whatever the user wrote.
+        let line = live_message(Some("u-1"), "a \"b\"\nc");
+        assert_eq!(line.matches('\n').count(), 1);
+        let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!((&v["uuid"], &v["message"]["content"]), (&"u-1".into(), &"a \"b\"\nc".into()));
+        assert_eq!(heard(r#"{"type":"user","uuid":"u-1","isReplay":true}"#), Some(Heard::Read("u-1".into())));
+        // Tool results are user messages too, and may quote anything.
+        assert_eq!(heard(r#"{"type":"user","uuid":"u-1","message":{"content":"\"isReplay\":true"}}"#), None);
+        assert_eq!(heard(r#"{"type":"result","is_error":false}"#), Some(Heard::Done { failed: false }));
+        assert_eq!(heard(r#"{"type":"assistant","message":{"content":"\"result\""}}"#), None);
+    }
+
+    #[test]
+    fn only_claude_itself_reads_messages_from_its_input() {
+        let cfg = AgentConfig { provider: "claude".into(), ..Default::default() };
+        let listens = |cfg: &AgentConfig, program: &str| super::listens(cfg, Path::new(program));
+        assert!(listens(&cfg, "/usr/bin/claude") && listens(&cfg, "claude.cmd"));
+        assert!(!listens(&cfg, "/home/me/wrapper.sh"));
+        assert!(!listens(&AgentConfig { args: vec!["-p".into()], ..cfg.clone() }, "claude"));
+        assert!(!listens(&AgentConfig { provider: "codex".into(), ..cfg }, "claude"));
+    }
+
+    #[test]
+    fn what_an_agent_is_doing() {
+        let claude = concat!(
+            "--- prompt: 9 characters\n",
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":"Reading\nmore"},{"type":"tool_use","name":"Bash","input":{"command":"make x"}}]}}"#,
+            "\n",
+            r#"{"type":"user","message":{"content":[{"type":"text","text":"not this"}]}}"#
+        );
+        assert_eq!(doing(claude).as_deref(), Some("Bash make x"));
+        let codex = r#"{"type":"item.started","item":{"type":"command_execution","command":"cargo test"}}"#;
+        assert_eq!(doing(codex).as_deref(), Some("cargo test"));
+        assert_eq!(doing(&format!("{claude}\n--- task check: npm test\n")).as_deref(), Some("task check: npm test"));
+        assert_eq!(doing("old\n--- prompt: 9 characters\n"), None);
     }
 
     #[test]
