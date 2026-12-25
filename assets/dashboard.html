@@ -1851,7 +1851,7 @@ function actionsFor(t, waits) {
   const drafts = commentsOn(t.id);
   const changes = hasWork(t) ? `<button type="button" data-diff="open" data-id="${t.id}" aria-label="See the changes of ${esc(t.title)}${drafts ? `, ${count(drafts, "comment")} not sent` : ""}">Changes${drafts ? ` (${drafts})` : ""}</button>` : "";
   if (t.waiting_kind === "question") main.push(b("answer", "Answer", "Answer what the agent asked; the task then goes on."));
-  if (t.waiting_kind === "approval") main.push(b("approve", "Look and decide", "See what is ready: approve it or send it back."));
+  if (t.waiting_kind === "approval") main.push(b("approve", "Decide", "See what is ready: approve it or send it back."));
   if (proposalOf(t)) main.push(b("proposal", "Review", "See the improved text: edit it, use it or discard it."));
   if (t.scenarios?.proposed && !t.writing_scenarios) main.push(b("scenarios", "Review scenarios", "See the proposed scenarios: edit them, use them or discard them."));
   if (t.waiting_kind === "blocked") main.push(b("retry-dependency", "Retry dependency", `Retry ${(t.blocked_by || []).join(", ")}, each the way that fits its failure.`));
