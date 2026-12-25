@@ -1194,19 +1194,18 @@ fn server_schedules_trains_cancels_and_recovers() {
     }
     assert_eq!(http(&url, "GET", "/api/tasks?status=failed", None, None).1, "[]");
 
+    // Compressed for who takes it, but not otherwise.
+    let agent: ureq::Agent = ureq::Agent::config_builder().proxy(None).build().into();
+    for (accepts, encoding) in [("gzip", Some("gzip")), ("identity", None)] {
+        let got = agent.get(format!("{url}/api/tasks")).header("Accept-Encoding", accepts).call().unwrap();
+        assert_eq!(got.headers().get("content-encoding").and_then(|v| v.to_str().ok()), encoding);
+    }
+
     // Task added through the API runs, then the auto train integrates it.
     let (code, body) = http(&url, "POST", "/api/tasks", None, Some(r#"{"title":"Server task","ready":true}"#));
     assert_eq!(code, 200, "{body}");
     let id = serde_json::from_str::<Value>(&body).unwrap()["id"].as_str().unwrap().to_string();
-    let began = Instant::now();
-    let mut done = false;
-    while !done && began.elapsed() < Duration::from_secs(240) {
-        done = status_of(&r.root, &id) == "integrable";
-        std::thread::sleep(Duration::from_millis(250));
-    }
-    println!("DIAG {done} {:?}\n{}", began.elapsed(), ft_ok(&r.root, &["task", "show", &id]));
-    let _ = std::fs::read_dir(r.root.join(".forgetrain/logs")).map(|d| d.flatten().for_each(|f| println!("DIAG-LOG {:?}\n{}", f.path(), std::fs::read_to_string(f.path()).unwrap_or_default())));
-    assert!(done);
+    wait_for("auto train", Duration::from_secs(60), || status_of(&r.root, &id) == "integrable");
     // Tasks become integrable just before the train record is marked passed.
     wait_for("train passed", Duration::from_secs(10), || {
         http(&url, "GET", "/api/trains", None, None).1.contains("passed")

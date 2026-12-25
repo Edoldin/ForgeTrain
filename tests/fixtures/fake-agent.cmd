@@ -18,7 +18,8 @@ if not "%T:WARM=%"=="%T%" goto warm
 rem A migration, besides what the rest of the title asks.
 if not "%T:DELICATE=%"=="%T%" mkdir db\migrations 2>NUL
 if not "%T:DELICATE=%"=="%T%" (echo create table t ^(id int^);> "db\migrations\%FORGETRAIN_TASK_ID%.sql")
-if not "%T:ASK=%"=="%T%" goto ask
+rem %T:...% ignores case: "ask" is also in "Server task".
+echo "%T%"| findstr /c:"ASK" >NUL && goto ask
 if not "%T:SPLIT-BAD=%"=="%T%" goto splitbad
 if not "%T:SPLIT=%"=="%T%" goto split
 if not "%T:QUOTA-TESTS=%"=="%T%" goto quotatests

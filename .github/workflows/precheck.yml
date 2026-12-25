@@ -1,4 +1,4 @@
-# Temporary: looks into a test that is slow on Windows. Publishes nothing.
+# Temporary: the tests of the release, before its tag exists. Publishes nothing.
 name: Precheck
 on:
   push:
@@ -7,7 +7,14 @@ permissions:
   contents: read
 jobs:
   test:
-    runs-on: windows-latest
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest]
+        part: [0, 1, 2, 3]
+        include:
+          - { os: ubuntu-latest, part: all }
     defaults:
       run:
         shell: bash
@@ -17,9 +24,12 @@ jobs:
       - run: |
           git config --global user.name "ForgeTrain CI"
           git config --global user.email "ci@forgetrain.invalid"
-      - run: cargo test --locked --no-run
-      - name: Alone
-        run: for i in 1 2 3 4; do cargo test --locked --test e2e server_schedules -- --nocapture; done
-      - name: Under load
-        if: always()
-        run: for i in 1 2; do cargo test --locked --test e2e server_ -- --nocapture --test-threads 4; done
+      - if: matrix.part == 'all'
+        run: cargo test --locked --no-fail-fast
+      - if: matrix.part == '0'
+        run: cargo test --locked --bin forgetrain
+      - if: matrix.part != 'all'
+        run: |
+          cargo test --locked --test e2e -- --list | tr -d '\r' | sed -n 's/: test$//p' | awk 'NR % 4 == ${{ matrix.part }}' > part.txt
+          wc -l part.txt
+          cargo test --locked --test e2e -- --exact $(cat part.txt)

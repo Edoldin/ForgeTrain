@@ -24,6 +24,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1.0.154"
 sha2 = "0.10"
 sysinfo = { version = "0.38", default-features = false, features = ["system", "disk", "linux-tmpfs"] }
+tower-http = { version = "0.6", default-features = false, features = ["compression-gzip"] }
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "time", "sync"] }
 toml = "0.8"
 toml_edit = "0.22"

@@ -2499,6 +2499,7 @@ function renderData() {
   if (events) renderEvents(events);
 }
 // Takes the answers of one poll; each section that failed says so and the others are still updated.
+const missed = {};
 function applyAnswers(results) {
   const failed = {}, names = Object.keys(POLLED);
   results.forEach((r, i) => { if (r.status === "fulfilled") snap[names[i]] = r.value; else failed[names[i]] = r.reason.message; });
@@ -2512,6 +2513,9 @@ function applyAnswers(results) {
   const down = Object.keys(failed).length === names.length;
   for (const [section, needs] of Object.entries(NEEDS)) {
     const error = needs.map(n => failed[n]).find(Boolean), empty = needs.some(n => !snap[n]);
+    // One late answer is nothing to report while what is shown is seconds old: the next poll follows.
+    missed[section] = error ? (missed[section] || 0) + 1 : 0;
+    if (error && !empty && missed[section] < 2) continue;
     // While the server cannot be reached at all, the banner at the top says it once.
     sectionError(section, error && (empty || !down) ? error : "");
   }

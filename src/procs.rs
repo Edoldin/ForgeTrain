@@ -239,9 +239,7 @@ pub fn run_talking(mut spec: Spec, should_stop: &dyn Fn() -> bool, say: &mut dyn
     spec.env.push((RUN_VAR.into(), mark.clone()));
     let (cwd, log) = (spec.cwd.clone(), spec.log.clone());
     let outcome = supervise(spec, should_stop, say);
-    let t = Instant::now();
     let ended = end_marked(&mark, &cwd);
-    log_line(&log, &format!("DIAG-TIDY {:?} ended {ended}", t.elapsed()));
     if ended > 0 {
         log_line(&log, &format!("--- ended {ended} process(es) left running in the background"));
     }

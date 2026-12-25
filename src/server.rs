@@ -1670,6 +1670,9 @@ fn router(hub: Arc<Hub>) -> Router {
         .merge(chat::routes())
         .route("/api/shutdown", post(shutdown))
         .layer(middleware::from_fn_with_state(Arc::clone(&hub), auth))
+        // The task list of a big project is megabytes, sent again whenever a task changes: too much for a
+        // phone. Fastest, as it is done at every poll; event streams are left as they are.
+        .layer(tower_http::compression::CompressionLayer::new().quality(tower_http::CompressionLevel::Fastest))
         .with_state(hub)
 }
 
