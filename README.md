@@ -42,7 +42,7 @@ Requirements: `git`, and an agent CLI that is installed and logged in, for examp
 [Claude Code](https://docs.anthropic.com/en/docs/claude-code) (`npm install -g @anthropic-ai/claude-code`)
 or [Codex](https://github.com/openai/codex).
 
-From source, pinned to a release: `cargo install --git https://github.com/Edoldin/ForgeTrain --tag v0.3.0`.
+From source, pinned to a release: `cargo install --git https://github.com/Edoldin/ForgeTrain --tag v0.4.0`.
 
 **Updating.** `forgetrain update` installs the latest release (`--check` only reports whether there is
 one); the dashboard shows an *Update to vX* button. The archive is verified against the release's

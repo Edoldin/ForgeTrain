@@ -3,7 +3,7 @@
 ForgeTrain follows [semantic versioning](https://semver.org). Within 0.x, minor versions may add
 configuration keys but existing `ForgeTrain.toml` files keep working.
 
-## Unreleased
+## 0.4.0 - 2026-12-25
 
 - **New look**: the dashboard opens with a signal board of the line from backlog to landed, with the tasks at
   each station; clicking one lists only its tasks. Tasks show their state as a semaphore, and trains as wagons.
@@ -59,7 +59,7 @@ configuration keys but existing `ForgeTrain.toml` files keep working.
 - Stopping an agent also ends the commands it runs in process groups of their own, and what it leaves running in
   its worktree when it finishes is ended.
 - `scheduler.avoid_overlap = false` also applies to tasks picked at the same moment.
-- `forgetrain --version` names the commit in builds that are not a release (`0.3.0+5346cd9`).
+- `forgetrain --version` names the commit in builds that are not a release (`0.4.0+5346cd9`).
 
 ## 0.3.0 - 2026-11-29
 
