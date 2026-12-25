@@ -270,6 +270,9 @@ impl Engine {
         if let Some(key) = changes.keys().find(|k| k.starts_with("validation.risk")) {
             bail!("{key} decides what needs the user's approval: only they change it, in Settings");
         }
+        if let Some(key) = changes.keys().find(|k| k.starts_with("validation.helper")) {
+            bail!("{key} decides what leaves this computer: only the user changes it, in Settings");
+        }
         let path = Config::path(&self.root);
         let text = std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
         let (new, cfg) = Config::edit_settings(&text, changes)?;

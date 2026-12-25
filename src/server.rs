@@ -8,6 +8,7 @@ use crate::connectors::{self, Connector};
 use crate::engine::{self, Engine, RunnerLock, SHUTDOWN};
 use crate::failure;
 use crate::gitops;
+use crate::helpers;
 use crate::notify;
 use crate::procs;
 use crate::projects::{self, OutsideHome, Source};
@@ -127,7 +128,26 @@ fn is_loopback_host(host: &str) -> bool {
     matches!(name, "localhost" | "127.0.0.1" | "::1") || name.ends_with(".localhost")
 }
 
+/// The helper a request comes from.
+#[derive(Clone)]
+struct FromHelper(String);
+
 async fn auth(State(hub): State<Arc<Hub>>, headers: HeaderMap, mut req: Request, next: Next) -> Response {
+    // Helpers have a token of their own, which opens nothing else.
+    if req.uri().path().starts_with("/api/helper/") {
+        let host = headers.get(header::HOST).and_then(|v| v.to_str().ok()).unwrap_or("");
+        if hub.token.is_none() && !is_loopback_host(host) {
+            return ApiError(StatusCode::FORBIDDEN, "non-local Host; configure server.token".into()).into_response();
+        }
+        if req.uri().path() != "/api/helper/join" {
+            let given = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok());
+            match given.and_then(|v| v.strip_prefix("Bearer ")).and_then(helpers::authenticate) {
+                Some(id) => req.extensions_mut().insert(FromHelper(id)),
+                None => return ApiError(StatusCode::UNAUTHORIZED, "unknown helper".into()).into_response(),
+            };
+        }
+        return next.run(req).await;
+    }
     let path = req.uri().path();
     if path.starts_with("/api/") && path != "/api/health" {
         match &hub.token {
@@ -160,6 +180,7 @@ async fn auth(State(hub): State<Arc<Hub>>, headers: HeaderMap, mut req: Request,
         || path.starts_with("/api/github")
         || path.starts_with("/api/remote")
         || path.starts_with("/api/notify")
+        || path.starts_with("/api/helpers")
         || path.starts_with("/api/update");
     if api && !hub_wide {
         // Pick the project: ?project=NAME or the X-ForgeTrain-Project header; default: the first one.
@@ -1422,6 +1443,108 @@ async fn notify_save(State(hub): State<Arc<Hub>>, Json(body): Json<notify::Chang
     .await
 }
 
+/// The computers that run checks for this one, and which checks each project lets them run.
+async fn list_helpers(State(hub): State<Arc<Hub>>) -> ApiResult {
+    let projects: Vec<Value> = hub
+        .projects
+        .read()
+        .unwrap()
+        .iter()
+        .map(|p| json!({ "name": p.name, "commands": p.engine.cfg.validation.helper_commands }))
+        .collect();
+    let reachable = !hub.addr.ip().is_loopback();
+    let os = std::env::consts::OS;
+    blocking(move || {
+        Ok(Json(json!({ "helpers": helpers::list()?, "projects": projects, "reachable": reachable, "os": os })))
+    })
+    .await
+}
+
+/// A one-time code, and the command that joins with it from each address of this server.
+async fn invite_helper(State(hub): State<Arc<Hub>>, Json(_): Json<Value>) -> ApiResult {
+    blocking(move || {
+        let code = helpers::invite();
+        let addresses = remote::addresses(hub.addr, remote::tailscale_ip());
+        let any = addresses.iter().any(|a| a.remote);
+        let commands: Vec<Value> = addresses
+            .iter()
+            .filter(|a| a.remote || !any)
+            .map(|a| json!({ "label": a.label, "command": format!("forgetrain join {} {code}", a.url.trim_end_matches('/')) }))
+            .collect();
+        Ok(Json(json!({ "commands": commands, "minutes": helpers::invite_minutes(), "reachable": any })))
+    })
+    .await
+}
+
+async fn remove_helper(UrlPath(id): UrlPath<String>) -> ApiResult {
+    blocking(move || Ok(Json(json!({ "removed": helpers::remove(&id)? })))).await
+}
+
+async fn helper_join(Json(body): Json<helpers::Join>) -> ApiResult {
+    blocking(move || helpers::join(&body)).await.map(Json).map_err(|e| ApiError(StatusCode::FORBIDDEN, e.1))
+}
+
+async fn helper_poll(Extension(from): Extension<FromHelper>, Json(hello): Json<helpers::Hello>) -> ApiResult {
+    let since = Instant::now();
+    loop {
+        let job = helpers::offer(&from.0, &hello)?;
+        if job.is_some() || since.elapsed() > helpers::hold() || SHUTDOWN.load(Ordering::SeqCst) {
+            return Ok(Json(json!({ "job": job })));
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+fn no_job() -> ApiError {
+    ApiError(StatusCode::GONE, "this check is no longer wanted".into())
+}
+
+#[derive(Deserialize)]
+struct HelperQuery {
+    #[serde(default)]
+    offset: u64,
+    #[serde(default)]
+    begun: bool,
+}
+
+#[derive(Deserialize)]
+struct Have {
+    have: Vec<String>,
+}
+
+async fn helper_source(
+    Extension(from): Extension<FromHelper>,
+    UrlPath(id): UrlPath<String>,
+    Query(q): Query<HelperQuery>,
+    Json(body): Json<Have>,
+) -> std::result::Result<Response, ApiError> {
+    let piece = blocking(move || helpers::source(&from.0, &id, &body.have, q.offset)).await?;
+    let (bytes, size) = piece.ok_or_else(no_job)?;
+    let kind = [(header::CONTENT_TYPE.as_str(), "application/octet-stream".to_string()), ("x-size", size.to_string())];
+    Ok((kind, bytes).into_response())
+}
+
+async fn helper_log(
+    Extension(from): Extension<FromHelper>,
+    UrlPath(id): UrlPath<String>,
+    Query(q): Query<HelperQuery>,
+    body: Bytes,
+) -> ApiResult {
+    let received = blocking(move || helpers::output(&from.0, &id, q.offset, q.begun, &body)).await?;
+    Ok(Json(json!({ "received": received.ok_or_else(no_job)? })))
+}
+
+async fn helper_done(
+    Extension(from): Extension<FromHelper>,
+    UrlPath(id): UrlPath<String>,
+    Json(ended): Json<helpers::Ended>,
+) -> ApiResult {
+    if !helpers::finish(&from.0, &id, ended) {
+        return Err(no_job());
+    }
+    Ok(Json(json!({ "ok": true })))
+}
+
 /// Send a notification now, with the saved settings.
 async fn notify_test(State(hub): State<Arc<Hub>>, Json(_): Json<Value>) -> ApiResult {
     blocking(move || {
@@ -1621,6 +1744,14 @@ fn router(hub: Arc<Hub>) -> Router {
         .route("/api/remote", get(remote_info).post(remote_save))
         .route("/api/notify", get(notify_info).post(notify_save))
         .route("/api/notify/test", post(notify_test))
+        .route("/api/helpers", get(list_helpers))
+        .route("/api/helpers/invite", post(invite_helper))
+        .route("/api/helpers/{id}", delete(remove_helper))
+        .route("/api/helper/join", post(helper_join))
+        .route("/api/helper/poll", post(helper_poll))
+        .route("/api/helper/jobs/{id}/source", post(helper_source))
+        .route("/api/helper/jobs/{id}/log", post(helper_log))
+        .route("/api/helper/jobs/{id}/done", post(helper_done))
         .route("/api/remote/token", get(remote_token).post(remote_rotate))
         .route("/api/update", get(update_info).post(update_now))
         .route("/api/accounts", get(list_accounts).post(add_account))
@@ -2455,6 +2586,7 @@ mod tests {
             "remote",
             "remoteForm",
             "notifyForm",
+            "helpers",
             "restartBtn",
             "usage",
             "accounts",
@@ -2583,9 +2715,19 @@ mod tests {
         let live = DASHBOARD.split_once(r#"<span class="live""#).unwrap().1.split_once('>').unwrap().0;
         assert!(!live.contains("aria-live") && !live.contains("role="), "{live}");
         assert!(function("updateLive").contains("if (state !== liveState)"));
-        for section in
-            ["tasks", "trains", "events", "accounts", "providers", "github", "remote", "notify", "system", "settings"]
-        {
+        for section in [
+            "tasks",
+            "trains",
+            "events",
+            "accounts",
+            "providers",
+            "github",
+            "remote",
+            "notify",
+            "helpers",
+            "system",
+            "settings",
+        ] {
             assert!(DASHBOARD.contains(&format!("id=\"err-{section}\"")), "{section} cannot show that it failed");
         }
     }

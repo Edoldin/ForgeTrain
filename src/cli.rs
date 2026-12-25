@@ -33,6 +33,25 @@ pub enum Commands {
         #[arg(long, value_name = "HOW", value_parser = ["manual", "push", "pr"])]
         land: Option<String>,
     },
+    /// Lend this computer to a ForgeTrain server: run its checks here, without agents or accounts
+    Join {
+        /// Address of the server (with the code: 'forgetrain helpers invite' there gives both)
+        #[arg(requires = "code")]
+        address: Option<String>,
+        /// The one-time code. Without address and code, go on helping the server joined before
+        code: Option<String>,
+        /// What to call this computer (default: its own name)
+        #[arg(long)]
+        name: Option<String>,
+        /// Checks to run at a time (default 1)
+        #[arg(long)]
+        jobs: Option<usize>,
+    },
+    /// Other computers that run checks for this one
+    Helpers {
+        #[command(subcommand)]
+        command: Option<HelperCommands>,
+    },
     /// Manage tasks
     Task {
         #[command(subcommand)]
@@ -480,6 +499,19 @@ pub enum AccountCommands {
 }
 
 #[derive(Subcommand)]
+pub enum HelperCommands {
+    /// The helpers, whether they are there and what they run (default)
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Get the command that makes another computer a helper of this one (good once, for a while)
+    Invite,
+    /// Remove a helper: its access ends at once
+    Remove { name: String },
+}
+
+#[derive(Subcommand)]
 pub enum GithubCommands {
     /// Whether GitHub is linked, as whom and how
     Status {
@@ -575,6 +607,12 @@ pub fn main(cli: Cli) -> Result<()> {
     if let Commands::Projects { json } = cli.command {
         return projects(json);
     }
+    if let Commands::Join { address, code, name, jobs } = cli.command {
+        return crate::helpers::work(address.zip(code), name, jobs, &engine::SHUTDOWN);
+    }
+    if let Commands::Helpers { command } = cli.command {
+        return helpers_cmd(command);
+    }
     if let Commands::Stop { all: true } = cli.command {
         return stop_all();
     }
@@ -611,7 +649,7 @@ pub fn main(cli: Cli) -> Result<()> {
         }
         Commands::Stop { .. } => stop(&root),
         Commands::Reload { confirm } => reload(&root, confirm),
-        Commands::Projects { .. } => unreachable!(),
+        Commands::Projects { .. } | Commands::Join { .. } | Commands::Helpers { .. } => unreachable!(),
         Commands::Github { .. } => unreachable!(),
         Commands::Open => {
             let v = server::running_server(&root)
@@ -1918,6 +1956,76 @@ fn stop(root: &Path) -> Result<()> {
 /// The token for requests about the whole server, which concern no repository's configuration.
 fn hub_token() -> Option<String> {
     crate::remote::token("").map(|(t, _)| t)
+}
+
+fn helpers_cmd(command: Option<HelperCommands>) -> Result<()> {
+    let h = server::running_hub()
+        .context("no ForgeTrain server is running; start one with 'forgetrain serve --detach' in a repository")?;
+    let url = h["url"].as_str().unwrap_or_default();
+    let ask = |method: &str, path: &str, body: Option<&str>| -> Result<Value> {
+        let (code, text) = server::local_request(url, method, path, hub_token().as_deref(), body)?;
+        let v: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+        match code {
+            200 => Ok(v),
+            _ => bail!("{}", v["error"].as_str().unwrap_or(&text)),
+        }
+    };
+    match command.unwrap_or(HelperCommands::List { json: false }) {
+        HelperCommands::Invite => {
+            let v = ask("POST", "/api/helpers/invite", Some("{}"))?;
+            println!("On the other computer, with ForgeTrain and git installed, within {} minutes:\n", v["minutes"]);
+            for c in v["commands"].as_array().into_iter().flatten() {
+                let s = |k: &str| c[k].as_str().unwrap_or_default().to_string();
+                println!("  {}    ({})", s("command"), s("label"));
+            }
+            if v["reachable"] == false {
+                println!(
+                    "\nThis server only listens on this computer: open it to your network first, with 'forgetrain remote enable'."
+                );
+            }
+        }
+        HelperCommands::Remove { name } => {
+            let list = ask("GET", "/api/helpers", None)?;
+            let found =
+                list["helpers"].as_array().into_iter().flatten().find(|h| h["name"] == *name || h["id"] == *name);
+            let id = found.and_then(|h| h["id"].as_str()).with_context(|| format!("no helper is called '{name}'"))?;
+            ask("DELETE", &format!("/api/helpers/{id}"), None)?;
+            println!("Removed the helper '{name}'.");
+        }
+        HelperCommands::List { json } => {
+            let v = ask("GET", "/api/helpers", None)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&v)?);
+                return Ok(());
+            }
+            let list = v["helpers"].as_array().cloned().unwrap_or_default();
+            if list.is_empty() {
+                println!("No helpers. Add a computer with 'forgetrain helpers invite'.");
+                return Ok(());
+            }
+            for h in &list {
+                let s = |k: &str| h[k].as_str().unwrap_or_default();
+                let running: Vec<&str> =
+                    h["running"].as_array().into_iter().flatten().filter_map(|r| r["command"].as_str()).collect();
+                let state = match (h["usable"] == true, h["online"] == true) {
+                    (false, _) => "not used: its system is not the one of this computer".into(),
+                    (_, false) => "away".into(),
+                    _ if running.is_empty() => "waiting for checks".into(),
+                    _ => format!("running {}", running.join(", ")),
+                };
+                println!("{:<24} {:<9} {state}", s("name"), s("os"));
+            }
+            for p in v["projects"].as_array().into_iter().flatten() {
+                if p["commands"].as_array().is_none_or(|c| c.is_empty()) {
+                    println!(
+                        "\n{} lets them run no check: choose which in validation.helper_commands.",
+                        p["name"].as_str().unwrap_or_default()
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn projects(json: bool) -> Result<()> {

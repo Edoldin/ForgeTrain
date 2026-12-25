@@ -6592,3 +6592,116 @@ fn scenarios_are_proposed_for_the_user_to_accept() {
         assert!(call("GET", &format!("/images/{bad}"), "").0 >= 400, "{bad}");
     }
 }
+
+/// Its checks run on another computer (another ForgeTrain directory), and on this one when that fails.
+#[test]
+fn helpers_run_the_checks_and_cannot_make_work_fail() {
+    let r = setup(1, "[server]\nbind = \"127.0.0.1:0\"\npoll_seconds = 1\n");
+    let root = &r.root;
+    let there = r.root.parent().unwrap().join("helper-home");
+    let marks = r.root.parent().unwrap().join("marks");
+    std::fs::create_dir_all(&marks).unwrap();
+    let python = python().expect("python");
+    let script = |name: &str, text: &str| {
+        let file = marks.join(name);
+        std::fs::write(&file, text).unwrap();
+        format!("{python} {}", file.to_string_lossy().replace('\\', "/"))
+    };
+    // Where it ran, by the directory; what the environment has.
+    let common = "import os,sys,time\nthere='helper-home' in os.getcwd()\n\
+        print('RAN', 'there' if there else 'here', os.environ.get('SENT'), os.environ.get('KEPT'), os.environ.get('FORGETRAIN_STAGE'))\n\
+        print('BUILT', os.path.exists('build.ignored'))\nopen('build.ignored','w').close()\nsys.stdout.flush()\n";
+    let good = script("good.py", common);
+    let picky = script("picky.py", &format!("{common}sys.exit(3 if there else 0)\n"));
+    let slow = script("slow.py", &format!("{common}time.sleep(60 if there else 0)\n"));
+    std::fs::write(root.join(".gitignore"), "*.ignored\n").unwrap();
+    let configure = |checks: &[&String]| {
+        let list: Vec<String> = checks.iter().map(|c| c.to_string()).collect();
+        let validation =
+            format!("task = {}\ntrain = []\nhelper_commands = [\"*\"]\nhelper_env = [\"SENT\"]", cmds(&list));
+        write_config(
+            root,
+            1,
+            &validation,
+            "[project.env]\nSENT = \"yes\"\nKEPT = \"secret\"\n\n[server]\nbind = \"127.0.0.1:0\"\npoll_seconds = 1\n",
+        );
+    };
+    configure(&[&good]);
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-qm", "ignore build output"]);
+    ft_ok(root, &["serve", "--detach"]);
+    let _stop = Stop(root.clone());
+    let url = server_url(root);
+
+    // The code works once; the token of a helper opens nothing else.
+    let invite = || {
+        let (code, body) = http(&url, "POST", "/api/helpers/invite", None, Some("{}"));
+        assert_eq!(code, 200, "{body}");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        v["commands"][0]["command"].as_str().unwrap().rsplit(' ').next().unwrap().to_string()
+    };
+    let join = |code: &str| {
+        let mut c = Command::new(BIN);
+        c.current_dir(&marks).args(["join", &url, code, "--name", "attic"]).isolated(&there);
+        c.env("FORGETRAIN_HOME", &there).stdout(Stdio::null()).stderr(Stdio::null());
+        c
+    };
+    assert!(!join("0123").status().unwrap().success(), "a wrong code");
+    struct Kill(std::process::Child);
+    impl Drop for Kill {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let code = invite();
+    let mut helper = Kill(join(&code).spawn().unwrap());
+    let helpers = || -> Value { serde_json::from_str(&http(&url, "GET", "/api/helpers", None, None).1).unwrap() };
+    wait_for("the helper", Duration::from_secs(20), || helpers()["helpers"][0]["online"] == true);
+    assert_eq!(helpers()["helpers"][0]["name"], "attic");
+    let again = format!(r#"{{"code":"{code}","name":"x","os":"linux","protocol":1}}"#);
+    assert_eq!(http(&url, "POST", "/api/helper/join", None, Some(&again)).0, 403, "a used code");
+    assert_eq!(http(&url, "POST", "/api/helper/poll", None, Some("{}")).0, 401);
+    assert!(!http(&url, "GET", "/api/helpers", None, None).1.contains("token"));
+
+    let log = |id: &str| http(&url, "GET", &format!("/api/tasks/{id}/log"), None, None).1;
+    let run = |title: &str| {
+        let id = add(root, title);
+        wait_for(title, Duration::from_secs(60), || {
+            ["completed", "failed", "integrable"].contains(&&*status_of(root, &id))
+        });
+        assert_ne!(status_of(root, &id), "failed", "{}", log(&id));
+        (log(&id), id)
+    };
+    // It runs there, with the named variable only, and build output is kept for the next one.
+    let (first, _) = run("First change");
+    assert!(first.contains("on the helper 'attic'") && first.contains("RAN there yes None task"), "{first}");
+    assert!(!first.contains("RAN here"), "{first}");
+    let (second, _) = run("Second change");
+    assert!(second.contains("RAN there") && second.contains("BUILT True"), "{second}");
+
+    // What fails there is run here, all of it, before it counts.
+    let reload = |checks: &[&String]| {
+        configure(checks);
+        ft_ok(root, &["reload", "--confirm"]);
+    };
+    reload(&[&good, &picky]);
+    let (third, _) = run("Third change");
+    let (tried, sure) = third.split_once("running every check on this computer").expect(&third);
+    assert_eq!((tried.matches("RAN there").count(), sure.matches("RAN here yes secret").count()), (2, 2), "{third}");
+
+    // A helper that goes away in the middle.
+    reload(&[&slow]);
+    let id = add(root, "Fourth change");
+    wait_for("the check there", Duration::from_secs(60), || log(&id).contains("RAN there"));
+    let listed = helpers();
+    assert_eq!(listed["helpers"][0]["running"][0]["command"], slow, "{listed}");
+    let gone = listed["helpers"][0]["id"].as_str().unwrap().to_string();
+    assert_eq!(http(&url, "DELETE", &format!("/api/helpers/{gone}"), None, None).0, 200);
+    wait_for("the check here", Duration::from_secs(30), || log(&id).contains("RAN here"));
+    wait_for("the fourth", Duration::from_secs(30), || status_of(root, &id) != "running");
+    assert_ne!(status_of(root, &id), "failed", "{}", log(&id));
+    // It learns that it was removed, and ends.
+    wait_for("its end", Duration::from_secs(30), || helper.0.try_wait().unwrap().is_some());
+    assert!(!helper.0.wait().unwrap().success());
+}

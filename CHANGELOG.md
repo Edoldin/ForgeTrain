@@ -3,6 +3,12 @@
 ForgeTrain follows [semantic versioning](https://semver.org). Within 0.x, minor versions may add
 configuration keys but existing `ForgeTrain.toml` files keep working.
 
+## Unreleased
+
+- **Helper computers** (`forgetrain helpers invite` here, `forgetrain join` there): other computers of yours run the
+  checks you choose (`validation.helper_commands`), without agents or accounts. What fails there is run again here
+  before it counts.
+
 ## 0.4.0 - 2026-12-25
 
 - **New look**: the dashboard opens with a signal board of the line from backlog to landed, with the tasks at

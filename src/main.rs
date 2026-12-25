@@ -13,6 +13,7 @@ mod failure;
 mod flow;
 mod github;
 mod gitops;
+mod helpers;
 mod judge;
 mod login;
 mod mcp;
@@ -67,10 +68,14 @@ fn run() {
     if !matches!(args.command, cli::Commands::Serve { .. }) {
         default_sigpipe();
     }
-    let _ = ctrlc::set_handler(|| {
+    let helping = matches!(args.command, cli::Commands::Join { .. });
+    let _ = ctrlc::set_handler(move || {
         if engine::SHUTDOWN.swap(true, Ordering::SeqCst) {
             eprintln!("\nForced exit.");
             std::process::exit(130);
+        }
+        if helping {
+            return eprintln!("\nNo longer helping; the server runs what was left.");
         }
         eprintln!("\nShutting down: stopping agents and requeueing their tasks (Ctrl+C again to force)...");
     });

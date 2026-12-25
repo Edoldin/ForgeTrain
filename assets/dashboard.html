@@ -1015,6 +1015,16 @@ body.typing :is(header, .tabbar, #savers) { display: none; }
         <div class="row" style="align-items:center"><button type="button" data-notify="test" data-tip-id="notify-test">Send a test</button><div class="spacer"></div><button class="primary" type="submit" id="notifySave">Save</button></div>
       </form>
     </section>
+    <section id="helpers" aria-labelledby="helpersHead">
+      <div class="section-head"><h2 id="helpersHead">Helper computers</h2><span class="small" id="helpersNote" role="status"></span></div>
+      <div class="section-error" id="err-helpers" role="alert" hidden></div>
+      <div class="acct-form notify">
+        <div class="small">Other computers of yours can run the checks of tasks and trains, so that this one is free for the agents. They get the code to check, but no agent and no account.</div>
+        <div id="helperList"></div>
+        <div id="helperInvite" class="remote"></div>
+        <div class="row" style="align-items:center"><button type="button" data-helper="invite">Add a computer</button></div>
+      </div>
+    </section>
     <section aria-labelledby="sysHead">
       <div class="section-head"><h2 id="sysHead">Server</h2><span class="small" id="sysNote"></span></div>
       <div class="section-error" id="err-system" role="alert" hidden></div>
@@ -1635,7 +1645,7 @@ function patchRow(tr, fresh) {
 }
 
 // A section that could not be loaded says so, with a button to try again.
-const SECTIONS = { tasks: "the tasks", trains: "the trains", events: "the activity", accounts: "the accounts", providers: "the agent CLIs", github: "GitHub", connectors: "the connectors", remote: "remote access", notify: "the notification settings", system: "the server resources", settings: "the settings", chats: "the conversations", chat: "the conversation" };
+const SECTIONS = { tasks: "the tasks", trains: "the trains", events: "the activity", accounts: "the accounts", providers: "the agent CLIs", github: "GitHub", connectors: "the connectors", remote: "remote access", notify: "the notification settings", helpers: "the helper computers", system: "the server resources", settings: "the settings", chats: "the conversations", chat: "the conversation" };
 function sectionError(name, message) {
   const id = "err-" + name;
   render(id, message ? `<span>Could not load ${SECTIONS[name]}: ${esc(message)}</span><button type="button" data-retry="${name}">Retry</button>` : "");
@@ -1643,7 +1653,7 @@ function sectionError(name, message) {
 }
 function retrySection(el) {
   const name = el.dataset.retry;
-  const lazy = { log: loadLog, providers: loadProviders, github: loadGithub, remote: loadRemote, notify: loadNotify, system: loadSystem, settings: loadSettings, connectors: loadConnectors, chats: loadChat, chat: loadChat }[name];
+  const lazy = { log: loadLog, providers: loadProviders, github: loadGithub, remote: loadRemote, notify: loadNotify, helpers: loadHelpers, system: loadSystem, settings: loadSettings, connectors: loadConnectors, chats: loadChat, chat: loadChat }[name];
   setBusy(el, true);
   Promise.resolve(lazy ? lazy(true) : refresh()).finally(() => setBusy(el, false));
 }
@@ -2542,6 +2552,7 @@ async function refresh() {
     loadGithub(false);
     loadRemote(false);
     loadNotify(false);
+    loadHelpers(false);
     loadSettings(false);
     loadConnectors(false);
     loadProjects();
@@ -3050,6 +3061,41 @@ async function notifyAction(el) {
   finally { setBusy(el, false); }
 }
 
+// ---------------------------------------------------------------- helper computers
+let helpersAt = 0;
+async function loadHelpers(force) {
+  if (tab !== "options" || (!force && Date.now() - helpersAt < 5000)) return;
+  helpersAt = Date.now();
+  try {
+    renderHelpers(await api("/api/helpers"));
+    sectionError("helpers", "");
+  } catch (e) { sectionError("helpers", e.message); }
+}
+function renderHelpers(h) {
+  const state = (x) => !x.usable ? `not used: it runs ${esc(x.os)}, this one ${esc(h.os)}`
+    : !x.online ? "away" : x.running.length ? x.running.map(r => `running <span class="mono">${esc(r.command)}</span> (${esc(r.project)}, ${ago(r.since)})`).join("<br>") : "waiting for checks";
+  const none = h.projects.filter(p => !p.commands.length).map(p => esc(p.name));
+  render("helpersNote", h.helpers.length ? `${h.helpers.filter(x => x.online && x.usable).length} of ${h.helpers.length} there` : "none");
+  render("helperList", `<div class="list">${h.helpers.map(x => `<div class="item"><div><strong>${esc(x.name)}</strong><div class="small">${state(x)}</div></div><div class="spacer"></div><button type="button" data-helper="remove" data-id="${esc(x.id)}" data-name="${esc(x.name)}" aria-label="Remove ${esc(x.name)}">Remove</button></div>`).join("")}</div>
+    ${h.helpers.length && none.length ? `<div class="small">${none.join(", ")}: no check may run there yet. Choose which under Validation, in the project's settings.</div>` : ""}`);
+}
+async function helperAction(el) {
+  if (el.dataset.helper === "remove" && !confirm(`Remove ${el.dataset.name}? It loses its access at once; a check it runs starts again here.`)) return;
+  setBusy(el, true);
+  try {
+    if (el.dataset.helper === "remove") {
+      await api("/api/helpers/" + encodeURIComponent(el.dataset.id), { method: "DELETE" });
+    } else {
+      const v = await api("/api/helpers/invite", { method: "POST", body: "{}" });
+      render("helperInvite", `<div>On the other computer, with ForgeTrain and git installed, run this within ${v.minutes} minutes. It works once.</div>
+        ${v.commands.map(c => `<div class="url"><span class="small">${esc(c.label)}</span> <span class="mono">${esc(c.command)}</span> <button type="button" data-copy="${esc(c.command)}">copy</button></div>`).join("")}
+        ${v.reachable ? "" : `<div class="small">This server only listens on this computer: open it to your network first, under Remote access.</div>`}`);
+    }
+    await loadHelpers(true);
+  } catch (e) { showError(e); }
+  finally { setBusy(el, false); }
+}
+
 // ---------------------------------------------------------------- server resources
 const SYSTEM_MS = 5000;
 let snapHost = "";
@@ -3168,7 +3214,7 @@ function openTab(name) {
   // Content above may still be loading: scroll now and again once the accounts are drawn.
   scrollToUsage = location.hash === "#" + USAGE_HASH;
   showUsageSection();
-  if (lastOk) { loadProviders(true); loadGithub(true); loadRemote(true); loadNotify(true); loadSettings(true); loadConnectors(true); }
+  if (lastOk) { loadProviders(true); loadGithub(true); loadRemote(true); loadNotify(true); loadHelpers(true); loadSettings(true); loadConnectors(true); }
   if (name === "projects") { loadProjects(); browse(); }
   if (name === "chat") chatOpen();
   if (name === "work") { pendingTask = taskFromHash(); showPendingTask(); }
@@ -3223,6 +3269,8 @@ const SETTING_GROUPS = [
     ["validation.risk", "Delicate changes"],
     ["validation.risk_paths", "More delicate paths"],
     ["validation.risk_ignore", "Paths that are never delicate"],
+    ["validation.helper_commands", "Checks helper computers may run"],
+    ["validation.helper_env", "Variables sent to helper computers"],
   ]],
   ["Integration", [
     ["integration.max_batch", "Most tasks per train", 1],
@@ -4957,7 +5005,7 @@ $("legendClose").onclick = () => $("legendDlg").close();
 document.addEventListener("click", (ev) => {
   // Close an open action menu when clicking elsewhere.
   document.querySelectorAll("details.menu[open]").forEach(m => { if (!m.contains(ev.target) || ev.target === m) m.open = false; }); // the menu itself: its scrim on phones
-  const el = ev.target.closest("[data-act],[data-stage],[data-facts],[data-rules],[data-proc],[data-step],[data-addstep],[data-steplog],[data-diff],[data-new],[data-log],[data-trainlog],[data-droptrain],[data-chip],[data-showall],[data-acct],[data-install],[data-github],[data-copy],[data-epic],[data-edit],[data-remote],[data-notify],[data-landtrain],[data-bulk],[data-budget],[data-union],[data-landalways],[data-applyconfig],[data-retry],[data-ctest],[data-addroute],[data-removeroute],[data-proj],[data-chat],[data-fixpull]");
+  const el = ev.target.closest("[data-act],[data-stage],[data-facts],[data-rules],[data-proc],[data-step],[data-addstep],[data-steplog],[data-diff],[data-new],[data-log],[data-trainlog],[data-droptrain],[data-chip],[data-showall],[data-acct],[data-install],[data-github],[data-copy],[data-epic],[data-edit],[data-remote],[data-notify],[data-helper],[data-landtrain],[data-bulk],[data-budget],[data-union],[data-landalways],[data-applyconfig],[data-retry],[data-ctest],[data-addroute],[data-removeroute],[data-proj],[data-chat],[data-fixpull]");
   // A button whose request is under way ignores clicks.
   if (!el || el.getAttribute("aria-disabled") === "true") return;
   if (el.dataset.retry) { retrySection(el); return; }
@@ -4977,6 +5025,7 @@ document.addEventListener("click", (ev) => {
   if (el.dataset.github) { githubAction(el); return; }
   if (el.dataset.remote) { remoteAction(el); return; }
   if (el.dataset.notify) { notifyAction(el); return; }
+  if (el.dataset.helper) { helperAction(el); return; }
   if (el.dataset.install) {
     if (confirm(`Install ${PROVIDER_NAMES[el.dataset.install] || el.dataset.install} on the server's computer by running:\n\n${el.dataset.cmd}`)) {
       api(`/api/providers/${el.dataset.install}/install`, { method: "POST", body: "{}" })

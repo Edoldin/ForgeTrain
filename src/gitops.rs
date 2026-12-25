@@ -592,6 +592,40 @@ pub fn snapshot(ws: &Path) -> Result<String> {
     git(ws, &["write-tree"])
 }
 
+/// Write a pack to `file` with the objects of `commit` and its history that `have` lacks. Commits of
+/// `have` this repository does not know are ignored.
+pub fn pack(cwd: &Path, commit: &str, have: &[&String], file: &Path) -> Result<()> {
+    let mut wanted = format!("{commit}\n");
+    for h in have.iter().filter(|h| git_ok(cwd, &["cat-file", "-e", &format!("{h}^{{commit}}")])) {
+        wanted.push_str(&format!("^{h}\n"));
+    }
+    let mut child = base_cmd(cwd)
+        .args(["pack-objects", "--revs", "--stdout", "--thin", "--delta-base-offset", "-q"])
+        .stdin(Stdio::piped())
+        .stdout(std::fs::File::create(file)?)
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("running git pack-objects")?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(wanted.as_bytes())?;
+    }
+    let out = child.wait_with_output()?;
+    if !out.status.success() {
+        bail!("git pack-objects failed: {}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    Ok(())
+}
+
+/// Add the objects of a pack made by [`pack`].
+pub fn unpack(repo: &Path, file: &Path) -> Result<()> {
+    let out =
+        base_cmd(repo).args(["index-pack", "--stdin", "--fix-thin"]).stdin(std::fs::File::open(file)?).output()?;
+    if !out.status.success() {
+        bail!("git index-pack failed: {}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    Ok(())
+}
+
 pub fn tree(cwd: &Path, rev: &str) -> Result<String> {
     git(cwd, &["rev-parse", &format!("{rev}^{{tree}}")])
 }

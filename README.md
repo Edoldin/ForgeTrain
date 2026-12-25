@@ -204,6 +204,40 @@ The settings cover every project of the server and are kept in `notify.json` in 
 directory, readable by your user only: never in `ForgeTrain.toml`, which is committed. Only a running server
 (`forgetrain serve`) sends notifications; what cannot be delivered is tried five times.
 
+## Helper computers
+
+Other computers of yours can run the checks, usually what loads a computer most, so that this one is free for
+the agents:
+
+1. Open this server to your network (see [remote access](#remote-access)).
+2. In the dashboard's *Settings* tab, under **Helper computers**, press *Add a computer* (or run
+   `forgetrain helpers invite`). It gives a command that works once, for 15 minutes.
+3. Run that command, `forgetrain join <address> <code>`, on the other computer, which needs ForgeTrain, git and
+   whatever your checks use. It helps for as long as it runs; `forgetrain join` alone goes on later, and
+   `--jobs 2` runs two checks at a time.
+4. Choose what may run there, in the project's settings or in `ForgeTrain.toml`:
+
+```toml
+[validation]
+helper_commands = ["cargo test*"]    # "*" stands for anything; empty: no check leaves this computer
+helper_env = []                      # names of the project.env variables sent with them
+```
+
+A check goes to a helper that has nothing to do, and runs here when there is none.
+
+- **A helper cannot make work fail.** If a check fails there, or a later one here, every check runs again on
+  this computer, and only that counts. If a helper is lost, its check runs here.
+- **It can let work pass.** Leave out checks that skip themselves where something is missing (a game, a device, a
+  service), unless the helper has it.
+- **What it gets**: the repository's committed history, the command and the variables you name. No agent, account
+  or API token. Whoever controls a helper can read that code and say that a check passed, so use your own computers.
+- **What it runs**: the commands of the server, as your user and without a [sandbox](#sandbox). Join only a server
+  you trust. Checks of sandboxed tasks never leave the server's computer.
+- Only helpers with the same system (Linux, Windows or macOS) are used. Submodules and Git LFS files are not sent.
+- Build output is kept there between checks, in `helper/` in the per-user ForgeTrain directory.
+
+Agents always run on this computer.
+
 ## Use it from your agent (MCP)
 
 ```sh
@@ -1477,7 +1511,7 @@ All endpoints are JSON. Send `Authorization: Bearer <token>` when a token is con
 | `GET /api/connectors` | The `github` issues connector (`import`, `labels`, `import_as`, `report`; `name` is null while there is none), the report `events` and the `others` |
 | `POST /api/connectors/github` `{import, labels, import_as, report}` | Save the GitHub issues connector to `ForgeTrain.toml` and apply it |
 | `POST /api/connectors/test[?name=N]` | Test a connector without side effects (`ok`, `checks`); without `name`, the body may hold unsaved GitHub settings |
-| `GET /api/settings` | Editable settings of the project (`values`, keyed `table.key`: `project.max_parallel`, `project.keep_worktrees`, `agent.provider`, `agent.model`, `agent.tiers` (`{provider: {simple, standard, hard}}`), `agent.auto_low_quota_pct`, `agent.auto_surplus_pct`, `agent.auto_floor_pct`, `agent.permissions`, `agent.timeout_minutes`, `agent.max_budget_usd`, `agent.daily_budget_usd`, `agent.budget_banner`, `agent.fix_rounds`, `agent.sandbox`, `agent.sandbox_write`, `agent.sandbox_read`, `agent.sandbox_hide`, `agent.sandbox_env` (lists), `agent.default_execution`, `agent.cloud_provider`, `agent.cloud_environment`, `agent.instructions`, `agent.route` (a list of `{labels, attempts, model, max_budget_usd}`), `agent.process` (a list of [processes](#processes)), `project.target_branch`, `project.base`, `validation.task`, `validation.train` (lists of commands), `integration.conflict_retries`, `integration.max_batch`, `integration.auto_train`, `integration.isolation`, `integration.chain`, `integration.land`, `integration.auto_merge`, `integration.pr_fixes`, `integration.union_files` (a list), `integration.suggest_union_files`, `integration.max_unlanded`, `integration.auto_reintegrate`, `integration.conflict_repair`, `integration.combined_repair`, `integration.repair_model`, `integration.repair_budget_usd`, `integration.mid_model`, `integration.second_repair_budget_usd`, `integration.review`, `integration.review_model`, `integration.review_budget_usd`, `validation.flaky_retries`, `scheduler.avoid_overlap`, `scheduler.overlap_max_wait_minutes`, `scheduler.fresh_on_stale_start`, `scheduler.skip_blocked`, `server.poll_seconds`, `accounts.usage_refresh_minutes`, `chat.max_budget_usd`) and the allowed `options` of enumerations; `union_suggestions` lists `{path, conflicts}` worth adding to `integration.union_files`; `auto` has the `stats` of automatic model choices and `suggestions` |
+| `GET /api/settings` | Editable settings of the project (`values`, keyed `table.key`: `project.max_parallel`, `project.keep_worktrees`, `agent.provider`, `agent.model`, `agent.tiers` (`{provider: {simple, standard, hard}}`), `agent.auto_low_quota_pct`, `agent.auto_surplus_pct`, `agent.auto_floor_pct`, `agent.permissions`, `agent.timeout_minutes`, `agent.max_budget_usd`, `agent.daily_budget_usd`, `agent.budget_banner`, `agent.fix_rounds`, `agent.sandbox`, `agent.sandbox_write`, `agent.sandbox_read`, `agent.sandbox_hide`, `agent.sandbox_env` (lists), `agent.default_execution`, `agent.cloud_provider`, `agent.cloud_environment`, `agent.instructions`, `agent.route` (a list of `{labels, attempts, model, max_budget_usd}`), `agent.process` (a list of [processes](#processes)), `project.target_branch`, `project.base`, `validation.task`, `validation.train` (lists of commands), `integration.conflict_retries`, `integration.max_batch`, `integration.auto_train`, `integration.isolation`, `integration.chain`, `integration.land`, `integration.auto_merge`, `integration.pr_fixes`, `integration.union_files` (a list), `integration.suggest_union_files`, `integration.max_unlanded`, `integration.auto_reintegrate`, `integration.conflict_repair`, `integration.combined_repair`, `integration.repair_model`, `integration.repair_budget_usd`, `integration.mid_model`, `integration.second_repair_budget_usd`, `integration.review`, `integration.review_model`, `integration.review_budget_usd`, `validation.flaky_retries`, `validation.helper_commands`, `validation.helper_env` (lists), `scheduler.avoid_overlap`, `scheduler.overlap_max_wait_minutes`, `scheduler.fresh_on_stale_start`, `scheduler.skip_blocked`, `server.poll_seconds`, `accounts.usage_refresh_minutes`, `chat.max_budget_usd`) and the allowed `options` of enumerations; `union_suggestions` lists `{path, conflicts}` worth adding to `integration.union_files`; `auto` has the `stats` of automatic model choices and `suggestions` |
 | `POST /api/settings` `{"project.max_parallel": 3, ...}` | Change any of those settings: validated (400 if invalid), written to `ForgeTrain.toml` keeping comments, and applied to the running project. `{}` applies what was edited by hand in the file. A new `agent.provider` or `agent.permissions` reloads it instead (`reloaded: true`), requeueing its running tasks: 409 while any runs, unless `?confirm=true` |
 | `GET /api/tasks[?status=S]`, `POST /api/tasks` `{title, description, ready, parent_id?, depends_on?, execution?}` | List (with `parent_id`, `depends_on`, `execution`, `execution_reason`, `ran_on`, `ran_reason`; epics add `derived_status`, `progress`; waiting tasks `waiting_reason`, `waiting_kind`, `waiting_until`, `blocked_by`; failed ones `failure`: `{kind, label, cause, output, action, action_label}`) / add |
 | `GET /api/tasks/{id}`, `GET /api/tasks/{id}/log[?offset=N&step=ID]` | Details + events / log text (its last 256 KiB; with `step`, that of a step of its process). With `offset`, only what was written since that byte: continue from the `X-Log-Offset` header, and replace what you have when `X-Log-Reset` is `1` |
@@ -1520,6 +1554,7 @@ All endpoints are JSON. Send `Authorization: Bearer <token>` when a token is con
 | `GET /api/remote/token`, `POST /api/remote/token` `{}` | The token in force after a restart and QR codes that include it (403 on a server without token) / generate or rotate it, applied on restart (409 when `FORGETRAIN_TOKEN` or `server.token` set it) |
 | `GET /api/rules`, `POST /api/rules` `{text}`, `POST /api/rules/{id}/{accept\|reject}` `{text?}` | [Learned rules](#rules-learned-from-failures): each answers with those `proposed` and `accepted` |
 | `GET /api/notify`, `POST /api/notify` `{enabled, events, details, server?, token?, new_topic?}` | [Phone notifications](#phone-notifications): the settings, `topic`, `subscribe` address and `qr`, `has_token` (never the token), `last_sent` and `last_error` / save them |
+| `GET /api/helpers`, `POST /api/helpers/invite` `{}`, `DELETE /api/helpers/{id}` | [Helper computers](#helper-computers): `helpers` (`name`, `os`, `online`, `usable`, `running`) and the `commands` each project lets them run / a one-time code, in the `commands` to join with / remove one. Helpers themselves use `/api/helper/`, with a token that opens nothing else |
 | `POST /api/notify/test` `{}` | Send a test notification with the saved settings (400 with the reason if it cannot be sent) |
 | `GET /api/system` | Server resources: `hostname`, `os`, `cpu` (`count`, `usage_percent`, `load_average`, null on Windows), `memory` and `swap`, `server` (`version`, `uptime_seconds`, own `memory`), `projects` (`disk` `total`/`free` of the repository's volume, `worktrees_bytes`, measured in the background at most once a minute and null until the first result) and `agents` (processes, `cpu_percent` of the machine and `memory` of each running task's process tree). Sizes in bytes |
 | `GET /api/accounts[?refresh=1]`, `POST /api/accounts` `{name, provider, mode, api_key?, weekly_limit?}` | Agent accounts, including current logins (`implicit`), with cached usage (`refresh=1`: check now) / add. `usage`: `source` (`live`, `session`, `local`, `none`), `five_hour`, `weekly`, `models` (per-model windows), `model_tokens` (ledger by model), `data_at`, `checked_at` |

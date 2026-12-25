@@ -137,6 +137,8 @@ pub const SETTINGS: &[(&str, SettingKind)] = &[
     ("validation.risk", SettingKind::Text),
     ("validation.risk_paths", SettingKind::List),
     ("validation.risk_ignore", SettingKind::List),
+    ("validation.helper_commands", SettingKind::List),
+    ("validation.helper_env", SettingKind::List),
     ("scheduler.avoid_overlap", SettingKind::Flag),
     ("scheduler.overlap_max_wait_minutes", SettingKind::Count),
     ("scheduler.fresh_on_stale_start", SettingKind::Flag),
@@ -578,6 +580,10 @@ pub struct ValidationConfig {
     pub risk_paths: Vec<String>,
     /// Paths that are never delicate, whatever they contain.
     pub risk_ignore: Vec<String>,
+    /// Checks that may run on the computers that joined with `forgetrain join`, with `*` for anything.
+    pub helper_commands: Vec<String>,
+    /// Names of the variables of `project.env` that go with those checks; no other does.
+    pub helper_env: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -777,6 +783,8 @@ impl Default for ValidationConfig {
             risk: "report".into(),
             risk_paths: vec![],
             risk_ignore: vec![],
+            helper_commands: vec![],
+            helper_env: vec![],
         }
     }
 }
@@ -1364,6 +1372,11 @@ risk_paths = []
 #   more delicate paths, as in .gitignore: ["src/billing/", "*.proto"]
 risk_ignore = []
 #   paths that are never delicate
+helper_commands = []
+#   checks that may run on other computers of yours (forgetrain join), "*" for anything: ["cargo test*"]; leave out
+#   those that need something only this one has
+helper_env = []
+#   names of the project.env variables sent with them; the others stay here
 
 [integration]
 max_batch = 10

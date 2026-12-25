@@ -7,6 +7,7 @@ use crate::config::{AgentConfig, Config, ConnectorConfig, LiveConfig, RouteConfi
 use crate::connectors::Connector;
 use crate::epics::Progress;
 use crate::gitops::Conflict;
+use crate::helpers;
 use crate::judge::{self, FIX_LIMIT, Judgement, Verdict::Unmet};
 use crate::overlap::{self, FileRef};
 use crate::pull::View;
@@ -3635,7 +3636,100 @@ impl Engine {
         }
     }
 
+    /// Run the checks, those that may on a helper with nothing to do. A helper may lack something this
+    /// computer has, or a check may need what an earlier one left behind: work only fails for what
+    /// fails here, with every check run here.
     fn validate(
+        &self,
+        task: Option<&str>,
+        dir: &Path,
+        log: &Path,
+        stop: &dyn Fn() -> bool,
+        commands: &[String],
+        stage: Stage,
+    ) -> Result<Check> {
+        let may = |c: &String| helpers::may_run(&self.cfg.validation.helper_commands, c);
+        // Helpers have no sandbox, and get commits only.
+        let away = helpers::any()
+            && commands.iter().any(may)
+            && !self.must_sandbox(task, dir)?
+            && !gitops::is_dirty(dir).unwrap_or(true);
+        if away {
+            match self.validate_with_helpers(task, dir, log, stop, commands, stage)? {
+                Some(check) => return Ok(check),
+                None => procs::log_line(log, "--- running every check on this computer, to be sure"),
+            }
+        }
+        self.validate_here(task, dir, log, stop, commands, stage)
+    }
+
+    /// None: something failed after a helper took part, which says nothing yet.
+    fn validate_with_helpers(
+        &self,
+        task: Option<&str>,
+        dir: &Path,
+        log: &Path,
+        stop: &dyn Fn() -> bool,
+        commands: &[String],
+        stage: Stage,
+    ) -> Result<Option<Check>> {
+        let v = &self.cfg.validation;
+        let commit = gitops::rev(dir, "HEAD")?;
+        let mut env: Vec<(String, String)> = self
+            .cfg
+            .project
+            .env
+            .iter()
+            .filter(|(k, _)| v.helper_env.contains(k))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        env.push(("FORGETRAIN_STAGE".into(), stage.env().into()));
+        let mut helper = None;
+        let mut helped = false;
+        for command in commands {
+            if helpers::may_run(&v.helper_commands, command) {
+                let request = helpers::Request {
+                    root: &self.root,
+                    commit: &commit,
+                    command,
+                    shell: &v.shell,
+                    env: env.clone(),
+                    timeout: (v.timeout_minutes > 0).then(|| Duration::from_secs(v.timeout_minutes * 60)),
+                    log,
+                };
+                procs::log_line(log, &format!("--- {} check: {command}", stage.env()));
+                // Trouble with a helper is no trouble with the work.
+                let ran = helpers::run(&request, &mut helper, stop).unwrap_or_else(|e| {
+                    procs::log_line(log, &format!("--- no helper: {e:#}"));
+                    None
+                });
+                match ran {
+                    Some((_, procs::Outcome::Exited(Some(0)))) => {
+                        helped = true;
+                        continue;
+                    }
+                    Some((_, procs::Outcome::Cancelled)) => return Ok(Some(Check::Stopped)),
+                    Some((name, outcome)) => {
+                        let how = match outcome {
+                            procs::Outcome::Exited(code) => format!("failed with {}", fmt_code(code)),
+                            _ => "timed out".into(),
+                        };
+                        procs::log_line(log, &format!("--- '{command}' {how} on the helper '{name}'"));
+                        return Ok(None);
+                    }
+                    None => {}
+                }
+            }
+            match self.validate_here(task, dir, log, stop, std::slice::from_ref(command), stage)? {
+                Check::Pass => {}
+                Check::Fail(_) if helped => return Ok(None),
+                other => return Ok(Some(other)),
+            }
+        }
+        Ok(Some(Check::Pass))
+    }
+
+    fn validate_here(
         &self,
         task: Option<&str>,
         dir: &Path,
