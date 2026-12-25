@@ -270,6 +270,13 @@ pub fn read_only(cfg: &AgentConfig) -> AgentConfig {
     AgentConfig { args, extra_args: vec![], ..cfg.clone() }
 }
 
+/// `cfg` for an agent that has to run the program: where agents may only edit files, it may also run the
+/// commands its CLI considers safe.
+pub fn may_run(cfg: AgentConfig) -> AgentConfig {
+    let permissions = if cfg.permissions == "edit" { "auto".to_string() } else { cfg.permissions };
+    AgentConfig { permissions, ..cfg }
+}
+
 /// Whether the provider enforces `--max-budget-usd` itself.
 pub fn enforces_budget(provider: &str) -> bool {
     provider == "claude"

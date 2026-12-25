@@ -67,6 +67,34 @@ if head -n 1 prompt-received.txt | grep -q 'You are improving the text of a Forg
   esac
   exit 0
 fi
+# Writing hidden scenarios: a REFINE-MUTE task gets no usable answer.
+if head -n 1 prompt-received.txt | grep -q 'You are writing scenarios for a ForgeTrain task'; then
+  cat prompt-received.txt; rm -f prompt-received.txt
+  sleep "${FAKE_REFINE_SECONDS:-1}"
+  case "$FORGETRAIN_TASK_TITLE" in
+    *REFINE-MUTE*) result false 'I cannot say' ;;
+    *) result false '{\"scenarios\": [\"PROPOSED-ONE with no orders\", \"PROPOSED-TWO with a comma in a name\"]}' ;;
+  esac
+  exit 0
+fi
+# Trying hidden scenarios: with JUDGE-LACKS the first fails until a targeted fix adds fix.txt, and
+# JUDGE-MUTE can try none. It changes the work, leaves a process behind and saves a picture and a page.
+if head -n 1 prompt-received.txt | grep -q 'You are trying the finished work of a ForgeTrain task'; then
+  first=$(sed -n 's/^1\. //p' prompt-received.txt | head -n 1)
+  cat prompt-received.txt; rm -f prompt-received.txt
+  printf '\nmodel=%s budget=%s\n' "$FORGETRAIN_MODEL" "$FORGETRAIN_BUDGET_USD"
+  echo changed > README.md
+  (setsid sleep 300 || sleep 300) >/dev/null 2>&1 &
+  printf '\211PNG\r\n\032\nfake' > scenario-images/shot.png
+  echo '<script>' > scenario-images/page.png
+  outcome=passed
+  case "$FORGETRAIN_TASK_TITLE" in
+    *JUDGE-MUTE*) outcome=untried ;;
+    *JUDGE-LACKS*) test -f fix.txt || outcome=failed ;;
+  esac
+  result false "{\\\"results\\\": [{\\\"scenario\\\": 1, \\\"outcome\\\": \\\"$outcome\\\", \\\"evidence\\\": \\\"RAN-IT\\\", \\\"problem\\\": \\\"TRIED-SAYS it prints nothing. $first\\\", \\\"images\\\": [\\\"shot.png\\\"]}]}"
+  exit 0
+fi
 # Integration repair: echo the prompt and make both tasks' flags compatible.
 if head -n 1 prompt-received.txt | grep -q 'You are repairing an integration failure'; then
   cat prompt-received.txt; rm -f prompt-received.txt

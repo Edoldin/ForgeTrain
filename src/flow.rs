@@ -15,7 +15,9 @@ pub const WORK: &str = "work";
 pub const CHECK: &str = "check";
 pub const REVIEW: &str = "review";
 pub const APPROVAL: &str = "approval";
-pub const KINDS: &[&str] = &[PLAN, WORK, CHECK, REVIEW, APPROVAL];
+/// Tries the task's hidden scenarios on the finished program (see [`crate::scenarios`]).
+pub const SCENARIOS: &str = "scenarios";
+pub const KINDS: &[&str] = &[PLAN, WORK, CHECK, REVIEW, SCENARIOS, APPROVAL];
 
 /// `Task::process` of a task that uses no process, whatever its labels.
 pub const STANDARD: &str = "standard";
@@ -60,6 +62,8 @@ const MAX_STEPS: usize = 20;
 const PLAN_MAX: usize = 8000;
 
 const STEP_BUDGET: f64 = 0.3;
+/// Of trying scenarios without a step of the user's: using a program takes more turns than reading it.
+const TRYING_BUDGET: f64 = 1.0;
 
 fn is_step_budget(v: &f64) -> bool {
     *v == STEP_BUDGET
@@ -135,7 +139,7 @@ impl Default for ProcessConfig {
 #[serde(default, deny_unknown_fields)]
 pub struct StepConfig {
     pub id: String,
-    /// plan | work | check | review | approval
+    /// plan | work | check | review | scenarios | approval
     pub kind: String,
     /// Steps that must be done before this one.
     #[serde(skip_serializing_if = "is_default")]
@@ -143,21 +147,27 @@ pub struct StepConfig {
     /// Reviews: what they look at (see [`FOCUSES`]).
     #[serde(skip_serializing_if = "is_default")]
     pub focus: String,
-    /// More instructions for a plan or a review; what to ask you, for an approval.
+    /// More instructions for a plan, a review or who tries the scenarios; what to ask you, for an approval.
     #[serde(skip_serializing_if = "is_default")]
     pub prompt: String,
     /// Checks: the commands to run.
     #[serde(skip_serializing_if = "is_default")]
     pub commands: Vec<String>,
-    /// Plans and reviews: agent CLI (empty = that of the work) and model (empty = its mid-tier one).
+    /// Scenarios: the command that starts the program and stays in the foreground, which should listen on
+    /// the port in the variable PORT; and where it then answers (`$PORT` in it is replaced).
+    #[serde(skip_serializing_if = "is_default")]
+    pub start: String,
+    #[serde(skip_serializing_if = "is_default")]
+    pub url: String,
+    /// Plans, reviews and scenarios: agent CLI (empty = that of the work) and model (empty = its mid-tier one).
     #[serde(skip_serializing_if = "is_default")]
     pub provider: String,
     #[serde(skip_serializing_if = "is_default")]
     pub model: String,
-    /// Plans and reviews: spending limit of one run (USD, 0 = none).
+    /// Plans, reviews and scenarios: spending limit of one run (USD, 0 = none).
     #[serde(skip_serializing_if = "is_step_budget")]
     pub max_budget_usd: f64,
-    /// Checks and reviews: what they turn down is corrected. Otherwise it is only noted.
+    /// Checks, reviews and scenarios: what they turn down is corrected. Otherwise it is only noted.
     #[serde(skip_serializing_if = "Clone::clone")]
     pub blocks: bool,
 }
@@ -171,6 +181,8 @@ impl Default for StepConfig {
             focus: String::new(),
             prompt: String::new(),
             commands: vec![],
+            start: String::new(),
+            url: String::new(),
             provider: String::new(),
             model: String::new(),
             max_budget_usd: STEP_BUDGET,
@@ -210,6 +222,21 @@ impl ProcessConfig {
         let work = self.steps.iter().find(|s| s.kind == WORK).map_or("", |s| s.id.as_str());
         let plan = self.ancestors(work);
         self.steps.iter().filter(|s| s.id != work && plan.contains(s.id.as_str()) == before).collect()
+    }
+
+    /// This process with a step that tries scenarios beside its reviews, if it has none.
+    pub fn with_scenarios(mut self) -> Self {
+        if self.steps.iter().any(|s| s.kind == SCENARIOS) {
+            return self;
+        }
+        let mut id = SCENARIOS.to_string();
+        while self.steps.iter().any(|s| s.id.eq_ignore_ascii_case(&id)) {
+            id.push('-');
+        }
+        let after = self.steps.iter().filter(|s| s.kind == WORK).map(|s| s.id.clone()).collect();
+        let kind = SCENARIOS.to_string();
+        self.steps.push(StepConfig { id, kind, after, max_budget_usd: TRYING_BUDGET, ..Default::default() });
+        self
     }
 
     /// Steps that must be done before `id`, directly or not.
@@ -281,6 +308,9 @@ impl ProcessConfig {
                         return Err(wrong("needs instructions: what to look at"));
                     }
                 }
+                SCENARIOS if !s.url.is_empty() && !["http://", "https://"].iter().any(|p| s.url.starts_with(p)) => {
+                    return Err(wrong("needs a url that starts with http:// or https://"));
+                }
                 k if !KINDS.contains(&k) => {
                     return Err(wrong(&format!("has an unknown kind '{k}' (expected {})", KINDS.join(", "))));
                 }
@@ -310,7 +340,7 @@ impl ProcessConfig {
             }
             match (s.kind.as_str(), before) {
                 (PLAN, false) => return Err(own(format!("the plan '{}' must come before the work", s.id))),
-                (CHECK | REVIEW, true) => {
+                (CHECK | REVIEW | SCENARIOS, true) => {
                     return Err(own(format!(
                         "'{}' must come after the work: before it there is nothing to look at",
                         s.id
@@ -352,6 +382,12 @@ pub fn of<'a>(all: &'a [ProcessConfig], task: &Task) -> Result<Option<&'a Proces
             .find(|p| p.labels.iter().any(|l| task.labels.contains(l)))
             .or_else(|| all.iter().find(|p| p.default))),
     }
+}
+
+/// What tries the scenarios of a task without a process: the work and that step.
+pub fn only_scenarios() -> ProcessConfig {
+    let work = StepConfig { id: WORK.into(), kind: WORK.into(), ..Default::default() };
+    ProcessConfig { name: STANDARD.into(), steps: vec![work], ..Default::default() }.with_scenarios()
 }
 
 // ---------------------------------------------------------------- progress
@@ -404,6 +440,9 @@ pub struct StepState {
     /// The plan, or what was found.
     pub plan: String,
     pub judgement: Option<Judgement>,
+    /// The version of the scenarios it tried.
+    #[serde(skip_serializing_if = "is_default")]
+    pub scenarios: u64,
     pub cost_usd: f64,
 }
 
@@ -425,6 +464,8 @@ pub fn outcome(step: &StepConfig, j: &Judgement) -> State {
     match j.verdict {
         Some(Verdict::Unmet) if step.blocks => State::Rejected,
         Some(Verdict::Unmet) => State::Noted,
+        // The user should know that nobody saw all of them hold.
+        Some(Verdict::Unsure) if step.kind == SCENARIOS => State::Noted,
         _ => State::Passed,
     }
 }
@@ -519,6 +560,14 @@ pub fn templates() -> Value {
             ],
         },
         {
+            "name": "tried", "description": "A review, and your hidden scenarios are tried on the running program",
+            "step": [
+                step("work", WORK, &[], json!({})),
+                step("task", REVIEW, &["work"], json!({ "focus": ACCEPTANCE })),
+                step("scenarios", SCENARIOS, &["work"], json!({ "max_budget_usd": TRYING_BUDGET })),
+            ],
+        },
+        {
             "name": "quick", "description": "Only the work and the project's checks",
             "step": [step("work", WORK, &[], json!({}))],
         },
@@ -564,12 +613,32 @@ mod tests {
             (json!([w, { "id": "c", "kind": "check", "after": ["w"] }]), "needs a command"),
             (json!([w, { "id": "c", "kind": "review", "focus": "custom", "after": ["w"] }]), "needs instructions"),
             (json!([w, { "id": "c", "kind": "review", "focus": "mood", "after": ["w"] }]), "unknown focus"),
+            (
+                json!([{ "id": "w", "kind": "work", "after": ["s"] }, { "id": "s", "kind": "scenarios" }]),
+                "after the work",
+            ),
+            (json!([w, { "id": "s", "kind": "scenarios", "url": "file:///x", "after": ["w"] }]), "http://"),
             (json!([w, { "id": "../x", "kind": "approval", "after": ["w"] }]), "needs an id"),
         ] {
             let e = format!("{:#}", process(steps).unwrap_err());
             assert!(e.contains(why), "{e} / {why}");
         }
         process(json!([w, review("a", "w"), review("b", "a")])).unwrap();
+    }
+
+    #[test]
+    fn scenarios_are_tried_whatever_the_process() {
+        let own =
+            process(json!([{ "id": "w", "kind": "work" }, { "id": "Scenarios", "kind": "approval", "after": ["w"] }]));
+        let p = own.unwrap().with_scenarios();
+        check(std::slice::from_ref(&p)).unwrap();
+        let added = &p.steps[2];
+        assert_eq!(
+            (added.id.as_str(), added.kind.as_str(), &added.after[..]),
+            ("scenarios-", SCENARIOS, &["w".to_string()][..])
+        );
+        assert_eq!(p.clone().with_scenarios(), p, "once is enough");
+        assert_eq!(only_scenarios().phase(false).len(), 1);
     }
 
     #[test]

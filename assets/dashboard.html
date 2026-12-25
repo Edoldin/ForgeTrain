@@ -394,16 +394,24 @@ button.help { flex: none; width: 18px; height: 18px; padding: 0; border-radius: 
 .notice.error { border-color: var(--s-failed); color: var(--s-failed); }
 .section-error { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 6px 0; font-size: 12px; color: var(--s-failed); overflow-wrap: anywhere; }
 .section-error:not([hidden]) + * .loading { display: none; }
-#tokenDlg, #legendDlg, #newDlg, #answerDlg, #approveDlg, #refineDlg, #rulesDlg, #procDlg { height: auto; }
-#newDlg, #answerDlg, #approveDlg, #refineDlg, #rulesDlg, #procDlg { width: min(640px, 94vw); max-height: 90vh; }
-#refineDlg, #procDlg { width: min(760px, 94vw); }
+#tokenDlg, #legendDlg, #newDlg, #answerDlg, #approveDlg, #refineDlg, #rulesDlg, #procDlg, #scenDlg { height: auto; }
+#newDlg, #answerDlg, #approveDlg, #refineDlg, #rulesDlg, #procDlg, #scenDlg { width: min(640px, 94vw); max-height: 90vh; }
+#refineDlg, #procDlg, #scenDlg { width: min(760px, 94vw); }
 #refineDesc { min-height: min(320px, 40vh); }
+#scenList { min-height: min(180px, 30vh); }
+.tried { border-top: 1px solid var(--line); padding: 10px 0; display: grid; gap: 6px; overflow-wrap: anywhere; }
+#scenReport pre { height: auto; max-height: 260px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 6px; }
+#scenReport h3 { margin: 0; }
+.tried .passed { color: var(--s-integrable); }
+.tried .failed { color: var(--s-failed); }
+.shots { display: flex; flex-wrap: wrap; gap: 8px; }
+.shots img { display: block; max-width: 100%; max-height: 60vh; border: 1px solid var(--line); border-radius: 6px; }
 #refineAssumed ul { margin: 4px 0 0; padding-left: 20px; }
 #refineOld { white-space: pre-wrap; overflow-wrap: anywhere; }
 .rules { overflow-y: auto; padding: 0 16px 16px; }
 .rule { border-bottom: 1px solid var(--line); padding: 10px 0; display: grid; gap: 8px; }
 .rules form.new { padding: 14px 0 0; }
-#newDlg[open], #answerDlg[open], #approveDlg[open], #refineDlg[open], #rulesDlg[open], #procDlg[open] { display: flex; flex-direction: column; }
+#newDlg[open], #answerDlg[open], #approveDlg[open], #refineDlg[open], #rulesDlg[open], #procDlg[open], #scenDlg[open] { display: flex; flex-direction: column; }
 #tokenDlg { width: min(420px, 94vw); }
 #tokenForm { display: grid; gap: 10px; padding: 16px; }
 #logDlg[open] { display: flex; flex-direction: column; }
@@ -780,12 +788,12 @@ body.typing :is(header, .tabbar, #savers) { display: none; }
 
 /* Dialogs on phones: full-screen sheets, their actions in a footer. */
 @media (max-width: 600px), (max-height: 500px) {
-  dialog:is(#tokenDlg, #legendDlg, #logDlg, #editDlg, #newDlg, #answerDlg, #approveDlg, #refineDlg, #rulesDlg, #procDlg, #diffDlg) { width: 100%; max-width: 100%; height: 100%; height: 100dvh; max-height: 100dvh; margin: 0; border: 0; border-radius: 0; padding: var(--safe-t) var(--safe-r) 0 var(--safe-l); }
+  dialog:is(#tokenDlg, #legendDlg, #logDlg, #editDlg, #newDlg, #answerDlg, #approveDlg, #refineDlg, #rulesDlg, #procDlg, #diffDlg, #scenDlg) { width: 100%; max-width: 100%; height: 100%; height: 100dvh; max-height: 100dvh; margin: 0; border: 0; border-radius: 0; padding: var(--safe-t) var(--safe-r) 0 var(--safe-l); }
   dialog .head { flex-wrap: wrap; }
   .dlg-actions { position: fixed; z-index: 2; left: 0; right: 0; bottom: 0; padding: 10px calc(14px + var(--safe-r)) calc(10px + var(--safe-b)) calc(14px + var(--safe-l)); background: var(--panel); border-top: 1px solid var(--line); }
   .dlg-actions > button { flex: 1; min-height: 44px; }
-  #newTask, #refineForm, #procForm { flex: 1; min-height: 0; }
-  #editForm, #newTask, #refineForm, #legendBody, #answerForm, #approveForm, #procForm, .rules { padding-bottom: calc(76px + var(--safe-b)); }
+  #newTask, #refineForm, #procForm, #scenForm { flex: 1; min-height: 0; }
+  #editForm, #newTask, #refineForm, #legendBody, #answerForm, #approveForm, #procForm, #scenForm, .rules { padding-bottom: calc(76px + var(--safe-b)); }
   #tokenForm { display: flex; flex-direction: column; min-height: 100%; }
   #tokenSave { position: sticky; bottom: 0; margin-top: auto; margin-bottom: var(--safe-b); min-height: 44px; }
   #logBody { padding-bottom: calc(80px + var(--safe-b)); }
@@ -1176,6 +1184,10 @@ body.typing :is(header, .tabbar, #savers) { display: none; }
     <label class="small"><input type="checkbox" id="improve" aria-describedby="improveNote"> Improve it first</label>
     <div class="small" id="improveNote" hidden>An agent reads the code and proposes a clearer text with acceptance criteria. The task stays in the backlog until you have looked at it.</div>
     <details class="panel"><summary>More options</summary>
+      <label class="field">Hidden scenarios, one per line
+        <textarea id="newScenarios" rows="3" placeholder="With no orders, the export has only the header line" aria-describedby="newScenariosNote"></textarea>
+      </label>
+      <div class="small" id="newScenariosNote">The agent that does the task never sees them. Another one tries them on the finished program.</div>
       <div class="row">
         <label class="field">Priority <input type="number" id="priority" min="0" step="1" placeholder="none (0 first)"></label>
         <label class="field">Model <input type="text" id="model" placeholder="default"></label>
@@ -1244,6 +1256,19 @@ body.typing :is(header, .tabbar, #savers) { display: none; }
   <form class="new" id="procForm" novalidate>
     <div class="err" id="procError" role="alert" hidden></div>
     <div id="procFields"></div>
+  </form>
+</dialog>
+<dialog id="scenDlg" aria-labelledby="scenHeading">
+  <div class="head"><b id="scenHeading">Hidden scenarios</b><div class="spacer"></div><div class="dlg-actions"><button type="button" id="scenClose">Close</button><button type="button" id="scenDrop">Discard proposed</button><button type="button" id="scenPropose">Write some for me</button><button class="primary" type="submit" form="scenForm" id="scenSave">Save</button></div></div>
+  <form class="new" id="scenForm">
+    <div class="err" id="scenError" role="alert" hidden></div>
+    <div><b id="scenTask"></b></div>
+    <div class="small">Examples of what the finished program must do. The agent that does the task never sees them; another one then tries them on the real program.</div>
+    <div class="doubt" id="scenNew" hidden></div>
+    <label class="field">One per line
+      <textarea id="scenList" rows="6" placeholder="With no orders, the export has only the header line"></textarea>
+    </label>
+    <div id="scenReport"></div>
   </form>
 </dialog>
 <dialog id="refineDlg" aria-labelledby="refineHeading">
@@ -1787,6 +1812,7 @@ const MENU = {
   resolve: ["Close as not needed", "Already solved or not needed: nothing to do"],
   backlog: ["Unqueue", "Move it back to the backlog"],
   refine: ["Improve", "An agent proposes a clearer text with acceptance criteria"],
+  scenarios: ["Scenarios", "Examples the finished program is tried with; the agent never sees them"],
   split: ["Split", "An agent breaks it into subtasks"],
   plan: ["Plan this", "A chat agent writes a plan for it"],
   "execution-local": ["Run on this computer", "For tasks that need its programs, hardware or files"],
@@ -1805,6 +1831,7 @@ function actionsFor(t, waits) {
   if (t.waiting_kind === "question") main.push(b("answer", "Answer", "Answer what the agent asked; the task then goes on."));
   if (t.waiting_kind === "approval") main.push(b("approve", "Look and decide", "See what is ready: approve it or send it back."));
   if (proposalOf(t)) main.push(b("proposal", "Review", "See the improved text: edit it, use it or discard it."));
+  if (t.scenarios?.proposed && !t.writing_scenarios) main.push(b("scenarios", "Review scenarios", "See the proposed scenarios: edit them, use them or discard them."));
   if (t.waiting_kind === "blocked") main.push(b("retry-dependency", "Retry dependency", `Retry ${(t.blocked_by || []).join(", ")}, each the way that fits its failure.`));
   if (t.status === "backlog") { if (blocked) more.push("ready"); else main.push(b("ready", "Queue", "Queue it: an agent starts when a slot is free.")); }
   if (t.status === "ready") (asksYou(t) ? more : main).push(asksYou(t) ? "backlog" : b("backlog", "Unqueue", "Move it back to the backlog."));
@@ -1825,7 +1852,8 @@ function actionsFor(t, waits) {
   if (t.status !== "running" && log) main.push(log);
   if (t.status === "failed") more.push("cancel");
   if (["failed","cancelled","backlog","ready"].includes(t.status)) more.push("resolve");
-  if (["backlog","ready","failed"].includes(t.status) && !t.progress && !t.improving) more.push("refine", "split");
+  if (["backlog","ready","failed"].includes(t.status) && !t.progress && !t.improving && !t.writing_scenarios) more.push("refine", "split");
+  if ((EDITABLE.includes(t.status) || t.scenarios?.count) && !t.progress && !t.scenarios?.proposed) more.push("scenarios");
   if (["backlog","ready","failed"].includes(t.status)) more.push("plan");
   if (["backlog","ready","failed","cancelled","no_change"].includes(t.status) && !t.progress) {
     more.push(...["local", "cloud", "auto"].filter(x => x !== (t.execution || "auto")).map(x => `execution-${x}`));
@@ -1948,7 +1976,7 @@ const EDITABLE = ["backlog","ready","running","failed","cancelled"]; // the serv
 function proposalOf(t) { return ["backlog","ready","failed"].includes(t.status) && !t.improving && t.recovery?.proposal || null; }
 const isStale = (t, p) => p.old_title !== t.title || p.old_description !== t.description;
 const asksYou = (t) => t.waiting_kind === "question" || t.waiting_kind === "approval";
-const needsYou = (t) => asksYou(t) || !!proposalOf(t);
+const needsYou = (t) => asksYou(t) || !!proposalOf(t) || !!t.scenarios?.proposed;
 function stateOf(t) { return t.derived_status || t.status; }
 // "blocked" has no filter of its own: it counts and is filtered as failed.
 function filterState(t) { return stateOf(t) === "blocked" ? "failed" : stateOf(t); }
@@ -2074,6 +2102,7 @@ function taskFacts(t) {
   return `<dl class="facts">` + (t.description ? `<dd class="full">${esc(t.description)}</dd>` : "") +
     (f?.output ? `<dt>Last lines of the failing check</dt><dd><pre class="failout" tabindex="0">${esc(f.output)}</pre></dd>` : "") +
     flowFacts(t) +
+    fact("Scenarios", t.scenarios?.count ? `${triedText(t.scenarios)} <button type="button" class="link" data-act="scenarios" data-id="${t.id}">See them</button>` : "") +
     fact("Answered", (t.recovery?.questions || []).filter(q => q.answer).map(q => `${esc(q.question)}<br><b>${esc(q.answer)}</b>`).join("<br>")) +
     fact("Judge", judgement?.verdict ? esc(`${JUDGED[judgement.verdict]}${judgement.reason ? `: ${judgement.reason}` : ""}`) : "") +
     fact("Tests", judgement?.tests?.length ? judgement.tests.map(esc).join("<br>") : "") +
@@ -2103,7 +2132,9 @@ function taskRow(t, tree) {
   const proposal = proposalOf(t);
   const improved = t.improving ? `<div class="small waiting">An agent is improving its text…</div>` : proposal ? `<div class="asks"><b>Improved text ${isStale(t, proposal) ? "from before your edit" : "to review"}:</b> ${esc(proposal.title)}</div>`
     : t.recovery?.refine_error ? `<div class="note">Its text could not be improved: ${esc(t.recovery.refine_error)}</div>` : "";
-  const held = t.waiting_reason && !asks && !["improving", "proposal"].includes(t.waiting_kind) ? `<div class="small waiting">${t.waiting_kind === "blocked" ? "" : "waiting: "}${esc(t.waiting_reason)}</div>` : "";
+  const scenarios = t.writing_scenarios ? `<div class="small waiting">An agent is writing scenarios…</div>` : t.scenarios?.proposed ? `<div class="asks"><b>${t.scenarios.proposed} hidden scenario${t.scenarios.proposed === 1 ? "" : "s"} to review</b></div>`
+    : t.scenarios?.error ? `<div class="note">No scenarios could be written: ${esc(t.scenarios.error)}</div>` : "";
+  const held = t.waiting_reason && !asks && !["improving", "proposal", "scenarios"].includes(t.waiting_kind) ? `<div class="small waiting">${t.waiting_kind === "blocked" ? "" : "waiting: "}${esc(t.waiting_reason)}</div>` : "";
   const fix = t.recovery?.fix, open = factsOpen.has(t.id);
   const waits = tree.waits.length ? `<div class="waits small">waits for ${tree.waits.map(id => {
     const d = tree.byId.get(id);
@@ -2114,7 +2145,7 @@ function taskRow(t, tree) {
   return `<tr class="is-${state === "approval" ? "question" : state}${tree.depth ? " nested" : ""}"${tree.depth ? ` style="--depth:${Math.min(tree.depth, 4)}"` : ""}>
     <td class="post"><span class="sig" aria-hidden="true"></span></td>
     <td class="main"><div class="tree"><div class="state">${statusChip(state, false, `task-${t.id}-status`, state === "failed" && t.last_error ? `Last error: ${t.last_error.slice(0, 400)}${t.last_error.length > 400 ? "…" : ""}` : "")}${t.priority != null ? `<span class="chip"${tip("priority", `task-${t.id}-priority`)}>P${t.priority}</span>` : ""}${t.repair && ["ready","running"].includes(state) ? `<span class="chip"${tip("repair", `task-${t.id}-repair`)}>repair</span>` : ""}${fix && ["ready","running"].includes(state) ? `<span class="chip"${tip("fix", `task-${t.id}-fix`, fix.check ? `Failing combined: ${fix.check}` : fix.instruction)}>fix</span>` : ""}${t.cancel_requested ? `<span${tip("cancelling", `task-${t.id}-cancelling`)}>cancelling…</span>` : ""}<span>${ago(t.updated_at)}</span>${t.cost_usd > 0 ? `<span>${money(t.cost_usd)}</span>` : ""}<button type="button" class="more" data-facts="${t.id}" aria-expanded="${open}" aria-label="Details of ${esc(t.title)}">Details</button></div>
-    <div class="title">${esc(t.title)}</div>${why}${improved}${doubts(t)}${delicate(t)}${stepsNow(t)}${held}${waits}${ticket ? `<div class="sub">${ticket}</div>` : ""}${epic}${open ? taskFacts(t) : ""}</div></td>
+    <div class="title">${esc(t.title)}</div>${why}${improved}${scenarios}${doubts(t)}${delicate(t)}${stepsNow(t)}${held}${waits}${ticket ? `<div class="sub">${ticket}</div>` : ""}${epic}${open ? taskFacts(t) : ""}</div></td>
     <td class="act"><div class="actions">${actionsFor(t, tree.waits)}</div></td></tr>`;
 }
 
@@ -4966,6 +4997,7 @@ document.addEventListener("click", (ev) => {
     else if (el.dataset.act === "approve") openApproval(el.dataset.id);
     else if (el.dataset.act === "proposal") openProposal(el.dataset.id);
     else if (el.dataset.act === "refine") refine(el.dataset.id);
+    else if (el.dataset.act === "scenarios") openScenarios(el.dataset.id);
     else if (el.dataset.act === "resolve") {
       const reason = prompt("Close as not needed. Why does this task need no change? (kept with the task and sent to its ticket)", "already solved");
       if (reason !== null) act(el.dataset.id, "resolve", { reason });
@@ -5421,7 +5453,7 @@ $("diffFiles").addEventListener("keydown", (ev) => {
   row.tabIndex = -1; next.tabIndex = 0; next.focus();
 });
 // ---------------------------------------------------------------- processes
-const STEP_KINDS = { plan: "Plan", work: "Work", check: "Checks", review: "Review", approval: "Your approval" };
+const STEP_KINDS = { plan: "Plan", work: "Work", check: "Checks", review: "Review", scenarios: "Scenarios", approval: "Your approval" };
 const STEP_STATES = { running: "running", passed: "passed", rejected: "turned it down", noted: "found something", skipped: "could not run", failed: "could not run", waiting: "waits for you" };
 const focusName = (id) => settings?.process_focuses?.find(f => f.id === id)?.label || id;
 // The steps in rows: each one below all those it comes after.
@@ -5459,7 +5491,16 @@ function flowGraph(steps, name, node = () => ({}), small = true) {
   return `<div class="flow${small ? " small-flow" : ""}"><ol aria-label="${esc(name)}" style="--rows:${rows.length};--cols:${cols}"><svg viewBox="0 0 100 ${rows.length * h}" preserveAspectRatio="none" aria-hidden="true">${lines.join("")}</svg>${items.join("")}</ol></div>`;
 }
 const processes = () => snap.status?.processes || [];
-const processOf = (t) => t.process_used && processes().find(p => p.name === t.process_used);
+// The process of a task. Its scenarios are tried even if no step is there for them.
+function processOf(t) {
+  const p = t.process_used && processes().find(p => p.name === t.process_used);
+  if (!t.scenarios?.count || t.process_used && !p) return p;
+  const step = p ? p.step : [{ id: "work", kind: "work" }];
+  if (step.some(s => s.kind === "scenarios")) return p;
+  let id = "scenarios";
+  while (step.some(s => s.id.toLowerCase() === id)) id += "-";
+  return { ...(p || { name: "standard" }), step: [...step, { id, kind: "scenarios", after: [step.find(s => s.kind === "work").id] }] };
+}
 // The state of a step of a task's process; none until its turn comes.
 function stepState(t, s) {
   const flow = t.recovery?.flow, of = flow?.steps?.[s.id];
@@ -5554,22 +5595,24 @@ function renderDrawing() {
   const text = (name, label, value, hint = "") => `<label class="field">${label} <textarea name="${name}" rows="3" placeholder="${esc(hint)}">${esc(value ?? "")}</textarea></label>`;
   const check = (name, label, on) => `<label class="small"><input type="checkbox" name="${name}"${on ? " checked" : ""}> ${label}</label>`;
   const providers = (empty) => [["", empty], ...options["agent.provider"].filter(x => x !== "custom").map(x => [x, x])];
-  const later = s ? stepsAfter(s.id) : new Set(), agent = s && ["plan", "review"].includes(s.kind);
+  const later = s ? stepsAfter(s.id) : new Set(), agent = s && ["plan", "review", "scenarios"].includes(s.kind);
   const step = !s ? "" : `<fieldset id="procStep"><legend>${STEP_KINDS[s.kind]}: ${esc(s.id)}</legend>` +
     input("s.id", "Name", s.id, `maxlength="24"`) +
     (s.kind === "work" ? `<div class="small">The agent does the task here and the project's own checks run. Its settings are those of the process, below.</div>` : "") +
     (s.kind === "review" ? select("s.focus", "Looks at", s.focus, drawing.focuses.map(f => [f.id, f.label])) : "") +
+    (s.kind === "scenarios" ? `<div class="small">An agent tries the task's hidden scenarios on the finished program, in a copy that is thrown away. Tasks without any skip this.</div>` +
+      input("s.start", "Command that starts the program", s.start, `placeholder="optional: npm ci && npm run dev -- --port $PORT"`) + input("s.url", "Where it answers", s.url, `placeholder="http://127.0.0.1:$PORT"`) : "") +
     (s.kind === "check" ? text("s.commands", "Commands, one per line", (s.commands || []).join("\n"), "npm run lint") : "") +
     (agent || s.kind === "approval" ? text("s.prompt", s.kind === "approval" ? "What to ask you" : "Instructions", s.prompt, s.kind === "approval" ? "Approve this work?" : s.focus === "custom" ? "What to look at" : "Optional") : "") +
     (agent ? `<div class="row">${select("s.provider", "Agent", s.provider, providers("As the work"))}${input("s.model", "Model", s.model, `placeholder="mid-tier"`)}${number("s.max_budget_usd", "Budget (USD, 0 = none)", s.max_budget_usd ?? 0.3)}</div>` : "") +
-    (["review", "check"].includes(s.kind) ? check("s.blocks", "Send the work back when it fails (otherwise only note it)", s.blocks !== false) : "") +
+    (["review", "check", "scenarios"].includes(s.kind) ? check("s.blocks", "Send the work back when it fails (otherwise only note it)", s.blocks !== false) : "") +
     `<div class="field" role="group" aria-label="Runs after"><span>Runs after</span><div class="after">${p.step.filter(x => x.id !== s.id && !later.has(x.id)).map(x =>
       `<label class="small"><input type="checkbox" name="s.after" value="${esc(x.id)}"${(s.after || []).includes(x.id) ? " checked" : ""}> ${esc(x.id)}</label>`).join("") || `<span class="small">nothing: it starts the process</span>`}</div></div>` +
     (s.kind === "work" ? "" : `<div><button type="button" data-proc="remove">Remove this step</button></div>`) + `</fieldset>`;
   const add = (kind, label) => `<button type="button" data-addstep="${kind}">${label}</button>`;
   render("procFields", `<div style="display:grid;gap:12px;grid-template-columns:minmax(0,1fr)">` +
     flowGraph(p.step, "Steps", x => ({ attrs: `data-step="${esc(x.id)}" aria-pressed="${x.id === drawing.step}"` }), false) +
-    `<div class="add-steps" role="group" aria-label="Add a step"><span class="small">Add:</span>${add("review", "Review")}${add("check", "Checks")}${add("plan", "Plan")}${add("before", "Approve the plan")}${add("after", "Approve the work")}</div>` +
+    `<div class="add-steps" role="group" aria-label="Add a step"><span class="small">Add:</span>${add("review", "Review")}${add("scenarios", "Scenarios")}${add("check", "Checks")}${add("plan", "Plan")}${add("before", "Approve the plan")}${add("after", "Approve the work")}</div>` +
     step + `<fieldset><legend>Settings of the process</legend>` + input("name", "Name", p.name, `maxlength="40"`) + input("description", "Description", p.description) +
     input("labels", "Used by tasks with these labels", (p.labels || []).join(", "), `placeholder="comma separated"`) + check("default", "Use it for every other task too", p.default) +
     `<div class="row">${select("provider", "Agent", p.provider, providers("As the project"))}${input("model", "Model", p.model, `placeholder="as the project"`)}${select("permissions", "Permissions", p.permissions, [["", "As the project"], ...options["agent.permissions"].map(x => [x, x])])}</div>` +
@@ -5610,7 +5653,7 @@ function addStep(what) {
   const base = { before: "plan-ok", after: "result-ok" }[what] || what;
   let id = base;
   for (let n = 2; p.step.some(s => s.id === id); n++) id = `${base}-${n}`;
-  const s = { id, kind, after: [], max_budget_usd: 0.3, blocks: true };
+  const s = { id, kind, after: [], max_budget_usd: kind === "scenarios" ? 1 : 0.3, blocks: true };
   if (kind === "review") s.focus = drawing.focuses.map(f => f.id).find(f => f !== "custom" && !p.step.some(x => x.focus === f)) || "acceptance";
   const done = stepsAfter(work.id);
   if (kind === "plan" || what === "before") {
@@ -5671,6 +5714,83 @@ $("procForm").addEventListener("input", (ev) => { if (drawing?.p && ev.target.na
 $("procForm").addEventListener("change", (ev) => { if (!drawing?.p || !ev.target.name) return; procError(""); if (readDrawing(ev.target)) renderDrawing(); });
 $("procClose").onclick = closeProcess;
 $("procDlg").addEventListener("cancel", (ev) => { ev.preventDefault(); closeProcess(); });
+// ---------------------------------------------------------------- hidden scenarios
+const OUTCOMES = { passed: "Passed", failed: "Failed", untried: "Could not be tried" };
+function triedText(s) {
+  const r = s.tried, counts = r ? [["passed", r.passed], ["failed", r.failed], ["could not be tried", r.untried]].filter(x => x[1]).map(x => `${x[1]} ${x[0]}`).join(", ") : "not tried yet";
+  return `${s.count}: ${counts}`;
+}
+// The task whose scenarios are shown: { id, text (as opened), proposed, urls (of its pictures) }.
+let scen = null;
+const scenPath = () => `/api/tasks/${scen.id}/scenarios`;
+const scenText = () => cleanList($("scenList").value.split("\n"));
+function scenError(message) { $("scenError").textContent = message; $("scenError").hidden = !message; if (message) $("scenError").scrollIntoView({ block: "nearest" }); }
+async function openScenarios(id) {
+  const t = allTasks?.find(x => x.id === id);
+  if (!t) return;
+  try {
+    const s = await api(`/api/tasks/${id}/scenarios`);
+    const editable = EDITABLE.includes(t.status) && !t.progress && !s.writing, n = s.proposed.length;
+    scen = { id, text: [...s.list, ...s.proposed].join("\n"), proposed: n, urls: [] };
+    $("scenTask").textContent = t.title;
+    $("scenList").value = scen.text;
+    $("scenList").readOnly = !editable;
+    $("scenNew").hidden = !n && !s.writing;
+    $("scenNew").textContent = s.writing ? "An agent is writing some. You can change them when it is done." : `${n === 1 ? "The last one was" : `The last ${n} were`} proposed by an agent. Change or delete what is not right: nothing is used until you save.`;
+    $("scenDrop").hidden = !n;
+    $("scenPropose").hidden = !!n || !editable || !["backlog","ready","failed"].includes(t.status);
+    $("scenSave").hidden = !editable;
+    $("scenSave").textContent = n ? "Use these" : "Save";
+    scenError("");
+    renderTried(s.report);
+    showDialog($("scenDlg"));
+  } catch (e) { showError(e); }
+}
+function renderTried(r) {
+  const shots = (images) => images.length ? `<div class="shots">${images.map(i => `<img alt="" hidden id="shot-${esc(i)}">`).join("")}</div>` : "";
+  $("scenReport").innerHTML = !r ? "" : `<h3>Latest try</h3><div class="small">${ago(r.at)}, on ${esc(r.head.slice(0, 10))}</div>` + r.results.map(x =>
+    `<div class="tried"><div><b class="${esc(x.outcome)}">${OUTCOMES[x.outcome] || ""}</b> ${esc(x.scenario)}</div>${x.evidence ? `<pre tabindex="0" aria-label="What was seen">${esc(x.evidence)}</pre>` : ""}${shots(x.images)}</div>`).join("") +
+    (r.images.length ? `<div class="tried"><b>Other pictures</b>${shots(r.images)}</div>` : "");
+  for (const x of r?.results || []) for (const i of x.images) loadShot(scen, i, `Screenshot: ${x.scenario}`);
+  for (const i of r?.images || []) loadShot(scen, i, "Screenshot");
+}
+// Pictures need the token, which an address cannot carry.
+async function loadShot(of, name, alt) {
+  const headers = { Authorization: "Bearer " + token(), ...(project ? { "X-ForgeTrain-Project": project } : {}) };
+  try {
+    const r = await fetch(`/api/tasks/${of.id}/scenarios/images/${encodeURIComponent(name)}`, { headers, signal: AbortSignal.timeout(TIMEOUT_MS) });
+    const blob = r.ok && await r.blob(), img = $(`shot-${name}`);
+    if (!blob || !img || scen !== of) return;
+    of.urls.push(img.src = URL.createObjectURL(blob));
+    img.alt = alt; img.hidden = false;
+  } catch {} // the rest of the result still tells
+}
+async function changeScenarios(change) {
+  const buttons = [$("scenSave"), $("scenDrop"), $("scenPropose")];
+  scenError("");
+  for (const b of buttons) b.disabled = true;
+  try {
+    await change();
+    scen.text = $("scenList").value;
+    $("scenDlg").close();
+    await refresh();
+  } catch (e) { scenError(e.message); }
+  finally { for (const b of buttons) b.disabled = false; }
+}
+const saveScenarios = () => api(scenPath(), { method: "POST", body: JSON.stringify({ list: scenText() }) });
+$("scenForm").addEventListener("submit", (ev) => { ev.preventDefault(); changeScenarios(saveScenarios); });
+$("scenDrop").onclick = () => changeScenarios(() => api(`${scenPath()}/discard`, { method: "POST", body: "{}" }));
+$("scenPropose").onclick = () => changeScenarios(async () => {
+  if ($("scenList").value !== scen.text) await saveScenarios();
+  await api(`${scenPath()}/propose`, { method: "POST", body: "{}" });
+});
+function closeScenarios() {
+  if (scen && $("scenList").value !== scen.text && !confirm("Discard your changes to these scenarios?")) return;
+  $("scenDlg").close();
+}
+$("scenClose").onclick = closeScenarios;
+$("scenDlg").addEventListener("cancel", (ev) => { ev.preventDefault(); closeScenarios(); });
+$("scenDlg").addEventListener("close", () => { for (const u of scen?.urls || []) URL.revokeObjectURL(u); scen = null; $("scenReport").innerHTML = ""; });
 // ---------------------------------------------------------------- the improved text of a task
 let reviewing = null;
 function openProposal(id) {
@@ -5784,7 +5904,7 @@ function showDialog(dialog) {
   dialog.showModal();
   try { history.pushState(null, "", location.href); backDialogs.push(dialog); } catch {}
 }
-for (const id of ["logDlg", "editDlg", "newDlg", "legendDlg", "answerDlg", "approveDlg", "refineDlg", "rulesDlg", "procDlg", "diffDlg"]) $(id).addEventListener("close", () => {
+for (const id of ["logDlg", "editDlg", "newDlg", "legendDlg", "answerDlg", "approveDlg", "refineDlg", "rulesDlg", "procDlg", "diffDlg", "scenDlg"]) $(id).addEventListener("close", () => {
   const at = backDialogs.lastIndexOf($(id));
   if (at < 0) return;
   backDialogs.splice(at, 1);
@@ -5795,7 +5915,7 @@ window.addEventListener("popstate", () => {
   if (ownBacks) { ownBacks--; return; }
   const dialog = backDialogs.pop();
   if (!dialog) return;
-  if (dialog.id === "editDlg") closeEdit(); else if (dialog.id === "procDlg") closeProcess(); else dialog.close();
+  if (dialog.id === "editDlg") closeEdit(); else if (dialog.id === "procDlg") closeProcess(); else if (dialog.id === "scenDlg") closeScenarios(); else dialog.close();
   // Its unsaved changes were kept.
   if (dialog.open) { backDialogs.push(dialog); history.pushState(null, "", location.href); }
 });
@@ -5913,13 +6033,15 @@ $("newTask").addEventListener("submit", async (ev) => {
     if ($("execution").value) body.execution = $("execution").value;
     const dependsOn = $("dependsOn").value.split(/[\s,]+/).filter(Boolean);
     if (dependsOn.length) body.depends_on = dependsOn;
+    const scenarios = cleanList($("newScenarios").value.split("\n"));
+    if (scenarios.length) body.scenarios = scenarios;
     const added = await api("/api/tasks", { method: "POST", body: JSON.stringify(body) });
     // The comments it was written from are now a task.
     if (followUp && body.description?.includes(`task ${followUp.split(":").pop()} `)) storeDraft(followUp, null);
     followUp = null;
     if ($("improve").checked) refine(added.id);
     showSuccess($("improve").checked ? `Task ${added.id} added to the backlog. Its improved text will show on it.` : `Task ${added.id} added.`);
-    for (const id of ["title", "desc", "priority", "model", "budget", "labels", "parent", "process", "execution", "dependsOn"]) $(id).value = "";
+    for (const id of ["title", "desc", "priority", "model", "budget", "labels", "parent", "process", "execution", "dependsOn", "newScenarios"]) $(id).value = "";
     $("newDlg").close();
     refresh();
   } catch (e) { newError(e.message); }

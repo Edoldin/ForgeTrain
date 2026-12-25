@@ -30,7 +30,7 @@ pub fn state_label(details: &str) -> String {
 }
 
 /// Statuses in which a task's title and description can be edited.
-const EDITABLE: &[&str] = &["backlog", "ready", "running", "failed", "cancelled"];
+pub const EDITABLE: &[&str] = &["backlog", "ready", "running", "failed", "cancelled"];
 
 /// The answer of an approval that was given.
 pub const APPROVED: &str = "approved";
@@ -787,6 +787,7 @@ impl Store {
                 id TEXT PRIMARY KEY, text TEXT NOT NULL, status TEXT NOT NULL, why TEXT NOT NULL DEFAULT '',
                 task_id TEXT, seen INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL);",
         )?;
+        crate::scenarios::migrate(&c)?;
         Ok(())
     }
 
@@ -951,7 +952,7 @@ impl Store {
     pub fn split_lock(&self, id: &str) -> Result<File> {
         let f = File::options().create(true).truncate(false).write(true).open(self.split_lock_path(id))?;
         if f.try_lock().is_err() {
-            bail!("task {id} is already being split or improved");
+            bail!("an agent is already working on the text or the scenarios of task {id}");
         }
         Ok(f)
     }
@@ -968,6 +969,22 @@ impl Store {
         // Only somebody looking at it can hold it now, for an instant.
         f.lock()?;
         Ok([f, split])
+    }
+
+    fn scenarios_lock_path(&self, id: &str) -> PathBuf {
+        self.path.with_file_name(format!("scenarios-{id}.lock"))
+    }
+
+    /// As [`Store::refine_lock`], to have scenarios written for the task.
+    pub fn scenarios_lock(&self, id: &str) -> Result<[File; 2]> {
+        let split = self.split_lock(id)?;
+        let f = File::options().create(true).truncate(false).write(true).open(self.scenarios_lock_path(id))?;
+        f.lock()?;
+        Ok([f, split])
+    }
+
+    pub fn is_writing_scenarios(&self, id: &str) -> bool {
+        File::open(self.scenarios_lock_path(id)).is_ok_and(|f| f.try_lock_shared().is_err())
     }
 
     pub fn is_refining(&self, id: &str) -> bool {
@@ -1022,16 +1039,18 @@ impl Store {
     }
 
     /// Ready tasks an agent may start now, in queue order: epics are never run, and tasks wait for
-    /// their dependencies and for the user: an answer, or a decision on their improved text.
+    /// their dependencies and for the user: an answer, or a decision on their improved text or scenarios.
     pub fn runnable(&self) -> Result<Vec<Task>> {
         let ready = self.tasks(Some("ready"))?;
         if ready.is_empty() {
             return Ok(ready);
         }
         let mut graph = load_graph(&self.conn()?)?;
+        let scenarios = self.all_scenarios()?;
         Ok(ready
             .into_iter()
             .filter(|t| t.recovery.open_question().is_none() && t.open_proposal().is_none())
+            .filter(|t| scenarios.get(&t.id).is_none_or(|s| s.proposed.is_empty()))
             .filter(|t| !graph.is_container(&t.id) && graph.dependencies_satisfied(&t.id) && !self.is_splitting(&t.id))
             .collect())
     }
@@ -1250,6 +1269,9 @@ impl Store {
         }
         if !matches!(to, "ready" | "backlog") && (t.recovery.proposal.is_some() || t.recovery.refine_error.is_some()) {
             self.drop_proposal(&t.id)?;
+        }
+        if !matches!(to, "ready" | "backlog") {
+            self.discard_scenarios(&t.id)?;
         }
         self.event(Some(&t.id), None, "state", &detail)?;
         self.enqueue_report(&t.id, to)?;
@@ -1483,6 +1505,9 @@ impl Store {
     pub fn claim(&self, id: &str) -> Result<bool> {
         let t = self.task(id)?;
         if self.is_splitting(id) || t.recovery.open_question().is_some() || t.open_proposal().is_some() {
+            return Ok(false);
+        }
+        if !self.scenarios(&t.id)?.proposed.is_empty() {
             return Ok(false);
         }
         let stamp = now();

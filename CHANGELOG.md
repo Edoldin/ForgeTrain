@@ -38,6 +38,9 @@ configuration keys but existing `ForgeTrain.toml` files keep working.
 - **Read and comment on the changes** (*Changes* on a task, or before you approve or land it): see what a task changed file
   by file, also on a phone, tap lines to comment on them and send it all to the agent, which corrects the work before it
   is checked and judged again. Also `forgetrain task diff` and `forgetrain task fix`.
+- **Hidden scenarios**: examples of what the finished program must do, which the agent doing the task never sees. Another
+  agent tries them on the real program and shows what it saw; what fails goes back to be corrected. Write them, or accept
+  those an agent proposes (*Scenarios* on the task, `forgetrain task scenarios`). Without any, nothing changes.
 - Tasks that need attention are listed first by default. Stopping a running agent asks first, and landing names
   the tasks it lands.
 - Fixed: the *Add task* row covered the title while typing on a phone, and the chat had almost no room in

@@ -192,7 +192,7 @@ You choose what is notified: [questions from an agent](#questions-from-the-agent
 [pull requests](#following-pull-requests) that wait for you (a comment, or it gave up fixing), failures (a task, or a train that cannot land), work that the
 [judge](#judging-finished-work) finds lacking, work ready to land or a pull
 request ready to merge, pauses (budget, usage limits, too much waiting to land) and, off by default, landed
-work and [improved texts](#improving-a-request-first) to review. What happens at the same time arrives as one notification, and a lasting pause is notified once.
+work and [improved texts](#improving-a-request-first) or [scenarios](#hidden-scenarios) to review. What happens at the same time arrives as one notification, and a lasting pause is notified once.
 Tapping one opens the task or project in the dashboard, if the phone can reach it (see
 [remote access](#remote-access)).
 
@@ -915,7 +915,7 @@ output is in `.forgetrain/logs/judge-<id>.log`.
 ### Processes
 
 A **process** is your own way to get a task done, drawn as a graph of steps. Steps that do not depend on each other run
-at the same time. Draw one in *Settings > Processes* (three templates to start from), or write it:
+at the same time. Draw one in *Settings > Processes* (four templates to start from), or write it:
 
 ```toml
 [[agent.process]]
@@ -959,11 +959,13 @@ after = ["work"]
 | `plan` | Before the work: a read-only agent writes a plan, which the work follows. |
 | `check` | After the work: more `commands`, besides the task checks. |
 | `review` | After the work: a read-only agent looks at one thing, its `focus`: `acceptance` (was the task done?), `security`, `tests`, `quality`, `performance` or `custom` (your `prompt`). |
+| `scenarios` | After the work: an agent tries the task's [hidden scenarios](#hidden-scenarios) on the program. Tasks without any skip it. |
 | `approval` | Waits for you, before the work (the plan) or after it (the result). |
 
-Plans and reviews take `prompt`, `provider`, `model` (empty: the mid-tier one) and `max_budget_usd` (0.30 by default).
+Plans, reviews and scenarios take `prompt`, `provider`, `model` (empty: the mid-tier one) and `max_budget_usd` (0.30 by
+default; trying scenarios needs more, the dashboard sets 1.00). Scenarios also take `start` and `url`.
 
-- **What is turned down** by checks and reviews goes back to the agent together, as a [targeted fix](#reviews), and all of
+- **What is turned down** by checks, reviews and scenarios goes back to the agent together, as a [targeted fix](#reviews), and all of
   them look at the new work. After `max_fixes` the task fails with its work kept. `blocks = false` only notes it.
 - **Approvals** wait as a question does: the task shows *Needs your approval*, your phone is notified and other tasks go
   on. Approve, or send it back saying what to change (`forgetrain task approve <id>`, `forgetrain task send-back <id>
@@ -977,6 +979,60 @@ Plans and reviews take `prompt`, `provider`, `model` (empty: the mid-tier one) a
 
 `forgetrain processes` lists them. Each step has a log, `.forgetrain/logs/step-<step>-<id>.log` (`plan-<step>-<id>.log` for
 plans).
+
+### Hidden scenarios
+
+An agent that knows how it will be tested can write just what the test wants. **Scenarios** are concrete examples of what
+the finished program must do ("With no orders, the export has only the header line") that the agent doing the task never
+gets. Once the work is done, another agent tries each one on the real program and says whether it passed, failed or could
+not be tried, with what it did and saw.
+
+Write them on the task (*More > Scenarios*, *More options* when adding one, or
+`forgetrain task add "..." --scenario "..." --scenario "..."`), one per line, or press *Write some for me*
+(`forgetrain task scenarios <id> --propose`): a read-only agent proposes some, and nothing is used until you accept them,
+changed or not. A queued task waits for that decision. Results and pictures are in the same place, linked from the task's
+*Details*.
+
+There is nothing to turn on: **a task with scenarios has them tried**. If its [process](#processes) has no step of kind
+`scenarios`, or it has no process, that happens beside the reviews or after the judge, with the mid-tier model and at most
+$1.00 a time. A step of your own says when, with which agent, and how to start the program (the template *tried* has one):
+
+```toml
+[[agent.process.step]]
+id = "scenarios"
+kind = "scenarios"
+after = ["work"]
+max_budget_usd = 1.0
+start = "npm ci && npm run dev -- --port $PORT"   # optional; must stay in the foreground
+url = "http://127.0.0.1:$PORT"                    # where it then answers (this is the default)
+prompt = "Log in as demo / demo."                 # optional
+```
+
+- **What fails** sends the work back like a review: the agent is told how the program misbehaves, in other words than the
+  scenario's. With some that could not be tried the work goes on and the task says so; with none tried the step fails.
+- **Where**: in a throwaway worktree of the finished commit, so what the agent changes there is lost. It is a fresh
+  checkout: `start` has to install what is not in git. The agent has the project's permissions, except that `edit` becomes
+  `auto`, since it must run commands; the [sandbox](#sandbox) applies to it and to the program as to any other run. Codex
+  blocks the network with `auto`, the local one too: use another agent for this step, or `full`.
+- **The program** gets a free port in the variable `PORT`, another one for each task, and up to 3 minutes to answer. It is
+  stopped with everything it started, as is what the agent leaves running in that worktree. A process that leaves both its
+  group and the worktree can escape this outside the Linux sandbox.
+  In the macOS sandbox the agent starts the program itself.
+- **A browser** is not needed, and ForgeTrain brings none. To have pages tried, give the agent one: for example install
+  Playwright and its Chromium on this computer and say so in `prompt`, or add a browser MCP server to the agent's own
+  configuration. Without one it tries what it can from the command line.
+- **Pictures** the agent saves in `scenario-images/` are kept in `.forgetrain/scenarios/<id>/`: at most 12 PNG, JPEG or
+  WebP files of 3 MB, those of the latest try. `forgetrain clean` removes those of closed tasks.
+- Up to 20 scenarios of 1000 characters. Changing them has them tried again if the work is not finished yet. An epic's
+  are not tried: give them to its subtasks. Repairs by trains are not tried again.
+
+**How hidden are they?** They are not in the agent's prompt, its fixes, its worktree, the task, its history, the MCP tools
+or the chats; those only show how many there are and how many passed. `forgetrain task scenarios` refuses to run inside an
+agent. But they are on this computer: in `.forgetrain` (the database, and the logs of these steps), in the sessions
+the agent CLI itself keeps in your home directory, and in the HTTP API. An
+agent that runs outside the sandbox with your permissions could read them there if it went looking. The
+[sandbox](#sandbox) hides `.forgetrain` and Claude Code's sessions, and does not run beside a server without a token. What the correcting agent reads was
+written by another agent: ForgeTrain removes literal quotes, not a paraphrase.
 
 ### Reviews
 
@@ -1092,6 +1148,7 @@ environment, push or session start), the task runs local with a `cloud_fallback`
 | `forgetrain task list [--status S] [--json]` | List tasks, subtasks indented under their epic |
 | `forgetrain task show ID` / `task log ID` | Details, dependencies, subtasks with progress, history / full log |
 | `forgetrain task ready\|backlog\|cancel ID` | Queue, unqueue, cancel (also stops a running agent, or closes a failed task) |
+| `forgetrain task scenarios ID [--set TEXT]... [--file FILE] [--clear \| --propose \| --accept \| --discard]` | Show, change or have written its [hidden scenarios](#hidden-scenarios), and how they went (`task add --scenario TEXT` sets them from the start) |
 | `forgetrain task refine ID [--accept [--replace] \| --discard]` | Have a read-only agent [propose a clearer text](#improving-a-request-first), then use it or not |
 | `forgetrain task answer ID TEXT` | Answer [what its agent asked](#questions-from-the-agent); the task goes on |
 | `forgetrain task resolve ID [--reason TEXT]` | Close as not needed: the task needs no change (already solved, obsolete) |
@@ -1386,6 +1443,9 @@ All endpoints are JSON. Send `Authorization: Bearer <token>` when a token is con
 | `GET /api/tasks/{id}`, `GET /api/tasks/{id}/log[?offset=N&step=ID]` | Details + events / log text (its last 256 KiB; with `step`, that of a step of its process). With `offset`, only what was written since that byte: continue from the `X-Log-Offset` header, and replace what you have when `X-Log-Reset` is `1` |
 | `POST /api/tasks/{id}/{ready\|backlog\|retry\|retry-keep-branch\|retry-fresh\|retry-dependency\|reintegrate\|cancel\|resolve\|edit\|budget\|answer\|approve\|send-back\|execution-local\|execution-cloud\|execution-auto}` | Actions; `retry` chooses by the failure (`retry-smart` is the same) and retries answer with `chosen`; `budget` takes `{max_budget_usd}`; `answer` takes `{answer, question?}` (with `question`, only if that is still what the agent asks); `edit` takes any of `{title, description, priority, model, max_budget_usd, labels, parent_id, depends_on}` (null clears `priority` and `parent_id`, `""` the model, `0` the budget), all applied or none. Failed, cancelled and no_change tasks listed by `GET /api/tasks` carry `retry`: `{action, reason, conflict, can_reintegrate}`, the suggested way to retry them |
 | `POST /api/tasks/bulk` `{action, ids}` | `retry-smart` or `reintegrate` for several tasks; `results` has `{id, ok, action, message}` for each |
+| `GET/POST /api/tasks/{id}/scenarios` | Its [hidden scenarios](#hidden-scenarios), proposed ones and latest results; `{list}` replaces them and settles a proposal. `POST /api/tasks` also takes `scenarios` |
+| `POST /api/tasks/{id}/scenarios/propose`, `.../discard` | Have some written in the background; drop them |
+| `GET /api/tasks/{id}/scenarios/images/{name}` | A picture of the latest try |
 | `POST /api/tasks/{id}/refine` | Improve its text in the background; the proposal shows as `recovery.proposal`. Then `refine-accept` `{title?, description?, replace?}` or `refine-discard` |
 | `POST /api/tasks/{id}/approve`, `POST /api/tasks/{id}/send-back` `{changes}` | Decide on what [its process](#processes) asks you to approve, or on its [delicate changes](#delicate-changes) |
 | `GET /api/tasks/{id}/diff[?path=FILE&old=OLD_PATH&lines=N]` | What the task changed since it started: its files (at most 1000 listed; `total` counts all), `head`, and `correction` `{how, why}`: what comments lead to now. With `path`, the lines of that file in `hunks` (1000 unless `lines` asks for more, at most 20000; `more` if cut) |

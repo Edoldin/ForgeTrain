@@ -25,7 +25,7 @@ pub const KINDS: &[(&str, &str, bool)] = &[
     ("ready", "Work is ready for you to land or merge", true),
     ("paused", "New runs are paused (budget, usage limits, too much waiting to land)", true),
     ("landed", "Work lands", false),
-    ("improved", "The improved text of a task waits for you", false),
+    ("improved", "The improved text or the proposed scenarios of a task wait for you", false),
 ];
 /// A pause is recorded again every half hour while it lasts, but notified once.
 const SAME_PAUSE: Duration = Duration::from_secs(45 * 60);
@@ -333,6 +333,14 @@ impl Watcher {
                         "memo",
                         Some(&t.id),
                     ));
+                }
+            }
+        }
+        if wants("improved") {
+            for e in events.iter().filter(|e| e.kind == "scenarios_proposed") {
+                let Some(t) = e.task_id.as_deref().and_then(|id| store.task(id).ok()) else { continue };
+                if store.scenarios(&t.id).is_ok_and(|s| !s.proposed.is_empty()) {
+                    self.push(message(s, name, "Scenarios to review".into(), t.title.clone(), 3, "memo", Some(&t.id)));
                 }
             }
         }

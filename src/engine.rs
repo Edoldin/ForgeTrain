@@ -31,6 +31,7 @@ mod flow;
 mod ops;
 mod pull;
 mod risk;
+mod scenarios;
 mod waiting;
 use flow::PutOff;
 use ops::MERGE_CONFLICT;
@@ -1827,7 +1828,7 @@ impl Engine {
             self.store.set_ran(id, cloud::LOCAL, "targeted fixes run on this machine")?;
             return self.merge_run(id, &fix.work, &branch, &ws, &log, Some(fix));
         }
-        let process = self.process_of(&task)?;
+        let process = self.steps_of(&task)?;
         if let Some(head) = self.work_in_review(&task, &branch)? {
             procs::log_line(&log, &format!("--- the work {} is done; going on with its reviews", short(&head)));
             return Ok(End::Completed(head));
@@ -2772,6 +2773,8 @@ impl Engine {
         };
         let checks = v.task_checks();
         let mut j = Judgement::default();
+        // Its steps already began on this work in an earlier run.
+        let known = r.flow.as_ref().is_some_and(|f| f.head.as_ref() == Some(&head));
         if v.test_guard {
             let mut all = checks.to_vec();
             all.extend_from_slice(v.train_checks());
@@ -2779,17 +2782,24 @@ impl Engine {
                 Ok(found) => j.tests = found,
                 Err(e) => procs::log_line(&log, &format!("--- could not look for weakened tests: {e:#}")),
             }
-            let known = r.flow.as_ref().is_some_and(|f| f.head.as_ref() == Some(&head));
             if !j.tests.is_empty() && !known {
                 record("tests_weakened", &j.tests.join("; "))?;
             }
         }
-        match self.process_of(&task) {
-            Ok(Some(p)) => return self.after_work(id, &p, head, &start, j),
-            Ok(None) => self.store.update_recovery(id, |r| r.flow = None)?,
+        let steps = match self.steps_of(&task) {
+            Ok(Some(p)) if p.name != crate::flow::STANDARD => return self.after_work(id, &p, head, &start, j),
+            Ok(None) => {
+                self.store.update_recovery(id, |r| r.flow = None)?;
+                None
+            }
+            Ok(some) => some,
             Err(e) => return Ok((Err(e), false)),
-        }
-        if v.judge != "off" {
+        };
+        // Only what follows the judge is left to do: its verdict stands.
+        let judged = r.judgement.clone().filter(|j| known && j.verdict.is_some());
+        if let Some(said) = judged {
+            j = Judgement { tests: j.tests, ..said };
+        } else if v.judge != "off" {
             let skip = match self.limits_for(&task).0.budget_usd {
                 Some(left) if left <= 0.0 => Some("the task's budget is exhausted".to_string()),
                 _ => self.daily_budget_reached()?,
@@ -2837,6 +2847,10 @@ impl Engine {
             return Ok((Ok(End::Cancelled), unmet));
         }
         if !unmet || v.judge != "enforce" {
+            if let Some(p) = steps {
+                let (end, lacking) = self.after_work(id, &p, head, &start, j)?;
+                return Ok((end, lacking || unmet));
+            }
             return Ok((Ok(End::Completed(head)), unmet));
         }
         // Kept as the task's work, so that the user can take it as it is (re-validate without an agent).
@@ -3047,7 +3061,9 @@ impl Engine {
             gitops::add_detached_worktree(&self.root, &ws, at).with_context(|| format!("creating {what} worktree"))?;
         }
         let log = self.log_path(&format!("{what}-{id}"));
-        let learn = self.cfg.agent.learn_rules && what != "refine" && !what.starts_with("plan-");
+        // It works on what the task says and not on its work.
+        let on_text = matches!(what, "refine" | "scenarios");
+        let learn = self.cfg.agent.learn_rules && !on_text && !what.starts_with("plan-");
         let prompt = &if learn { format!("{prompt}{}", self.store.rules_hint()?) } else { prompt.to_string() };
         let result = (|| {
             let prompt_file = state_dir(&self.root).join("logs").join(format!("{id}.{what}.prompt.md"));
@@ -3058,11 +3074,9 @@ impl Engine {
                 self.store.update_recovery(id, |r| r.reviews += 1)?;
             }
             let cfg = agent::read_only(cfg);
-            // Nothing runs while a task is improved: closing it changes its status at once.
-            let closed = || {
-                what == "refine"
-                    && self.store.task(id).is_ok_and(|t| !crate::refine::STATUSES.contains(&t.status.as_str()))
-            };
+            // The task does not run meanwhile: closing it changes its status at once.
+            let closed =
+                || on_text && self.store.task(id).is_ok_and(|t| !crate::refine::STATUSES.contains(&t.status.as_str()));
             let stop = || self.stopping() || self.store.cancel_requested(id) || closed();
             let run = match self.run_agent(&cfg, task, &ws, prompt, &prompt_file, &log, limits, None, &stop)? {
                 AgentRun::Deferred(why) | AgentRun::LimitHit(why) => return Err(PutOff(why).into()),
@@ -3532,6 +3546,10 @@ impl Engine {
                 gitops::remove_worktree(&self.root, Path::new(ws))?;
                 self.store.clear_workspace(&t.id)?;
                 n += 1;
+            }
+            let images = self.scenario_images(&t.id);
+            if matches!(t.status.as_str(), "merged" | "cancelled" | "no_change") && images.exists() {
+                std::fs::remove_dir_all(images)?;
             }
         }
         Ok(n)
