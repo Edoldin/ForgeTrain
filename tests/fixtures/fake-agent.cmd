@@ -8,6 +8,8 @@ findstr /c:"You are reviewing a failed ForgeTrain task" prompt-received.txt >NUL
 findstr /c:"You are judging the finished work" prompt-received.txt >NUL && goto judge
 findstr /c:"You are planning a ForgeTrain task" prompt-received.txt >NUL && goto plan
 findstr /c:"You are improving the text of a ForgeTrain task" prompt-received.txt >NUL && goto refine
+findstr /c:"You are writing scenarios for a ForgeTrain task" prompt-received.txt >NUL && goto scenarios
+findstr /c:"You are trying the finished work of a ForgeTrain task" prompt-received.txt >NUL && goto trying
 findstr /c:"You are repairing an integration failure" prompt-received.txt >NUL && goto integration
 findstr /c:"You are fixing a failed ForgeTrain task" prompt-received.txt >NUL && goto fix
 findstr /c:"You are resolving a merge conflict" prompt-received.txt >NUL && goto repair
@@ -68,6 +70,26 @@ echo model=%FORGETRAIN_MODEL% budget=%FORGETRAIN_BUDGET_USD%
 echo changed> README.md
 if not "%T:REFINE-MUTE=%"=="%T%" (echo {"type":"result","total_cost_usd":0.25,"is_error":false,"result":"I cannot say"}& exit /b 0)
 echo {"type":"result","total_cost_usd":0.25,"is_error":false,"result":"{\"title\": \"Export the orders as CSV\", \"description\": \"The orders cannot be exported. Add an export command.\", \"criteria\": [\"The first line is a header\", \"No orders: only the header\"], \"assumptions\": [\"Comma separated\"]}"}
+exit /b 0
+:scenarios
+rem A REFINE-MUTE task gets no usable answer.
+type prompt-received.txt
+del prompt-received.txt
+if not "%T:REFINE-MUTE=%"=="%T%" (echo {"type":"result","total_cost_usd":0.25,"is_error":false,"result":"I cannot say"}& exit /b 0)
+echo {"type":"result","total_cost_usd":0.25,"is_error":false,"result":"{\"scenarios\": [\"PROPOSED-ONE with no orders\", \"PROPOSED-TWO with a comma in a name\"]}"}
+exit /b 0
+:trying
+rem With JUDGE-LACKS the first scenario fails until a targeted fix adds fix.txt, and JUDGE-MUTE can try none.
+set "S="
+for /f "tokens=1,* delims= " %%a in ('findstr /b /c:"1. " prompt-received.txt') do if not defined S set "S=%%b"
+type prompt-received.txt
+del prompt-received.txt
+echo model=%FORGETRAIN_MODEL% budget=%FORGETRAIN_BUDGET_USD%
+echo changed> README.md
+set O=passed
+if not "%T:JUDGE-MUTE=%"=="%T%" set O=untried
+if not "%T:JUDGE-LACKS=%"=="%T%" if not exist fix.txt set O=failed
+echo {"type":"result","total_cost_usd":0.25,"is_error":false,"result":"{\"results\": [{\"scenario\": 1, \"outcome\": \"%O%\", \"evidence\": \"RAN-IT\", \"problem\": \"TRIED-SAYS it prints nothing. %S%\"}]}"}
 exit /b 0
 :ask
 rem Asks until the answer reaches it.

@@ -246,6 +246,10 @@ pub enum TaskCommands {
         /// Process it follows (see 'forgetrain processes'): a name, standard, or auto (by its labels)
         #[arg(long, value_name = "NAME")]
         process: Option<String>,
+        /// Something the finished program must do, which the agent that does the task never sees
+        /// (repeatable; see 'forgetrain task scenarios')
+        #[arg(long = "scenario", value_name = "TEXT")]
+        scenarios: Vec<String>,
     },
     /// Change a task's title, description, model, budget, labels, priority, epic or dependencies
     /// ("" / 0 clears)
@@ -303,6 +307,29 @@ pub enum TaskCommands {
         #[arg(long, requires = "accept")]
         replace: bool,
         /// Drop the proposal; the task keeps its text
+        #[arg(long)]
+        discard: bool,
+    },
+    /// Show or change the hidden scenarios of a task: the agent that does it never sees them, and
+    /// another one tries them on the finished program
+    Scenarios {
+        id: String,
+        /// Use these instead of the ones it has (repeatable; also decides on proposed ones)
+        #[arg(long = "set", value_name = "TEXT", conflicts_with_all = ["file", "clear", "propose", "accept", "discard"])]
+        set: Vec<String>,
+        /// The same, from a file with one in each line
+        #[arg(long, value_name = "FILE", conflicts_with_all = ["clear", "propose", "accept", "discard"])]
+        file: Option<PathBuf>,
+        /// Remove all
+        #[arg(long, conflicts_with_all = ["propose", "accept", "discard"])]
+        clear: bool,
+        /// Have a read-only agent write some, for you to accept
+        #[arg(long, conflicts_with_all = ["accept", "discard"])]
+        propose: bool,
+        /// Add the proposed ones to those it has
+        #[arg(long, conflicts_with = "discard")]
+        accept: bool,
+        /// Drop the proposed ones
         #[arg(long)]
         discard: bool,
     },
@@ -599,6 +626,7 @@ pub fn main(cli: Cli) -> Result<()> {
                 if t.open_proposal().is_some() {
                     print_proposal(&t);
                 }
+                print_proposed_scenarios(&t, &e.store.scenarios(&t.id)?);
             }
             if train && !engine::shutting_down() {
                 print_train(e.train(None, false)?);
@@ -1094,11 +1122,13 @@ fn task(root: &Path, command: TaskCommands) -> Result<()> {
             depends_on,
             execution,
             process,
+            scenarios,
         } => {
+            let scenarios = crate::scenarios::checked(&scenarios)?;
             let process = process.unwrap_or_default();
             e.check_process(&process)?;
-            // Its process must be known when it starts, and its labels may choose it.
-            let hold = !backlog && (!process.is_empty() || !labels.is_empty());
+            // Its process and scenarios must be known when it starts, and its labels may choose the first.
+            let hold = !backlog && (!process.is_empty() || !labels.is_empty() || !scenarios.is_empty());
             let t = e.store.create_task(&title, &description, !backlog && !hold, parent.as_deref(), &depends_on)?;
             let t = match execution.as_deref() {
                 Some(x) => set_execution(&e.store, &t.id, x)?,
@@ -1122,6 +1152,9 @@ fn task(root: &Path, command: TaskCommands) -> Result<()> {
                 "" => t,
                 p => e.store.edit(&t.id, &TaskEdit { process: Some(p), ..Default::default() })?,
             };
+            if !scenarios.is_empty() {
+                e.store.set_scenarios(&t.id, &scenarios)?;
+            }
             let t = if hold { e.store.transition(&t.id, "ready", None)? } else { t };
             let (limits, total) = e.limits_for(&t);
             println!(
@@ -1137,6 +1170,9 @@ fn task(root: &Path, command: TaskCommands) -> Result<()> {
             }
             if let Some(p) = e.process_of(&t)? {
                 println!("  process {}", p.name);
+            }
+            if !scenarios.is_empty() {
+                println!("  hidden scenarios: {}", scenarios.len());
             }
             if let Some(x) = &t.execution {
                 println!("  runs on {x}");
@@ -1343,6 +1379,16 @@ fn task(root: &Path, command: TaskCommands) -> Result<()> {
                 Ok(None) => {}
                 Err(e) => println!("Process:   {e:#}"),
             }
+            let s = e.store.scenarios(&t.id)?;
+            if !s.list.is_empty() || !s.proposed.is_empty() {
+                let tried = s.report.map(|r| format!("; latest try: {}", r.note())).unwrap_or_default();
+                println!(
+                    "Scenarios: {}, {} proposed{tried} (forgetrain task scenarios {})",
+                    s.list.len(),
+                    s.proposed.len(),
+                    t.id
+                );
+            }
             if let Some(j) = &r.judgement {
                 let cost = if r.judge_cost_usd > 0.0 {
                     format!(" (cost {})", engine::usd(r.judge_cost_usd))
@@ -1491,6 +1537,34 @@ fn task(root: &Path, command: TaskCommands) -> Result<()> {
             let t = e.refine(&id)?;
             print_proposal(&t);
         }
+        TaskCommands::Scenarios { id, set, file, clear, propose, accept, discard } => {
+            // Agents inherit these: the scenarios are hidden from them.
+            if ["FORGETRAIN_TASK_ID", "FORGETRAIN_CHAT_ID"].iter().any(|v| std::env::var_os(v).is_some()) {
+                bail!("the scenarios of a task are only for the user");
+            }
+            let id = e.store.task(&id)?.id;
+            if propose {
+                println!("An agent is reading the code to write scenarios (it changes nothing)...");
+                let t = e.propose_scenarios(&id)?;
+                print_proposed_scenarios(&t, &e.store.scenarios(&id)?);
+                return Ok(());
+            }
+            if discard {
+                e.store.discard_scenarios(&id)?;
+            } else if accept {
+                let s = e.store.scenarios(&id)?;
+                if s.proposed.is_empty() {
+                    bail!("task {id} has no proposed scenarios");
+                }
+                e.store.set_scenarios(&id, &[s.list, s.proposed].concat())?;
+            } else if let Some(file) = file {
+                let text = std::fs::read_to_string(&file).with_context(|| format!("reading {}", file.display()))?;
+                e.store.set_scenarios(&id, &text.lines().map(str::to_string).collect::<Vec<_>>())?;
+            } else if clear || !set.is_empty() {
+                e.store.set_scenarios(&id, &set)?;
+            }
+            print_scenarios(&e, &e.store.task(&id)?)?;
+        }
         TaskCommands::Answer { id, answer } => report(e.store.answer(&id, &answer)?),
         TaskCommands::Approve { id } => report(e.store.decide(&id, None)?),
         TaskCommands::SendBack { id, changes } => report(e.store.decide(&id, Some(&changes))?),
@@ -1519,6 +1593,40 @@ fn print_proposal(t: &Task) {
     println!("\nProposed text for task {}{stale}:\n\n{}\n", t.id, p.text());
     println!("Use it:     forgetrain task refine {} --accept{replace}", t.id);
     println!("Or not:     forgetrain task refine {} --discard", t.id);
+}
+
+fn print_scenarios(e: &Engine, t: &Task) -> Result<()> {
+    let s = e.store.scenarios(&t.id)?;
+    if s.list.is_empty() && s.proposed.is_empty() {
+        println!("Task {} has no scenarios. Add some with --set \"...\", or have them written with --propose.", t.id);
+    }
+    for (i, x) in s.list.iter().enumerate() {
+        println!("{}. {x}", i + 1);
+    }
+    if let Some(r) = &s.report {
+        println!("\nLatest try, {}: {}", r.at, r.note());
+        for x in &r.results {
+            println!("\n[{}] {}\n  {}", x.outcome.label(), x.scenario, x.evidence.replace('\n', "\n  "));
+        }
+        let images = e.scenario_images(&t.id);
+        if images.is_dir() {
+            println!("\nPictures: {}", images.display());
+        }
+    }
+    print_proposed_scenarios(t, &s);
+    Ok(())
+}
+
+fn print_proposed_scenarios(t: &Task, s: &crate::scenarios::Scenarios) {
+    if s.proposed.is_empty() {
+        return;
+    }
+    println!("\nProposed scenarios for task {} ({}):\n", t.id, t.title);
+    for x in &s.proposed {
+        println!("- {x}");
+    }
+    println!("\nUse them:   forgetrain task scenarios {} --accept", t.id);
+    println!("Or not:     forgetrain task scenarios {} --discard (or --set your own)", t.id);
 }
 
 /// Tasks with subtasks listed right under their epic, with their nesting depth. A task whose epic

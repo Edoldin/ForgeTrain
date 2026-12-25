@@ -13,7 +13,7 @@ use std::collections::{HashMap, HashSet};
 /// Why a backlog or ready task does not run now.
 #[derive(Debug, Clone, Serialize)]
 pub struct Waiting {
-    /// question | proposal | blocked | splitting | improving | epic | dependency | overlap | unlanded | budget | accounts | slot
+    /// question | proposal | scenarios | blocked | splitting | improving | epic | dependency | overlap | unlanded | budget | accounts | slot
     pub kind: &'static str,
     pub reason: String,
     /// When a pause is expected to end (RFC 3339), if known.
@@ -120,6 +120,7 @@ impl Engine {
         }
         let all = self.store.tasks(None)?;
         let mut graph = self.store.graph()?;
+        let scenarios = self.store.all_scenarios()?;
         let max = self.cfg.project.max_parallel;
         let active = self.active_tasks();
         let running = all.iter().filter(|t| t.status == "running" || active.contains(&t.id)).count();
@@ -149,6 +150,11 @@ impl Engine {
                 found.insert(t.id.clone(), Waiting::new("improving", "an agent is improving its text".into()));
                 continue;
             }
+            if self.store.is_writing_scenarios(&t.id) {
+                let why = "an agent is writing scenarios for it".to_string();
+                found.insert(t.id.clone(), Waiting::new("improving", why));
+                continue;
+            }
             if self.store.is_splitting(&t.id) {
                 found.insert(t.id.clone(), Waiting::new("splitting", "being split into subtasks".into()));
                 continue;
@@ -166,6 +172,11 @@ impl Engine {
             if ready && t.open_proposal().is_some() {
                 let why = "waiting for you to accept or discard its improved text".to_string();
                 found.insert(t.id.clone(), Waiting::new("proposal", why));
+                continue;
+            }
+            if ready && scenarios.get(&t.id).is_some_and(|s| !s.proposed.is_empty()) {
+                let why = "waiting for you to accept or discard its proposed scenarios".to_string();
+                found.insert(t.id.clone(), Waiting::new("scenarios", why));
                 continue;
             }
             let mut roots = vec![];
@@ -224,6 +235,7 @@ impl Engine {
     /// `waiting_kind`, `waiting_until` and `blocked_by`) and `failure` (see [`failure::explain`]).
     pub fn describe_tasks(&self, tasks: &[Task]) -> Result<Vec<Value>> {
         let mut waiting = self.waiting_reasons(tasks)?;
+        let scenarios = self.store.all_scenarios()?;
         // Usage is only looked up if a queued task needs a prediction.
         let mut quota = None;
         Ok(tasks
@@ -256,6 +268,13 @@ impl Engine {
                 // Failed tasks can be improved too, and do not wait for anything.
                 if crate::refine::STATUSES.contains(&t.status.as_str()) && self.store.is_refining(&t.id) {
                     v["improving"] = json!(true);
+                }
+                if crate::refine::STATUSES.contains(&t.status.as_str()) && self.store.is_writing_scenarios(&t.id) {
+                    v["writing_scenarios"] = json!(true);
+                }
+                // Only how many: agents read this too.
+                if let Some(s) = scenarios.get(&t.id) {
+                    v["scenarios"] = s.summary();
                 }
                 if let Some(w) = waiting.remove(&t.id) {
                     v["waiting_reason"] = json!(w.reason);

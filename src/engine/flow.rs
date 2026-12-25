@@ -1,7 +1,7 @@
 //! Running the steps of a task's process (see [`crate::flow`]) around the work itself.
 
 use super::*;
-use crate::flow::{self, APPROVAL, CHECK, FlowState, PLAN, ProcessConfig, State, StepConfig, StepState};
+use crate::flow::{self, APPROVAL, CHECK, FlowState, PLAN, ProcessConfig, SCENARIOS, State, StepConfig, StepState};
 use std::collections::VecDeque;
 
 /// Files named when asking for an approval.
@@ -20,11 +20,11 @@ impl std::fmt::Display for PutOff {
 impl std::error::Error for PutOff {}
 
 /// What the steps of one phase look at.
-struct Job<'a> {
+pub(super) struct Job<'a> {
     /// Commit their agents see.
-    at: &'a str,
+    pub(super) at: &'a str,
     /// The work they judge, as recorded with their results (empty before the work).
-    head: &'a str,
+    pub(super) head: &'a str,
     start: &'a str,
     tests: &'a [String],
     log: &'a Path,
@@ -45,6 +45,16 @@ impl Engine {
     /// The process `task` uses, see [`flow::of`].
     pub fn process_of(&self, task: &Task) -> Result<Option<ProcessConfig>> {
         Ok(flow::of(&self.cfg.agent.process, task)?.cloned())
+    }
+
+    /// The steps `task` goes through: those of its process and, if it has scenarios, one that tries them.
+    /// Without a process they are called [`flow::STANDARD`].
+    pub fn steps_of(&self, task: &Task) -> Result<Option<ProcessConfig>> {
+        let process = self.process_of(task)?;
+        if self.store.scenarios(&task.id)?.list.is_empty() {
+            return Ok(process);
+        }
+        Ok(Some(process.map_or_else(flow::only_scenarios, ProcessConfig::with_scenarios)))
     }
 
     /// Fails if tasks cannot use the process `name` ("" or "auto": by their labels).
@@ -198,7 +208,7 @@ impl Engine {
         // The dashboard shows the verdict on the task itself as that of the judge.
         let accepts = steps.iter().filter(|s| s.kind == flow::REVIEW && s.focus == flow::ACCEPTANCE);
         let said = accepts.filter_map(|s| flow.steps.get(&s.id)?.judgement.clone()).next();
-        let judgement = Judgement { tests: j.tests.clone(), ..said.unwrap_or_default() };
+        let judgement = Judgement { tests: j.tests.clone(), ..said.unwrap_or(j.clone()) };
         self.store.update_recovery(id, |r| r.judgement = Some(judgement))?;
         if self.store.cancel_requested(id) {
             return Ok((Ok(End::Cancelled), false));
@@ -212,7 +222,9 @@ impl Engine {
         let why = match walk {
             Walk::Done => {
                 over(None)?;
-                let noted = flow.steps.values().any(|s| s.state == State::Noted);
+                let lacks = |j: &Judgement| j.verdict == Some(Unmet);
+                let noted =
+                    flow.steps.values().any(|s| s.state == State::Noted && s.judgement.as_ref().is_some_and(lacks));
                 return Ok((Ok(End::Completed(head)), noted));
             }
             Walk::Approval(step) => {
@@ -303,7 +315,12 @@ impl Engine {
                 return Ok(Walk::Stopped(self.stop_reason()));
             }
             let flow = task.recovery.flow.clone().unwrap_or_default();
-            let done = |s: &StepConfig| flow.steps.get(&s.id).filter(|r| r.settled(s, job.head));
+            // They may have been changed while they were tried.
+            let scenarios = self.store.scenarios(id)?.version;
+            let done = |s: &StepConfig| {
+                let r = flow.steps.get(&s.id).filter(|r| r.settled(s, job.head))?;
+                (s.kind != SCENARIOS || r.scenarios == scenarios).then_some(r)
+            };
             let rejected: Vec<(String, Judgement)> = steps
                 .iter()
                 .filter_map(|s| done(s).filter(|r| r.state == State::Rejected).map(|r| (s, r)))
@@ -393,13 +410,16 @@ impl Engine {
         if self.stopping() || self.store.cancel_requested(id) {
             return Ok(());
         }
-        let new = |state| StepState::new(step, job.head, state);
+        // Also when it cannot run: with those of before it would run again and again.
+        let scenarios = if step.kind == SCENARIOS { self.store.scenarios(id)?.version } else { 0 };
+        let new = |state| StepState { scenarios, ..StepState::new(step, job.head, state) };
         self.set_step(id, step, new(State::Running))?;
         procs::log_line(job.log, &format!("--- step {} ({}) started", step.id, step.kind));
         let mut spent = 0.0;
         let result = match step.kind.as_str() {
             CHECK => self.check_step(task, step, job),
             PLAN => self.plan_step(task, p, flow, step, job, among, &mut spent),
+            SCENARIOS => self.scenarios_step(task, step, job, among, &mut spent),
             _ => self.review_step(task, p, flow, step, job, among, &mut spent),
         };
         let mut failed = None;
@@ -439,7 +459,12 @@ impl Engine {
     }
 
     /// Agent settings and limits of a plan or review step.
-    fn step_agent(&self, task: &Task, step: &StepConfig, among: usize) -> Result<(AgentConfig, agent::RunLimits)> {
+    pub(super) fn step_agent(
+        &self,
+        task: &Task,
+        step: &StepConfig,
+        among: usize,
+    ) -> Result<(AgentConfig, agent::RunLimits)> {
         let own = self.agent_for(task);
         let cfg = with_provider(own.clone(), &step.provider);
         let mut limits = self.small_limits(task, "", step.max_budget_usd)?;

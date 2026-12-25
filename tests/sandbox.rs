@@ -310,3 +310,40 @@ esac
     assert_eq!((&t["title"], &t["status"]), (&"Better box1".into(), &"completed".into()), "{t}");
     assert_eq!(t["recovery"]["judgement"]["reason"], "judged box1", "{t}");
 }
+
+/// Who tries hidden scenarios runs commands; the program it tries is started inside too, where both
+/// reach each other.
+#[test]
+fn trying_scenarios_is_sandboxed_and_so_is_the_program() {
+    if !bwrap_works() {
+        return;
+    }
+    let agent = r#"
+P=$(cat ~/.ssh/id_test 2>/dev/null)box$FORGETRAIN_SANDBOX
+R=$(cd "$FORGETRAIN_WORKSPACE/../../.." && pwd)
+case "$(ls ..)" in
+  step-*)
+    port=$(cat port)
+    seen=$(ls "$R/.forgetrain" 2>/dev/null | grep -c sqlite)$(python3 -c "import urllib.request as u; print(u.urlopen('http://127.0.0.1:$port/who').read().decode())")
+    echo "{\"results\": [{\"scenario\": 1, \"outcome\": \"passed\", \"evidence\": \"$P $seen\"}]}" ;;
+  *) echo x > work.txt; git add work.txt; git commit -q -m work ;;
+esac
+"#;
+    let repo = Repo::new("all", agent, "true");
+    let config = repo.root.join("ForgeTrain.toml");
+    let text = std::fs::read_to_string(&config).unwrap();
+    let start =
+        "echo $PORT > port; echo app-$(cat ~/.ssh/id_test)box$FORGETRAIN_SANDBOX > who; python3 -m http.server $PORT";
+    let steps = format!(
+        "[[agent.process]]\nname = \"p\"\ndefault = true\n[[agent.process.step]]\nid = \"work\"\nkind = \"work\"\n\
+         [[agent.process.step]]\nid = \"try\"\nkind = \"scenarios\"\nafter = [\"work\"]\nstart = {start:?}\n"
+    );
+    std::fs::write(&config, format!("{text}{steps}")).unwrap();
+    let id = repo.ft(&["task", "add", "One", "--scenario", "It says who it is"]);
+    let id = id.split_whitespace().nth(2).unwrap().to_string();
+    run(&repo, BIN, &["run"], None);
+    let log = std::fs::read_to_string(repo.root.join(format!(".forgetrain/logs/step-try-{id}.log")));
+    assert_eq!(repo.task(&id)["status"], "completed", "{}\n{log:?}", repo.log(&id));
+    let shown = repo.ft(&["task", "scenarios", &id]);
+    assert!(shown.contains("[passed]") && shown.contains("box1 0app-box1"), "{shown}");
+}

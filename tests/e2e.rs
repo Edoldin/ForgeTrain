@@ -5439,3 +5439,173 @@ fn a_review_that_cannot_run_holds_the_work_and_a_retry_only_runs_what_is_left() 
     assert_eq!(field(&r.root, &id, "cost_usd"), 0.75, "the work is not done again");
     assert_eq!(events_of(&r.root, &id, "step_passed").len(), 1, "nor the check");
 }
+
+/// Every file of the task's logs and prompts, and what agents get to see of it, except what the agent
+/// that tries the scenarios was told.
+fn seen_by_the_coder(root: &Path, id: &str) -> String {
+    let mut all = task_of(root, id).to_string() + &ft_ok(root, &["task", "show", id]);
+    for f in std::fs::read_dir(root.join(".forgetrain/logs")).unwrap().flatten() {
+        let name = f.file_name().to_string_lossy().into_owned();
+        if name.contains(id) && !name.starts_with("step-") && !name.starts_with("scenarios-") {
+            all += &std::fs::read_to_string(f.path()).unwrap_or_default();
+        }
+    }
+    all
+}
+
+#[test]
+fn hidden_scenarios_are_tried_and_send_the_work_back_without_being_quoted() {
+    let r = setup(1, "");
+    write_config(&r.root, 1, "commands = []\njudge = \"off\"", "");
+    let hidden = "With no orders at all the export has just the HIDDEN-HEADER line";
+    let out = ft_ok(&r.root, &["task", "add", "JUDGE-LACKS export", "--scenario", hidden, "--scenario", "HIDDEN-TWO"]);
+    let id = out.split_whitespace().nth(2).unwrap().to_string();
+    ft_ok(&r.root, &["run"]);
+    let t = task_of(&r.root, &id);
+    assert_eq!((&t["status"], &t["cost_usd"]), (&"ready".into(), &0.5.into()), "a fix is queued: {t}");
+    assert_eq!((&t["scenarios"]["count"], &t["scenarios"]["tried"]["failed"]), (&2.into(), &1.into()), "{t}");
+    ft_ok(&r.root, &["run"]);
+    assert_eq!(status_of(&r.root, &id), "completed");
+    let fix = prompt_of(&r.root, &format!("{id}.fix"));
+    assert!(fix.contains("TRIED-SAYS it prints nothing. [...]"), "{fix}");
+    let seen = seen_by_the_coder(&r.root, &id);
+    assert!(!seen.contains("HIDDEN") && !seen.contains("RAN-IT"), "{seen}");
+    let kept = r.root.join(format!(".forgetrain/logs/{id}.step-scenarios.prompt.md"));
+    assert!(!kept.exists(), "a file that a later agent could come across");
+
+    let shown = ft_ok(&r.root, &["task", "scenarios", &id]);
+    assert!(shown.contains(&format!("[passed] {hidden}")) && shown.contains("RAN-IT"), "{shown}");
+    assert!(shown.contains("[could not be tried] HIDDEN-TWO"), "{shown}");
+    // Its changes are gone, and so is what it left running.
+    assert_eq!(git(&r.root, &["show", &format!("forgetrain/task-{id}:README.md")]).trim(), "test project");
+    let log = std::fs::read_to_string(r.root.join(format!(".forgetrain/logs/step-scenarios-{id}.log"))).unwrap();
+    if cfg!(unix) {
+        assert!(log.contains("process(es) left running"), "{log}");
+        let images: Vec<_> =
+            std::fs::read_dir(r.root.join(format!(".forgetrain/scenarios/{id}"))).unwrap().flatten().collect();
+        assert_eq!(images.len(), 1, "the page is no picture");
+    }
+
+    // Agents cannot ask for them.
+    let asked = Command::new(BIN)
+        .current_dir(&r.root)
+        .args(["task", "scenarios", &id])
+        .isolated(&home_for(&r.root))
+        .env("FORGETRAIN_TASK_ID", &id)
+        .output()
+        .unwrap();
+    assert!(!asked.status.success() && asked.stdout.is_empty());
+}
+
+#[test]
+fn scenarios_nobody_can_try_hold_the_work_and_tasks_without_any_skip_the_step() {
+    let steps = [
+        step("work", "work", "", ""),
+        step("task", "review", "work", "focus = \"acceptance\""),
+        step("try", "scenarios", "work", ""),
+    ]
+    .concat();
+    let r = flow_repo("", &steps);
+    let id = add(&r.root, "JUDGE-OK");
+    ft_ok(&r.root, &["run"]);
+    let t = task_of(&r.root, &id);
+    assert_eq!((&t["status"], &t["cost_usd"]), (&"completed".into(), &0.5.into()), "{t}");
+    let out = ft_ok(&r.root, &["task", "add", "JUDGE-MUTE", "--process", "standard", "--scenario", "HIDDEN"]);
+    let id = out.split_whitespace().nth(2).unwrap().to_string();
+    let _ = ft(&r.root, &["run"]);
+    let t = task_of(&r.root, &id);
+    assert!(t["last_error"].as_str().unwrap().contains("none of the scenarios could be tried"), "{t}");
+    // Without them it goes on, and nothing is done again.
+    ft_ok(&r.root, &["task", "scenarios", &id, "--clear"]);
+    ft_ok(&r.root, &["task", "retry", &id]);
+    ft_ok(&r.root, &["run"]);
+    let t = task_of(&r.root, &id);
+    assert_eq!((&t["status"], &t["cost_usd"]), (&"completed".into(), &0.5.into()), "{t}");
+
+    // A step that only reports lets the work through, having tried once.
+    let r = flow_repo("", &[step("work", "work", "", ""), step("try", "scenarios", "work", "blocks = false")].concat());
+    let out = ft_ok(&r.root, &["task", "add", "JUDGE-MUTE", "--scenario", "HIDDEN"]);
+    let id = out.split_whitespace().nth(2).unwrap().to_string();
+    ft_ok(&r.root, &["run"]);
+    let t = task_of(&r.root, &id);
+    assert_eq!((&t["status"], &t["cost_usd"]), (&"completed".into(), &0.5.into()), "{t}");
+}
+
+#[cfg(unix)]
+#[test]
+fn the_program_of_a_scenarios_step_runs_only_while_they_are_tried() {
+    let Some(py) = python() else { return };
+    let start = format!("start = \"echo $$ $PORT > $PIDS; echo APP-UP; sleep 300 & {py} -m http.server $PORT\"");
+    let steps = [step("work", "work", "", ""), step("try", "scenarios", "work", &start)].concat();
+    let r = flow_repo("", &steps);
+    let pids = r.root.join(".forgetrain/pids");
+    let config = std::fs::read_to_string(r.root.join("ForgeTrain.toml")).unwrap();
+    let env = format!("[project.env]\nPIDS = {}\n", toml_str(&pids));
+    std::fs::write(r.root.join("ForgeTrain.toml"), format!("{config}\n{env}")).unwrap();
+    let out = ft_ok(&r.root, &["task", "add", "JUDGE-OK", "--scenario", "The page opens"]);
+    let id = out.split_whitespace().nth(2).unwrap().to_string();
+    ft_ok(&r.root, &["run"]);
+    assert_eq!(status_of(&r.root, &id), "completed");
+    let log = std::fs::read_to_string(r.root.join(format!(".forgetrain/logs/step-try-{id}.log"))).unwrap();
+    assert!(log.contains("and answers at http://127.0.0.1:") && log.contains("APP-UP"), "{log}");
+    let said = std::fs::read_to_string(&pids).unwrap();
+    let (pid, port) = said.trim().split_once(' ').unwrap();
+    assert!(std::net::TcpStream::connect(format!("127.0.0.1:{port}")).is_err(), "still answers");
+    let group = Command::new("ps").args(["-eo", "pgid=,stat="]).output().unwrap();
+    let group = String::from_utf8_lossy(&group.stdout).into_owned();
+    assert!(
+        !group.lines().any(|l| l.trim().starts_with(&format!("{pid} ")) && !l.contains('Z')),
+        "its process group still runs"
+    );
+}
+
+#[test]
+fn scenarios_are_proposed_for_the_user_to_accept() {
+    let r = setup(1, "[server]\nbind = \"127.0.0.1:0\"\npoll_seconds = 1\n");
+    let mute = ft_ok(&r.root, &["task", "add", "REFINE-MUTE", "--backlog"]);
+    let mute = mute.split_whitespace().nth(2).unwrap().to_string();
+    assert!(!ft(&r.root, &["task", "scenarios", &mute, "--propose"]).status.success());
+    assert!(task_of(&r.root, &mute)["scenarios"]["error"].is_string());
+
+    let id = ft_ok(&r.root, &["task", "add", "JUDGE-OK", "--backlog", "--scenario", "MINE"]);
+    let id = id.split_whitespace().nth(2).unwrap().to_string();
+    ft_ok(&r.root, &["serve", "--detach"]);
+    struct Guard(PathBuf);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let _ = ft(&self.0, &["stop"]);
+        }
+    }
+    let _guard = Guard(r.root.clone());
+    let url = server_url(&r.root);
+    let path = format!("/api/tasks/{id}/scenarios");
+    let call = |method: &str, more: &str, body: &str| http(&url, method, &format!("{path}{more}"), None, Some(body));
+    assert_eq!(call("POST", "/propose", "").0, 200);
+    assert_eq!(http(&url, "POST", &format!("/api/tasks/{id}/ready"), None, Some("{}")).0, 200);
+    wait_for("the proposal", Duration::from_secs(60), || task_of(&r.root, &id)["waiting_kind"] == "scenarios");
+    std::thread::sleep(Duration::from_millis(2500));
+    let t = task_of(&r.root, &id);
+    assert!(t["attempts"] == 0 && !t.to_string().contains("PROPOSED"), "{t}");
+    let (code, body) = call("GET", "", "");
+    let v: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!((code, &v["list"], v["proposed"].as_array().unwrap().len()), (200, &serde_json::json!(["MINE"]), 2));
+    assert_eq!(call("POST", "", r#"{"list": ["MINE", "Edited one"]}"#).0, 200);
+    wait_for("the work", Duration::from_secs(60), || status_of(&r.root, &id) == "completed");
+
+    let v: Value = serde_json::from_str(&call("GET", "", "").1).unwrap();
+    assert_eq!((&v["report"]["results"][0]["outcome"], &v["proposed"]), (&"passed".into(), &serde_json::json!([])));
+    if cfg!(unix) {
+        let image = v["report"]["results"][0]["images"][0].as_str().unwrap();
+        let mut s = std::net::TcpStream::connect(url.trim_start_matches("http://")).unwrap();
+        let host = url.trim_start_matches("http://");
+        write!(s, "GET {path}/images/{image} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n").unwrap();
+        let mut got = vec![];
+        s.read_to_end(&mut got).unwrap();
+        let got = String::from_utf8_lossy(&got).to_lowercase();
+        assert!(got.starts_with("http/1.1 200") && got.contains("content-type: image/png"), "{got}");
+        assert!(got.contains("x-content-type-options: nosniff"), "{got}");
+    }
+    for bad in ["nope.png", "..%2F..%2F..%2FForgeTrain.toml", "%2e%2e%2fstate.sqlite3"] {
+        assert!(call("GET", &format!("/images/{bad}"), "").0 >= 400, "{bad}");
+    }
+}

@@ -292,6 +292,11 @@ fn call(engine: &Engine, name: &str, args: &Value) -> Result<String> {
         "forgetrain_task_action" => {
             let id = s("id").ok_or_else(|| anyhow!("id is required"))?;
             let action = s("action").ok_or_else(|| anyhow!("action is required"))?;
+            if action.starts_with("scenarios") {
+                anyhow::bail!(
+                    "a task's scenarios are only for the user: in the dashboard, or forgetrain task scenarios"
+                );
+            }
             if matches!(action.as_str(), "approve" | "send-back") || args.get("process").is_some() {
                 anyhow::bail!(
                     "only the user approves work or changes a task's process: in the dashboard, or with \

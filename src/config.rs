@@ -1682,7 +1682,7 @@ mod tests {
         all.as_array_mut().unwrap().extend(templates.as_array().unwrap().iter().cloned());
         let (out, cfg) = save(&text, &all).unwrap();
         assert!(out.contains("name = \"mine\" # hand made"), "{out}");
-        assert_eq!(cfg.agent.process.len(), 4);
+        assert_eq!(cfg.agent.process.len(), 5);
         assert_eq!(cfg.agent.process[2].name, "careful");
         assert_eq!(cfg.agent.process[2].steps.len(), 7);
         assert_eq!(cfg.validation.judge, "report", "the tables after them are not touched");
@@ -1690,7 +1690,7 @@ mod tests {
         // Again, over its own output.
         all[2]["max_fixes"] = 5.into();
         let (out, cfg) = save(&out, &all).unwrap();
-        assert_eq!((cfg.agent.process[2].max_fixes, cfg.agent.process.len()), (5, 4), "{out}");
+        assert_eq!((cfg.agent.process[2].max_fixes, cfg.agent.process.len()), (5, 5), "{out}");
         let (out, cfg) = save(&out, &serde_json::json!([])).unwrap();
         assert!(cfg.agent.process.is_empty() && !out.contains("name = \"careful\"\nmax"), "{out}");
         assert!(save(&out, &serde_json::json!([{ "name": "x" }])).is_err(), "has no work step");

@@ -444,6 +444,9 @@ struct NewTask {
     depends_on: Vec<String>,
     execution: Option<String>,
     process: Option<String>,
+    /// Hidden scenarios (see [`crate::scenarios`]).
+    #[serde(default)]
+    scenarios: Vec<String>,
 }
 
 async fn add_task(Extension(st): Extension<Arc<Project>>, Json(body): Json<NewTask>) -> ApiResult {
@@ -453,8 +456,9 @@ async fn add_task(Extension(st): Extension<Arc<Project>>, Json(body): Json<NewTa
         let execution = body.execution.as_deref().map(crate::cloud::choice).transpose()?.flatten();
         let process = body.process.as_deref().unwrap_or_default();
         e.check_process(process)?;
-        // Its process must be known when it starts, and its labels may choose it.
-        let hold = body.ready && (!process.is_empty() || !body.labels.is_empty());
+        let scenarios = crate::scenarios::checked(&body.scenarios)?;
+        // Its process and scenarios must be known when it starts, and its labels may choose the first.
+        let hold = body.ready && (!process.is_empty() || !body.labels.is_empty() || !scenarios.is_empty());
         let mut t = e.store.create_task(
             &body.title,
             &body.description,
@@ -474,6 +478,9 @@ async fn add_task(Extension(st): Extension<Arc<Project>>, Json(body): Json<NewTa
         }
         if !process.is_empty() {
             t = e.store.edit(&t.id, &TaskEdit { process: Some(process), ..Default::default() })?;
+        }
+        if !scenarios.is_empty() {
+            e.store.set_scenarios(&t.id, &scenarios)?;
         }
         if hold {
             t = e.store.transition(&t.id, "ready", None)?;
@@ -678,6 +685,74 @@ async fn refine_task(Extension(st): Extension<Arc<Project>>, UrlPath(id): UrlPat
         let _ = wake.send(());
     });
     Ok(Json(task))
+}
+
+/// The scenarios of a task and how they went. Apart from the task and its actions, which agents get.
+async fn get_scenarios(Extension(st): Extension<Arc<Project>>, UrlPath(id): UrlPath<String>) -> ApiResult {
+    let e = Arc::clone(&st.engine);
+    blocking(move || {
+        let id = e.store.task(&id)?.id;
+        let mut v = json!(e.store.scenarios(&id)?);
+        v["writing"] = json!(e.store.is_writing_scenarios(&id));
+        Ok(Json(v))
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+struct ScenariosReq {
+    list: Vec<String>,
+}
+
+async fn set_scenarios(
+    Extension(st): Extension<Arc<Project>>,
+    UrlPath(id): UrlPath<String>,
+    Json(body): Json<ScenariosReq>,
+) -> ApiResult {
+    let e = Arc::clone(&st.engine);
+    let set = blocking(move || e.store.set_scenarios(&id, &body.list)).await?;
+    let _ = st.wake.send(());
+    Ok(Json(json!(set)))
+}
+
+/// Start writing scenarios for a task in the background; the user decides on them.
+async fn propose_scenarios(Extension(st): Extension<Arc<Project>>, UrlPath(id): UrlPath<String>) -> ApiResult {
+    let e = Arc::clone(&st.engine);
+    let job = blocking(move || e.scenarios_begin(&id)).await?;
+    let task = json!(job.task);
+    let wake = st.wake.clone();
+    st.engine.spawn_scenarios(job, move || {
+        let _ = wake.send(());
+    });
+    Ok(Json(task))
+}
+
+async fn discard_scenarios(Extension(st): Extension<Arc<Project>>, UrlPath(id): UrlPath<String>) -> ApiResult {
+    let e = Arc::clone(&st.engine);
+    blocking(move || e.store.discard_scenarios(&id)).await?;
+    let _ = st.wake.send(());
+    Ok(Json(json!({ "ok": true })))
+}
+
+/// A picture kept of a try. An agent made it: it is served as nothing but an image.
+async fn scenario_image(
+    Extension(st): Extension<Arc<Project>>,
+    UrlPath((id, name)): UrlPath<(String, String)>,
+) -> std::result::Result<Response, ApiError> {
+    let e = Arc::clone(&st.engine);
+    let (kind, bytes) = blocking(move || {
+        let kind = crate::scenarios::image_type(&name).context("no such picture")?;
+        let path = e.scenario_images(&e.store.task(&id)?.id).join(&name);
+        Ok((kind, std::fs::read(path).ok().context("no such picture")?))
+    })
+    .await?;
+    let headers = [
+        (header::CONTENT_TYPE, kind),
+        (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        (header::CONTENT_SECURITY_POLICY, "default-src 'none'; sandbox"),
+        (header::CACHE_CONTROL, "private, max-age=86400"),
+    ];
+    Ok((headers, bytes).into_response())
 }
 
 async fn act(
@@ -1479,6 +1554,10 @@ fn router(hub: Arc<Hub>) -> Router {
         .route("/api/tasks/{id}/log", get(task_log))
         .route("/api/tasks/{id}/split", post(split_task))
         .route("/api/tasks/{id}/refine", post(refine_task))
+        .route("/api/tasks/{id}/scenarios", get(get_scenarios).post(set_scenarios))
+        .route("/api/tasks/{id}/scenarios/propose", post(propose_scenarios))
+        .route("/api/tasks/{id}/scenarios/discard", post(discard_scenarios))
+        .route("/api/tasks/{id}/scenarios/images/{name}", get(scenario_image))
         .route("/api/tasks/{id}/{action}", post(act))
         .route("/api/trains", get(list_trains).post(start_train))
         .route(
