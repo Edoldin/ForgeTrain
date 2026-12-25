@@ -20,6 +20,9 @@ use std::time::{Duration, Instant};
 pub const LOCAL: &str = "local";
 pub const CLOUD: &str = "cloud";
 
+/// Values of `agent.cloud_provider`; empty is the agent's own provider.
+pub const PROVIDERS: [&str; 3] = ["", "claude", "codex"];
+
 /// Line the last commit of a Claude cloud session ends with, followed by the run's token.
 pub const DONE_MARKER: &str = "ForgeTrain-Cloud-Done:";
 
@@ -118,6 +121,25 @@ pub enum Provider {
     Codex,
 }
 
+impl Provider {
+    /// The name accounts and `agent.provider` use.
+    pub fn id(self) -> &'static str {
+        match self {
+            Provider::Claude => "claude",
+            Provider::Codex => "codex",
+        }
+    }
+}
+
+/// Whose cloud a task uses: its `cloud:<provider>` label, else `agent.cloud_provider`, else the agent's.
+fn provider_name<'a>(cfg: &'a Config, labels: &'a [String]) -> &'a str {
+    let label = labels.iter().filter_map(|l| l.strip_prefix("cloud:")).find(|p| ["claude", "codex"].contains(p));
+    label.unwrap_or(match cfg.agent.cloud_provider.as_str() {
+        "" => &cfg.agent.provider,
+        chosen => chosen,
+    })
+}
+
 /// A usable cloud agent CLI for this project.
 #[derive(Debug)]
 pub struct Cloud {
@@ -158,9 +180,9 @@ pub struct Call<'a> {
 }
 
 impl Cloud {
-    /// The cloud agent of the configured provider, or why cloud execution is not available.
-    pub fn detect(cfg: &Config, root: &Path) -> std::result::Result<Self, String> {
-        let provider = match cfg.agent.provider.as_str() {
+    /// The cloud agent for a task with these labels, or why cloud execution is not available.
+    pub fn detect(cfg: &Config, root: &Path, labels: &[String]) -> std::result::Result<Self, String> {
+        let provider = match provider_name(cfg, labels) {
             "claude" => Provider::Claude,
             "codex" => Provider::Codex,
             other => return Err(format!("provider '{other}' has no cloud agent CLI that ForgeTrain can use")),
@@ -169,7 +191,13 @@ impl Cloud {
         if !is_github(root, &remote) {
             return Err(format!("cloud agents need a GitHub remote, and '{remote}' is not one"));
         }
-        let exe = crate::agent::resolve(&cfg.agent, root).map_err(|e| format!("{e:#}"))?;
+        // `agent.executable` is the CLI of the project's own provider.
+        let mut agent = cfg.agent.clone();
+        if agent.provider != provider.id() {
+            agent.provider = provider.id().into();
+            agent.executable = String::new();
+        }
+        let exe = crate::agent::resolve(&agent, root).map_err(|e| format!("{e:#}"))?;
         let probe: &[&str] = match provider {
             Provider::Claude => &["--help"],
             Provider::Codex => &["cloud", "exec", "--help"],

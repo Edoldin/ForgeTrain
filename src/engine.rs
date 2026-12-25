@@ -2352,7 +2352,7 @@ impl Engine {
         let undecided = task.execution.is_none() && task.execution_reason.is_none();
         let (mut decide, mut fallback) = (false, None);
         if undecided && default == cloud::CLOUD {
-            match Cloud::detect(&self.cfg, &self.root) {
+            match Cloud::detect(&self.cfg, &self.root, &task.labels) {
                 Ok(_) => decide = true,
                 Err(why) => {
                     self.store.event(Some(&task.id), None, "cloud_fallback", &why)?;
@@ -2460,14 +2460,14 @@ impl Engine {
         log: &Path,
         stop: &dyn Fn() -> bool,
     ) -> Result<CloudRun> {
-        let cloud = match Cloud::detect(&self.cfg, &self.root) {
+        let cloud = match Cloud::detect(&self.cfg, &self.root, &task.labels) {
             Ok(c) => c,
             Err(why) => return Ok(CloudRun::Unavailable(why)),
         };
         let mut env: Vec<(String, String)> = self.cfg.project.env.clone().into_iter().collect();
         let mut account = None;
         let mut _check = None;
-        match accounts::Accounts::open_default()?.pick(&self.cfg.agent.provider)? {
+        match accounts::Accounts::open_default()?.pick(cloud.provider.id())? {
             accounts::Pick::Default => {}
             accounts::Pick::Chosen(c) => {
                 env.extend(accounts::env_for(&c.0));

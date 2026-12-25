@@ -3104,6 +3104,27 @@ fn execution_placement_routes_between_this_machine_and_the_cloud() {
     ft_ok(root, &["run", "--limit", "10"]);
     assert_eq!(status_of(root, &diffed), "completed", "{}", ft_ok(root, &["task", "show", &diffed]));
     assert_eq!(git(root, &["show", &format!("forgetrain/task-{diffed}:codex.txt")]), "done in codex cloud");
+
+    // One task on Codex cloud in a project of Claude: by its label, with the codex CLI on PATH.
+    let bin = root.parent().unwrap().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::os::unix::fs::symlink(&fake, bin.join("codex")).unwrap();
+    std::fs::write(root.join("ForgeTrain.toml"), cfg.replace("[agent]", "[agent]\ncloud_environment = \"env1\""))
+        .unwrap();
+    let labelled = add("Labelled change", &["--execution", "cloud", "--label", "cloud:codex"]);
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+    let out = Command::new(BIN)
+        .current_dir(root)
+        .args(["run", "--limit", "10"])
+        .env_remove("FORGETRAIN_TOKEN")
+        .isolated(&home_for(root))
+        .env("PATH", path)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(field(root, &labelled, "ran_on"), "cloud", "{}", ft_ok(root, &["task", "show", &labelled]));
+    assert!(events_of(root, &labelled, "cloud_started")[0].contains("Codex cloud"));
+    assert_eq!(git(root, &["show", &format!("forgetrain/task-{labelled}:codex.txt")]), "done in codex cloud");
 }
 
 /// A clone of a bare `remote.git` whose tasks start from `origin/main`.

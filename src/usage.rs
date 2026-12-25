@@ -365,34 +365,42 @@ fn parse_codex(result: &Value) -> Result<Value> {
     }))
 }
 
-/// Rate limits (primary = 5-hour, secondary = weekly) from the newest session file that has them.
+/// Rate limits from the newest session file that has those of the plan, not of one metered model.
 fn codex_session(sessions: &Path) -> Option<Value> {
     // Short or failed sessions may carry no rate limits: look back through the recent ones.
     let (line, limits, modified) = newest_jsonl(sessions, 30).into_iter().find_map(|(modified, file)| {
         crate::procs::tail(&file, 512 * 1024).lines().rev().filter(|l| l.contains("rate_limits")).find_map(|l| {
             let v: Value = serde_json::from_str(l).ok()?;
             let limits = find_key(&v, "rate_limits").filter(Value::is_object)?;
-            Some((v, limits, modified))
+            // Sessions on other meters (e.g. "premium") also write here; older CLIs name none.
+            let plan = limits["limit_id"].as_str().is_none_or(|id| id == "codex");
+            let known = ["primary", "secondary"].iter().any(|k| limits[k]["used_percent"].is_number());
+            (plan && known).then_some((v, limits, modified))
         })
     })?;
     let recorded = line["timestamp"]
         .as_str()
         .and_then(|t| DateTime::parse_from_rfc3339(t).ok())
         .map_or_else(|| DateTime::<Utc>::from(modified), |t| t.with_timezone(&Utc));
-    let w = |v: &Value| {
-        let used = v["used_percent"].as_f64()?;
+    let (mut five_hour, mut weekly) = (Value::Null, Value::Null);
+    for (key, secondary) in [("primary", false), ("secondary", true)] {
+        let v = &limits[key];
+        let Some(used) = v["used_percent"].as_f64() else { continue };
         let resets = v["resets_at"]
             .as_i64()
             .or_else(|| v["resets_in_seconds"].as_i64().map(|s| recorded.timestamp().saturating_add(s)))
             .and_then(|t| DateTime::from_timestamp(t, 0));
         // An expired window has been reset since the session was recorded.
         let used = if resets.is_some_and(|t| t < Utc::now()) { 0.0 } else { used };
-        Some(window(used, resets.map(|t| t.to_rfc3339()), v["window_minutes"].as_i64()))
-    };
+        let minutes = v["window_minutes"].as_i64();
+        // Some plans have a single window, and it may be a long one.
+        let long = minutes.map_or(secondary, |m| m >= LONG_WINDOW_MINS);
+        *(if long { &mut weekly } else { &mut five_hour }) = window(used, resets.map(|t| t.to_rfc3339()), minutes);
+    }
     Some(json!({
         "source": "session",
-        "five_hour": w(&limits["primary"]),
-        "weekly": w(&limits["secondary"]),
+        "five_hour": five_hour,
+        "weekly": weekly,
         "models": [],
         "plan": limits["plan_type"],
         "data_at": recorded.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
@@ -575,5 +583,22 @@ mod tests {
         assert_eq!(u["five_hour"]["used_pct"], 0.0, "that window has reset since");
         assert_eq!(u["weekly"]["used_pct"], 40.0);
         assert!(codex_session(&d.path().join("none")).is_none());
+    }
+
+    #[test]
+    fn session_windows_are_told_apart_by_their_length() {
+        let d = tempfile::tempdir().unwrap();
+        let line = |limits: Value| json!({ "timestamp": "2026-01-01T10:00:00Z", "payload": { "rate_limits": limits } });
+        // A plan with a single 30-day window, then a later reading of another meter.
+        let plan = line(json!({ "limit_id": "codex", "secondary": null, "plan_type": "go",
+            "primary": { "used_percent": 12.0, "window_minutes": 43200, "resets_at": 4_000_000_000i64 } }));
+        let other = line(json!({ "limit_id": "premium", "primary": { "used_percent": 100.0, "window_minutes": 300,
+            "resets_at": 4_000_000_000i64 } }));
+        std::fs::write(d.path().join("s.jsonl"), format!("{plan}\n{other}\n")).unwrap();
+        let u = codex_session(d.path()).unwrap();
+        assert!(u["five_hour"].is_null());
+        assert_eq!(u["weekly"]["used_pct"], 12.0);
+        assert_eq!(u["weekly"]["minutes"], 43200);
+        assert_eq!(u["plan"], "go");
     }
 }

@@ -2035,6 +2035,10 @@ fn account_cmd(command: AccountCommands) -> Result<()> {
                     u.status,
                     u.note.as_deref().map(|n| format!(" ({n})")).unwrap_or_default()
                 );
+                if let Some(days) = u.weekly.as_ref().and_then(|w| w.minutes).map(|m| m / (24 * 60)).filter(|d| *d > 7)
+                {
+                    println!("  WEEK is a {days}-day window: this plan has no weekly one");
+                }
                 for m in &u.models {
                     let long = m.window.minutes.is_none_or(|n| n >= 24 * 60);
                     let used = pct(Some(m.window.used_pct));
@@ -2513,7 +2517,7 @@ fn doctor(root: &Path) -> Result<()> {
             Err(e) => line(None, "auto model", format!("could not read what it learned: {e:#}")),
         }
     }
-    match crate::cloud::Cloud::detect(&cfg, root) {
+    match crate::cloud::Cloud::detect(&cfg, root, &[]) {
         Ok(c) => line(
             Some(true),
             "cloud",

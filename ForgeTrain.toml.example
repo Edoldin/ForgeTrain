@@ -67,6 +67,8 @@ fix_rounds = 2
 #   a timeout or budget stop, while the prompt cache is warm (0 = never; not copilot, gemini or custom)
 default_execution = "local"
 #   local | cloud: where tasks that do not need this machine run (cloud needs a GitHub remote)
+cloud_provider = ""
+#   claude | codex: whose cloud runs cloud tasks, empty = provider; a task label "cloud:codex" or "cloud:claude" wins
 cloud_environment = ""
 #   Codex cloud environment id (see `codex cloud`); Codex only
 cloud_poll_seconds = 30

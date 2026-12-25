@@ -101,6 +101,7 @@ pub const SETTINGS: &[(&str, SettingKind)] = &[
     ("agent.sandbox_hide", SettingKind::List),
     ("agent.sandbox_env", SettingKind::List),
     ("agent.default_execution", SettingKind::Text),
+    ("agent.cloud_provider", SettingKind::Text),
     ("agent.cloud_environment", SettingKind::Text),
     ("agent.instructions", SettingKind::Text),
     ("agent.route", SettingKind::Routes),
@@ -498,6 +499,9 @@ pub struct AgentConfig {
     /// Where tasks that do not need this machine run: local | cloud (Claude Code on the web or Codex cloud;
     /// needs a GitHub remote). Tasks classified as needing this machine run local.
     pub default_execution: String,
+    /// Whose cloud runs cloud tasks: claude | codex, empty = `provider`. A task's `cloud:claude` or
+    /// `cloud:codex` label wins.
+    pub cloud_provider: String,
     /// Codex cloud environment id cloud tasks run in (see `codex cloud`). Codex only.
     pub cloud_environment: String,
     /// Seconds between checks on a task running in the cloud.
@@ -749,6 +753,7 @@ impl Default for AgentConfig {
             budget_banner: true,
             fix_rounds: 2,
             default_execution: "local".into(),
+            cloud_provider: String::new(),
             cloud_environment: String::new(),
             cloud_poll_seconds: 30,
             route: vec![],
@@ -897,6 +902,9 @@ impl Config {
         if !["local", "cloud"].contains(&self.agent.default_execution.as_str()) {
             bail!("unknown agent.default_execution '{}' (expected local or cloud)", self.agent.default_execution);
         }
+        if !crate::cloud::PROVIDERS.contains(&self.agent.cloud_provider.as_str()) {
+            bail!("unknown agent.cloud_provider '{}' (expected claude, codex or empty)", self.agent.cloud_provider);
+        }
         if !ISOLATION.contains(&self.integration.isolation.as_str()) {
             bail!(
                 "unknown integration.isolation '{}' (expected bisect, linear, parallel or none)",
@@ -1028,6 +1036,7 @@ impl Config {
             "agent.permissions": PERMISSIONS,
             "agent.sandbox": crate::sandbox::MODES,
             "agent.default_execution": ["local", "cloud"],
+            "agent.cloud_provider": crate::cloud::PROVIDERS,
             "integration.isolation": ISOLATION,
             "integration.land": LAND,
             "integration.pr_fixes": crate::pull::MODES,
@@ -1287,6 +1296,8 @@ fix_rounds = 2
 #   a timeout or budget stop, while the prompt cache is warm (0 = never; not copilot, gemini or custom)
 default_execution = "local"
 #   local | cloud: where tasks that do not need this machine run (cloud needs a GitHub remote)
+cloud_provider = ""
+#   claude | codex: whose cloud runs cloud tasks, empty = provider; a task label "cloud:codex" or "cloud:claude" wins
 cloud_environment = ""
 #   Codex cloud environment id (see `codex cloud`); Codex only
 cloud_poll_seconds = 30
