@@ -5388,6 +5388,7 @@ fn a_process_waits_for_the_user_to_approve_the_plan_and_the_work() {
     assert_eq!(status_of(&r.root, &id), "ready");
     ft_ok(&r.root, &["run"]);
     assert!(prompt_of(&r.root, &format!("{id}.fix")).contains("USER-WANTS a title"));
+    assert!(prompt_of(&r.root, &format!("{id}.step-task")).contains("USER-WANTS a title"), "reviews know it too");
     let before = field(&r.root, &id, "cost_usd");
     ft_ok(&r.root, &["task", "approve", &id]);
     ft_ok(&r.root, &["run"]);

@@ -1109,17 +1109,24 @@ pub fn answer_prompt(answer: &str, checks: &[String], auto_commit: bool) -> Stri
 /// What agents asked the user about `task` and the answers, which are part of what is asked for.
 /// Empty if there are none.
 pub fn answers(task: &Task) -> String {
-    let answered: Vec<String> = task
-        .recovery
-        .questions
-        .iter()
-        .filter(|q| !q.answer.is_empty() && q.step.is_empty())
-        .map(|q| format!("Question: {}\nAnswer: {}\n", q.question, q.answer))
-        .collect();
-    if answered.is_empty() {
-        return String::new();
+    let (mut answered, mut asked_for) = (Vec::new(), Vec::new());
+    for q in task.recovery.questions.iter().filter(|q| !q.answer.is_empty()) {
+        if q.step.is_empty() {
+            answered.push(format!("Question: {}\nAnswer: {}\n", q.question, q.answer));
+        } else if q.answer != crate::store::APPROVED {
+            asked_for.push(format!("- {}\n", q.answer));
+        }
     }
-    format!("\nThe user already answered these questions about the task; follow the answers:\n{}", answered.join("\n"))
+    let mut p = String::new();
+    if !answered.is_empty() {
+        p.push_str("\nThe user already answered these questions about the task; follow the answers:\n");
+        p.push_str(&answered.join("\n"));
+    }
+    if !asked_for.is_empty() {
+        p.push_str("\nThe user looked at an earlier plan or version of the work and asked for these changes, which are part of the task:\n");
+        p.push_str(&asked_for.concat());
+    }
+    p
 }
 
 fn finish_resume(p: &mut String, checks: &[String], auto_commit: bool) {

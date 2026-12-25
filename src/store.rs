@@ -31,6 +31,8 @@ pub fn state_label(details: &str) -> String {
 /// Statuses in which a task's title and description can be edited.
 const EDITABLE: &[&str] = &["backlog", "ready", "running", "failed", "cancelled"];
 
+/// The answer of an approval that was given.
+pub const APPROVED: &str = "approved";
 /// Longest answer to an agent's question, in characters.
 const ANSWER_MAX: usize = 10_000;
 
@@ -1300,7 +1302,7 @@ impl Store {
         let mut open = false;
         self.update_recovery(&t.id, |r| {
             let Some(q) = r.questions.last_mut().filter(|q| q.answer.is_empty() && !q.step.is_empty()) else { return };
-            q.answer = changes.unwrap_or("approved").to_string();
+            q.answer = changes.unwrap_or(APPROVED).to_string();
             open = true;
             let Some(s) = r.flow.as_mut().and_then(|f| f.steps.get_mut(&q.step)) else { return };
             (s.state, s.note) = match changes {
@@ -1318,7 +1320,7 @@ impl Store {
             bail!("task {} is not waiting for your approval", t.id);
         }
         self.conn()?.execute("UPDATE tasks SET last_error=NULL WHERE id=?1", [&t.id])?;
-        let (kind, note) = changes.map_or(("approved", "approved"), |c| ("sent_back", c));
+        let (kind, note) = changes.map_or(("approved", APPROVED), |c| ("sent_back", c));
         self.event(Some(&t.id), None, kind, note)?;
         self.task(&t.id)
     }
