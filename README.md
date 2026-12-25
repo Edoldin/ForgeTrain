@@ -823,8 +823,8 @@ ForgeTrain looks at it twice.
 
 **Weakened tests** (`validation.test_guard`, on by default). The diff is searched, without an agent, for
 fewer tests, skipped or singled-out ones (`#[ignore]`, `it.skip`, `@pytest.mark.skip`...), fewer assertions,
-deleted test files and changes to the checks (a script they name, CI workflows, test runner settings,
-`ForgeTrain.toml`). It knows the usual ways of writing tests in Rust, Python, JavaScript and TypeScript, Go,
+deleted test files and changes to the checks (a script they name, the Makefile or justfile they
+use, CI workflows, test runner settings, `ForgeTrain.toml`). It knows the usual ways of writing tests in Rust, Python, JavaScript and TypeScript, Go,
 Java, Kotlin, Scala, C#, Ruby, PHP, Swift, C++ and Bats. These are signs to look at, never a reason to fail by
 themselves.
 
@@ -844,7 +844,7 @@ rejected as it is, use *Re-validate* in the task's menu (`forgetrain task reinte
 - **Cost.** One more run per finished task, with `judge_model` (empty = the mid-tier model, `mid_model`) and at
   most `judge_budget_usd` (0.3; 0 = no limit). It counts against the task's budget and the daily budget.
 - **Without a verdict** (no budget left, the agent failed or its answer cannot be used) the work goes on, also
-  with `enforce`; the history says so.
+  with `enforce`; the history says so. If the server is stopped meanwhile, `enforce` runs the task again instead.
 - **What is judged.** Full attempts and targeted fixes. Not repairs, which put work already judged together with
   other work, nor files saved from a chat.
 
@@ -1226,7 +1226,7 @@ All endpoints are JSON. Send `Authorization: Bearer <token>` when a token is con
 | `POST /api/settings` `{"project.max_parallel": 3, ...}` | Change any of those settings: validated (400 if invalid), written to `ForgeTrain.toml` keeping comments, and applied to the running project. A new `agent.provider` or `agent.permissions` reloads it instead (`reloaded: true`), requeueing its running tasks: 409 while any runs, unless `?confirm=true` |
 | `GET /api/tasks[?status=S]`, `POST /api/tasks` `{title, description, ready, parent_id?, depends_on?, execution?}` | List (with `parent_id`, `depends_on`, `execution`, `execution_reason`, `ran_on`, `ran_reason`; epics add `derived_status`, `progress`; waiting tasks `waiting_reason`, `waiting_kind`, `waiting_until`, `blocked_by`; failed ones `failure`: `{kind, label, cause, output, action, action_label}`) / add |
 | `GET /api/tasks/{id}`, `GET /api/tasks/{id}/log[?offset=N]` | Details + events / log text (its last 256 KiB). With `offset`, only what was written since that byte: continue from the `X-Log-Offset` header, and replace what you have when `X-Log-Reset` is `1` |
-| `POST /api/tasks/{id}/{ready\|backlog\|retry\|retry-keep-branch\|retry-fresh\|retry-dependency\|reintegrate\|cancel\|resolve\|edit\|budget\|answer\|execution-local\|execution-cloud\|execution-auto}` | Actions; `retry` chooses by the failure (`retry-smart` is the same) and retries answer with `chosen`; `budget` takes `{max_budget_usd}`; `answer` takes `{answer}`; `edit` takes any of `{title, description, priority, model, max_budget_usd, labels, parent_id, depends_on}` (null clears `priority` and `parent_id`, `""` the model, `0` the budget), all applied or none. Failed, cancelled and no_change tasks listed by `GET /api/tasks` carry `retry`: `{action, reason, conflict, can_reintegrate}`, the suggested way to retry them |
+| `POST /api/tasks/{id}/{ready\|backlog\|retry\|retry-keep-branch\|retry-fresh\|retry-dependency\|reintegrate\|cancel\|resolve\|edit\|budget\|answer\|execution-local\|execution-cloud\|execution-auto}` | Actions; `retry` chooses by the failure (`retry-smart` is the same) and retries answer with `chosen`; `budget` takes `{max_budget_usd}`; `answer` takes `{answer, question?}` (with `question`, only if that is still what the agent asks); `edit` takes any of `{title, description, priority, model, max_budget_usd, labels, parent_id, depends_on}` (null clears `priority` and `parent_id`, `""` the model, `0` the budget), all applied or none. Failed, cancelled and no_change tasks listed by `GET /api/tasks` carry `retry`: `{action, reason, conflict, can_reintegrate}`, the suggested way to retry them |
 | `POST /api/tasks/bulk` `{action, ids}` | `retry-smart` or `reintegrate` for several tasks; `results` has `{id, ok, action, message}` for each |
 | `POST /api/tasks/{id}/refine` | Improve its text in the background; the proposal shows as `recovery.proposal`. Then `refine-accept` `{title?, description?, replace?}` or `refine-discard` |
 | `POST /api/tasks/{id}/split` `{ready?}` | Split into subtasks in the background; the result is in the task's history and log |

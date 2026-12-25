@@ -1222,8 +1222,9 @@ impl Store {
     pub fn answer(&self, id: &str, answer: &str) -> Result<Task> {
         let t = self.task(id)?;
         let answer = answer.trim();
+        let not_asked = || anyhow!("task {} is not waiting for an answer", t.id);
         if t.recovery.open_question().is_none() {
-            bail!("task {} is not waiting for an answer", t.id);
+            return Err(not_asked());
         }
         if answer.is_empty() {
             bail!("the answer is empty");
@@ -1231,11 +1232,17 @@ impl Store {
         if answer.chars().count() > ANSWER_MAX {
             bail!("the answer is too long (at most {ANSWER_MAX} characters)");
         }
+        // Answered or cancelled elsewhere in the meantime?
+        let mut open = false;
         self.update_recovery(&t.id, |r| {
-            if let Some(q) = r.questions.last_mut() {
+            if let Some(q) = r.questions.last_mut().filter(|q| q.answer.is_empty()) {
                 q.answer = answer.to_string();
+                open = true;
             }
         })?;
+        if !open {
+            return Err(not_asked());
+        }
         self.conn()?.execute("UPDATE tasks SET last_error=NULL WHERE id=?1", [&t.id])?;
         self.event(Some(&t.id), None, "answered", answer)?;
         self.task(&t.id)
@@ -1323,13 +1330,18 @@ impl Store {
 
     /// Change the task's [`Recovery`] record.
     pub fn update_recovery(&self, id: &str, change: impl FnOnce(&mut Recovery)) -> Result<()> {
-        let t = self.task(id)?;
-        let mut recovery = t.recovery;
+        let id = self.task(id)?.id;
+        // The runner, the dashboard and the CLI may change it at the same time.
+        let mut c = self.conn()?;
+        let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut recovery =
+            tx.query_row(&format!("SELECT {TASK_COLS} FROM tasks WHERE id=?1"), [&id], map_task)?.recovery;
         change(&mut recovery);
-        self.conn()?.execute(
+        tx.execute(
             "UPDATE tasks SET recovery=?2, updated_at=?3 WHERE id=?1",
-            params![t.id, serde_json::to_string(&recovery)?, now()],
+            params![id, serde_json::to_string(&recovery)?, now()],
         )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -2012,6 +2024,31 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let s = Store::open(&d.path().join("s.sqlite3")).unwrap();
         (d, s)
+    }
+
+    #[test]
+    fn concurrent_changes_of_what_is_known_about_a_task_are_all_kept() {
+        let (_d, s) = store();
+        let id = s.add_task("t", "", true).unwrap().id;
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| (0..25).for_each(|_| s.update_recovery(&id, |r| r.reviews += 1).unwrap()));
+            }
+        });
+        assert_eq!(s.task(&id).unwrap().recovery.reviews, 100);
+    }
+
+    #[test]
+    fn a_question_is_answered_once() {
+        let (_d, s) = store();
+        let id = s.add_task("t", "", true).unwrap().id;
+        assert!(s.claim(&id).unwrap());
+        s.ask(&id, "CSV or JSON?").unwrap();
+        let answered: usize = std::thread::scope(|scope| {
+            let all: Vec<_> = (0..8).map(|n| (n, scope.spawn(|| s.answer(&id, "x").is_ok()))).collect();
+            all.into_iter().map(|(_, t)| usize::from(t.join().unwrap())).sum()
+        });
+        assert_eq!(answered, 1);
     }
 
     #[test]

@@ -5105,6 +5105,43 @@ fn enforcing_judge_gives_up_and_the_user_can_overrule_it() {
 }
 
 #[test]
+fn stopping_the_server_while_the_judge_decides_does_not_let_the_work_through() {
+    let r = judged_repo("enforce");
+    let id = add(&r.root, "JUDGE-SLOW");
+    ft_ok(&r.root, &["serve", "--detach"]);
+    let log = r.root.join(format!(".forgetrain/logs/judge-{id}.log"));
+    wait_for("the judge", Duration::from_secs(30), || {
+        std::fs::read_to_string(&log).is_ok_and(|t| t.contains("You are judging"))
+    });
+    ft_ok(&r.root, &["stop"]);
+    assert_eq!(status_of(&r.root, &id), "ready", "{}", events_of(&r.root, &id, "judge_failed").join("; "));
+    assert_eq!(field(&r.root, &id, "attempts"), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_cancel_is_not_lost_when_the_agent_ends_with_a_question() {
+    use std::os::unix::fs::PermissionsExt;
+    let r = setup(1, "");
+    let agent = r.root.join("../ask-agent.sh");
+    let script = format!(
+        "#!/bin/sh\ncat >/dev/null\n{:?} --repo {:?} task cancel \"$FORGETRAIN_TASK_ID\" >/dev/null\n\
+         echo 'FORGETRAIN: QUESTION which one?'\n",
+        env!("CARGO_BIN_EXE_forgetrain"),
+        r.root
+    );
+    std::fs::write(&agent, script).unwrap();
+    std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let config = r.root.join("ForgeTrain.toml");
+    let toml = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(&config, toml.replace(fixture_agent().to_str().unwrap(), agent.to_str().unwrap())).unwrap();
+    let id = add(&r.root, "Which");
+    ft_ok(&r.root, &["run"]);
+    assert_eq!(events_of(&r.root, &id, "cancel_requested").len(), 1);
+    assert_eq!(status_of(&r.root, &id), "cancelled");
+}
+
+#[test]
 fn weakened_tests_are_pointed_out_and_the_judge_looks_at_them() {
     let r = judged_repo("off");
     let id = add(&r.root, "WEAKEN");
@@ -5226,4 +5263,28 @@ fn rules_learned_from_failures_reach_agents_once_accepted() {
     assert!(!prompt_of(&r.root, &fourth).contains("FLAGS.md"));
     assert!(!prompt_of(&r.root, &format!("{fourth}.judge")).contains(hint));
     assert!(events_of(&r.root, &fourth, "rule_proposed").is_empty());
+}
+
+#[test]
+fn an_answer_does_not_go_to_a_later_question() {
+    let r = setup(1, "");
+    let id = add(&r.root, "ASK about the export");
+    ft_ok(&r.root, &["run"]);
+    let asked = task_of(&r.root, &id)["recovery"]["questions"][0]["question"].as_str().unwrap().to_string();
+    ft_ok(&r.root, &["serve", "--detach", "--no-scheduler", "--bind", "127.0.0.1:0"]);
+    struct Guard(PathBuf);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            ft(&self.0, &["stop"]);
+        }
+    }
+    let _guard = Guard(r.root.clone());
+    let url = server_url(&r.root);
+    let answer = |question: &str| {
+        let body = serde_json::json!({ "answer": "CSV", "question": question }).to_string();
+        http(&url, "POST", &format!("/api/tasks/{id}/answer"), None, Some(&body))
+    };
+    let (code, body) = answer("An earlier question?");
+    assert!(code >= 400 && body.contains("asked something else"), "{code} {body}");
+    assert_eq!(answer(&asked).0, 200);
 }

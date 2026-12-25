@@ -1008,6 +1008,15 @@ impl Engine {
             },
             other => other,
         };
+        // Cancelled just as the agent ended: going back to the queue would forget it.
+        let result = match result {
+            Ok(End::Asked(_) | End::Deferred(_) | End::Requeue(..) | End::Interrupted)
+                if self.store.cancel_requested(id) =>
+            {
+                Ok(End::Cancelled)
+            }
+            other => other,
+        };
         // The task is done: nothing is left to tell a next attempt, to port or to resume.
         if matches!(result, Ok(End::Completed(_) | End::NoChange(_))) {
             self.store.update_recovery(id, |r| {
@@ -2577,6 +2586,8 @@ impl Engine {
                             let kind = if j.verdict == Some(Unmet) { "judged_unmet" } else { "judged" };
                             record(kind, &format!("{}{cost}", j.note()))?;
                         }
+                        // A server that stops is no reason to let work through unjudged.
+                        Err(_) if v.judge == "enforce" && self.stopping() => return Ok((Ok(End::Interrupted), false)),
                         Err(e) => record("judge_failed", &format!("no verdict{cost}: {e:#}"))?,
                     }
                 }

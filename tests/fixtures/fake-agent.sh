@@ -29,7 +29,7 @@ if head -n 1 prompt-received.txt | grep -q 'You are reviewing a failed ForgeTrai
   exit 0
 fi
 # Judging finished work: a JUDGE-LACKS task falls short until a targeted fix adds fix.txt, a
-# JUDGE-NEVER one always, and JUDGE-MUTE gets no verdict. Work with signs of weaker tests falls short too.
+# JUDGE-NEVER one always, JUDGE-MUTE gets no verdict and JUDGE-SLOW waits. Work with signs of weaker tests falls short too.
 if head -n 1 prompt-received.txt | grep -q 'You are judging the finished work'; then
   weak=$(grep -c 'may weaken the tests' prompt-received.txt)
   cat prompt-received.txt; rm -f prompt-received.txt
@@ -37,6 +37,7 @@ if head -n 1 prompt-received.txt | grep -q 'You are judging the finished work'; 
   verdict=met
   case "$FORGETRAIN_TASK_TITLE" in
     *JUDGE-MUTE*) result false 'I cannot say'; exit 0 ;;
+    *JUDGE-SLOW*) sleep 120 ;;
     *JUDGE-NEVER*) verdict=unmet ;;
     *JUDGE-LACKS*) test -f fix.txt || verdict=unmet ;;
   esac

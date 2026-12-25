@@ -37,13 +37,14 @@ echo {"type":"result","total_cost_usd":0.25,"is_error":false,"result":"fake done
 exit /b 0
 :judge
 rem A JUDGE-LACKS task falls short until a targeted fix adds fix.txt, a JUDGE-NEVER one always, and
-rem JUDGE-MUTE gets no verdict. Work with signs of weaker tests falls short too.
+rem JUDGE-MUTE gets no verdict; JUDGE-SLOW waits. Work with signs of weaker tests falls short too.
 set V=met
 findstr /c:"may weaken the tests" prompt-received.txt >NUL && set V=unmet
 type prompt-received.txt
 del prompt-received.txt
 echo model=%FORGETRAIN_MODEL% budget=%FORGETRAIN_BUDGET_USD%
 if not "%T:JUDGE-MUTE=%"=="%T%" (echo {"type":"result","total_cost_usd":0.25,"is_error":false,"result":"I cannot say"}& exit /b 0)
+if not "%T:JUDGE-SLOW=%"=="%T%" ping -n 121 127.0.0.1 >NUL
 if not "%T:JUDGE-NEVER=%"=="%T%" set V=unmet
 if not "%T:JUDGE-LACKS=%"=="%T%" if not exist fix.txt set V=unmet
 if %V%==met (echo {"type":"result","total_cost_usd":0.25,"is_error":false,"result":"{\"verdict\": \"met\", \"reason\": \"all there\"}"}& exit /b 0)

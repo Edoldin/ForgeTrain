@@ -208,8 +208,8 @@ button.more[aria-expanded="true"]::after { transform: translateY(1px) rotate(225
 .menu > summary::-webkit-details-marker { display: none; }
 .menu > summary:hover { border-color: var(--muted); }
 .menu[open] > summary { border-color: var(--muted); }
-.menu .pop { position: absolute; right: 0; top: calc(100% + 4px); z-index: 3; display: grid; min-width: 200px; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; box-shadow: 0 8px 24px rgba(0,0,0,.14); padding: 4px; }
-.menu .pop button { border: 0; text-align: left; padding: 7px 10px; font-size: 13px; border-radius: 5px; }
+.menu .pop { position: absolute; right: 0; top: calc(100% + 4px); z-index: 3; display: grid; width: max-content; min-width: 200px; max-width: min(300px, 80vw); background: var(--panel); border: 1px solid var(--line); border-radius: 8px; box-shadow: 0 8px 24px rgba(0,0,0,.14); padding: 4px; }
+.menu .pop button { border: 0; text-align: left; padding: 7px 10px; font-size: 13px; border-radius: 5px; white-space: normal; }
 .menu .pop button:hover { background: var(--bg); }
 .menu .pop .hint { display: block; font-size: 12px; color: var(--muted); }
 .empty { color: var(--muted); padding: 22px 4px; text-align: center; overflow-wrap: anywhere; }
@@ -297,6 +297,7 @@ select { font: inherit; color: var(--ink); background: var(--field); border: 1px
 .notify .check { display: flex; gap: 8px; align-items: center; font-size: 13px; }
 .remote .qr { flex-basis: 100%; } .remote .qr svg { display: block; width: min(220px, 100%); height: auto; aspect-ratio: 1; border-radius: 6px; }
 .prov { display: grid; grid-template-columns: 1fr auto; gap: 2px 8px; align-items: center; padding: 7px 0; border-bottom: 1px solid var(--line); font-size: 13px; }
+.prov .chip { white-space: normal; }
 .prov:last-child { border-bottom: 0; }
 .prov .small { grid-column: 1 / -1; }
 .prov pre, #githubInstallLog { grid-column: 1 / -1; margin: 4px 0 0; max-height: 140px; overflow: auto; font-family: var(--mono); font-size: 11px; background: var(--bg); border-radius: 6px; padding: 6px 8px; white-space: pre-wrap; overflow-wrap: anywhere; }
@@ -541,6 +542,7 @@ body.on-chat #savers:empty { display: none; }
   header .meta { order: 6; flex-basis: 100%; }
   #work > .column { grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; }
   .actions { flex-wrap: wrap; max-width: 210px; }
+  .actions button { white-space: normal; }
   .view.chat.art-open, .view.chat.art-open.side-closed { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
 }
 
@@ -631,8 +633,9 @@ body.on-chat #savers:empty { display: none; }
   .tasks-table td.act:not(:has(button)) { display: none; }
   .tasks-table td.empty { grid-column: 1 / -1; }
   .title { font-size: 16px; }
-  .state { flex-wrap: nowrap; min-height: 32px; }
-  .state .status { flex-shrink: 1; min-width: 0; white-space: normal; }
+  .state { min-height: 32px; }
+  /* The status takes two lines before the rest moves to another one, as it does with large text. */
+  .state .status { flex: 1 1 3.5em; min-width: 0; max-width: max-content; white-space: normal; }
   .actions { flex-wrap: wrap; justify-content: flex-start; gap: 8px; }
   .actions:has(> :nth-child(3)) > button:first-child { flex: 1 1 120px; white-space: normal; }
   .actions button, .menu > summary { padding: 8px 14px; font-size: 14px; }
@@ -643,7 +646,7 @@ body.on-chat #savers:empty { display: none; }
   button.disclose { padding: 8px 12px; }
   .filters .row > .sort { flex: 1 1 150px; }
   /* A row's menu is a sheet at the bottom of the screen, never off its side. */
-  .menu .pop { position: fixed; z-index: 20; top: auto; left: calc(8px + var(--safe-l)); right: calc(8px + var(--safe-r)); bottom: calc(8px + var(--safe-b)); max-height: 70dvh; overflow: auto; border-radius: 12px; box-shadow: 0 8px 32px rgba(0,0,0,.35); }
+  .menu .pop { position: fixed; z-index: 20; width: auto; max-width: none; top: auto; left: calc(8px + var(--safe-l)); right: calc(8px + var(--safe-r)); bottom: calc(8px + var(--safe-b)); max-height: 70dvh; overflow: auto; border-radius: 12px; box-shadow: 0 8px 32px rgba(0,0,0,.35); }
   .menu .pop button { padding: 11px 14px; font-size: 16px; white-space: normal; }
   .menu .pop .hint { font-size: 13px; }
   .menu[open]::before { content: ""; position: fixed; inset: 0; z-index: 19; background: rgba(0,0,0,.5); }
@@ -711,7 +714,7 @@ body.typing :is(header, .tabbar, #savers) { display: none; }
   .dlg-actions { position: fixed; z-index: 2; left: 0; right: 0; bottom: 0; padding: 10px calc(14px + var(--safe-r)) calc(10px + var(--safe-b)) calc(14px + var(--safe-l)); background: var(--panel); border-top: 1px solid var(--line); }
   .dlg-actions > button { flex: 1; min-height: 44px; }
   #newTask, #refineForm { flex: 1; min-height: 0; }
-  #editForm, #newTask, #refineForm, #legendBody { padding-bottom: calc(76px + var(--safe-b)); }
+  #editForm, #newTask, #refineForm, #legendBody, #answerForm, .rules { padding-bottom: calc(76px + var(--safe-b)); }
   #tokenForm { display: flex; flex-direction: column; min-height: 100%; }
   #tokenSave { position: sticky; bottom: 0; margin-top: auto; margin-bottom: var(--safe-b); min-height: 44px; }
   #logBody { padding-bottom: calc(80px + var(--safe-b)); }
@@ -4786,19 +4789,22 @@ $("mainLine").innerHTML = ["backlog","ready","running","completed"].map(s => sta
 $("siding").innerHTML = ["failed","no_change","cancelled"].map(s => stage(s)).join("");
 $("filterBtn").onclick = () => $("filterBtn").setAttribute("aria-expanded", $("filters").classList.toggle("open"));
 // ---------------------------------------------------------------- learned rules
-function renderRules(r) {
+function renderRules(r, changed) {
   const row = (rule, proposed) => `<div class="rule"><label class="field"><span class="small">${proposed ? `Seen in ${rule.seen} ${rule.seen === 1 ? "failure" : "failures"}${rule.why ? `: ${esc(rule.why)}` : ""}` : rule.task_id ? `Learned from task ${esc(rule.task_id)}` : "Yours"}</span>` +
     `<textarea rows="3" maxlength="300" id="rule-${rule.id}">${esc(rule.text)}</textarea></label>` +
     `<div class="row"><button type="button"${proposed ? ` class="primary"` : ""} data-rules="accept" data-id="${rule.id}">${proposed ? "Accept" : "Save changes"}</button>` +
     `<button type="button" data-rules="reject" data-id="${rule.id}">${proposed ? "Refuse" : "Remove"}</button></div></div>`;
   const list = (title, rules, proposed, none) => `<h3>${title}</h3>${rules.map(x => row(x, proposed)).join("") || `<div class="small">${none}</div>`}`;
+  // What was typed in the other rules is not saved yet.
+  const typed = [...$("rulesBody").querySelectorAll("textarea")].filter(x => x.id !== `rule-${changed}` && x.value !== x.defaultValue);
   render("rulesBody", list("Proposed", r.proposed, true, "Nothing proposed. Reviews of failures and the judge propose rules when they find one.") +
     list("In force", r.accepted, false, "None yet. Every agent prompt includes the rules in force."));
+  for (const x of typed) if ($(x.id)) $(x.id).value = x.value;
 }
-async function changeRules(path, body) {
+async function changeRules(path, body, id) {
   $("rulesError").hidden = true;
   try {
-    renderRules(await api(path, body && { method: "POST", body: JSON.stringify(body) }));
+    renderRules(await api(path, body && { method: "POST", body: JSON.stringify(body) }), id);
     if (body) refresh();
     return true;
   } catch (e) { $("rulesError").textContent = e.message; $("rulesError").hidden = false; return false; }
@@ -4807,8 +4813,10 @@ async function ruleAction(el) {
   const id = el.dataset.id, action = el.dataset.rules;
   if (action === "open") { showDialog($("rulesDlg")); changeRules("/api/rules"); return; }
   el.disabled = true;
-  await changeRules(`/api/rules/${id}/${action}`, action === "accept" ? { text: $(`rule-${id}`).value } : {});
+  await changeRules(`/api/rules/${id}/${action}`, action === "accept" ? { text: $(`rule-${id}`).value } : {}, id);
   el.disabled = false;
+  // The button was replaced, or is gone with its rule.
+  (el.isConnected ? el : document.querySelector(`#rulesBody [data-rules="${action}"][data-id="${id}"]`) || $("rulesClose")).focus({ preventScroll: true });
 }
 $("ruleForm").addEventListener("submit", async (ev) => { ev.preventDefault(); if (await changeRules("/api/rules", { text: $("ruleText").value })) $("ruleText").value = ""; });
 $("rulesClose").onclick = () => $("rulesDlg").close();
@@ -4820,7 +4828,7 @@ function openAnswer(id) {
   // What was typed stays for the same question.
   const key = `${id}:${t.recovery.questions.length}`;
   if (answering?.key !== key) $("answerText").value = "";
-  answering = { id, key };
+  answering = { id, key, question: asked.question };
   $("answerTask").textContent = t.title;
   $("answerQuestion").textContent = asked.question;
   $("answerError").hidden = true;
@@ -4828,11 +4836,11 @@ function openAnswer(id) {
   $("answerText").focus();
 }
 async function sendAnswer(answer) {
-  const { id } = answering, buttons = [$("answerBtn"), $("answerDecide")];
+  const { id, question } = answering, buttons = [$("answerBtn"), $("answerDecide")];
   $("answerError").hidden = true;
   for (const b of buttons) b.disabled = true;
   try {
-    await api(`/api/tasks/${id}/answer`, { method: "POST", body: JSON.stringify({ answer }) });
+    await api(`/api/tasks/${id}/answer`, { method: "POST", body: JSON.stringify({ answer, question }) });
     $("answerText").value = "";
     $("answerDlg").close();
     await refresh();
