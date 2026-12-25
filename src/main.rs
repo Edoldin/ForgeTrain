@@ -22,6 +22,7 @@ mod projects;
 mod refine;
 mod remote;
 mod review;
+mod risk;
 mod rules;
 mod sandbox;
 mod server;

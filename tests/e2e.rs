@@ -4905,6 +4905,10 @@ fn chat_project_actions_wait_for_confirmation() {
     let cycle = json!({ "tasks": [{ "key": "a", "title": "x", "depends_on": ["a"] }] });
     assert!(tools.call("forgetrain_create_tasks", cycle).0);
     assert!(tools.call("forgetrain_change_settings", json!({ "changes": { "no.such": 1 } })).0);
+    for (key, value) in [("risk", json!("off")), ("risk_ignore", json!(["*"]))] {
+        let key = format!("validation.{key}");
+        assert!(tools.call("forgetrain_change_settings", json!({ "changes": { key: value } })).0, "only the user");
+    }
     assert!(tools.call("forgetrain_start_train", json!({})).0, "nothing to integrate");
     assert_eq!(tasks(&s.repo.root).len(), 1);
     assert_eq!(config(), before);
@@ -4953,6 +4957,338 @@ fn chat_project_actions_wait_for_confirmation() {
     assert_eq!(decide(&actions[4], "apply").0, 400, "it is ready already");
     assert_eq!(s.show(&id)["actions"][4]["status"], "error");
     assert_eq!(decide(&json!({ "id": "nothing" }), "apply").0, 404);
+}
+
+// ---- delicate changes (validation.risk)
+
+const APPROVE: &str = "commands = []\nrisk = \"approve\"";
+
+/// The delicate changes task `id` waits to have approved, if any.
+fn asked_risk(root: &Path, id: &str) -> Option<String> {
+    let t = task_of(root, id);
+    let q = t["recovery"]["questions"].as_array()?.last()?.clone();
+    let open = q["answer"].as_str().unwrap_or("").is_empty();
+    assert_eq!(open, t["waiting_kind"] == "approval", "{t}");
+    open.then(|| q["question"].as_str().unwrap().to_string())
+}
+
+fn on_main(repo: &Path, id: &str) -> bool {
+    git(repo, &["ls-tree", "-r", "--name-only", "main"]).contains(&format!("db/migrations/{id}.sql"))
+}
+
+fn approve_mode(root: &Path, validation: &str, integration: &str) {
+    write_config(root, 2, validation, &format!("[integration]\n{integration}\n"));
+    set_remote_base(root);
+}
+
+#[test]
+fn delicate_work_never_lands_by_itself() {
+    let (r, remote) = remote_repo("");
+    approve_mode(&r.root, APPROVE, "land = \"push\"");
+    let a = add(&r.root, "DELICATE JUDGE-OK change");
+    let b = add(&r.root, "Simple change");
+    let out = ft_ok(&r.root, &["run", "--limit", "2", "--train"]);
+    assert!(out.contains(&format!("forgetrain task approve {a}")), "{out}");
+    // The simple one does not wait for it.
+    assert_eq!((status_of(&r.root, &a), status_of(&r.root, &b)), ("completed".into(), "merged".into()));
+    let asked = asked_risk(&r.root, &a).unwrap();
+    assert!(asked.contains("database migration") && asked.contains(&format!("db/migrations/{a}.sql")), "{asked}");
+    for _ in 0..2 {
+        assert!(ft_ok(&r.root, &["train"]).contains("No checked tasks"));
+        ft_ok(&r.root, &["sync"]);
+    }
+    assert!(!on_main(&remote, &a));
+    assert_eq!(events_of(&r.root, &a, "asked").len(), 1, "asked once");
+
+    // An agent cannot approve, nor text.
+    for (var, args) in [
+        ("FORGETRAIN_TASK_ID", vec!["task", "approve", &a]),
+        ("FORGETRAIN_CHAT_ID", vec!["task", "approve", &a]),
+        ("NONE", vec!["task", "answer", &a, "yes"]),
+    ] {
+        let out = Command::new(BIN)
+            .current_dir(&r.root)
+            .args(&args)
+            .isolated(&home_for(&r.root))
+            .env(var, "x")
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{args:?}");
+    }
+    assert!(asked_risk(&r.root, &a).is_some());
+
+    // Sent back it is fixed, and what comes out of that is asked again.
+    ft_ok(&r.root, &["task", "send-back", &a, "USER-WANTS an index"]);
+    assert_eq!(status_of(&r.root, &a), "ready");
+    ft_ok(&r.root, &["run"]);
+    assert!(prompt_of(&r.root, &format!("{a}.fix")).contains("USER-WANTS an index"));
+    assert_eq!(status_of(&r.root, &a), "completed");
+    assert!(asked_risk(&r.root, &a).is_some());
+
+    // The branch moves after the approval: that is not what was approved.
+    ft_ok(&r.root, &["task", "approve", &a]);
+    let branch = format!("forgetrain/task-{a}");
+    let old = git(&r.root, &["rev-parse", &branch]);
+    let ws = r.root.parent().unwrap().join("tamper");
+    let ws_name = ws.to_string_lossy().replace('\\', "/");
+    git(&r.root, &["worktree", "add", "-q", "--detach", &ws_name, &branch]);
+    std::fs::write(ws.join("deploy.pem"), "x\n").unwrap();
+    git(&ws, &["add", "."]);
+    git(&ws, &["commit", "-q", "-m", "more"]);
+    let new = git(&ws, &["rev-parse", "HEAD"]);
+    git(&r.root, &["update-ref", &format!("refs/heads/{branch}"), &new]);
+    assert!(ft_ok(&r.root, &["train"]).contains("No checked tasks"));
+    ft_ok(&r.root, &["train"]);
+    let asked = asked_risk(&r.root, &a).unwrap();
+    assert!(asked.contains("deploy.pem") && asked.contains("changed since you approved"), "{asked}");
+    git(&r.root, &["update-ref", &format!("refs/heads/{branch}"), &old]);
+    assert!(!on_main(&remote, &a));
+
+    // Back to what was approved, which is still approved.
+    assert!(ft_ok(&r.root, &["train"]).contains("landed"));
+    assert!(on_main(&remote, &a));
+}
+
+#[test]
+fn an_approval_survives_newer_code_but_not_a_repair() {
+    let (r, remote) = remote_repo("");
+    approve_mode(&r.root, APPROVE, "land = \"push\"");
+    let other = add(&r.root, "CONFLICT one");
+    let moved = add(&r.root, "DELICATE moved");
+    let repaired = add(&r.root, "DELICATE CONFLICT two");
+    ft_ok(&r.root, &["run", "--limit", "3"]);
+    for id in [&moved, &repaired] {
+        ft_ok(&r.root, &["task", "approve", id]);
+    }
+    // The one in conflict with another is put off first.
+    let out = ft_ok(&r.root, &["train"]) + &text(&ft(&r.root, &["train"]));
+    assert_eq!((status_of(&r.root, &other), status_of(&r.root, &moved)), ("merged".into(), "merged".into()), "{out}");
+    // Its conflict is repaired by an agent: other changes than the approved ones.
+    assert_eq!(status_of(&r.root, &repaired), "ready", "{out}");
+    ft_ok(&r.root, &["run"]);
+    assert_eq!(status_of(&r.root, &repaired), "completed");
+    assert!(ft_ok(&r.root, &["train"]).contains("No checked tasks"));
+    assert!(asked_risk(&r.root, &repaired).unwrap().contains("changed since you approved"));
+    assert!(!on_main(&remote, &repaired));
+
+    // Only moved onto newer code, it stays approved.
+    ft_ok(&r.root, &["task", "approve", &repaired]);
+    let head = field(&r.root, &repaired, "head_commit");
+    let c = add(&r.root, "Simple change");
+    ft_ok(&r.root, &["run"]);
+    let _ = ft(&r.root, &["train", "--batch", "1"]);
+    let _ = ft(&r.root, &["train", "--batch", "1"]);
+    assert_eq!((status_of(&r.root, &repaired), status_of(&r.root, &c)), ("merged".into(), "merged".into()), "{head}");
+    assert_eq!(events_of(&r.root, &repaired, "asked").len(), 2);
+}
+
+#[test]
+fn an_integration_repair_of_delicate_work_is_asked_again() {
+    let extra = "[integration]\nauto_reintegrate = false\nreview = false\nland = \"pr\"\n";
+    let r = setup(1, extra);
+    let checks = format!(
+        "task = []\ntrain = {}\nrisk = \"approve\"\nrisk_ignore = [\"*.flag\"]",
+        cmds(&[flag_check().to_string()])
+    );
+    write_config(&r.root, 1, &checks, extra);
+    let a = add(&r.root, "FLAG-A change");
+    let b = add(&r.root, "FLAG-B DELICATE");
+    ft_ok(&r.root, &["run", "--limit", "2"]);
+    ft_ok(&r.root, &["task", "approve", &b]);
+    let out = text(&ft(&r.root, &["train"]));
+    assert_eq!((status_of(&r.root, &a), status_of(&r.root, &b)), ("integrable".into(), "ready".into()), "{out}");
+    ft_ok(&r.root, &["run"]);
+    assert_eq!(status_of(&r.root, &b), "completed");
+    assert!(ft_ok(&r.root, &["train"]).contains("No checked tasks"));
+    assert!(asked_risk(&r.root, &b).is_some());
+
+    // Started again on its branch, that is still not approved.
+    ft_ok(&r.root, &["task", "cancel", &b]);
+    assert_eq!(status_of(&r.root, &b), "cancelled");
+    ft_ok(&r.root, &["task", "retry", &b, "--keep-branch"]);
+    assert!(asked_risk(&r.root, &b).is_none(), "a queued task does not wait for it");
+    ft_ok(&r.root, &["run"]);
+    assert_eq!(status_of(&r.root, &b), "completed");
+    assert!(asked_risk(&r.root, &b).is_some());
+    assert!(ft_ok(&r.root, &["train"]).contains("No checked tasks"));
+    // From scratch it makes exactly the change that was approved at first, which needs no other approval.
+    ft_ok(&r.root, &["task", "cancel", &b]);
+    ft_ok(&r.root, &["task", "retry", &b, "--fresh"]);
+    ft_ok(&r.root, &["run"]);
+    assert!(asked_risk(&r.root, &b).is_none());
+}
+
+#[test]
+fn landing_by_hand_names_what_is_delicate_and_approves_it() {
+    let r = setup(1, "");
+    write_config(&r.root, 1, APPROVE, "");
+    let a = add(&r.root, "DELICATE change");
+    ft_ok(&r.root, &["run"]);
+    assert!(asked_risk(&r.root, &a).is_none(), "asked when landing it");
+    let out = ft_ok(&r.root, &["train"]);
+    let first = out.split_whitespace().nth(1).unwrap().to_string();
+    let b = add(&r.root, "Simple change");
+    ft_ok(&r.root, &["run"]);
+    let train = ft_ok(&r.root, &["train"]).split_whitespace().nth(1).unwrap().to_string();
+
+    // Landing the second train brings the first one too.
+    let out = ft(&r.root, &["train", "land", &train]);
+    assert!(!out.status.success(), "{}", text(&out));
+    assert!(
+        text(&out).contains(&format!("db/migrations/{a}.sql")) && text(&out).contains("--approve"),
+        "{}",
+        text(&out)
+    );
+    ft_ok(&r.root, &["serve", "--detach", "--no-scheduler", "--bind", "127.0.0.1:0"]);
+    let url = server_url(&r.root);
+    let land = |train: &str, prints: Value| {
+        let body = json!({ "approved": prints }).to_string();
+        http(&url, "POST", &format!("/api/trains/{train}/land"), None, Some(&body))
+    };
+    for t in [&first, &train] {
+        let (code, why) = land(t, json!(["something else"]));
+        assert!(code >= 400 && why.contains("database migration"), "{code} {why}");
+    }
+    assert_eq!(status_of(&r.root, &a), "integrable");
+    let print = task_of(&r.root, &a)["recovery"]["risk"]["print"].clone();
+    let (code, why) = land(&train, json!([print]));
+    assert_eq!(code, 200, "{why}");
+    wait_for("the train to land", Duration::from_secs(60), || status_of(&r.root, &b) == "merged");
+    ft_ok(&r.root, &["stop", "--all"]);
+    assert!(on_main(&r.root, &a));
+}
+
+#[test]
+fn asking_for_approvals_later_holds_what_was_validated_before() {
+    let (r, remote) = remote_repo("");
+    let a = add(&r.root, "DELICATE change");
+    ft_ok(&r.root, &["run"]);
+    ft_ok(&r.root, &["train"]);
+    let b = add(&r.root, "Simple change");
+    ft_ok(&r.root, &["run"]);
+    ft_ok(&r.root, &["train"]);
+    assert_eq!((status_of(&r.root, &a), status_of(&r.root, &b)), ("integrable".into(), "integrable".into()));
+
+    approve_mode(&r.root, APPROVE, "land = \"push\"");
+    for _ in 0..2 {
+        ft_ok(&r.root, &["sync"]);
+        ft_ok(&r.root, &["train"]);
+        assert!(!on_main(&remote, &a));
+        assert_eq!(status_of(&r.root, &b), "integrable", "it is stacked on the other");
+    }
+    assert!(asked_risk(&r.root, &a).is_some());
+    let out = ft(&r.root, &["task", "send-back", &a, "no"]);
+    assert!(!out.status.success() && text(&out).contains("drop that train"), "{}", text(&out));
+
+    // Nobody is asked any more once the settings say so, and again when they change back.
+    approve_mode(&r.root, "commands = []\nrisk = \"off\"", "land = \"manual\"");
+    ft_ok(&r.root, &["train"]);
+    assert!(asked_risk(&r.root, &a).is_none());
+    approve_mode(&r.root, APPROVE, "land = \"push\"");
+    ft_ok(&r.root, &["train"]);
+    ft_ok(&r.root, &["task", "approve", &a]);
+    ft_ok(&r.root, &["sync"]);
+    assert_eq!((status_of(&r.root, &a), status_of(&r.root, &b)), ("merged".into(), "merged".into()));
+    assert!(on_main(&remote, &a));
+}
+
+#[cfg(unix)]
+#[test]
+fn auto_merge_is_turned_off_until_delicate_work_is_approved() {
+    let (r, _remote) = remote_repo("");
+    let state = r.root.parent().unwrap().join("gh-state");
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::write(state.join("logged-in"), "").unwrap();
+    let gh = |args: &[&str]| {
+        let out = ft_gh(&r.root, &state, args);
+        assert!(out.status.success(), "{args:?}: {}", text(&out));
+        text(&out)
+    };
+    let calls = || std::fs::read_to_string(state.join("pr-merge")).unwrap_or_default();
+    let pr = "land = \"pr\"\nauto_merge = true";
+    approve_mode(&r.root, "commands = []", pr);
+    let a = add(&r.root, "DELICATE change");
+    gh(&["run"]);
+    gh(&["train"]);
+    gh(&["sync"]);
+    assert_eq!(calls().matches("--auto").count(), 1, "by default it is only pointed out");
+
+    approve_mode(&r.root, APPROVE, pr);
+    gh(&["sync"]);
+    gh(&["sync"]);
+    assert_eq!((calls().lines().count(), calls().matches("--disable-auto").count()), (2, 1), "{}", calls());
+    gh(&["train"]);
+    gh(&["task", "approve", &a]);
+    gh(&["sync"]);
+    assert_eq!(calls().matches("--auto").count(), 2, "{}", calls());
+
+    // With the setting on from the start there is no pull request before the approval.
+    let b = add(&r.root, "DELICATE other");
+    gh(&["run"]);
+    assert!(gh(&["train"]).contains("No checked tasks"));
+    gh(&["task", "approve", &b]);
+    assert!(gh(&["train"]).contains("/pull/"));
+}
+
+#[test]
+fn a_process_with_an_approval_asks_once_for_delicate_work_too() {
+    let steps = [step("work", "work", "", ""), step("done", "approval", "work", "")].concat();
+    let (r, remote) = remote_repo("");
+    let config = format!("[integration]\nland = \"push\"\n\n[[agent.process]]\nname = \"p\"\ndefault = true\n{steps}");
+    write_config(&r.root, 1, APPROVE, &config);
+    set_remote_base(&r.root);
+    let a = add(&r.root, "DELICATE change");
+    ft_ok(&r.root, &["run"]);
+    let asked = asked_risk(&r.root, &a).unwrap();
+    assert!(asked.contains("Delicate changes") && asked.contains("database migration"), "{asked}");
+    ft_ok(&r.root, &["task", "approve", &a]);
+    ft_ok(&r.root, &["run"]);
+    assert!(ft_ok(&r.root, &["train"]).contains("landed"));
+    assert!(on_main(&remote, &a));
+    assert_eq!(events_of(&r.root, &a, "asked").len(), 1);
+}
+
+#[test]
+fn the_server_waits_for_the_approval_also_after_a_restart() {
+    let (r, remote) = remote_repo("");
+    approve_mode(&r.root, APPROVE, "land = \"push\"\nauto_train = true");
+    struct Guard(PathBuf);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            ft(&self.0, &["stop", "--all"]);
+        }
+    }
+    let _guard = Guard(r.root.clone());
+    let serve = || {
+        ft_ok(&r.root, &["serve", "--detach", "--bind", "127.0.0.1:0"]);
+        server_url(&r.root)
+    };
+    serve();
+    // As part of an epic, which is not done before it lands.
+    let epic = ft_ok(&r.root, &["task", "add", "Epic"]).split_whitespace().nth(2).unwrap().to_string();
+    let out = ft_ok(&r.root, &["task", "add", "DELICATE part", "--parent", &epic, "--ready"]);
+    let a = out.split_whitespace().nth(2).unwrap().to_string();
+    let after = |title: &str| {
+        let id = add(&r.root, title);
+        wait_for("the simple change to land", Duration::from_secs(90), || status_of(&r.root, &id) == "merged");
+    };
+    wait_for("the question", Duration::from_secs(60), || asked_risk(&r.root, &a).is_some());
+    after("Simple one");
+    ft_ok(&r.root, &["stop", "--all"]);
+    let url = serve();
+    after("Simple two");
+    assert_eq!(status_of(&r.root, &a), "completed");
+    assert!(!on_main(&remote, &a) && asked_risk(&r.root, &a).is_some());
+    assert_eq!(events_of(&r.root, &a, "asked").len(), 1);
+
+    let body = json!({ "question": "another one" }).to_string();
+    let (code, _) = http(&url, "POST", &format!("/api/tasks/{a}/approve"), None, Some(&body));
+    assert_eq!(code, 400, "it is not what was shown");
+    let body = json!({ "question": asked_risk(&r.root, &a).unwrap() }).to_string();
+    let (code, why) = http(&url, "POST", &format!("/api/tasks/{a}/approve"), None, Some(&body));
+    assert_eq!(code, 200, "{why}");
+    wait_for("the approved work to land", Duration::from_secs(90), || status_of(&r.root, &a) == "merged");
+    assert!(on_main(&remote, &a));
 }
 
 /// A task in the backlog, added through the API.

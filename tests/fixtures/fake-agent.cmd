@@ -12,6 +12,9 @@ findstr /c:"You are repairing an integration failure" prompt-received.txt >NUL &
 findstr /c:"You are fixing a failed ForgeTrain task" prompt-received.txt >NUL && goto fix
 findstr /c:"You are resolving a merge conflict" prompt-received.txt >NUL && goto repair
 if not "%T:WARM=%"=="%T%" goto warm
+rem A migration, besides what the rest of the title asks.
+if not "%T:DELICATE=%"=="%T%" mkdir db\migrations 2>NUL
+if not "%T:DELICATE=%"=="%T%" (echo create table t ^(id int^);> "db\migrations\%FORGETRAIN_TASK_ID%.sql")
 if not "%T:ASK=%"=="%T%" goto ask
 if not "%T:SPLIT-BAD=%"=="%T%" goto splitbad
 if not "%T:SPLIT=%"=="%T%" goto split

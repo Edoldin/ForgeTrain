@@ -17,6 +17,9 @@ configuration keys but existing `ForgeTrain.toml` files keep working.
   fixed, and `off` turns it off.
 - **Weakened tests** (`validation.test_guard`): work that removes or skips tests, drops assertions or changes the checks
   is pointed out, without spending tokens.
+- **Delicate changes** (`validation.risk`): migrations, credentials, authentication, CI, dependencies, the project's checks
+  and the like are pointed out on finished work, without spending tokens. By default nothing else changes; with
+  `"approve"` such work never lands before you approve it, whatever is automatic.
 - **Questions from the agent** (`agent.questions`, on by default): an agent that needs a decision of yours asks instead
   of failing. The task keeps its work, waits for your answer (*Answer* in the dashboard, `forgetrain task answer`) and
   goes on in the same session where the agent CLI can resume one. Your phone is notified.

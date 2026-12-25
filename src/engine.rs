@@ -27,6 +27,7 @@ pub static SHUTDOWN: AtomicBool = AtomicBool::new(false);
 
 mod flow;
 mod ops;
+mod risk;
 mod waiting;
 use flow::PutOff;
 use ops::MERGE_CONFLICT;
@@ -46,6 +47,8 @@ const FETCH_INTERVAL: Duration = Duration::from_secs(30);
 const SYNC_INTERVAL: Duration = Duration::from_secs(60);
 /// Why a session kept for the user's answer ended, see [`Session::stopped`].
 const ASKED: &str = "it asked the user a question";
+/// Details of an "auto_merge" event when it was turned off again.
+const AUTO_MERGE_OFF: &str = "turned off";
 /// Rounds of rebuilding and pushing before a target that keeps moving is left for later.
 const LAND_ATTEMPTS: usize = 3;
 
@@ -610,9 +613,21 @@ impl Engine {
             if !self.awaits_landing(&t) || self.parent_awaits_landing(&t) {
                 continue;
             }
+            if let Some(why) = self.held(&t)? {
+                self.note_held(&t.id, &why)?;
+                continue;
+            }
             if let Err(e) = self.land_push(&t.id) {
                 self.land_failed(&t.id, "land_failed", &e);
             }
+        }
+        Ok(())
+    }
+
+    /// Record that a train waits for an approval before it lands.
+    fn note_held(&self, train: &str, why: &str) -> Result<()> {
+        if self.store.last_train_event(train, "land_held")?.as_deref() != Some(why) {
+            self.store.event(None, Some(train), "land_held", why)?;
         }
         Ok(())
     }
@@ -639,6 +654,9 @@ impl Engine {
             let t = self.store.train(id)?;
             if !self.awaits_landing(&t) || self.stopping() {
                 return Ok(());
+            }
+            if let Some(why) = self.held(&t)? {
+                bail!("{why}");
             }
             let base = self.base_commit(false)?;
             let head = t.head_commit.clone().context("the train has no candidate commit")?;
@@ -686,6 +704,7 @@ impl Engine {
                 _ => kept.push(t.id),
             }
         }
+        self.may_rebuild(&tasks, base)?;
         let ws = self.cfg.work_root(&self.root).join(format!("train-{tid}"));
         let log = self.log_path(&format!("train-{tid}"));
         procs::log_line(&log, &format!("=== train {tid}: the target moved, rebuilding on {} ===", short(base)));
@@ -694,7 +713,7 @@ impl Engine {
             let _g = self.git_lock.lock().unwrap();
             gitops::add_detached_worktree(&self.root, &ws, base)?;
         }
-        let outcome = self.assemble(&ws, &tasks, &log);
+        let outcome = self.assemble(&ws, &tasks, &log).and_then(|out| self.still_as_seen(out));
         let head = gitops::rev(&ws, "HEAD");
         {
             let _g = self.git_lock.lock().unwrap();
@@ -796,7 +815,14 @@ impl Engine {
 
     fn poll_pull_request(&self, id: &str) -> Result<PullRequest> {
         let mut t = self.store.train(id)?;
+        let held = self.held(&t)?;
+        if let Some(why) = &held {
+            self.note_held(id, why)?;
+        }
         if t.pr_url.is_none() {
+            if held.is_some() {
+                return Ok(PullRequest::Open);
+            }
             // Already requested from a connector that returns no URL: only the base can tell.
             if self.store.last_train_event(id, "pr_requested")?.is_some() {
                 return Ok(PullRequest::Open);
@@ -818,11 +844,18 @@ impl Engine {
             Some("OPEN") => {}
             other => bail!("gh pr view reported an unknown state {other:?}"),
         }
+        let asked = self.store.last_train_event(id, "auto_merge")?.is_some_and(|said| said != AUTO_MERGE_OFF);
+        if held.is_some() {
+            // Asked for before the settings wanted an approval.
+            if asked {
+                crate::github::run(&self.root, &["pr", "merge", url, "--disable-auto"])
+                    .context("turning off its auto-merge, as it has delicate changes that wait for your approval")?;
+                self.store.event(None, Some(id), "auto_merge", AUTO_MERGE_OFF)?;
+            }
+            return Ok(PullRequest::Open);
+        }
         // A stacked pull request is only merged automatically after the one below it.
-        if self.cfg.integration.auto_merge
-            && !self.parent_awaits_landing(&t)
-            && self.store.last_train_event(id, "auto_merge")?.is_none()
-        {
+        if self.cfg.integration.auto_merge && !self.parent_awaits_landing(&t) && !asked {
             match crate::github::run(&self.root, &["pr", "merge", url, "--auto", "--merge"]) {
                 Ok(_) => self.store.event(None, Some(id), "auto_merge", url)?,
                 Err(e) => self.land_failed(id, "auto_merge_failed", &e),
@@ -1040,8 +1073,12 @@ impl Engine {
         let final_status = match result {
             Ok(End::Completed(head)) => {
                 self.store.set_head(id, &head)?;
-                self.store.transition(id, "completed", None)?;
+                let t = self.store.transition(id, "completed", None)?;
                 procs::log_line(&log, "=== forgetrain: task checked ===");
+                // The scheduler looks again.
+                if let Err(e) = self.guard_task(&t) {
+                    procs::log_line(&log, &format!("--- could not ask for an approval: {e:#}"));
+                }
                 "completed"
             }
             Ok(End::NoChange(reason)) => {
@@ -1055,7 +1092,12 @@ impl Engine {
                 "ready"
             }
             Ok(End::Approval(step, what)) => {
-                self.store.ask_approval(id, &step, &what)?;
+                let r = self.store.task(id)?.recovery;
+                // After the work, the text names what is delicate in it (see `approval_text`).
+                let finished = r.flow.and_then(|f| f.head);
+                let named = r.risk.filter(|r| Some(&r.head) == finished.as_ref() && !r.found.is_empty());
+                let print = named.map(|r| r.print).unwrap_or_default();
+                self.store.ask_approval(id, &step, &what, &print)?;
                 procs::log_line(&log, &format!("=== forgetrain: waiting for the user's approval ({step}) ==="));
                 "ready"
             }
@@ -2678,6 +2720,7 @@ impl Engine {
         // Repairs put work already judged together with other work; a saved file is what the user wrote.
         let judged = before.repair.is_some() || r.fix.as_ref().is_some_and(|f| f.check.is_some());
         let task = self.store.task(id)?;
+        self.look_for_risks(&task, &head);
         let (Some(start), false) = (task.start_commit.clone(), judged || r.save.is_some()) else {
             return Ok((Ok(End::Completed(head)), false));
         };
@@ -3513,7 +3556,7 @@ impl Engine {
                         && other.head_commit.is_some_and(|h| !gitops::is_ancestor(&self.root, &h, floor))
                 })
             });
-            if !waits {
+            if !waits && self.train_may_take(&t, floor)? {
                 queue.push(t);
             }
         }
@@ -3569,6 +3612,7 @@ impl Engine {
         if let Err(e) = self.land_pending() {
             eprintln!("[forgetrain] landing: {e:#}");
         }
+        self.guard_delicate()?;
         let base = self.base_commit(false)?;
         self.write_union_attributes()?;
         let (parent, chain_note) = self.train_parent(&base, no_chain)?;
@@ -3609,7 +3653,7 @@ impl Engine {
             }
             Ok(())
         })();
-        let outcome = setup.and_then(|_| self.assemble(&ws, &tasks, &log));
+        let outcome = setup.and_then(|_| self.assemble(&ws, &tasks, &log)).and_then(|out| self.still_as_seen(out));
         let head = gitops::rev(&ws, "HEAD").ok();
         {
             let _g = self.git_lock.lock().unwrap();
@@ -3671,7 +3715,16 @@ impl Engine {
             let _ = gitops::delete_branch(&self.root, &branch);
         } else if self.cfg.integration.push_candidates || self.delivery_connector().is_some() {
             // With land = "pr", a failed publication is tried again while the train is landing.
-            match self.publish(&branch, &tid, &accepted, parent.as_ref()) {
+            let held = match (self.held_among(&accepted)?, &parent) {
+                // Its branch also has the work of the trains below it.
+                (None, Some(p)) => self.held(p)?,
+                (held, _) => held,
+            };
+            let published = match held {
+                Some(why) => Err(anyhow!("{why}")),
+                None => self.publish(&branch, &tid, &accepted, parent.as_ref()),
+            };
+            match published {
                 Ok(url) => pr_url = url,
                 Err(e) => details.push_str(&format!("; publish failed: {e:#}")),
             }
@@ -4902,6 +4955,9 @@ impl Engine {
             });
         }
         if !self.train_running() {
+            if let Err(e) = self.guard_delicate() {
+                eprintln!("[forgetrain] delicate changes: {e:#}");
+            }
             let due = self.last_sync.lock().unwrap().is_none_or(|t| t.elapsed() >= SYNC_INTERVAL);
             if due && self.cfg.integration.lands() {
                 // Landing talks to the remote and may re-run checks: never on the scheduler thread.

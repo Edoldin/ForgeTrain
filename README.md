@@ -816,6 +816,33 @@ the description, so the agent and the [judge](#judging-finished-work) both get t
   `improve_failed`); the agent's output is in `.forgetrain/logs/refine-<id>.log`.
 - Your [phone](#phone-notifications) can tell you when a proposal is ready (off by default).
 
+### Delicate changes
+
+Simple work can flow on its own; some changes deserve your eyes first. ForgeTrain looks for them in the diff of
+finished work, without an agent and at no cost: database migrations and statements that delete data, credentials
+and secrets, authentication, CI and deploy files, dependencies and install scripts, `rm -rf` and `curl | sh` in
+scripts, the project's own checks and `ForgeTrain.toml`, and large deletions.
+
+| `validation.risk` | Delicate work |
+|---|---|
+| `off` | Is not looked for. |
+| `report` (default) | Goes on as usual. The task and the landing dialog say what is delicate and where. |
+| `approve` | Never lands before you approve it, whatever `auto_train`, `land` or `auto_merge` say. Simple work goes on meanwhile. |
+
+- **Your own paths.** `risk_paths` adds delicate ones and `risk_ignore` lists those that never are, both written
+  as in `.gitignore`.
+- **Approving.** The checked task waits outside the trains and your [phone](#phone-notifications) is told. *Look and
+  decide* in the dashboard, `forgetrain task approve ID` or `forgetrain task send-back ID TEXT`. When you land by hand
+  (`land = "manual"`, nothing pushed), it is asked only once, by the landing dialog or `forgetrain train land ID
+  --approve`. A [process](#processes) with your approval after the work also asks only once: its text names what is delicate.
+- **What you approve** is the change you saw. If it is fixed, repaired or redone, it asks again; moving the same
+  change onto newer code does not.
+- **Turning it on** also holds validated work that has not landed yet: automatic landing waits, and an auto-merge
+  already asked for is turned off. A pull request you merge yourself on GitHub is your decision.
+- **Agents cannot approve.** Chats and MCP tools have no way to, and chats cannot propose changes to these
+  settings. An agent without a [sandbox](#sandbox) runs as you, though, and could run any command of yours.
+- It reads paths and well-known words, so it can miss something: it does not replace a review.
+
 ### Judging finished work
 
 Passing the checks does not mean that the work does what you asked. So before a train takes a finished task,
@@ -1020,7 +1047,7 @@ environment, push or session start), the task runs local with a `cloud_fallback`
 | `forgetrain train [--batch N] [--no-chain]` | Run an integration train |
 | `forgetrain train --drop TRAIN_ID` | Discard an accepted candidate and the trains stacked on it |
 | `forgetrain train land TRAIN_ID` | With `land = "manual"`, fast-forward the target with a candidate |
-| `forgetrain task approve ID`, `forgetrain task send-back ID TEXT` | Decide on what [its process](#processes) asks you to approve |
+| `forgetrain task approve ID`, `forgetrain task send-back ID TEXT` | Decide on what [its process](#processes) asks you to approve, or on its [delicate changes](#delicate-changes) |
 | `forgetrain processes` | List the [processes](#processes) |
 | `forgetrain rules [accept ID [--text TEXT]\|reject ID\|add TEXT]` | [Rules learned from failures](#rules-learned-from-failures): list, accept, refuse or remove, add |
 | `forgetrain trains` | List integration trains |
@@ -1100,6 +1127,9 @@ judge = "report"                     # does finished work do what was asked? off
 judge_model = ""                     # empty = the mid-tier model (integration.mid_model)
 judge_budget_usd = 0.3               # spending limit of one judgement, 0 = none
 test_guard = true                    # point out removed or skipped tests and changed checks (no cost)
+risk = "report"                      # delicate changes: off | report | approve (never land before you approve them)
+risk_paths = []                      # more delicate paths, as in .gitignore, e.g. ["src/billing/"]
+risk_ignore = []                     # paths that are never delicate
 
 [integration]
 max_batch = 10                       # most tasks per train; one starts as soon as a task is completed
@@ -1299,11 +1329,11 @@ All endpoints are JSON. Send `Authorization: Bearer <token>` when a token is con
 | `POST /api/tasks/{id}/{ready\|backlog\|retry\|retry-keep-branch\|retry-fresh\|retry-dependency\|reintegrate\|cancel\|resolve\|edit\|budget\|answer\|approve\|send-back\|execution-local\|execution-cloud\|execution-auto}` | Actions; `retry` chooses by the failure (`retry-smart` is the same) and retries answer with `chosen`; `budget` takes `{max_budget_usd}`; `answer` takes `{answer, question?}` (with `question`, only if that is still what the agent asks); `edit` takes any of `{title, description, priority, model, max_budget_usd, labels, parent_id, depends_on}` (null clears `priority` and `parent_id`, `""` the model, `0` the budget), all applied or none. Failed, cancelled and no_change tasks listed by `GET /api/tasks` carry `retry`: `{action, reason, conflict, can_reintegrate}`, the suggested way to retry them |
 | `POST /api/tasks/bulk` `{action, ids}` | `retry-smart` or `reintegrate` for several tasks; `results` has `{id, ok, action, message}` for each |
 | `POST /api/tasks/{id}/refine` | Improve its text in the background; the proposal shows as `recovery.proposal`. Then `refine-accept` `{title?, description?, replace?}` or `refine-discard` |
-| `POST /api/tasks/{id}/approve`, `POST /api/tasks/{id}/send-back` `{changes}` | Decide on what [its process](#processes) asks you to approve |
+| `POST /api/tasks/{id}/approve`, `POST /api/tasks/{id}/send-back` `{changes}` | Decide on what [its process](#processes) asks you to approve, or on its [delicate changes](#delicate-changes) |
 | `POST /api/tasks/{id}/split` `{ready?}` | Split into subtasks in the background; the result is in the task's history and log |
 | `GET /api/trains`, `POST /api/trains` `{batch?}`, `GET /api/trains/{id}/log` | Trains |
 | `POST /api/trains/{id}/drop`, `POST /api/sync` | Drop a candidate / detect landed tasks |
-| `POST /api/trains/{id}/land` `{}` | With `land = "manual"`, land a candidate in the background; failures show in the events |
+| `POST /api/trains/{id}/land` `{approved?}` | With `land = "manual"`, land a candidate in the background; failures show in the events. With `validation.risk = "approve"`, `approved` lists the `recovery.risk.print` of the [delicate changes](#delicate-changes) you saw; it is refused, naming them, if one is missing |
 | `GET /api/clean/merged-branches`, `POST /api/clean/merged-branches` `{}` | List / delete merged branches and worktrees (`local_branches`, `remote_branches`, `worktrees`, `warnings`, `total`) |
 | `POST /api/import` | Import new tickets from the connectors |
 | `GET /api/chats[?archived=true]`, `POST /api/chats` `{title?, model?, allow_edits?}` | [Chat](#chat) conversations, pinned and latest first (or the archived ones) / create one: `id`, `title`, `provider`, `model`, `run_model`, `account`, `session_id`, `cost_usd`, `tokens`, `max_budget_usd`, `archived`, `pinned`, `allow_edits`, `branch`, `workspace`, `forked_from`, `forked_message`, `messages` (count), `running`, `created_at`, `updated_at` |

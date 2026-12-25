@@ -13,7 +13,7 @@ use std::collections::{HashMap, HashSet};
 /// Why a backlog or ready task does not run now.
 #[derive(Debug, Clone, Serialize)]
 pub struct Waiting {
-    /// question | proposal | blocked | splitting | improving | epic | dependency | overlap | unlanded | budget | accounts | slot
+    /// question | approval | proposal | blocked | splitting | improving | epic | dependency | overlap | unlanded | budget | accounts | slot
     pub kind: &'static str,
     pub reason: String,
     /// When a pause is expected to end (RFC 3339), if known.
@@ -114,6 +114,13 @@ impl Engine {
     /// not waiting for anything (or, in the backlog, only to be queued).
     pub fn waiting_reasons(&self, tasks: &[Task]) -> Result<HashMap<String, Waiting>> {
         let mut found = HashMap::new();
+        for t in tasks.iter().filter(|t| matches!(t.status.as_str(), "completed" | "integrable")) {
+            if t.recovery.open_question().is_some_and(|q| q.step == crate::risk::STEP) {
+                let what = t.recovery.risk.as_ref().map(|r| r.summary()).unwrap_or_default();
+                let why = format!("waiting for your approval of delicate changes: {what}");
+                found.insert(t.id.clone(), Waiting::new("approval", why));
+            }
+        }
         let queued = |t: &&Task| matches!(t.status.as_str(), "backlog" | "ready");
         if !tasks.iter().any(|t| queued(&t)) {
             return Ok(found);
@@ -230,6 +237,11 @@ impl Engine {
             .iter()
             .map(|t| {
                 let mut v = json!(t);
+                if self.cfg.validation.risk == "off"
+                    && let Some(r) = v["recovery"].as_object_mut()
+                {
+                    r.remove("risk");
+                }
                 if !self.cfg.agent.process.is_empty() || t.process.is_some() {
                     v["process_used"] = match self.process_of(t) {
                         Ok(p) => json!(p.map(|p| p.name)),
