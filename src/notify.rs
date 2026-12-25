@@ -19,7 +19,7 @@ const DEFAULT_SERVER: &str = "https://ntfy.sh";
 const TIMEOUT: Duration = Duration::from_secs(10);
 /// What can be notified: (id, what the dashboard calls it, on by default).
 pub const KINDS: &[(&str, &str, bool)] = &[
-    ("question", "An agent asks you something and its task waits for the answer", true),
+    ("question", "An agent asks you something, or a pull request waits for you", true),
     ("failed", "A task fails or a train cannot land", true),
     ("judged", "The judge finds that finished work falls short of the task", true),
     ("ready", "Work is ready for you to land or merge", true),
@@ -307,6 +307,16 @@ impl Watcher {
                 self.push(message(s, name, "An agent asks you".into(), body, 4, "question", Some(&t.id)));
             }
         }
+        if wants("question") {
+            for e in &events {
+                let title = match e.kind.as_str() {
+                    "pr_needs_you" => "A pull request needs you",
+                    "pr_comment_waits" => "New comments on a pull request",
+                    _ => continue,
+                };
+                self.push(message(s, name, title.into(), e.details.clone(), 4, "question", None));
+            }
+        }
         if wants("improved") {
             for e in events.iter().filter(|e| e.kind == "improve_proposed") {
                 let Some(t) = e.task_id.as_deref().and_then(|id| store.task(id).ok()) else { continue };
@@ -545,6 +555,19 @@ mod tests {
             }
             id
         }
+    }
+
+    #[test]
+    fn a_pull_request_is_notified_when_it_waits_for_the_user() {
+        let mut f = Fixture::new();
+        for kind in ["pr_checks_failed", "pr_fix_queued", "pr_updated", "pr_comment"] {
+            f.store.event(None, Some("t1"), kind, "x").unwrap();
+        }
+        assert!(f.look().is_empty(), "ForgeTrain deals with it");
+        f.store.event(None, Some("t1"), "pr_needs_you", "gave up").unwrap();
+        f.store.event(None, Some("t1"), "pr_comment_waits", "ana: rename it").unwrap();
+        let titles: Vec<_> = f.look().into_iter().map(|m| m.title).collect();
+        assert_eq!(titles, ["A pull request needs you · shop & co", "New comments on a pull request · shop & co"]);
     }
 
     #[test]

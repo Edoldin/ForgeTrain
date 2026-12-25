@@ -39,6 +39,9 @@ configuration keys but existing `ForgeTrain.toml` files keep working.
 - **Sandbox** (`agent.sandbox`): agents and checks can run in a sandbox of the operating system that hides your
   credentials and lets them write only to their worktree, for tasks imported from tickets or for all. Linux
   (bubblewrap) and, untested, macOS. Off by default; the network stays open.
+- **Pull requests are followed** (`integration.pr_fixes`, with `land = "pr"`): failed checks are fixed by an agent on the
+  pull request's branch and pushed once the train checks passed, at most 3 times; comments are shown with *Fix this*.
+  Comments of people who cannot write to the repository never reach an agent. `"ask"` turns the automatic fixes off.
 
 ## 0.3.0 - 2026-11-29
 

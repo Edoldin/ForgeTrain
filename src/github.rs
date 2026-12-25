@@ -161,6 +161,22 @@ pub fn run(repo: &Path, args: &[&str]) -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
+/// `run` for reading what may be long or slow in coming: it does not wait for ever.
+pub fn read(repo: &Path, args: &[&str]) -> Result<String> {
+    let gh = program().ok_or_else(|| anyhow!("GitHub is not linked: the GitHub CLI 'gh' is not installed"))?;
+    let args: Vec<OsString> = args.iter().map(OsString::from).collect();
+    let env = [("GH_PROMPT_DISABLED".to_string(), "1".to_string())];
+    let out = crate::procs::capture(&gh, &args, repo, &env, "", TIMEOUT)?;
+    if out.code != Some(0) {
+        if is_auth_error(out.code, &out.stderr) {
+            bail!("GitHub is not linked: {LINK_HINT} (gh needs a valid login)");
+        }
+        let why = redact(out.stderr.trim());
+        bail!("gh {} failed: {why}", args.first().map(|a| a.to_string_lossy()).unwrap_or_default());
+    }
+    Ok(out.stdout)
+}
+
 fn capture(gh: &Path, args: &[&str], env: &[(String, String)], input: &str) -> Result<crate::procs::Captured> {
     let args: Vec<OsString> = args.iter().map(OsString::from).collect();
     let mut env = env.to_vec();

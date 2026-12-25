@@ -9,6 +9,7 @@ use crate::epics::Progress;
 use crate::gitops::Conflict;
 use crate::judge::{self, FIX_LIMIT, Judgement, Verdict::Unmet};
 use crate::overlap::{self, FileRef};
+use crate::pull::View;
 use crate::review::{self, Action, Case, Decision, Failure, REVIEW_LIMIT};
 use crate::store::{AutoRun, FixStep, NewSubtask, OutboxItem, Session, Store, Task, Train, short_id};
 use crate::{accounts, agent, gitops, procs, sandbox, split};
@@ -27,6 +28,7 @@ pub static SHUTDOWN: AtomicBool = AtomicBool::new(false);
 
 mod flow;
 mod ops;
+mod pull;
 mod waiting;
 use flow::PutOff;
 use ops::MERGE_CONFLICT;
@@ -776,13 +778,17 @@ impl Engine {
             let base = self.base_commit(true)?;
             let mut landed = HashSet::new();
             for id in &merged {
-                self.mark_landed(id, &base, &mut landed)?;
+                self.mark_landed(id, &base, &mut landed, None)?;
             }
             self.after_landing(&landed, &base)?;
         }
         for id in &closed {
             let t = self.store.train(id)?;
             if !is_pending(&t.status) {
+                continue;
+            }
+            // They work on top of it; it is dropped once they stopped.
+            if self.stop_fixes(id)? {
                 continue;
             }
             let note = format!("the pull request of train {id} was closed without merging");
@@ -810,12 +816,15 @@ impl Engine {
             t = self.store.train(id)?;
         }
         let Some(url) = &t.pr_url else { return Ok(PullRequest::Open) };
-        let view = crate::github::run(&self.root, &["pr", "view", url, "--json", "state"])?;
-        let view: Value = serde_json::from_str(&view).context("parsing gh pr view output")?;
-        match view["state"].as_str() {
-            Some("MERGED") => return Ok(PullRequest::Merged),
-            Some("CLOSED") => return Ok(PullRequest::Closed),
-            Some("OPEN") => {}
+        let (view, unseen) = View::read(&self.root, url)?;
+        match view.state.as_str() {
+            "MERGED" => {
+                // What it was merged with tells whether the latest fixes are in.
+                self.store.update_pull(id, |p| p.head = view.head)?;
+                return Ok(PullRequest::Merged);
+            }
+            "CLOSED" => return Ok(PullRequest::Closed),
+            "OPEN" => {}
             other => bail!("gh pr view reported an unknown state {other:?}"),
         }
         // A stacked pull request is only merged automatically after the one below it.
@@ -828,25 +837,54 @@ impl Engine {
                 Err(e) => self.land_failed(id, "auto_merge_failed", &e),
             }
         }
+        let followed = match unseen {
+            Some(why) => Err(anyhow!("its checks and comments cannot be read: {why}")),
+            None => self.follow_pull(id, &view),
+        };
+        if let Err(e) = followed {
+            self.land_failed(id, "pr_follow_failed", &e);
+        }
         Ok(PullRequest::Open)
     }
 
     /// A merged candidate: its parents first, then its tasks become `merged` and it is `landed`.
-    fn mark_landed(&self, id: &str, base: &str, landed: &mut HashSet<String>) -> Result<()> {
+    /// `with` is the commit that was merged, for a parent that landed with a candidate stacked on it.
+    fn mark_landed(&self, id: &str, base: &str, landed: &mut HashSet<String>, with: Option<&str>) -> Result<()> {
         let t = self.store.train(id)?;
         if !is_pending(&t.status) {
             return Ok(());
         }
+        let own = t.pull.as_ref().map(|p| p.head.as_str()).filter(|h| !h.is_empty()).or(t.head_commit.as_deref());
+        let merged = with.or(own).unwrap_or(base);
         if let Some(p) = &t.parent {
-            self.mark_landed(p, base, landed)?;
+            self.mark_landed(p, base, landed, Some(merged))?;
         }
+        let mut left = false;
         for task in &t.accepted {
             let task = self.store.task(task)?;
+            // A fix pushed too late for what was merged has not landed.
+            if task.status == "integrable"
+                && task.recovery.pull_fix.is_some()
+                && let Some(head) = &task.head_commit
+                && !gitops::is_ancestor(&self.root, head, merged)
+                && !gitops::already_contains(&self.root, base, head)
+            {
+                left = true;
+                if with.is_none() {
+                    let why = "the pull request was merged without it; it goes into another train";
+                    self.store.transition(&task.id, "completed", Some(why))?;
+                }
+                continue;
+            }
             if task.status == "integrable" {
                 self.store.transition(&task.id, "merged", None)?;
                 self.store.event(Some(&task.id), Some(&t.id), "merged", "its pull request was merged")?;
                 self.retire_merged(&task, base);
             }
+        }
+        // Its own pull request stays open with the fixes that the merged one did not have.
+        if left && with.is_some() {
+            return Ok(());
         }
         self.store.set_train_status(&t.id, "landed", "the pull request was merged")?;
         landed.insert(t.id);
@@ -1765,7 +1803,7 @@ impl Engine {
                 }
                 if fresh {
                     // New work starts on top of accepted-but-unlanded candidates so it cannot conflict with them.
-                    let (start, from) = self.integration_tip()?;
+                    let (start, from) = self.start_for(&task)?;
                     let what = match &from {
                         Some(t) => format!("candidate of train {t} (not landed yet)"),
                         None => base_ref.clone(),
@@ -2464,7 +2502,7 @@ impl Engine {
         // An interrupted run starts over: the tip may have moved.
         let (tip, files) = {
             let _g = self.git_lock.lock().unwrap();
-            let (tip, from) = self.integration_tip()?;
+            let (tip, from) = self.start_for(task)?;
             let missing = self.unavailable_dependencies(task, &self.store.tasks(None)?, &[&tip, work]);
             if !missing.is_empty() {
                 return Ok(End::Deferred(needs_work_of(&missing)));
@@ -2913,7 +2951,7 @@ impl Engine {
             Some(b) => b.to_string(),
             None => {
                 let _g = self.git_lock.lock().unwrap();
-                self.integration_tip()?.0
+                self.start_for(task)?.0
             }
         };
         let diff = review::diff_summary(&self.root, &base, failure.work.as_deref());
@@ -3507,6 +3545,10 @@ impl Engine {
     fn train_queue(&self, floor: &str) -> Result<Vec<Task>> {
         let mut queue = vec![];
         for t in self.store.tasks(Some("completed"))? {
+            // It goes into the pull request it fixes.
+            if self.fixed_train(&t).is_some() {
+                continue;
+            }
             let waits = self.store.deferred_on(&t.id)?.iter().any(|id| {
                 self.store.task(id).is_ok_and(|other| {
                     other.status == "integrable"
@@ -4439,6 +4481,7 @@ impl Engine {
         if let Some(t) = all.iter().find(|t| t.status == "running" && tainted(t)) {
             bail!("task {} is running on top of this candidate; wait for it to finish or cancel it first", t.id);
         }
+        self.drop_fixes(&dropped)?;
         for tid in &dropped {
             let t = self.store.train(tid)?;
             for task in &t.accepted {
@@ -4810,6 +4853,10 @@ impl Engine {
                 eprintln!("[forgetrain] task {id}: {e:#}");
             }
             me.active.lock().unwrap().remove(&id);
+            // Its pull request need not wait for the next regular look.
+            if me.store.task(&id).is_ok_and(|t| t.status == "completed" && t.recovery.pull_fix.is_some()) {
+                *me.last_sync.lock().unwrap() = None;
+            }
         }))
     }
 
@@ -4822,6 +4869,7 @@ impl Engine {
         self.skip_blocked(None)?;
         let running = self.active.lock().unwrap().len();
         let mut free = self.cfg.project.max_parallel.saturating_sub(running);
+        let mut only_fixes = false;
         if free > 0
             && let Some(why) = self.daily_budget_reached()?
         {
@@ -4837,7 +4885,8 @@ impl Engine {
             && !self.store.runnable()?.is_empty()
             && let Some(pause) = self.unlanded_pause()?
         {
-            free = 0;
+            // What gets a pull request merged is not to wait for pull requests to be merged.
+            only_fixes = true;
             let mut last = self.last_unlanded_note.lock().unwrap();
             if last.is_none_or(|t| t.elapsed() >= Duration::from_secs(1800)) {
                 *last = Some(Instant::now());
@@ -4858,7 +4907,7 @@ impl Engine {
             }
         }
         if free > 0 {
-            for id in self.pick_tasks(free)? {
+            for id in self.pick_tasks(free, only_fixes)? {
                 self.spawn_task(id);
             }
         }
@@ -4938,10 +4987,12 @@ impl Engine {
     /// Up to `free` runnable tasks to start now, in queue order. A task whose dependencies' work is
     /// not in the code it would start from is held. With `scheduler.avoid_overlap`, so is a task
     /// expected to touch the same files as a running or unlanded one, until that one fails or lands,
-    /// or for `scheduler.overlap_max_wait_minutes`. Conflict repairs never wait for overlaps.
-    fn pick_tasks(&self, free: usize) -> Result<Vec<String>> {
+    /// or for `scheduler.overlap_max_wait_minutes`. Conflict repairs and fixes of pull requests never
+    /// wait for overlaps; with `only_fixes`, only the latter are picked.
+    fn pick_tasks(&self, free: usize, only_fixes: bool) -> Result<Vec<String>> {
         let active = self.active_tasks();
-        let ready: Vec<Task> = self.store.runnable()?.into_iter().filter(|t| !active.contains(&t.id)).collect();
+        let mut ready: Vec<Task> = self.store.runnable()?.into_iter().filter(|t| !active.contains(&t.id)).collect();
+        ready.retain(|t| !only_fixes || t.recovery.pull_fix.is_some());
         if ready.is_empty() {
             return Ok(vec![]);
         }
@@ -4961,7 +5012,20 @@ impl Engine {
         }
         let mut picked = vec![];
         let mut quota = None;
+        let mut fixing: HashSet<String> = tasks
+            .iter()
+            .filter(|t| matches!(t.status.as_str(), "running" | "completed") || active.contains(&t.id))
+            .filter_map(|t| t.recovery.pull_fix.clone())
+            .collect();
         for t in ready {
+            // One after another, each on top of what the one before changed.
+            if let Some(train) = &t.recovery.pull_fix
+                && fixing.contains(train)
+                && self.fixed_train(&t).is_some()
+            {
+                self.hold(&t, "another fix of the same pull request goes first", false)?;
+                continue;
+            }
             // A hard task waits for quota rather than running on a weaker model.
             if t.repair.is_none()
                 && t.recovery.fix.is_none()
@@ -4985,7 +5049,9 @@ impl Engine {
             let files = predicted_files(&t, &tasks);
             // A conflict repair finishes work already paid for: holding it back only lets it fall
             // further behind.
-            let repairs = t.repair.is_some() || t.recovery.fix.as_ref().is_some_and(|f| f.conflict);
+            let repairs = t.repair.is_some()
+                || t.recovery.pull_fix.is_some()
+                || t.recovery.fix.as_ref().is_some_and(|f| f.conflict);
             let found = blockers.iter().filter(|_| !repairs).find_map(|(id, other)| {
                 overlap::first_overlap(&files, other).map(|file| (id.clone(), file.to_string()))
             });
@@ -4996,6 +5062,7 @@ impl Engine {
                 continue;
             }
             if picked.len() < free {
+                fixing.extend(t.recovery.pull_fix.clone());
                 blockers.push((t.id.clone(), files));
                 picked.push(t.id);
             } else if t.waiting.is_some() {
@@ -5279,9 +5346,39 @@ mod tests {
 
         let repair = add("repair `shared.txt`");
         let other = add("unrelated");
-        assert_eq!(engine.pick_tasks(1).unwrap(), [other], "a full attempt waits");
+        assert_eq!(engine.pick_tasks(1, false).unwrap(), [other], "a full attempt waits");
         engine.store.set_repair(&repair, Some("HEAD")).unwrap();
-        assert_eq!(engine.pick_tasks(1).unwrap(), [repair]);
+        assert_eq!(engine.pick_tasks(1, false).unwrap(), [repair]);
+    }
+
+    #[test]
+    fn fixes_of_a_pull_request_go_one_after_another_and_are_not_paused_with_the_rest() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        gitops::git(root, &["init", "-q", "-b", "main"]).unwrap();
+        gitops::git(root, &["config", "user.name", "t"]).unwrap();
+        gitops::git(root, &["config", "user.email", "t@example.com"]).unwrap();
+        gitops::git(root, &["commit", "-q", "--allow-empty", "-m", "init"]).unwrap();
+        let mut cfg = Config::default();
+        cfg.integration.land = "pr".into();
+        let engine = Engine::with_config(root, cfg).unwrap();
+        engine.store.create_train("aaaa", "forgetrain/train-aaaa", "HEAD", None).unwrap();
+        engine.store.set_train_status("aaaa", "landing", "").unwrap();
+        let add = |title: &str| engine.store.add_task(title, "", true).unwrap().id;
+        let _other = add("unrelated");
+        let fixes = [add("one"), add("two")];
+        for id in &fixes {
+            engine.store.update_recovery(id, |r| r.pull_fix = Some("aaaa".into())).unwrap();
+        }
+        assert_eq!(engine.pick_tasks(3, true).unwrap(), [fixes[0].clone()]);
+        assert_eq!(engine.store.task(&fixes[1]).unwrap().status, "ready");
+        // Done, but not in the pull request yet.
+        assert!(engine.store.claim(&fixes[0]).unwrap());
+        engine.store.transition(&fixes[0], "completed", None).unwrap();
+        assert!(engine.pick_tasks(3, true).unwrap().is_empty());
+        assert!(engine.train_queue("HEAD").unwrap().is_empty(), "it needs no train of its own");
+        engine.store.transition(&fixes[0], "integrable", None).unwrap();
+        assert_eq!(engine.pick_tasks(3, true).unwrap(), [fixes[1].clone()]);
     }
 
     #[test]
@@ -5297,14 +5394,14 @@ mod tests {
         let blocker = add("change `shared.txt`");
         let held = add("document `shared.txt`");
         // Picked in the same step, the first one already holds the second, even with slots to spare.
-        assert_eq!(engine.pick_tasks(3).unwrap(), std::slice::from_ref(&blocker));
+        assert_eq!(engine.pick_tasks(3, false).unwrap(), std::slice::from_ref(&blocker));
         assert!(engine.store.claim(&blocker).unwrap());
-        assert!(engine.pick_tasks(3).unwrap().is_empty(), "held while the blocker runs");
+        assert!(engine.pick_tasks(3, false).unwrap().is_empty(), "held while the blocker runs");
         let why = format!("overlaps {blocker} on shared.txt");
         assert_eq!(engine.store.task(&held).unwrap().waiting.as_deref(), Some(why.as_str()));
         engine.store.set_files(&blocker, &["shared.txt".to_string()]).unwrap();
         engine.store.transition(&blocker, "completed", None).unwrap();
-        assert!(engine.pick_tasks(3).unwrap().is_empty(), "held while it has not landed");
+        assert!(engine.pick_tasks(3, false).unwrap().is_empty(), "held while it has not landed");
 
         // The default maximum wait is two hours.
         let waited = |minutes: i64| {
@@ -5313,14 +5410,18 @@ mod tests {
             c.execute("UPDATE tasks SET waiting_since=?2 WHERE id=?1", [held.as_str(), since.as_str()]).unwrap();
         };
         waited(119);
-        assert!(engine.pick_tasks(3).unwrap().is_empty());
+        assert!(engine.pick_tasks(3, false).unwrap().is_empty());
         waited(121);
-        assert_eq!(engine.pick_tasks(3).unwrap(), std::slice::from_ref(&held));
+        assert_eq!(engine.pick_tasks(3, false).unwrap(), std::slice::from_ref(&held));
 
         waited(0);
-        assert!(engine.pick_tasks(3).unwrap().is_empty());
+        assert!(engine.pick_tasks(3, false).unwrap().is_empty());
         engine.store.transition(&blocker, "failed", Some("rejected")).unwrap();
-        assert_eq!(engine.pick_tasks(3).unwrap(), std::slice::from_ref(&held), "released when the blocker fails");
+        assert_eq!(
+            engine.pick_tasks(3, false).unwrap(),
+            std::slice::from_ref(&held),
+            "released when the blocker fails"
+        );
         assert!(engine.store.claim(&held).unwrap());
         assert!(engine.store.task(&held).unwrap().waiting.is_none());
     }

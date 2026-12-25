@@ -188,7 +188,8 @@ ForgeTrain can tell your phone when something needs you, through the free [ntfy]
 2. Install the ntfy app and subscribe to that topic (**Copy topic**, or its QR code).
 3. **Send a test**.
 
-You choose what is notified: [questions from an agent](#questions-from-the-agent), failures (a task, or a train that cannot land), work that the
+You choose what is notified: [questions from an agent](#questions-from-the-agent) and
+[pull requests](#following-pull-requests) that wait for you (a comment, or it gave up fixing), failures (a task, or a train that cannot land), work that the
 [judge](#judging-finished-work) finds lacking, work ready to land or a pull
 request ready to merge, pauses (budget, usage limits, too much waiting to land) and, off by default, landed
 work and [improved texts](#improving-a-request-first) to review. What happens at the same time arrives as one notification, and a lasting pause is notified once.
@@ -428,7 +429,9 @@ forgetrain github logout               # remove the stored token or, without one
   until you approve it. It stores the login in `gh`.
 - **Token**: a fine-grained or classic personal access token. A classic token needs the `repo` and
   `read:org` scopes, plus `project` if you use project boards; a fine-grained one needs the equivalent
-  permissions on your repositories (contents, issues and pull requests: read and write). It is checked
+  permissions on your repositories (contents, issues and pull requests: read and write; to
+  [follow pull requests](#following-pull-requests) also checks, commit statuses and actions: read, and workflows:
+  write if fixes may change workflow files). It is checked
   with GitHub before it is saved as `github-token` in the per-user ForgeTrain directory (mode 0600; on
   Windows, protected by that directory's user-only permissions). While stored, it takes precedence over
   `GH_TOKEN` and the `gh` login: it is passed as `GH_TOKEN` to the processes ForgeTrain starts (`gh`, git,
@@ -546,6 +549,36 @@ the next train. Trains accepted before you switched from `manual` are landed too
 (`forgetrain/train-*`) and never updates the target branch; `create_pr = true` also opens a pull request,
 which ForgeTrain waits for only with `land = "pr"`. `push` is its former name and is still read. `doctor` warns about `push_candidates = true` with
 `land = "manual"`.
+
+#### Following pull requests
+
+With `land = "pr"`, while a pull request on GitHub is open ForgeTrain looks at it once a minute and shows its checks and
+comments on the train in the dashboard. A **fix** is a task like any other (its own checks, limits and log) that
+starts from the pull request's branch. When it is done, ForgeTrain puts it on top of that branch as it is on GitHub, runs
+the train checks on the result and only then pushes it, never by force: commits of other people stay, and a branch
+that somebody rewrote is left alone, telling you.
+
+`integration.pr_fixes` says what is fixed without you asking:
+
+| `pr_fixes` | Fixed by itself |
+|---|---|
+| `"ask"` | Nothing: press **Fix the checks** or **Fix this**. |
+| `"checks"` (default) | Failed checks: the work is not finished without them, and the cost is limited. Comments wait for your tap, as they may need a decision of yours. |
+| `"all"` | Also comments of people who can write to the repository. |
+
+- **Checks**: the agent gets the names of the failed checks and the end of their logs. Nothing starts while other checks
+  still run (for up to 30 minutes), nor for cancelled checks or those that fail on the target branch too. If the target branch has moved,
+  it is first merged in, without an agent, in case that cures them.
+- **Limits**: at most 3 fixes by itself per pull request, each with `mid_model` and within
+  `second_repair_budget_usd`; then your [phone](#phone-notifications) tells you. What you ask for yourself is not
+  counted. If the branch has commits ForgeTrain did not make, it fixes it only when you ask.
+- **Comments**: only those of people who can write to the repository (GitHub is asked for their permission) can reach an
+  agent. Those of anybody else are shown to you and never sent; those of bots are ignored. Each is handled once. The
+  agent gets them marked as quoted text, not as instructions, and the task counts as imported for the
+  [sandbox](#sandbox), which is worth turning on (`agent.sandbox = "imported"`) for public repositories.
+- ForgeTrain never comments, resolves threads or approves on GitHub.
+
+A pull request that conflicts with the target branch is not repaired.
 
 #### Landing by hand
 
@@ -1125,6 +1158,8 @@ max_unlanded = 10                    # pause new runs while more tasks wait to l
 auto_reintegrate = true              # rebase conflict-only or passes-alone rejections without an agent
 land = "manual"                      # manual | push (fast-forward the target) | pr (wait for the merge)
 auto_merge = false                   # land = "pr": merge each pull request once its checks pass
+pr_fixes = "checks"                  # land = "pr": fixed without you asking: ask (nothing) | checks | all (comments
+                                     # too): see "Following pull requests"
 push_candidates = false              # push candidate branches only; never updates the target
 remote = "origin"
 delivery = ""                        # [[connectors]] name that opens PRs/MRs (implies push)
@@ -1292,7 +1327,7 @@ All endpoints are JSON. Send `Authorization: Bearer <token>` when a token is con
 | `GET /api/connectors` | The `github` issues connector (`import`, `labels`, `import_as`, `report`; `name` is null while there is none), the report `events` and the `others` |
 | `POST /api/connectors/github` `{import, labels, import_as, report}` | Save the GitHub issues connector to `ForgeTrain.toml` and apply it |
 | `POST /api/connectors/test[?name=N]` | Test a connector without side effects (`ok`, `checks`); without `name`, the body may hold unsaved GitHub settings |
-| `GET /api/settings` | Editable settings of the project (`values`, keyed `table.key`: `project.max_parallel`, `project.keep_worktrees`, `agent.provider`, `agent.model`, `agent.tiers` (`{provider: {simple, standard, hard}}`), `agent.auto_low_quota_pct`, `agent.auto_surplus_pct`, `agent.auto_floor_pct`, `agent.permissions`, `agent.timeout_minutes`, `agent.max_budget_usd`, `agent.daily_budget_usd`, `agent.budget_banner`, `agent.fix_rounds`, `agent.sandbox`, `agent.sandbox_write`, `agent.sandbox_read`, `agent.sandbox_hide`, `agent.sandbox_env` (lists), `agent.default_execution`, `agent.cloud_environment`, `agent.instructions`, `agent.route` (a list of `{labels, attempts, model, max_budget_usd}`), `agent.process` (a list of [processes](#processes)), `project.target_branch`, `project.base`, `validation.task`, `validation.train` (lists of commands), `integration.conflict_retries`, `integration.max_batch`, `integration.auto_train`, `integration.isolation`, `integration.chain`, `integration.land`, `integration.auto_merge`, `integration.union_files` (a list), `integration.suggest_union_files`, `integration.max_unlanded`, `integration.auto_reintegrate`, `integration.conflict_repair`, `integration.combined_repair`, `integration.repair_model`, `integration.repair_budget_usd`, `integration.mid_model`, `integration.second_repair_budget_usd`, `integration.review`, `integration.review_model`, `integration.review_budget_usd`, `validation.flaky_retries`, `scheduler.avoid_overlap`, `scheduler.overlap_max_wait_minutes`, `scheduler.fresh_on_stale_start`, `scheduler.skip_blocked`, `server.poll_seconds`, `accounts.usage_refresh_minutes`, `chat.max_budget_usd`) and the allowed `options` of enumerations; `union_suggestions` lists `{path, conflicts}` worth adding to `integration.union_files`; `auto` has the `stats` of automatic model choices and `suggestions` |
+| `GET /api/settings` | Editable settings of the project (`values`, keyed `table.key`: `project.max_parallel`, `project.keep_worktrees`, `agent.provider`, `agent.model`, `agent.tiers` (`{provider: {simple, standard, hard}}`), `agent.auto_low_quota_pct`, `agent.auto_surplus_pct`, `agent.auto_floor_pct`, `agent.permissions`, `agent.timeout_minutes`, `agent.max_budget_usd`, `agent.daily_budget_usd`, `agent.budget_banner`, `agent.fix_rounds`, `agent.sandbox`, `agent.sandbox_write`, `agent.sandbox_read`, `agent.sandbox_hide`, `agent.sandbox_env` (lists), `agent.default_execution`, `agent.cloud_environment`, `agent.instructions`, `agent.route` (a list of `{labels, attempts, model, max_budget_usd}`), `agent.process` (a list of [processes](#processes)), `project.target_branch`, `project.base`, `validation.task`, `validation.train` (lists of commands), `integration.conflict_retries`, `integration.max_batch`, `integration.auto_train`, `integration.isolation`, `integration.chain`, `integration.land`, `integration.auto_merge`, `integration.pr_fixes`, `integration.union_files` (a list), `integration.suggest_union_files`, `integration.max_unlanded`, `integration.auto_reintegrate`, `integration.conflict_repair`, `integration.combined_repair`, `integration.repair_model`, `integration.repair_budget_usd`, `integration.mid_model`, `integration.second_repair_budget_usd`, `integration.review`, `integration.review_model`, `integration.review_budget_usd`, `validation.flaky_retries`, `scheduler.avoid_overlap`, `scheduler.overlap_max_wait_minutes`, `scheduler.fresh_on_stale_start`, `scheduler.skip_blocked`, `server.poll_seconds`, `accounts.usage_refresh_minutes`, `chat.max_budget_usd`) and the allowed `options` of enumerations; `union_suggestions` lists `{path, conflicts}` worth adding to `integration.union_files`; `auto` has the `stats` of automatic model choices and `suggestions` |
 | `POST /api/settings` `{"project.max_parallel": 3, ...}` | Change any of those settings: validated (400 if invalid), written to `ForgeTrain.toml` keeping comments, and applied to the running project. A new `agent.provider` or `agent.permissions` reloads it instead (`reloaded: true`), requeueing its running tasks: 409 while any runs, unless `?confirm=true` |
 | `GET /api/tasks[?status=S]`, `POST /api/tasks` `{title, description, ready, parent_id?, depends_on?, execution?}` | List (with `parent_id`, `depends_on`, `execution`, `execution_reason`, `ran_on`, `ran_reason`; epics add `derived_status`, `progress`; waiting tasks `waiting_reason`, `waiting_kind`, `waiting_until`, `blocked_by`; failed ones `failure`: `{kind, label, cause, output, action, action_label}`) / add |
 | `GET /api/tasks/{id}`, `GET /api/tasks/{id}/log[?offset=N&step=ID]` | Details + events / log text (its last 256 KiB; with `step`, that of a step of its process). With `offset`, only what was written since that byte: continue from the `X-Log-Offset` header, and replace what you have when `X-Log-Reset` is `1` |
@@ -1303,6 +1338,7 @@ All endpoints are JSON. Send `Authorization: Bearer <token>` when a token is con
 | `POST /api/tasks/{id}/split` `{ready?}` | Split into subtasks in the background; the result is in the task's history and log |
 | `GET /api/trains`, `POST /api/trains` `{batch?}`, `GET /api/trains/{id}/log` | Trains |
 | `POST /api/trains/{id}/drop`, `POST /api/sync` | Drop a candidate / detect landed tasks |
+| `POST /api/trains/{id}/fix` `{comments?, checks?}` | Queue a task that fixes an open pull request: `comments` are ids of the train's `pull.comments`, `checks: true` its failed checks. Returns `{task}` |
 | `POST /api/trains/{id}/land` `{}` | With `land = "manual"`, land a candidate in the background; failures show in the events |
 | `GET /api/clean/merged-branches`, `POST /api/clean/merged-branches` `{}` | List / delete merged branches and worktrees (`local_branches`, `remote_branches`, `worktrees`, `warnings`, `total`) |
 | `POST /api/import` | Import new tickets from the connectors |
@@ -1377,7 +1413,7 @@ sandbox_hide = []             # more paths to hide
 sandbox_env = []              # variables let through although they look like secrets
 ```
 
-`imported` covers tasks that came from a connector, their subtasks, and whatever contains their work until it lands:
+`imported` covers tasks that came from a connector, their subtasks, fixes of [pull requests](#following-pull-requests), and whatever contains their work until it lands:
 tasks and trains on top of it, repairs, reviews, the judge. `all` covers every task. **A task that must be sandboxed
 and cannot be does not run**; `forgetrain doctor`, the task and a banner of the dashboard say why.
 

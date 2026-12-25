@@ -178,6 +178,10 @@ land = "manual"
 #   | pr (open a pull request and wait until it is merged or closed)
 auto_merge = false
 #   land = "pr": ask GitHub to merge each pull request once its checks pass
+pr_fixes = "checks"
+#   land = "pr": what an agent fixes on an open pull request without you asking: ask (nothing: you press
+#   "Fix this") | checks (failed checks) | all (also comments of people who can write to the repository)
+#   at most 3 times per pull request, each within second_repair_budget_usd
 push_candidates = false
 #   only pushes the candidate branches (forgetrain/train-*); it never updates the target branch
 remote = "origin"

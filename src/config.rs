@@ -111,6 +111,7 @@ pub const SETTINGS: &[(&str, SettingKind)] = &[
     ("integration.chain", SettingKind::Flag),
     ("integration.land", SettingKind::Text),
     ("integration.auto_merge", SettingKind::Flag),
+    ("integration.pr_fixes", SettingKind::Text),
     ("integration.union_files", SettingKind::List),
     ("integration.suggest_union_files", SettingKind::Flag),
     ("integration.conflict_retries", SettingKind::Count),
@@ -624,6 +625,10 @@ pub struct IntegrationConfig {
     pub land: String,
     /// land = "pr": ask GitHub to merge each pull request once its checks pass (gh pr merge --auto).
     pub auto_merge: bool,
+    /// land = "pr": what an agent fixes on an open pull request without you asking: ask (nothing: you
+    /// press "Fix this") | checks (failed checks) | all (also comments of people who can write to the
+    /// repository). At most 3 times per pull request, each within `second_repair_budget_usd`.
+    pub pr_fixes: String,
     /// Push successful candidate branches (forgetrain/train-*) to `remote`. This never updates the
     /// target branch; use `land` for that. (`push`, its former name, is still read.)
     #[serde(alias = "push")]
@@ -781,6 +786,7 @@ impl Default for IntegrationConfig {
             auto_reintegrate: true,
             land: "manual".into(),
             auto_merge: false,
+            pr_fixes: "checks".into(),
             push_candidates: false,
             remote: "origin".into(),
             create_pr: false,
@@ -885,6 +891,9 @@ impl Config {
         }
         if !LAND.contains(&self.integration.land.as_str()) {
             bail!("unknown integration.land '{}' (expected manual, push or pr)", self.integration.land);
+        }
+        if !crate::pull::MODES.contains(&self.integration.pr_fixes.as_str()) {
+            bail!("unknown integration.pr_fixes '{}' (expected ask, checks or all)", self.integration.pr_fixes);
         }
         if !crate::judge::MODES.contains(&self.validation.judge.as_str()) {
             bail!("unknown validation.judge '{}' (expected off, report or enforce)", self.validation.judge);
@@ -998,6 +1007,7 @@ impl Config {
             "agent.default_execution": ["local", "cloud"],
             "integration.isolation": ISOLATION,
             "integration.land": LAND,
+            "integration.pr_fixes": crate::pull::MODES,
             "validation.judge": crate::judge::MODES,
             "agent.route": AttemptType::ALL.iter().map(|t| t.name()).collect::<Vec<_>>(),
             // The default models of each provider.
@@ -1358,6 +1368,10 @@ land = "manual"
 #   | pr (open a pull request and wait until it is merged or closed)
 auto_merge = false
 #   land = "pr": ask GitHub to merge each pull request once its checks pass
+pr_fixes = "checks"
+#   land = "pr": what an agent fixes on an open pull request without you asking: ask (nothing: you press
+#   "Fix this") | checks (failed checks) | all (also comments of people who can write to the repository)
+#   at most 3 times per pull request, each within second_repair_budget_usd
 push_candidates = false
 #   only pushes the candidate branches (forgetrain/train-*); it never updates the target branch
 remote = "origin"

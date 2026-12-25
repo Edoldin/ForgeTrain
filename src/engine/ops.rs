@@ -572,7 +572,7 @@ impl Engine {
         let base = self.base_commit(false)?;
         let tip = match onto {
             Some(c) => c.to_string(),
-            None => self.integration_tip()?.0,
+            None => self.start_for(t)?.0,
         };
         let start = match &t.start_commit {
             Some(s) => {

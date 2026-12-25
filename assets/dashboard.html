@@ -324,6 +324,14 @@ select { font: inherit; color: var(--ink); background: var(--field); border: 1px
 .consist i { flex: 0 1 40px; height: 20px; border-radius: 3px; background: var(--c); }
 .consist .no { background: none; border: 2px dashed var(--s-failed); }
 .consist .loco { flex: 0 0 32px; height: 28px; border-radius: 3px 11px 3px 3px; background: var(--ink); }
+/* What GitHub says about a train's pull request. */
+.pull { display: grid; gap: 8px; border-top: 1px solid var(--line); padding-top: 8px; overflow-wrap: anywhere; }
+.pull > p, .remark p { margin: 0; }
+.pull ul { margin: 0; padding-left: 18px; }
+.pull .bad { color: var(--s-failed); font-weight: 600; }
+.pull button { justify-self: start; }
+.remark { display: grid; gap: 6px; border-left: 3px solid var(--control); padding-left: 10px; }
+.remark .said { max-height: 12em; overflow-y: auto; white-space: pre-wrap; }
 .list { display: grid; gap: 8px; }
 .item { border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; font-size: 13px; }
 .item .top { display: flex; justify-content: space-between; gap: 8px; }
@@ -1391,6 +1399,7 @@ const HELP = {
   "train:partial": "Passed, with rejections: some tasks were accepted into the candidate and others rejected. Not landed yet.",
   "train:failed": "Failed: tasks were rejected and none accepted, so there is no candidate to land.",
   "train:landing": "Landing: ForgeTrain is moving the candidate into the target branch: pushing it (after Land, or automatically), or waiting for its pull request to be merged or closed. The event feed says why if it takes long.",
+  pull: "Its checks and comments on GitHub, looked at once a minute. A fix starts from the pull request's branch and is pushed there after the train checks passed. Comments of people who cannot write to the repository never reach an agent.",
   "train:landed": "Landed: its accepted tasks are in the target branch.",
   "train:empty": "Empty: nothing was accepted or rejected, e.g. the changes were already in the target branch or the tasks were deferred.",
   "train:error": "Error: the train itself broke before finishing; see its details and log.",
@@ -1690,6 +1699,14 @@ function dropTrain(id) {
   once(`${id}:drop`, async () => {
     try { await api(`/api/trains/${id}/drop`, { method: "POST", body: "{}" }); }
     catch (e) { showError(e); }
+    await refresh();
+  });
+}
+function fixPull(el) {
+  const { fixpull: id, comments, checks } = el.dataset;
+  const body = { comments: comments ? comments.split(",") : [], checks: checks === "1" };
+  return once(fixKey(id, comments, checks), async () => {
+    await api(`/api/trains/${id}/fix`, { method: "POST", body: JSON.stringify(body) }, LONG_TIMEOUT_MS);
     await refresh();
   });
 }
@@ -2264,13 +2281,45 @@ function consist(t) {
   const more = wagons.length - 7;
   return `<div class="consist" aria-hidden="true">${more > 1 ? `<span>+${more}</span>${wagons.slice(-7).join("")}` : wagons.join("")}<i class="loco"></i></div>`;
 }
+const fixKey = (id, comments, checks) => `${id}:fix:${comments || ""}:${checks || ""}`;
+// The pull request of a train that has not landed: its checks, its comments and what is being fixed.
+function pullView(t) {
+  const p = t.pull;
+  const link = `<a href="${esc(t.pr_url)}" target="_blank" rel="noopener">Pull request${/\/pull\/\d+$/.test(t.pr_url) ? " #" + esc(t.pr_url.split("/").pop()) : ""}</a>`;
+  if (!p || !["passed","partial","landing"].includes(t.status)) return `<div>${link}</div>`;
+  const statusOf = (id) => allTasks?.find(x => x.id === id)?.status || "ready";
+  const active = (id) => id && ["backlog","ready","running","completed"].includes(statusOf(id));
+  const task = (id) => `<a href="#work/task/${esc(id)}">task ${esc(id)}</a>`;
+  const web = (url, text) => /^https:\/\//.test(url) ? `<a href="${esc(url)}" target="_blank" rel="noopener">${text}</a>` : text;
+  const button = (name, comments, checks, text, primary, of) => `<button type="button"${of ? ` aria-label="${esc(`${text}: comment of ${of}`)}"` : ""}${primary ? ` class="primary"` : ""} data-fixpull="${t.id}" data-comments="${esc(comments)}" data-checks="${checks}"${busyAttr(fixKey(t.id, comments, checks))}${tip("", `train-${t.id}-fix-${name}`, "An agent fixes it on top of the pull request; the result is checked and pushed there.")}>${text}</button>`;
+  const failed = p.checks.filter(c => c.state === "failed"), running = p.checks.length - failed.length;
+  const fixing = p.tried === p.head && active(p.fix);
+  const counts = [failed.length ? `<span class="bad">${failed.length} failed</span>` : "", running ? `${running} running` : "", p.passed ? `${p.passed} passed` : ""].filter(Boolean);
+  const out = [`<p>${link} · <span tabindex="0"${tip("pull", `train-${t.id}-checks`)}>${counts.length ? "checks: " + counts.join(", ") : "no checks yet"}</span></p>`];
+  if (failed.length) out.push(`<ul>${failed.map(c => `<li>${web(c.url, esc(c.name))}${c.on_base ? ` <span class="small">also fails on the target branch</span>` : ""}</li>`).join("")}</ul>`);
+  if (fixing) out.push(`<p>${task(p.fix)} is fixing the checks.</p>`);
+  else if (p.note) out.push(`<p class="${p.needs_you ? "" : "small"}">${p.needs_you ? "<b>Waits for you:</b> " : ""}${esc(p.note)}</p>`);
+  if (failed.length && !fixing) out.push(button("checks", "", "1", "Fix the checks", p.needs_you));
+  const open = p.comments.filter(c => c.trusted && !c.approval && !active(c.task) && !["integrable","merged"].includes(c.task && statusOf(c.task)));
+  if (open.length > 1) out.push(button("all", open.map(c => c.id).join(","), "", `Fix all ${open.length} comments`, true));
+  // Those that wait first, then the newest.
+  for (const c of [...open, ...p.comments.filter(c => !open.includes(c)).reverse()]) {
+    const where = c.path ? ` on <span class="mono">${esc(c.path)}${c.line ? ":" + c.line : ""}</span>` : "";
+    const state = !c.trusted ? "Cannot write to the repository: shown to you only."
+      : active(c.task) ? `${task(c.task)} is on it.`
+      : c.task ? `${task(c.task)}: ${esc(label(statusOf(c.task)))}.` : c.approval ? "Approved." : "";
+    out.push(`<div class="remark"><p class="small"><b>${esc(c.author)}</b>${where} · ${web(c.url, ago(c.created_at))}</p>
+      <div class="said" tabindex="0" role="group" aria-label="Comment of ${esc(c.author)}">${esc(c.body)}</div>${state ? `<p class="small">${state}</p>` : ""}${open.includes(c) || (c.trusted && c.approval && !c.task) ? button(c.id, c.id, "", "Fix this", open.length === 1, c.author) : ""}</div>`);
+  }
+  return `<div class="pull">${out.join("")}</div>`;
+}
 function renderTrains(trains, st) {
   render("trains", trains.length ? trains.slice(0, 8).map(t => `<div class="item train is-${TRAIN_COLORS[t.status] || "failed"}">
     <div class="top">${trainChip(t)}<span class="mono small" title="${esc(t.branch)}">${t.id}</span></div>
     ${consist(t)}
     <div class="small">${t.details ? esc(t.details) + " · " : ""}${ago(t.created_at)}</div>
     ${t.parent ? `<div class="small">stacked on <span class="mono">${esc(t.parent)}</span></div>` : ""}
-    ${t.pr_url ? `<div><a href="${esc(t.pr_url)}" target="_blank" rel="noopener">Pull request</a></div>` : ""}
+    ${t.pr_url ? pullView(t) : ""}
     <div class="sub"><button type="button" class="link" data-trainlog="${t.id}"${tip("", `train-${t.id}-log`, "Show what the train merged and checked.")}>View log</button>
     ${st.land === "manual" && ["passed","partial","landing"].includes(t.status) ? `<button type="button" class="primary" data-landtrain="${t.id}" data-base="${esc(st.base)}"${st.train_running ? " disabled" : ""}${busyAttr(`${t.id}:land`)}${tip("", `train-${t.id}-land`, `Fast-forward ${st.base} with this candidate (and those it is stacked on). Never forced; if the target moved, it is rebuilt and checked again first.`)}>Land</button>` : ""}
     ${["passed","partial","landing"].includes(t.status) ? `<button type="button" class="link" data-droptrain="${t.id}"${busyAttr(`${t.id}:drop`)}${tip("", `train-${t.id}-drop`, "Discard this candidate; its tasks are integrated again later.")}>Drop</button>` : ""}</div></div>`).join("")
@@ -3030,6 +3079,7 @@ const SETTING_GROUPS = [
     ["integration.chain", "Chain trains"],
     ["integration.land", "Landing in the target branch"],
     ["integration.auto_merge", "Auto-merge pull requests"],
+    ["integration.pr_fixes", "Fix pull requests without asking"],
     ["integration.isolation", "Finding the culprit"],
     ["integration.union_files", "Append-only files"],
     ["integration.suggest_union_files", "Suggest append-only files"],
@@ -4757,7 +4807,7 @@ $("legendClose").onclick = () => $("legendDlg").close();
 document.addEventListener("click", (ev) => {
   // Close an open action menu when clicking elsewhere.
   document.querySelectorAll("details.menu[open]").forEach(m => { if (!m.contains(ev.target) || ev.target === m) m.open = false; }); // the menu itself: its scrim on phones
-  const el = ev.target.closest("[data-act],[data-stage],[data-facts],[data-rules],[data-proc],[data-step],[data-addstep],[data-steplog],[data-new],[data-log],[data-trainlog],[data-droptrain],[data-chip],[data-showall],[data-acct],[data-install],[data-github],[data-copy],[data-epic],[data-edit],[data-remote],[data-notify],[data-landtrain],[data-bulk],[data-budget],[data-union],[data-landalways],[data-retry],[data-ctest],[data-addroute],[data-removeroute],[data-proj],[data-chat]");
+  const el = ev.target.closest("[data-act],[data-stage],[data-facts],[data-rules],[data-proc],[data-step],[data-addstep],[data-steplog],[data-new],[data-log],[data-trainlog],[data-droptrain],[data-chip],[data-showall],[data-acct],[data-install],[data-github],[data-copy],[data-epic],[data-edit],[data-remote],[data-notify],[data-landtrain],[data-bulk],[data-budget],[data-union],[data-landalways],[data-retry],[data-ctest],[data-addroute],[data-removeroute],[data-proj],[data-chat],[data-fixpull]");
   // A button whose request is under way ignores clicks.
   if (!el || el.getAttribute("aria-disabled") === "true") return;
   if (el.dataset.retry) { retrySection(el); return; }
@@ -4820,6 +4870,7 @@ document.addEventListener("click", (ev) => {
   if (el.matches("[data-addroute],[data-removeroute]")) { editRoutes(el); return; }
   if (el.dataset.ctest) { testConnector(el, el.dataset.ctest); return; }
   if (el.dataset.landalways) { alwaysLand(el.dataset.landalways); return; }
+  if (el.dataset.fixpull) { fixPull(el); return; }
   if (el.dataset.landtrain) { landTrain(el.dataset.landtrain, el.dataset.base); return; }
   if (el.dataset.act) {
     const menu = el.closest("details.menu");

@@ -19,6 +19,7 @@ mod notify;
 mod overlap;
 mod procs;
 mod projects;
+mod pull;
 mod refine;
 mod remote;
 mod review;

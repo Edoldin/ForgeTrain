@@ -193,7 +193,7 @@ impl Engine {
             } else if !graph.dependencies_satisfied(&t.id) {
                 let deps = t.depends_on.join(", ");
                 Waiting::new("dependency", format!("waiting for the train integrating {deps}"))
-            } else if let Some(p) = &pause {
+            } else if let Some(p) = pause.as_ref().filter(|p| p.kind != "unlanded" || t.recovery.pull_fix.is_none()) {
                 let mut w = Waiting::new(p.kind, p.reason.clone());
                 w.until = p.until.clone();
                 w

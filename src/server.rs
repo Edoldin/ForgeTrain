@@ -768,6 +768,27 @@ async fn drop_train(Extension(st): Extension<Arc<Project>>, UrlPath(id): UrlPath
     Ok(Json(json!({ "dropped": dropped })))
 }
 
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct FixReq {
+    /// Ids of comments of the pull request.
+    comments: Vec<String>,
+    /// Its failed checks too.
+    checks: bool,
+}
+
+/// "Fix this" on the pull request of a train: queue a task for it.
+async fn fix_pull(
+    Extension(st): Extension<Arc<Project>>,
+    UrlPath(id): UrlPath<String>,
+    Json(body): Json<FixReq>,
+) -> ApiResult {
+    let e = Arc::clone(&st.engine);
+    let task = blocking(move || e.fix_pull(&id, &body.comments, body.checks)).await?;
+    let _ = st.wake.send(());
+    Ok(Json(json!({ "task": task.id })))
+}
+
 /// Land an accepted train by hand. Rebuilding it may run the checks, so it goes on in the background;
 /// the outcome shows in the train's status and the activity feed.
 async fn land_train(Extension(st): Extension<Arc<Project>>, UrlPath(id): UrlPath<String>) -> ApiResult {
@@ -1487,6 +1508,7 @@ fn router(hub: Arc<Hub>) -> Router {
         )
         .route("/api/trains/{id}/drop", post(drop_train))
         .route("/api/trains/{id}/land", post(land_train))
+        .route("/api/trains/{id}/fix", post(fix_pull))
         .route("/api/clean/merged-branches", get(merged_branches).post(clean_merged_branches))
         .route("/api/sync", post(sync))
         .route("/api/import", post(import))
@@ -2300,6 +2322,8 @@ mod tests {
             "data-acct-act",
             "data-base",
             "data-limit",
+            "data-comments",
+            "data-checks",
             "data-name",
             "data-cmd",
             "data-source",

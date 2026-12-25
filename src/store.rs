@@ -1,5 +1,6 @@
 use crate::automodel::Tier;
 use crate::epics::{self, Graph, Progress};
+use crate::pull::Pull;
 use anyhow::{Result, anyhow, bail};
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
@@ -148,6 +149,10 @@ pub struct Recovery {
     /// `agent.sandbox` applied to it as imported: it does until its work landed.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub sandboxed: bool,
+    /// The train whose pull request this task fixes: it starts from its branch, and its work goes there
+    /// instead of into a new train.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pull_fix: Option<String>,
     /// How far it is in its process.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub flow: Option<crate::flow::FlowState>,
@@ -356,6 +361,9 @@ pub struct Train {
     pub accepted: Vec<String>,
     pub rejected: Vec<String>,
     pub pr_url: Option<String>,
+    /// What GitHub says about its pull request, while ForgeTrain follows it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pull: Option<Pull>,
     pub details: String,
     pub created_at: String,
     pub finished_at: Option<String>,
@@ -630,6 +638,7 @@ fn map_train(r: &Row<'_>) -> rusqlite::Result<Train> {
         created_at: r.get(9)?,
         finished_at: r.get(10)?,
         parent: r.get(11)?,
+        pull: r.get::<_, Option<String>>(12)?.and_then(|s| serde_json::from_str(&s).ok()),
     })
 }
 
@@ -707,6 +716,7 @@ impl Store {
             ("tasks", "process", "TEXT"),
             ("events", "train_id", "TEXT"),
             ("trains", "parent", "TEXT"),
+            ("trains", "pull", "TEXT"),
         ];
         for (table, col, ty) in add {
             let exists: bool =
@@ -2036,7 +2046,7 @@ impl Store {
     pub fn trains(&self, limit: usize) -> Result<Vec<Train>> {
         let c = self.conn()?;
         let mut st = c.prepare(
-            "SELECT id,branch,status,base_commit,head_commit,accepted,rejected,pr_url,details,created_at,finished_at,parent
+            "SELECT id,branch,status,base_commit,head_commit,accepted,rejected,pr_url,details,created_at,finished_at,parent,pull
              FROM trains ORDER BY created_at DESC, rowid DESC LIMIT ?1",
         )?;
         Ok(st.query_map([limit as i64], map_train)?.collect::<rusqlite::Result<Vec<_>>>()?)
@@ -2045,7 +2055,7 @@ impl Store {
     pub fn train(&self, id: &str) -> Result<Train> {
         let c = self.conn()?;
         let mut st = c.prepare(
-            "SELECT id,branch,status,base_commit,head_commit,accepted,rejected,pr_url,details,created_at,finished_at,parent
+            "SELECT id,branch,status,base_commit,head_commit,accepted,rejected,pr_url,details,created_at,finished_at,parent,pull
              FROM trains WHERE id LIKE ?1 || '%' LIMIT 2",
         )?;
         let mut found = st.query_map([id], map_train)?.collect::<rusqlite::Result<Vec<_>>>()?;
@@ -2082,6 +2092,28 @@ impl Store {
 
     pub fn set_train_pr(&self, id: &str, url: &str) -> Result<()> {
         self.conn()?.execute("UPDATE trains SET pr_url=?2 WHERE id=?1", params![id, url])?;
+        Ok(())
+    }
+
+    /// Change what is known about the pull request of a train, and return it.
+    pub fn update_pull(&self, id: &str, change: impl FnOnce(&mut Pull)) -> Result<Pull> {
+        // The scheduler and the dashboard may change it at the same time.
+        let mut c = self.conn()?;
+        let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let old: Option<String> = tx.query_row("SELECT pull FROM trains WHERE id=?1", [id], |r| r.get(0))?;
+        let mut pull: Pull = old.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+        change(&mut pull);
+        tx.execute("UPDATE trains SET pull=?2 WHERE id=?1", params![id, serde_json::to_string(&pull)?])?;
+        tx.commit()?;
+        Ok(pull)
+    }
+
+    /// The candidate of a train moved on to `head`, which holds the work of `accepted`.
+    pub fn advance_train(&self, id: &str, base: &str, head: &str, accepted: &[String], note: &str) -> Result<()> {
+        self.conn()?.execute(
+            "UPDATE trains SET base_commit=?2, head_commit=?3, accepted=?4, details=details||'; '||?5 WHERE id=?1",
+            params![id, base, head, serde_json::to_string(accepted)?, note],
+        )?;
         Ok(())
     }
 
