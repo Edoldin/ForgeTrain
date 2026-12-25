@@ -49,7 +49,18 @@ fn default_sigpipe() {
     }
 }
 
+/// The stack of the main thread on Linux and macOS. Windows gives it 1 MiB, too little for the command
+/// line's parser and commands.
+const STACK: usize = 8 << 20;
+
 fn main() {
+    let main = std::thread::Builder::new().name("main".into()).stack_size(STACK).spawn(run).expect("starting a thread");
+    if main.join().is_err() {
+        std::process::exit(101); // it panicked, and said so
+    }
+}
+
+fn run() {
     update::cleanup();
     let args = cli::Cli::parse();
     #[cfg(unix)]

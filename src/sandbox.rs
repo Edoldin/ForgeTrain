@@ -1364,6 +1364,7 @@ mod tests {
         // The same for macOS, where the last rule wins.
         let text = profile(&m);
         let line = |s: &str| text.find(s).unwrap_or_else(|| panic!("{s}\n{text}"));
+        let p = |s: &str| p(s).replace('\\', "\\\\"); // paths of Windows, where the tests run too
         assert!(
             line("(deny file-write*)\n") < line(&format!("(deny file-read* file-write* (subpath \"{}\"))", p("state")))
         );

@@ -313,9 +313,11 @@ mod tests {
         let ports: Vec<Port> = (0..20).map(|_| Port::pick().unwrap()).collect();
         let distinct: HashSet<u16> = ports.iter().map(|p| p.0).collect();
         assert_eq!(distinct.len(), 20);
-        let port = ports[0].0;
-        assert!(!answers(&format!("http://127.0.0.1:{port}")));
-        let _l = TcpListener::bind(("127.0.0.1", port)).unwrap();
+        // Another program may have taken one of them since.
+        let free = |port: &u16| !answers(&format!("http://127.0.0.1:{port}"));
+        let (port, _l) = (ports.iter().map(|p| p.0).filter(free))
+            .find_map(|port| Some((port, TcpListener::bind(("127.0.0.1", port)).ok()?)))
+            .expect("free ports");
         assert!(answers(&format!("http://127.0.0.1:{port}/path")) && !answers("nonsense"));
         drop(ports);
         assert!(!PORTS.lock().unwrap().contains(&port));
