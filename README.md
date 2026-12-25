@@ -804,8 +804,8 @@ ForgeTrain looks at it twice.
 
 **Weakened tests** (`validation.test_guard`, on by default). The diff is searched, without an agent, for
 fewer tests, skipped or singled-out ones (`#[ignore]`, `it.skip`, `@pytest.mark.skip`...), fewer assertions,
-deleted test files and changes to the checks (a script they name, CI workflows, test runner settings,
-`ForgeTrain.toml`). It knows the usual ways of writing tests in Rust, Python, JavaScript and TypeScript, Go,
+deleted test files and changes to the checks (a script they name, the Makefile or justfile they
+use, CI workflows, test runner settings, `ForgeTrain.toml`). It knows the usual ways of writing tests in Rust, Python, JavaScript and TypeScript, Go,
 Java, Kotlin, Scala, C#, Ruby, PHP, Swift, C++ and Bats. These are signs to look at, never a reason to fail by
 themselves.
 
@@ -825,7 +825,7 @@ rejected as it is, use *Re-validate* in the task's menu (`forgetrain task reinte
 - **Cost.** One more run per finished task, with `judge_model` (empty = the mid-tier model, `mid_model`) and at
   most `judge_budget_usd` (0.3; 0 = no limit). It counts against the task's budget and the daily budget.
 - **Without a verdict** (no budget left, the agent failed or its answer cannot be used) the work goes on, also
-  with `enforce`; the history says so.
+  with `enforce`; the history says so. If the server is stopped meanwhile, `enforce` runs the task again instead.
 - **What is judged.** Full attempts and targeted fixes. Not repairs, which put work already judged together with
   other work, nor files saved from a chat.
 

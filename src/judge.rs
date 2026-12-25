@@ -177,7 +177,19 @@ pub fn weakened(repo: &Path, start: &str, head: &str, checks: &[String]) -> Resu
     let range = format!("{start}..{head}");
     let patch = gitops::git(
         repo,
-        &["-c", "core.quotePath=false", "diff", "--no-color", "--no-ext-diff", "--no-textconv", "-M", "-U0", &range],
+        &[
+            "-c",
+            "core.quotePath=false",
+            "diff",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+            "-M",
+            "-U0",
+            &range,
+        ],
     )?;
     Ok(signs(&patch, checks))
 }
@@ -223,7 +235,7 @@ fn signs(patch: &str, checks: &[String]) -> Vec<String> {
             d.tests += sign * i64::from(is_test(ext, text));
             d.skips += sign * i64::from(is_skip(ext, text));
             if ext == "rs" || is_test_file(&path) {
-                d.asserts += sign * i64::from(is_assertion(text));
+                d.asserts += sign * i64::from(is_assertion(ext, text));
             }
             d.script |= path.ends_with("package.json") && text.starts_with("\"test");
         }
@@ -325,12 +337,18 @@ fn is_skip(ext: &str, line: &str) -> bool {
     }
 }
 
-fn is_assertion(line: &str) -> bool {
+fn is_assertion(ext: &str, line: &str) -> bool {
     let l = line.to_ascii_lowercase();
     if ["//", "#", "*", "/*"].iter().any(|c| l.starts_with(c)) || l.starts_with("use ") || l.starts_with("import ") {
         return false;
     }
-    ["assert", "expect(", "expect_", ".should", "t.error", "t.fatal"].iter().any(|w| l.contains(w))
+    let words: &[&str] = match ext {
+        // Not `Option::expect`.
+        "rs" => &["assert"],
+        "go" => &["assert", "expect(", "t.error", "t.fatal"],
+        _ => &["assert", "expect(", "expect_", ".should"],
+    };
+    words.iter().any(|w| l.contains(w))
 }
 
 fn is_test_file(path: &str) -> bool {
@@ -353,8 +371,19 @@ fn is_check_file(path: &str, checks: &[String]) -> bool {
     let named = checks.iter().any(|c| {
         c.split(|ch: char| ch.is_whitespace() || "\"'();&|=".contains(ch)).any(|w| w.trim_start_matches("./") == path)
     });
+    // `make test` runs a recipe of the Makefile.
+    let recipes = match path {
+        "Makefile" | "makefile" | "GNUmakefile" => "make",
+        "justfile" | "Justfile" | ".justfile" => "just",
+        _ => "",
+    };
+    let runs = !recipes.is_empty()
+        && checks
+            .iter()
+            .any(|c| c.split(|ch: char| ch.is_whitespace() || "\"'();&|=".contains(ch)).any(|w| w == recipes));
     // A test file named by a check is judged by its tests.
     named && !is_test_file(path)
+        || runs
         || path == crate::config::CONFIG_FILE
         || path.starts_with(".github/workflows/")
         || matches!(file, "pytest.ini" | "tox.ini" | "conftest.py" | "phpunit.xml" | ".rspec" | "nextest.toml")
@@ -394,6 +423,8 @@ mod tests {
             ("a.test.ts", "+  describe.only('x', () => {", "tests skipped or singled out: a.test.ts"),
             ("a.test.ts", "-  expect(sum(1, 2)).toBe(3);", "1 assertion fewer: a.test.ts"),
             ("pkg/a_test.go", "-func TestA(t *testing.T) {", "1 test fewer: pkg/a_test.go"),
+            ("pkg/a_test.go", "-\tt.Errorf(\"no\")", "1 assertion fewer: pkg/a_test.go"),
+            ("tests/a_test.cc", "-  EXPECT_EQ(a, 1);", "1 assertion fewer: tests/a_test.cc"),
             ("scripts/check.sh", "-cargo test\n+true", "checks or test settings changed: scripts/check.sh"),
             (
                 "package.json",
@@ -416,6 +447,10 @@ mod tests {
             ("src/list.ts", "+const page = db.users.skip(10);"),
             ("package.json", "+    \"left-pad\": \"1.0.0\","),
             ("docs/testing.md", "-assert the thing\n-it('x')"),
+            // What only looks like an assertion.
+            ("src/a.rs", "-    let n = v.first().expect(\"one\");\n+    let n = v.first()?;"),
+            ("src/a.rs", "-    let e = context.error;"),
+            ("a.test.ts", "-  const e = result.error;"),
             // A removed line that looks like a header.
             ("src/q.sql", "--- a/tests/x.py\n+select 1"),
         ] {
@@ -436,6 +471,31 @@ mod tests {
         assert_eq!(signs(&deleted("tests/data.json", "-{}"), &[]), ["test files deleted: tests/data.json (deleted)"]);
         let new = "diff --git a/pytest.ini b/pytest.ini\nnew file mode 100644\n--- /dev/null\n+++ b/pytest.ini\n@@ -0,0 +1 @@\n+[pytest]\n";
         assert!(signs(new, &[]).is_empty(), "new settings weaken nothing");
+    }
+
+    #[test]
+    fn recipes_a_check_runs_are_checks() {
+        let of = |path: &str, check: &str| signs(&patch(&[(path, "-\tcargo test\n+\ttrue")]), &[check.into()]);
+        for (path, check) in [("Makefile", "make test"), ("makefile", "cd . && make"), ("justfile", "just check")] {
+            assert_eq!(of(path, check), [format!("checks or test settings changed: {path}")]);
+        }
+        assert!(of("Makefile", "cargo test").is_empty() && of("vendor/Makefile", "make test").is_empty());
+    }
+
+    #[test]
+    fn git_settings_of_the_user_do_not_hide_weakened_tests() {
+        let dir = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| gitops::git(dir.path(), args).unwrap();
+        git(&["init", "-q"]);
+        for (k, v) in [("user.name", "t"), ("user.email", "t@example.com"), ("diff.noprefix", "true")] {
+            git(&["config", k, v]);
+        }
+        for (text, message) in [("#[test]\nfn t() {}\n", "a"), ("fn t() {}\n", "b")] {
+            std::fs::write(dir.path().join("a.rs"), text).unwrap();
+            git(&["add", "."]);
+            git(&["commit", "-qm", message]);
+        }
+        assert_eq!(weakened(dir.path(), "HEAD~1", "HEAD", &[]).unwrap(), ["1 test fewer: a.rs"]);
     }
 
     #[test]

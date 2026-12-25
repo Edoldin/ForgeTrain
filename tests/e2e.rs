@@ -5023,6 +5023,43 @@ fn enforcing_judge_gives_up_and_the_user_can_overrule_it() {
 }
 
 #[test]
+fn stopping_the_server_while_the_judge_decides_does_not_let_the_work_through() {
+    let r = judged_repo("enforce");
+    let id = add(&r.root, "JUDGE-SLOW");
+    ft_ok(&r.root, &["serve", "--detach"]);
+    let log = r.root.join(format!(".forgetrain/logs/judge-{id}.log"));
+    wait_for("the judge", Duration::from_secs(30), || {
+        std::fs::read_to_string(&log).is_ok_and(|t| t.contains("You are judging"))
+    });
+    ft_ok(&r.root, &["stop"]);
+    assert_eq!(status_of(&r.root, &id), "ready", "{}", events_of(&r.root, &id, "judge_failed").join("; "));
+    assert_eq!(field(&r.root, &id, "attempts"), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_cancel_is_not_lost_when_the_agent_ends_with_a_question() {
+    use std::os::unix::fs::PermissionsExt;
+    let r = setup(1, "");
+    let agent = r.root.join("../ask-agent.sh");
+    let script = format!(
+        "#!/bin/sh\ncat >/dev/null\n{:?} --repo {:?} task cancel \"$FORGETRAIN_TASK_ID\" >/dev/null\n\
+         echo 'FORGETRAIN: QUESTION which one?'\n",
+        env!("CARGO_BIN_EXE_forgetrain"),
+        r.root
+    );
+    std::fs::write(&agent, script).unwrap();
+    std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let config = r.root.join("ForgeTrain.toml");
+    let toml = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(&config, toml.replace(fixture_agent().to_str().unwrap(), agent.to_str().unwrap())).unwrap();
+    let id = add(&r.root, "Which");
+    ft_ok(&r.root, &["run"]);
+    assert_eq!(events_of(&r.root, &id, "cancel_requested").len(), 1);
+    assert_eq!(status_of(&r.root, &id), "cancelled");
+}
+
+#[test]
 fn weakened_tests_are_pointed_out_and_the_judge_looks_at_them() {
     let r = judged_repo("off");
     let id = add(&r.root, "WEAKEN");
