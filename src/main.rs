@@ -21,6 +21,7 @@ mod projects;
 mod remote;
 mod review;
 mod rules;
+mod sandbox;
 mod server;
 mod split;
 mod store;

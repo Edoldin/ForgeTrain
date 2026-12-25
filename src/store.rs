@@ -139,6 +139,9 @@ pub struct Recovery {
     /// What its agents asked the user, oldest first. Only the last one can be unanswered: the task
     /// then waits for the answer.
     pub questions: Vec<Question>,
+    /// `agent.sandbox` applied to it as imported: it does until its work landed.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub sandboxed: bool,
 }
 
 impl Recovery {

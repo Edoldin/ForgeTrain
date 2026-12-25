@@ -2,10 +2,53 @@ use anyhow::{Context, Result, bail};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use std::sync::OnceLock;
+use std::sync::{OnceLock, RwLock};
+
+/// Directories of worktrees whose content may be hostile, see [`harden`].
+static HARDENED: RwLock<Vec<PathBuf>> = RwLock::new(Vec::new());
+
+/// From now on, git run in the worktrees under `dir` executes neither hooks nor other programs that a
+/// relative path or a repository inside could provide.
+pub fn harden(dir: &Path) {
+    let mut dirs = HARDENED.write().unwrap();
+    if !dirs.iter().any(|d| d == dir) {
+        dirs.push(dir.to_path_buf());
+    }
+}
+
+fn hardened(path: &Path) -> bool {
+    HARDENED.read().unwrap().iter().any(|d| path.starts_with(d))
+}
+
+const NO_PROGRAMS: [&str; 6] =
+    ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "submodule.recurse=false"];
+
+/// `args` with the options that keep a command which compares files from running anything for it.
+fn harden_args<'a>(args: &[&'a str]) -> Vec<&'a str> {
+    let mut out = args.to_vec();
+    let mut at = 0;
+    while let Some(a) = args.get(at).filter(|a| a.starts_with('-')) {
+        at += if *a == "-c" { 2 } else { 1 };
+    }
+    let extra: &[&str] = match args.get(at) {
+        Some(&"diff") => &["--no-ext-diff", "--no-textconv", "--ignore-submodules=dirty"],
+        Some(&"show" | &"log") => &["--no-ext-diff", "--no-textconv"],
+        Some(&"status") => &["--ignore-submodules=dirty"],
+        _ => &[],
+    };
+    out.splice((at + 1).min(args.len())..(at + 1).min(args.len()), extra.iter().copied());
+    out
+}
 
 fn base_cmd(cwd: &Path) -> Command {
     let mut c = Command::new("git");
+    if hardened(cwd) {
+        c.args(NO_PROGRAMS);
+        // While a sandboxed run on macOS has its own git directory there, nobody else may use it.
+        if std::fs::read_to_string(cwd.join(".git")).is_ok_and(|t| t.contains("/sandbox/runs/")) {
+            c.env("GIT_DIR", "/nonexistent");
+        }
+    }
     c.current_dir(cwd).stdin(Stdio::null()).env("GIT_TERMINAL_PROMPT", "0");
     c.envs(crate::github::git_env());
     #[cfg(windows)]
@@ -17,6 +60,7 @@ fn base_cmd(cwd: &Path) -> Command {
 }
 
 fn output(cwd: &Path, args: &[&str]) -> Result<Output> {
+    let args = &if hardened(cwd) { harden_args(args) } else { args.to_vec() }[..];
     base_cmd(cwd).args(args).output().with_context(|| format!("running git {} (is git installed?)", args.join(" ")))
 }
 
@@ -357,11 +401,13 @@ pub fn add_worktree(root: &Path, path: &Path, branch: &str, start: &str) -> Resu
         std::fs::create_dir_all(p)?;
     }
     let p = path_arg(path);
+    let mut args = if hardened(path) { NO_PROGRAMS.to_vec() } else { vec![] };
     if branch_exists(root, branch) {
-        git(root, &["worktree", "add", "--force", &p, branch])?;
+        args.extend(["worktree", "add", "--force", &p, branch]);
     } else {
-        git(root, &["worktree", "add", "-b", branch, &p, start])?;
+        args.extend(["worktree", "add", "-b", branch, &p, start]);
     }
+    git(root, &args)?;
     Ok(())
 }
 
@@ -371,7 +417,10 @@ pub fn add_detached_worktree(root: &Path, path: &Path, start: &str) -> Result<()
         remove_worktree(root, path)?;
     }
     let _ = git(root, &["worktree", "prune"]);
-    git(root, &["worktree", "add", "--detach", "--force", &path_arg(path), start])?;
+    let p = path_arg(path);
+    let mut args = if hardened(path) { NO_PROGRAMS.to_vec() } else { vec![] };
+    args.extend(["worktree", "add", "--detach", "--force", &p, start]);
+    git(root, &args)?;
     Ok(())
 }
 
@@ -492,6 +541,11 @@ pub fn is_ancestor(cwd: &Path, ancestor: &str, descendant: &str) -> bool {
     git_ok(cwd, &["merge-base", "--is-ancestor", ancestor, descendant])
 }
 
+/// [`is_ancestor`], but true as well when git cannot tell.
+pub fn may_contain(cwd: &Path, rev: &str, ancestor: &str) -> bool {
+    output(cwd, &["merge-base", "--is-ancestor", ancestor, rev]).map_or(true, |o| o.status.code() != Some(1))
+}
+
 /// The tree of everything in the worktree, staging it all: what committing it now would record.
 pub fn snapshot(ws: &Path) -> Result<String> {
     git(ws, &["add", "-A"])?;
@@ -563,6 +617,38 @@ pub fn upstream_of(cwd: &Path, branch: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn git_in_a_hardened_worktree_runs_no_hooks() {
+        assert_eq!(
+            harden_args(&["-c", "a=b", "diff", "--quiet"]),
+            ["-c", "a=b", "diff", "--no-ext-diff", "--no-textconv", "--ignore-submodules=dirty", "--quiet"]
+        );
+        assert_eq!(harden_args(&["add", "-A"]), ["add", "-A"]);
+        let dir = tempfile::tempdir().unwrap();
+        let (root, work) = (dir.path().join("r"), dir.path().join("work"));
+        std::fs::create_dir_all(root.join("hooks")).unwrap();
+        git(&root, &["init", "-q", "-b", "main"]).unwrap();
+        for hook in ["post-commit", "post-checkout"] {
+            let file = root.join("hooks").join(hook);
+            std::fs::write(&file, format!("#!/bin/sh\ntouch '{}'\n", path_arg(&dir.path().join("ran")))).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
+        commit_all(&root, "hooks").unwrap();
+        // Relative: the hooks of each worktree are its own files.
+        git(&root, &["config", "core.hooksPath", "hooks"]).unwrap();
+        harden(&work);
+        add_worktree(&root, &work.join("t"), "t", "main").unwrap();
+        std::fs::write(work.join("t/x"), "x").unwrap();
+        commit_all(&work.join("t"), "x").unwrap();
+        assert!(!dir.path().join("ran").exists());
+        assert!(may_contain(&root, "t", "main") && !may_contain(&root, "main", "t"));
+        assert!(may_contain(&root, "main", "0123456789012345678901234567890123456789"));
+    }
 
     #[test]
     fn rebasing_resolves_what_a_plain_merge_cannot() {

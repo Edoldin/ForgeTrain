@@ -36,6 +36,17 @@ questions = true
 #   agents may ask you what only you can decide; the task waits for the answer and goes on
 learn_rules = true
 #   reviews of failures and the judge may propose rules for future agents; they only apply once you accept them
+sandbox = "off"
+#   run agents and checks in a sandbox that hides your credentials and only lets them write to their worktree
+#   (Linux with bubblewrap, macOS): off | imported (tasks from tickets) | all. The network stays open.
+sandbox_write = []
+#   more paths sandboxed runs may write to: absolute, "~/..." or relative to the repository
+sandbox_read = []
+#   hidden paths they may read, e.g. ["~/.npmrc"]
+sandbox_hide = []
+#   more paths to hide from them
+sandbox_env = []
+#   variables they get although their name looks like a secret, e.g. ["NPM_TOKEN"]
 instructions = ""
 #   text appended to every task prompt, e.g. "Do not run the GPU tests."
 prompt_file = ""

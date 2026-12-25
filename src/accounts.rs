@@ -751,7 +751,7 @@ pub fn config_dir(a: &Account) -> PathBuf {
 }
 
 /// The account standing for the login `provider`'s CLI has on this computer.
-fn current_login(provider: &str) -> Account {
+pub(crate) fn current_login(provider: &str) -> Account {
     let id = format!("{CURRENT}{provider}");
     Account {
         name: id.clone(),

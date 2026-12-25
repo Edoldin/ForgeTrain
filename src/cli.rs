@@ -2028,6 +2028,15 @@ fn doctor(root: &Path) -> Result<()> {
             if cfg.agent.permissions != "edit" { " (agent.permissions is ignored because args is set)" } else { "" };
         line(None, "permissions", format!("explicit args: {args}{note}"));
     }
+    match (cfg.agent.sandbox.as_str(), crate::sandbox::problem(root)) {
+        ("off", None) => line(Some(true), "sandbox", "off, and would work here (agent.sandbox)".into()),
+        ("off", Some(_)) => line(Some(true), "sandbox", "off: agents and checks run with your permissions".into()),
+        (mode, None) => {
+            let who = if mode == "all" { "every task" } else { "tasks from tickets" };
+            line(Some(true), "sandbox", format!("{mode}: {who}; the network is open"))
+        }
+        (mode, Some(why)) => line(Some(false), "sandbox", format!("{mode}, but nothing can be sandboxed: {why}")),
+    }
     let a = &cfg.agent;
     let mut models = vec![format!("default {}", if a.model.is_empty() { "(agent default)" } else { &a.model })];
     for r in &a.route {

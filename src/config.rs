@@ -92,6 +92,11 @@ pub const SETTINGS: &[(&str, SettingKind)] = &[
     ("agent.fix_rounds", SettingKind::Count),
     ("agent.questions", SettingKind::Flag),
     ("agent.learn_rules", SettingKind::Flag),
+    ("agent.sandbox", SettingKind::Text),
+    ("agent.sandbox_write", SettingKind::List),
+    ("agent.sandbox_read", SettingKind::List),
+    ("agent.sandbox_hide", SettingKind::List),
+    ("agent.sandbox_env", SettingKind::List),
     ("agent.default_execution", SettingKind::Text),
     ("agent.cloud_environment", SettingKind::Text),
     ("agent.instructions", SettingKind::Text),
@@ -396,6 +401,19 @@ pub struct AgentConfig {
     /// Let reviews of failures and the judge propose rules for future agents. They only apply once you
     /// accept them, and cost no extra run.
     pub learn_rules: bool,
+    /// Run agents and checks in a sandbox of the operating system, which hides your credentials and lets
+    /// them write only to their worktree. Linux (bubblewrap) and macOS. "imported": tasks that came from
+    /// tickets, and whatever contains their work until it lands. "all": every task. A task that cannot
+    /// be sandboxed does not run. The network stays open.
+    pub sandbox: String,
+    /// Paths sandboxed runs may also write to: absolute, `~/...` or relative to the repository.
+    pub sandbox_write: Vec<String>,
+    /// Paths sandboxed runs may also read although the sandbox hides them, e.g. "~/.npmrc".
+    pub sandbox_read: Vec<String>,
+    /// More paths to hide from sandboxed runs.
+    pub sandbox_hide: Vec<String>,
+    /// Environment variables sandboxed runs get although their name looks like a secret.
+    pub sandbox_env: Vec<String>,
     /// Project-specific text appended to every task prompt.
     pub instructions: String,
     /// File (relative to the repository root) whose contents are appended to every task prompt.
@@ -648,6 +666,11 @@ impl Default for AgentConfig {
             retriage: false,
             questions: true,
             learn_rules: true,
+            sandbox: "off".into(),
+            sandbox_write: vec![],
+            sandbox_read: vec![],
+            sandbox_hide: vec![],
+            sandbox_env: vec![],
             instructions: String::new(),
             prompt_file: String::new(),
             model: String::new(),
@@ -787,6 +810,9 @@ impl Config {
         if !PERMISSIONS.contains(&self.agent.permissions.as_str()) {
             bail!("unknown agent.permissions '{}' (expected edit, auto or full)", self.agent.permissions);
         }
+        if !crate::sandbox::MODES.contains(&self.agent.sandbox.as_str()) {
+            bail!("unknown agent.sandbox '{}' (expected off, imported or all)", self.agent.sandbox);
+        }
         let a = &self.agent;
         for (name, pct) in [
             ("auto_low_quota_pct", a.auto_low_quota_pct),
@@ -916,6 +942,7 @@ impl Config {
             "project.keep_worktrees": KEEP_WORKTREES,
             "agent.provider": providers,
             "agent.permissions": PERMISSIONS,
+            "agent.sandbox": crate::sandbox::MODES,
             "agent.default_execution": ["local", "cloud"],
             "integration.isolation": ISOLATION,
             "integration.land": LAND,
@@ -1130,6 +1157,17 @@ questions = true
 #   agents may ask you what only you can decide; the task waits for the answer and goes on
 learn_rules = true
 #   reviews of failures and the judge may propose rules for future agents; they only apply once you accept them
+sandbox = "off"
+#   run agents and checks in a sandbox that hides your credentials and only lets them write to their worktree
+#   (Linux with bubblewrap, macOS): off | imported (tasks from tickets) | all. The network stays open.
+sandbox_write = []
+#   more paths sandboxed runs may write to: absolute, "~/..." or relative to the repository
+sandbox_read = []
+#   hidden paths they may read, e.g. ["~/.npmrc"]
+sandbox_hide = []
+#   more paths to hide from them
+sandbox_env = []
+#   variables they get although their name looks like a secret, e.g. ["NPM_TOKEN"]
 instructions = ""
 #   text appended to every task prompt, e.g. "Do not run the GPU tests."
 prompt_file = ""

@@ -11,7 +11,7 @@ use crate::judge::{self, FIX_LIMIT, Judgement, Verdict::Unmet};
 use crate::overlap::{self, FileRef};
 use crate::review::{self, Action, Case, Decision, Failure, REVIEW_LIMIT};
 use crate::store::{AutoRun, FixStep, NewSubtask, OutboxItem, Session, Store, Task, Train, short_id};
-use crate::{accounts, agent, gitops, procs, split};
+use crate::{accounts, agent, gitops, procs, sandbox, split};
 use agent::AttemptType;
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Value, json};
@@ -329,6 +329,8 @@ pub struct Engine {
     last_import: Mutex<HashMap<String, Instant>>,
     last_pause_note: Mutex<Option<Instant>>,
     last_unlanded_note: Mutex<Option<Instant>>,
+    /// When the sandbox was last tried and why it did not work.
+    sandbox_checked: Mutex<Option<(Instant, Option<String>)>>,
     importing: AtomicBool,
     reporting: AtomicBool,
     /// Held while importing and while creating sub-tickets, so an import never picks up a new
@@ -367,7 +369,7 @@ impl Engine {
 
     pub fn with_config(root: &Path, cfg: Config) -> Result<Self> {
         let store = Store::open(&state_dir(root).join("state.sqlite3"))?;
-        Ok(Self {
+        let engine = Self {
             root: root.to_path_buf(),
             cfg: LiveConfig::new(cfg),
             store,
@@ -384,7 +386,10 @@ impl Engine {
             reporting: AtomicBool::new(false),
             tickets: Mutex::new(()),
             stop: AtomicBool::new(false),
-        })
+            sandbox_checked: Mutex::new(None),
+        };
+        engine.harden_git();
+        Ok(engine)
     }
 
     pub fn log_path(&self, name: &str) -> PathBuf {
@@ -400,6 +405,8 @@ impl Engine {
             of(&self.cfg) == of(&cfg)
         });
         self.cfg.replace(cfg);
+        self.harden_git();
+        *self.sandbox_checked.lock().unwrap() = None;
         // Look at landing right away: it may just have been turned on.
         *self.last_sync.lock().unwrap() = None;
     }
@@ -436,6 +443,7 @@ impl Engine {
 
     /// Requeue work left behind by a crashed or killed runner. Requires the runner lock.
     pub fn recover(&self, _lock: &RunnerLock) -> Result<usize> {
+        sandbox::recover(&self.root);
         let mut n = 0;
         for t in self.store.tasks(Some("running"))? {
             if t.cancel_requested {
@@ -1266,6 +1274,103 @@ impl Engine {
         extra
     }
 
+    // ---------------------------------------------------------------- sandbox
+
+    /// Tasks whose work counts as imported for `agent.sandbox`: they, or an epic above them, came from
+    /// a ticket, or they once ran on top of such work.
+    fn imported(tasks: &[Task], id: &str) -> bool {
+        let find = |id: &str| tasks.iter().find(|t| t.id == id);
+        let mut at = find(id);
+        // As many steps as there are tasks: a cycle ends.
+        for _ in 0..=tasks.len() {
+            let Some(t) = at else { return false };
+            if t.source.is_some() || t.recovery.sandboxed {
+                return true;
+            }
+            at = t.parent_id.as_deref().and_then(find);
+        }
+        false
+    }
+
+    /// Whether what runs for `task` (None: a train) in the worktree `ws` must be sandboxed.
+    fn must_sandbox(&self, task: Option<&str>, ws: &Path) -> Result<bool> {
+        match self.cfg.agent.sandbox.as_str() {
+            "off" => return Ok(false),
+            "all" => return Ok(true),
+            _ => {}
+        }
+        let tasks = self.store.tasks(None)?;
+        if let Some(id) = task
+            && Self::imported(&tasks, id)
+        {
+            return Ok(true);
+        }
+        // Imported work that has not landed may be in there: from a dependency, a chained candidate, a
+        // train or a merge in progress.
+        let mut revs = vec![gitops::rev(ws, "HEAD")?];
+        revs.extend(gitops::rev(ws, "MERGE_HEAD").ok());
+        for t in tasks.iter().filter(|t| t.status != "merged") {
+            let Some(head) = &t.head_commit else { continue };
+            if Self::imported(&tasks, &t.id) && revs.iter().any(|r| gitops::may_contain(ws, r, head)) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Run `spec` for `task`, in the sandbox if `agent.sandbox` asks for it. Fails rather than running
+    /// without when it cannot be sandboxed.
+    fn run_spec(
+        &self,
+        spec: procs::Spec,
+        task: Option<&str>,
+        needs: &sandbox::Needs,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<procs::Outcome> {
+        if !self.must_sandbox(task, &spec.cwd)? {
+            return procs::run(spec, stop);
+        }
+        if let Some(id) = task
+            && self.cfg.agent.sandbox == "imported"
+            && !self.store.task(id)?.recovery.sandboxed
+        {
+            // From now on its worktree is not to be trusted, whatever its history says.
+            self.store.update_recovery(id, |r| r.sandboxed = true)?;
+        }
+        let log = spec.log.clone();
+        let (spec, run) = sandbox::enter(&self.cfg, &self.root, spec, needs)?;
+        procs::log_line(&log, "--- sandboxed");
+        let outcome = procs::run(spec, stop);
+        for note in run.finish()? {
+            procs::log_line(&log, &format!("--- sandbox: {note}"));
+        }
+        outcome
+    }
+
+    /// Why sandboxed tasks cannot run, if `agent.sandbox` is on.
+    pub fn sandbox_problem(&self) -> Option<String> {
+        if self.cfg.agent.sandbox == "off" {
+            return None;
+        }
+        const KEPT: Duration = Duration::from_secs(20);
+        let mut last = self.sandbox_checked.lock().unwrap();
+        if let Some((at, problem)) = &*last
+            && at.elapsed() < KEPT
+        {
+            return problem.clone();
+        }
+        let problem = sandbox::problem(&self.root);
+        *last = Some((Instant::now(), problem.clone()));
+        problem
+    }
+
+    /// Git in the worktrees must not run what sandboxed tasks left there.
+    fn harden_git(&self) {
+        if self.cfg.agent.sandbox != "off" {
+            gitops::harden(&self.cfg.work_root(&self.root));
+        }
+    }
+
     /// Run the agent of `cfg` once on `task`: pick an account, record cost and usage, and park an
     /// account that hit its usage limit.
     #[allow(clippy::too_many_arguments)]
@@ -1339,7 +1444,14 @@ impl Engine {
         let size = prompt.chars().count();
         procs::log_line(log, &format!("--- prompt: {size} characters (about {} tokens)", size.div_ceil(4)));
         let offset = log_len(log);
-        let outcome = procs::run(spec, stop)?;
+        let config = account.as_ref().map(|(a, _)| a.clone()).unwrap_or_else(|| accounts::current_login(&cfg.provider));
+        let needs = sandbox::Needs {
+            agent: Some((cfg.provider.as_str(), accounts::config_dir(&config))),
+            read: vec![prompt_file.to_path_buf()],
+            write: agent::usage_file(&cfg.provider, log).into_iter().collect(),
+            keep: true,
+        };
+        let outcome = self.run_spec(spec, Some(&task.id), &needs, stop)?;
         let output = read_from(log, offset);
         let mut result = agent::parse_result(&output);
         let mut session = agent::session_id(&cfg.provider, &output).map(|id| Session {
@@ -1580,7 +1692,7 @@ impl Engine {
         }
         let head = gitops::rev(ws, "HEAD")?;
         let stop = || self.stopping() || self.store.cancel_requested(&task.id);
-        match self.validate(ws, log, &stop, self.cfg.validation.task_checks(), Stage::Task)? {
+        match self.validate(Some(&task.id), ws, log, &stop, self.cfg.validation.task_checks(), Stage::Task)? {
             Check::Pass => Ok(End::Completed(head)),
             Check::Fail(f) => bail!("{}", f.why),
             Check::Stopped => Ok(self.stop_reason()),
@@ -1896,7 +2008,7 @@ impl Engine {
         }
         loop {
             let checks = self.cfg.validation.task_checks();
-            let f = match self.validate(&ws, &log, &stop, checks, Stage::Task)? {
+            let f = match self.validate(Some(id), &ws, &log, &stop, checks, Stage::Task)? {
                 Check::Pass => break,
                 Check::Fail(f) => f,
                 Check::Stopped => return Ok(self.stop_reason()),
@@ -2435,10 +2547,10 @@ impl Engine {
             wanted.push(check.to_string());
         }
         loop {
-            let mut result = self.validate(ws, log, &stop, checks, Stage::Task)?;
+            let mut result = self.validate(Some(id), ws, log, &stop, checks, Stage::Task)?;
             if let (Check::Pass, Some(check)) = (&result, combined) {
                 let command = [check.to_string()];
-                result = self.validate(ws, log, &stop, &command, self.stage_of(check))?;
+                result = self.validate(Some(id), ws, log, &stop, &command, self.stage_of(check))?;
             }
             let f = match result {
                 Check::Pass => break,
@@ -2628,7 +2740,7 @@ impl Engine {
                     let ws = self.store.task(id)?.workspace.context("the task has no worktree to check")?;
                     let ws = Path::new(&ws);
                     procs::log_line(&log, "--- forgetrain: running the checks again without changes");
-                    match self.validate(ws, &log, &stop, self.cfg.validation.task_checks(), Stage::Task)? {
+                    match self.validate(Some(id), ws, &log, &stop, self.cfg.validation.task_checks(), Stage::Task)? {
                         Check::Pass => return Ok(End::Completed(gitops::rev(ws, "HEAD")?)),
                         Check::Stopped => return Ok(self.stop_reason()),
                         Check::Fail(f) => {
@@ -3066,6 +3178,7 @@ impl Engine {
 
     fn validate(
         &self,
+        task: Option<&str>,
         dir: &Path,
         log: &Path,
         stop: &dyn Fn() -> bool,
@@ -3084,7 +3197,7 @@ impl Engine {
                 if v.timeout_minutes > 0 {
                     spec.timeout = Some(Duration::from_secs(v.timeout_minutes * 60));
                 }
-                let failure = match procs::run(spec, stop)? {
+                let failure = match self.run_spec(spec, task, &sandbox::Needs::default(), stop)? {
                     procs::Outcome::Exited(Some(0)) => {
                         if attempt > 0 {
                             procs::log_line(log, &format!("--- '{command}' passed on retry {attempt} (flaky?)"));
@@ -3607,8 +3720,14 @@ impl Engine {
         }
         let log = self.log_path(&t.id);
         procs::log_line(&log, "--- forgetrain: running the failed train check on the task's branch alone");
-        let result =
-            self.validate(&ws, &log, &|| self.stopping(), std::slice::from_ref(command), self.stage_of(command));
+        let result = self.validate(
+            Some(&t.id),
+            &ws,
+            &log,
+            &|| self.stopping(),
+            std::slice::from_ref(command),
+            self.stage_of(command),
+        );
         {
             let _g = self.git_lock.lock().unwrap();
             if let Err(e) = gitops::remove_worktree(&self.root, &ws) {
@@ -3648,7 +3767,7 @@ impl Engine {
             procs::log_line(log, &format!("--- testing {} alone", t.id));
             let stage = if train_checks.contains(&failure.command) { Stage::Train } else { stage };
             let check = std::slice::from_ref(&failure.command);
-            match self.validate(ws, log, &|| self.stopping(), check, stage)? {
+            match self.validate(None, ws, log, &|| self.stopping(), check, stage)? {
                 Check::Pass => {
                     procs::log_line(log, &format!("--- {}: the failure disappears alone", t.id));
                     out.passing_alone.insert(t.id.clone());
@@ -3728,7 +3847,7 @@ impl Engine {
 
         // 2. One full run of the train checks for the whole batch.
         let train_checks = self.cfg.validation.train_checks();
-        let failure = match self.validate(ws, log, &stop, train_checks, Stage::Train)? {
+        let failure = match self.validate(None, ws, log, &stop, train_checks, Stage::Train)? {
             Check::Pass => {
                 out.accepted = merged;
                 return Ok(Some(out));
@@ -3824,7 +3943,7 @@ impl Engine {
             bail!("could not rebuild the accepted set after isolation");
         }
         if !accepted.is_empty() && !same_checks {
-            match self.validate(ws, log, &stop, train_checks, Stage::Train)? {
+            match self.validate(None, ws, log, &stop, train_checks, Stage::Train)? {
                 Check::Pass => out.accepted = accepted,
                 Check::Stopped => return Ok(None),
                 Check::Fail(f) => {
@@ -3930,7 +4049,7 @@ impl Engine {
                                     let why = "merge conflict with the base".to_string();
                                     Some(Err(CheckFailure { why, ..Default::default() }))
                                 }
-                                None => match self.validate(dir, log, &|| self.stopping(), checks, stage)? {
+                                None => match self.validate(None, dir, log, &|| self.stopping(), checks, stage)? {
                                     Check::Pass => Some(Ok(())),
                                     Check::Fail(f) => Some(Err(f)),
                                     Check::Stopped => None,
@@ -4031,7 +4150,7 @@ impl Engine {
         }
         st.runs += 1;
         procs::log_line(st.log, &format!("--- test [{ids}]"));
-        let result = match self.validate(st.ws, st.log, &|| self.stopping(), checks, st.stage)? {
+        let result = match self.validate(None, st.ws, st.log, &|| self.stopping(), checks, st.stage)? {
             Check::Pass => true,
             Check::Stopped => return Ok(None),
             Check::Fail(f) => {
