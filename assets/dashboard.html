@@ -3062,7 +3062,7 @@ async function notifyAction(el) {
 }
 
 // ---------------------------------------------------------------- helper computers
-let helpersAt = 0;
+let helpersAt = 0, helperCount = 0;
 async function loadHelpers(force) {
   if (tab !== "options" || (!force && Date.now() - helpersAt < 5000)) return;
   helpersAt = Date.now();
@@ -3075,9 +3075,12 @@ function renderHelpers(h) {
   const state = (x) => !x.usable ? `not used: it runs ${esc(x.os)}, this one ${esc(h.os)}`
     : !x.online ? "away" : x.running.length ? x.running.map(r => `running <span class="mono">${esc(r.command)}</span> (${esc(r.project)}, ${ago(r.since)})`).join("<br>") : "waiting for checks";
   const none = h.projects.filter(p => !p.commands.length).map(p => esc(p.name));
+  // The code was used: it is good for nothing now.
+  if (h.helpers.length > helperCount) render("helperInvite", "");
+  helperCount = h.helpers.length;
   render("helpersNote", h.helpers.length ? `${h.helpers.filter(x => x.online && x.usable).length} of ${h.helpers.length} there` : "none");
   render("helperList", `<div class="list">${h.helpers.map(x => `<div class="item"><div><strong>${esc(x.name)}</strong><div class="small">${state(x)}</div></div><div class="spacer"></div><button type="button" data-helper="remove" data-id="${esc(x.id)}" data-name="${esc(x.name)}" aria-label="Remove ${esc(x.name)}">Remove</button></div>`).join("")}</div>
-    ${h.helpers.length && none.length ? `<div class="small">${none.join(", ")}: no check may run there yet. Choose which under Validation, in the project's settings.</div>` : ""}`);
+    ${h.helpers.length && none.length ? `<div class="small" style="margin-top:8px">${none.join(", ")}: no check may run there yet. Choose which under Validation, in the project's settings.</div>` : ""}`);
 }
 async function helperAction(el) {
   if (el.dataset.helper === "remove" && !confirm(`Remove ${el.dataset.name}? It loses its access at once; a check it runs starts again here.`)) return;

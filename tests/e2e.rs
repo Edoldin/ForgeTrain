@@ -164,7 +164,11 @@ fn processes_of(system: &mut sysinfo::System, dir: &Path) -> Vec<sysinfo::Pid> {
 /// Kill the processes of a test directory; returns how many were found.
 fn kill_processes_of(dir: &Path) -> usize {
     let mut system = sysinfo::System::new();
-    let found = processes_of(&mut system, dir);
+    let mut found = processes_of(&mut system, dir);
+    // The server first: an agent whose `sleep` dies before it goes on, and would still be heard.
+    found.sort_by_key(|pid| {
+        !system.process(*pid).is_some_and(|p| p.name().to_string_lossy().to_lowercase().starts_with("forgetrain"))
+    });
     for pid in &found {
         if let Some(p) = system.process(*pid) {
             p.kill();
