@@ -131,6 +131,10 @@ case "$FORGETRAIN_TASK_TITLE" in
     esac
     exit 0 ;;
 esac
+# A migration, besides what the rest of the title asks.
+case "$FORGETRAIN_TASK_TITLE" in
+  *DELICATE*) mkdir -p db/migrations; echo "create table t (id int);" > "db/migrations/$FORGETRAIN_TASK_ID.sql" ;;
+esac
 case "$FORGETRAIN_TASK_TITLE" in
   *SPLIT-BAD*) rm -f prompt-received.txt; result false 'I could not split this task.'; exit 0 ;;
   *SPLIT*) rm -f prompt-received.txt; echo changed > README.md

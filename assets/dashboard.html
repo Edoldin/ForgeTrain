@@ -1392,7 +1392,7 @@ const HELP = {
   "task:failed": "Failed: the agent, the checks or a train rejected it.",
   "task:cancelled": "Cancelled: stopped or closed by the user. It does not run unless retried.",
   "task:blocked": "Blocked: it cannot progress. A dependency (or, for an epic, what is left of it) failed, was cancelled, or waits for something that did.",
-  "task:approval": "Needs your approval: its process waits for you to approve the plan or the work, or to send it back.",
+  "task:approval": "Needs your approval: approve the plan or the work, or send it back. Its process asks for it, or its changes are delicate.",
   "task:question": "Needs your answer: its agent asked something only you can decide. Its work is kept, and it goes on when you answer.",
   "train:running": "Running: the train is being assembled and checked.",
   "train:passed": "Passed: no task was rejected. The candidate branch passed the train checks and has not landed yet.",
@@ -1687,9 +1687,17 @@ function refine(id) {
 }
 function landTrain(id, base) {
   const titles = (snap.trains?.find(t => t.id === id)?.accepted || []).map(task => `• ${allTasks?.find(t => t.id === task)?.title || task}`);
-  if (!confirm(`Land train ${id}? ${base} is fast-forwarded to it (and the trains it is stacked on land first).${titles.length ? `\n\n${titles.join("\n")}` : ""}`)) return;
+  // Landing approves the delicate changes named here, and no others: also those of the trains below it.
+  const chain = [], delicate = [];
+  for (let t = snap.trains?.find(t => t.id === id); t && !chain.includes(t); t = snap.trains.find(p => p.id === t.parent)) chain.push(t);
+  for (const task of chain.flatMap(t => t.accepted || [])) {
+    const t = allTasks?.find(t => t.id === task);
+    if (t?.status === "integrable" && t.recovery?.risk?.found?.length) delicate.push(t);
+  }
+  const risks = delicate.length ? `\n\nLook at these delicate changes first:\n${delicate.map(t => `• ${t.title}: ${riskText(t.recovery.risk)}`).join("\n")}` : "";
+  if (!confirm(`Land train ${id}? ${base} is fast-forwarded to it (and the trains it is stacked on land first).${titles.length ? `\n\n${titles.join("\n")}` : ""}${risks}`)) return;
   once(`${id}:land`, async () => {
-    try { await api(`/api/trains/${id}/land`, { method: "POST", body: "{}" }, LONG_TIMEOUT_MS); }
+    try { await api(`/api/trains/${id}/land`, { method: "POST", body: JSON.stringify({ approved: delicate.map(t => t.recovery.risk.print) }) }, LONG_TIMEOUT_MS); }
     catch (e) { showError(e); }
     await refresh();
   });
@@ -1750,6 +1758,7 @@ function actionsFor(t, waits) {
   if (t.status === "backlog") { if (blocked) more.push("ready"); else main.push(b("ready", "Queue", "Queue it: an agent starts when a slot is free.")); }
   if (t.status === "ready") (asksYou(t) ? more : main).push(asksYou(t) ? "backlog" : b("backlog", "Unqueue", "Move it back to the backlog."));
   if (["backlog","ready","running"].includes(t.status)) main.push(b("cancel", "Cancel", "Stop or dequeue it."));
+  if (t.status === "completed" && asksYou(t)) main.push(b("cancel", "Close", "Close it without landing its work."));
   if (["failed","cancelled","no_change"].includes(t.status)) {
     // The main button does what the server advises for this failure; the menu has every choice.
     const advice = t.retry || { action: "retry", reason: "run it again" };
@@ -1995,6 +2004,17 @@ function doubts(t) {
   if (j.verdict === "unmet") return `<div class="doubt"><b>Falls short:</b> ${esc([j.reason, ...j.missing.map(m => `missing: ${m}`)].filter(Boolean).join(" · "))}</div>`;
   return j.tests.length && j.verdict !== "met" ? `<div class="doubt"><b>Tests may be weaker:</b> ${esc(j.tests.join(" · "))}</div>` : "";
 }
+// What is delicate in finished work: "database migration (db/1.sql); dependencies (Cargo.toml and 2 more)".
+function riskText(risk) {
+  return risk.found.map(s => `${s.what} (${s.files.slice(0, 3).join(", ")}${s.count > 3 ? ` and ${s.count - 3} more` : ""})`).join("; ");
+}
+const isApproved = (risk) => risk.approved && risk.approved === risk.print;
+// The row that asks for the approval says it already.
+function delicate(t) {
+  const risk = t.recovery?.risk;
+  if (!risk?.found?.length || !["completed","integrable"].includes(t.status) || t.waiting_kind === "approval") return "";
+  return `<div class="${isApproved(risk) ? "note" : "doubt"} risk"><b>Delicate${isApproved(risk) ? ", approved by you" : ""}:</b> ${esc(riskText(risk))}</div>`;
+}
 function taskFacts(t) {
   const f = t.failure, files = t.files || [];
   const { review_cost_usd: reviews = 0, fix_cost_usd: fixes = 0, judge_cost_usd: judging = 0, judgement } = t.recovery || {};
@@ -2005,6 +2025,7 @@ function taskFacts(t) {
     fact("Answered", (t.recovery?.questions || []).filter(q => q.answer).map(q => `${esc(q.question)}<br><b>${esc(q.answer)}</b>`).join("<br>")) +
     fact("Judge", judgement?.verdict ? esc(`${JUDGED[judgement.verdict]}${judgement.reason ? `: ${judgement.reason}` : ""}`) : "") +
     fact("Tests", judgement?.tests?.length ? judgement.tests.map(esc).join("<br>") : "") +
+    fact("Delicate", t.recovery?.risk?.found?.map(s => `${esc(s.what)}: <span class="mono">${s.files.map(esc).join(", ")}${s.count > s.files.length ? ` and ${s.count - s.files.length} more` : ""}</span>`).join("<br>")) +
     fact("Task", `<span class="mono">${t.id}</span>`) +
     fact("Branch", t.branch ? `<span class="mono">${esc(t.branch)}</span>` : "") +
     fact("Files", files.length ? `<span class="mono">${files.map(esc).join("<br>")}</span>` : "") +
@@ -2041,7 +2062,7 @@ function taskRow(t, tree) {
   return `<tr class="is-${state === "approval" ? "question" : state}${tree.depth ? " nested" : ""}"${tree.depth ? ` style="--depth:${Math.min(tree.depth, 4)}"` : ""}>
     <td class="post"><span class="sig" aria-hidden="true"></span></td>
     <td class="main"><div class="tree"><div class="state">${statusChip(state, false, `task-${t.id}-status`, state === "failed" && t.last_error ? `Last error: ${t.last_error.slice(0, 400)}${t.last_error.length > 400 ? "…" : ""}` : "")}${t.priority != null ? `<span class="chip"${tip("priority", `task-${t.id}-priority`)}>P${t.priority}</span>` : ""}${t.repair && ["ready","running"].includes(state) ? `<span class="chip"${tip("repair", `task-${t.id}-repair`)}>repair</span>` : ""}${fix && ["ready","running"].includes(state) ? `<span class="chip"${tip("fix", `task-${t.id}-fix`, fix.check ? `Failing combined: ${fix.check}` : fix.instruction)}>fix</span>` : ""}${t.cancel_requested ? `<span${tip("cancelling", `task-${t.id}-cancelling`)}>cancelling…</span>` : ""}<span>${ago(t.updated_at)}</span>${t.cost_usd > 0 ? `<span>${money(t.cost_usd)}</span>` : ""}<button type="button" class="more" data-facts="${t.id}" aria-expanded="${open}" aria-label="Details of ${esc(t.title)}">Details</button></div>
-    <div class="title">${esc(t.title)}</div>${why}${improved}${doubts(t)}${stepsNow(t)}${held}${waits}${ticket ? `<div class="sub">${ticket}</div>` : ""}${epic}${open ? taskFacts(t) : ""}</div></td>
+    <div class="title">${esc(t.title)}</div>${why}${improved}${doubts(t)}${delicate(t)}${stepsNow(t)}${held}${waits}${ticket ? `<div class="sub">${ticket}</div>` : ""}${epic}${open ? taskFacts(t) : ""}</div></td>
     <td class="act"><div class="actions">${actionsFor(t, tree.waits)}</div></td></tr>`;
 }
 
@@ -2138,7 +2159,9 @@ function renderTasks() {
     b.classList.toggle("shown", view.statuses.has(b.dataset.stage));
   }
   const q = view.q.trim().toLowerCase();
-  const byStatus = (t) => view.statuses.has(filterState(t));
+  // Checked work is hidden by default, but not when it waits for you.
+  const usual = DEFAULT_STATUSES.length === view.statuses.size && DEFAULT_STATUSES.every(s => view.statuses.has(s));
+  const byStatus = (t) => view.statuses.has(filterState(t)) || usual && t.status === "completed" && asksYou(t);
   const bySearch = (t) => !q || matchesSearch(t, q);
   const rows = allTasks.filter(t => byStatus(t) && bySearch(t));
   if (view.sort === "newest") rows.reverse(); else rows.sort(SORTS[view.sort]);
@@ -3073,6 +3096,9 @@ const SETTING_GROUPS = [
     ["validation.judge_model", "Judge model"],
     ["validation.judge_budget_usd", "Budget per judgement (USD)", 0],
     ["validation.test_guard", "Point out weakened tests"],
+    ["validation.risk", "Delicate changes"],
+    ["validation.risk_paths", "More delicate paths"],
+    ["validation.risk_ignore", "Paths that are never delicate"],
   ]],
   ["Integration", [
     ["integration.max_batch", "Most tasks per train", 1],

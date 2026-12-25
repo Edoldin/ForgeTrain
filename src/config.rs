@@ -133,6 +133,9 @@ pub const SETTINGS: &[(&str, SettingKind)] = &[
     ("validation.judge_model", SettingKind::Text),
     ("validation.judge_budget_usd", SettingKind::Amount),
     ("validation.test_guard", SettingKind::Flag),
+    ("validation.risk", SettingKind::Text),
+    ("validation.risk_paths", SettingKind::List),
+    ("validation.risk_ignore", SettingKind::List),
     ("scheduler.avoid_overlap", SettingKind::Flag),
     ("scheduler.overlap_max_wait_minutes", SettingKind::Count),
     ("scheduler.fresh_on_stale_start", SettingKind::Flag),
@@ -563,6 +566,14 @@ pub struct ValidationConfig {
     /// Point out work with fewer or skipped tests, fewer assertions or changed checks. The judge, when on,
     /// decides whether the task justifies it. Costs nothing.
     pub test_guard: bool,
+    /// Delicate changes, such as migrations, credentials, authentication, CI and deploy files, dependencies
+    /// or the project's own checks: off | report (only point them out) | approve (they never land before you
+    /// approve them, whatever is automatic). Read from the diff, without an agent.
+    pub risk: String,
+    /// More paths that are delicate in this project, as in .gitignore: `src/billing/`, `*.proto`.
+    pub risk_paths: Vec<String>,
+    /// Paths that are never delicate, whatever they contain.
+    pub risk_ignore: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -758,6 +769,9 @@ impl Default for ValidationConfig {
             judge_model: String::new(),
             judge_budget_usd: 0.3,
             test_guard: true,
+            risk: "report".into(),
+            risk_paths: vec![],
+            risk_ignore: vec![],
         }
     }
 }
@@ -898,6 +912,15 @@ impl Config {
         if !crate::judge::MODES.contains(&self.validation.judge.as_str()) {
             bail!("unknown validation.judge '{}' (expected off, report or enforce)", self.validation.judge);
         }
+        if !crate::risk::MODES.contains(&self.validation.risk.as_str()) {
+            bail!("unknown validation.risk '{}' (expected off, report or approve)", self.validation.risk);
+        }
+        for (name, list) in [("risk_paths", &self.validation.risk_paths), ("risk_ignore", &self.validation.risk_ignore)]
+        {
+            if let Some(p) = list.iter().find(|p| p.trim().is_empty() || p.starts_with('!')) {
+                bail!("validation.{name}: invalid pattern {p:?} (no empty or negated patterns)");
+            }
+        }
         if self.integration.isolation_workers == 0 {
             bail!("integration.isolation_workers must be at least 1");
         }
@@ -1009,6 +1032,7 @@ impl Config {
             "integration.land": LAND,
             "integration.pr_fixes": crate::pull::MODES,
             "validation.judge": crate::judge::MODES,
+            "validation.risk": crate::risk::MODES,
             "agent.route": AttemptType::ALL.iter().map(|t| t.name()).collect::<Vec<_>>(),
             // The default models of each provider.
             "agent.tiers": crate::agent::PROVIDERS
@@ -1315,6 +1339,14 @@ judge_budget_usd = 0.3
 test_guard = true
 #   point out work with fewer or skipped tests, fewer assertions or changed checks (no agent, no cost);
 #   the judge, when on, decides whether the task justifies it
+risk = "report"
+#   delicate changes (migrations, credentials, authentication, CI and deploy, dependencies, install scripts,
+#   the project's own checks, large deletions; no agent, no cost): off | report (only point them out) |
+#   approve (they never land before you approve them, whatever is automatic)
+risk_paths = []
+#   more delicate paths, as in .gitignore: ["src/billing/", "*.proto"]
+risk_ignore = []
+#   paths that are never delicate
 
 [integration]
 max_batch = 10
@@ -1594,6 +1626,16 @@ mod tests {
             "Server: hold a ready task expected to touch the same files as a running task or a finished one \
              that has not landed, and start others meanwhile."
         );
+    }
+
+    #[test]
+    fn delicate_changes_are_only_pointed_out_by_default() {
+        let text = Config::render_template("main", "", &[]);
+        assert_eq!(toml::from_str::<Config>("").unwrap().validation.risk, "report");
+        for (key, bad) in [("risk", r#""aprove""#), ("risk_paths", r#"[" "]"#), ("risk_ignore", r#"["!a"]"#)] {
+            let change = serde_json::from_str(&format!(r#"{{"validation.{key}": {bad}}}"#)).unwrap();
+            assert!(Config::edit_settings(&text, &change).is_err(), "{key} = {bad}");
+        }
     }
 
     #[test]

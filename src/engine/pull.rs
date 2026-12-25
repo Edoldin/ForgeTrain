@@ -179,6 +179,17 @@ impl Engine {
             self.needs_you(id, &why)?;
             return Ok(true);
         };
+        // A push may be all that is missing for GitHub to merge it: delicate work waits for the user, here too.
+        let mut allowed = vec![];
+        for f in fixes {
+            if self.train_may_take(&f, &onto)? {
+                allowed.push(f);
+            }
+        }
+        let fixes = allowed;
+        if fixes.is_empty() && !refresh {
+            return Ok(false);
+        }
         let ids: Vec<String> = fixes.iter().map(|f| f.id.clone()).collect();
         let known = t.pull.as_ref().and_then(|p| p.candidate.clone());
         // A push that failed is tried again without running the checks again.
@@ -279,7 +290,7 @@ impl Engine {
         log: &Path,
     ) -> Result<Option<(String, Assembly)>> {
         if !refresh {
-            return Ok(self.assemble(ws, fixes, log)?.map(|out| (t.base_commit.clone(), out)));
+            return Ok(self.still_as_seen(self.assemble(ws, fixes, log)?)?.map(|out| (t.base_commit.clone(), out)));
         }
         let base = self.base_commit(false)?;
         let message = format!("Update ForgeTrain train {} with {}", t.id, self.cfg.project.base_ref());

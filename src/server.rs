@@ -634,7 +634,7 @@ pub fn task_action(e: &Engine, id: &str, action: &str, args: &Value) -> Result<(
                 bail!("there is something else to approve by now: close this and open the task again");
             }
             let changes = text("changes")?.unwrap_or_default();
-            e.store.decide(id, (action == "send-back").then_some(changes))
+            e.decide(id, (action == "send-back").then_some(changes))
         }
         // The server runs it in the background instead (see `refine_task`).
         "refine" => e.refine(id),
@@ -789,21 +789,39 @@ async fn fix_pull(
     Ok(Json(json!({ "task": task.id })))
 }
 
+#[derive(Deserialize, Default)]
+struct LandReq {
+    /// Fingerprints (`recovery.risk.print`) of the delicate changes the user was shown: landing approves them.
+    #[serde(default)]
+    approved: Vec<String>,
+}
+
 /// Land an accepted train by hand. Rebuilding it may run the checks, so it goes on in the background;
 /// the outcome shows in the train's status and the activity feed.
-async fn land_train(Extension(st): Extension<Arc<Project>>, UrlPath(id): UrlPath<String>) -> ApiResult {
+async fn land_train(
+    Extension(st): Extension<Arc<Project>>,
+    UrlPath(id): UrlPath<String>,
+    body: Option<Json<LandReq>>,
+) -> ApiResult {
+    let seen = body.map(|b| b.0.approved).unwrap_or_default();
     let e = Arc::clone(&st.engine);
     if e.train_running() {
         return Err(ApiError(StatusCode::CONFLICT, "an integration train is running".into()));
     }
     let chain = {
-        let e = Arc::clone(&e);
-        blocking(move || e.landing_chain(&id)).await?
+        let (e, seen) = (Arc::clone(&e), seen.clone());
+        blocking(move || {
+            let chain = e.landing_chain(&id)?;
+            // Said now, instead of in the background.
+            e.approve_landing(&chain, &seen)?;
+            Ok(chain)
+        })
+        .await?
     };
     let id = chain.last().cloned().unwrap_or_default();
     let wake = st.wake.clone();
     std::thread::spawn(move || {
-        if let Err(err) = e.land_train(&id) {
+        if let Err(err) = e.land_train(&id, &seen) {
             eprintln!("[forgetrain] landing: {err:#}");
         }
         let _ = e.flush_reports();

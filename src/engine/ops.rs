@@ -673,8 +673,8 @@ impl Engine {
 
     /// Fast-forward the target with an accepted train (`integration.land = "manual"`), with the rules
     /// of automatic landing: parents first, never forced, and rebuilt and checked again if the target
-    /// moved. Returns the train as it ended up.
-    pub fn land_train(&self, id: &str) -> Result<Train> {
+    /// moved. Returns the train as it ended up. `seen`: see [`Engine::approve_landing`].
+    pub fn land_train(&self, id: &str, seen: &[String]) -> Result<Train> {
         let id = self.store.train(id)?.id;
         let Some(_busy) = Busy::claim(&self.train_busy) else {
             bail!("an integration train is running; try again when it finishes");
@@ -684,7 +684,9 @@ impl Engine {
         if self.store.train(&id)?.status == "landed" {
             return self.store.train(&id);
         }
-        for tid in self.landing_chain(&id)? {
+        let chain = self.landing_chain(&id)?;
+        self.approve_landing(&chain, seen)?;
+        for tid in chain {
             let before = self.store.train(&tid)?;
             // Landing an earlier train may have dropped this one.
             if !self.awaits_landing(&before) {

@@ -383,7 +383,7 @@ fn is_assertion(ext: &str, line: &str) -> bool {
     words.iter().any(|w| l.contains(w))
 }
 
-fn is_test_file(path: &str) -> bool {
+pub(crate) fn is_test_file(path: &str) -> bool {
     let p = path.to_ascii_lowercase();
     let (dirs, file) = p.rsplit_once('/').unwrap_or(("", &p));
     let stem = file.split('.').next().unwrap_or(file);
@@ -397,9 +397,8 @@ fn is_test_file(path: &str) -> bool {
             && (stem.ends_with("test") || stem.ends_with("tests")))
 }
 
-/// The file decides what the checks do: a check names it, or it holds the settings of a test runner.
-fn is_check_file(path: &str, checks: &[String]) -> bool {
-    let file = path.rsplit('/').next().unwrap_or(path);
+/// A check runs this file: it names it, or runs a recipe in it.
+pub(crate) fn runs_in_checks(path: &str, checks: &[String]) -> bool {
     let named = checks.iter().any(|c| {
         c.split(|ch: char| ch.is_whitespace() || "\"'();&|=".contains(ch)).any(|w| w.trim_start_matches("./") == path)
     });
@@ -414,8 +413,13 @@ fn is_check_file(path: &str, checks: &[String]) -> bool {
             .iter()
             .any(|c| c.split(|ch: char| ch.is_whitespace() || "\"'();&|=".contains(ch)).any(|w| w == recipes));
     // A test file named by a check is judged by its tests.
-    named && !is_test_file(path)
-        || runs
+    named && !is_test_file(path) || runs
+}
+
+/// The file decides what the checks do: they run it, or it holds the settings of a test runner.
+fn is_check_file(path: &str, checks: &[String]) -> bool {
+    let file = path.rsplit('/').next().unwrap_or(path);
+    runs_in_checks(path, checks)
         || path == crate::config::CONFIG_FILE
         || path.starts_with(".github/workflows/")
         || matches!(file, "pytest.ini" | "tox.ini" | "conftest.py" | "phpunit.xml" | ".rspec" | "nextest.toml")

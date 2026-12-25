@@ -384,7 +384,12 @@ pub enum RuleCommands {
 pub enum TrainCommands {
     /// Fast-forward the target branch with an accepted train, and those it is stacked on
     /// (integration.land = "manual")
-    Land { id: String },
+    Land {
+        id: String,
+        /// You looked at its delicate changes and approve them (validation.risk = "approve")
+        #[arg(long)]
+        approve: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -600,6 +605,7 @@ pub fn main(cli: Cli) -> Result<()> {
                     print_proposal(&t);
                 }
             }
+            print_delicate(&e)?;
             if train && !engine::shutting_down() {
                 print_train(e.train(None, false)?);
             }
@@ -612,8 +618,25 @@ pub fn main(cli: Cli) -> Result<()> {
         Commands::Train { command, batch, no_chain, drop } => {
             let e = Engine::open(&root)?;
             let _lock = e.lock_runner()?;
-            if let Some(TrainCommands::Land { id }) = command {
-                let t = e.land_train(&id)?;
+            if let Some(TrainCommands::Land { id, approve }) = command {
+                let mut seen = vec![];
+                let mut waits = false;
+                for train in e.landing_chain(&id)? {
+                    for (t, risk) in e.delicate_in(&e.store.train(&train)?)? {
+                        waits |= risk.unapproved() && e.cfg.validation.risk == "approve";
+                        let approved = if risk.unapproved() { "" } else { " (approved)" };
+                        println!("Delicate changes in {} {}{approved}:\n{}", t.id, t.title, risk.list().trim_end());
+                        seen.push(risk.print);
+                    }
+                }
+                if approve {
+                    refuse_agents("approves delicate changes")?;
+                } else if waits {
+                    bail!("the changes above wait for your approval: look at them, then land it with --approve");
+                } else {
+                    seen.clear();
+                }
+                let t = e.land_train(&id, &seen)?;
                 flush_reports(&e, &root);
                 println!("Train {} {}: {}", t.id, t.status_label(), t.details);
                 if t.status != "landed" {
@@ -631,6 +654,7 @@ pub fn main(cli: Cli) -> Result<()> {
                 return Ok(());
             }
             print_train(e.train(batch, no_chain)?);
+            print_delicate(&e)?;
             flush_reports(&e, &root);
             Ok(())
         }
@@ -836,6 +860,26 @@ fn bulk(e: &Engine, action: &str, ids: &[String]) -> Result<()> {
     let failed = results.iter().filter(|r| !r.ok).count();
     if failed > 0 {
         bail!("{failed} of {} task(s) could not be handled", results.len());
+    }
+    Ok(())
+}
+
+/// Coding agents run with variables of ForgeTrain. It does not stop one that wants to cheat, which works as
+/// the same user unless it is sandboxed; it keeps the others from approving their own work.
+fn refuse_agents(what: &str) -> Result<()> {
+    if ["FORGETRAIN_TASK_ID", "FORGETRAIN_CHAT_ID"].iter().any(|v| std::env::var_os(v).is_some()) {
+        bail!("only the user {what}, not an agent");
+    }
+    Ok(())
+}
+
+/// Say which checked tasks wait for the user to approve their delicate changes.
+fn print_delicate(e: &Engine) -> Result<()> {
+    for t in e.store.tasks(Some("completed"))? {
+        if let Some(q) = t.recovery.open_question() {
+            println!("\nTask {} ({}) waits for your approval:\n{}", t.id, t.title, q.question);
+            println!("Approve with: forgetrain task approve {0}, or forgetrain task send-back {0} \"...\"", t.id);
+        }
     }
     Ok(())
 }
@@ -1354,6 +1398,12 @@ fn task(root: &Path, command: TaskCommands) -> Result<()> {
                     println!("Tests:     may be weaker: {}", j.tests.join("; "));
                 }
             }
+            // An approval that is asked names them already.
+            let shown = e.cfg.validation.risk != "off" && r.open_question().is_none();
+            if let Some(risk) = r.risk.as_ref().filter(|r| !r.found.is_empty() && shown) {
+                let approved = if risk.unapproved() { "" } else { " (approved)" };
+                println!("Delicate:{approved}\n{}", risk.list().trim_end());
+            }
             if let Some(fix) = &r.fix {
                 match &fix.check {
                     Some(check) => println!("Next run:  integration repair of '{check}'"),
@@ -1492,8 +1542,11 @@ fn task(root: &Path, command: TaskCommands) -> Result<()> {
             print_proposal(&t);
         }
         TaskCommands::Answer { id, answer } => report(e.store.answer(&id, &answer)?),
-        TaskCommands::Approve { id } => report(e.store.decide(&id, None)?),
-        TaskCommands::SendBack { id, changes } => report(e.store.decide(&id, Some(&changes))?),
+        TaskCommands::Approve { id } => {
+            refuse_agents("approves work")?;
+            report(e.decide(&id, None)?)
+        }
+        TaskCommands::SendBack { id, changes } => report(e.decide(&id, Some(&changes))?),
         TaskCommands::Resolve { id, reason } => report(e.resolve(&id, reason.as_deref())?),
         TaskCommands::Cancel { id } => {
             let was_failed = e.store.task(&id)?.status == "failed";

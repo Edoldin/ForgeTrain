@@ -300,7 +300,10 @@ impl Watcher {
                 }
                 if t.recovery.open_question().is_some_and(|q| !q.step.is_empty()) {
                     let title = "Waits for your approval".into();
-                    self.push(message(s, name, title, t.title.clone(), 4, "question", Some(&t.id)));
+                    let risk = t.recovery.risk.as_ref().filter(|r| r.unapproved() && cfg.validation.risk != "off");
+                    let delicate = risk.map(|r| format!("\nDelicate: {}", r.summary())).unwrap_or_default();
+                    let body = format!("{}{delicate}", t.title);
+                    self.push(message(s, name, title, body, 4, "question", Some(&t.id)));
                     continue;
                 }
                 let body = format!("{}\n{}", t.title, e.details);

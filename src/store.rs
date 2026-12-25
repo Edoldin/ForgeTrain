@@ -156,6 +156,9 @@ pub struct Recovery {
     /// How far it is in its process.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub flow: Option<crate::flow::FlowState>,
+    /// What is delicate in its finished work.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub risk: Option<crate::risk::Risk>,
 }
 
 impl Recovery {
@@ -175,6 +178,9 @@ pub struct Question {
     /// The approval step asking, if it is not an agent: see [`Store::decide`].
     #[serde(skip_serializing_if = "String::is_empty")]
     pub step: String,
+    /// Fingerprint of the delicate changes it names, which approving it approves (see [`crate::risk`]).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub print: String,
 }
 
 /// A session of an agent CLI that a later run can resume.
@@ -1232,7 +1238,9 @@ impl Store {
             None => format!("{} -> {}", t.status, to),
         };
         // Out of the queue nobody waits for an answer any more: a later run starts without one.
-        if !matches!(to, "ready" | "backlog") && t.recovery.open_question().is_some() {
+        // Finished work only waits for the approval of its delicate changes, which starting it again makes void.
+        let finished = matches!(t.status.as_str(), "completed" | "integrable");
+        if (finished || !matches!(to, "ready" | "backlog")) && t.recovery.open_question().is_some() {
             self.update_recovery(&t.id, |r| drop(r.questions.pop()))?;
         }
         if !matches!(to, "ready" | "backlog") && (t.recovery.proposal.is_some() || t.recovery.refine_error.is_some()) {
@@ -1246,17 +1254,58 @@ impl Store {
     /// Send a running task back to the queue until the user answers `question`. As with
     /// [`Store::put_off`], the attempt is given back: the next run goes on with it.
     pub fn ask(&self, id: &str, question: &str) -> Result<Task> {
-        self.wait_for_user(id, question, "", "the agent asked a question")
+        self.wait_for_user(id, question, "", "", "the agent asked a question")
     }
 
-    /// As [`Store::ask`], for the approval step `step` of the task's process.
-    pub fn ask_approval(&self, id: &str, step: &str, question: &str) -> Result<Task> {
-        self.wait_for_user(id, question, step, "waiting for your approval")
+    /// As [`Store::ask`], for the approval step `step` of the task's process. `print`: that of the delicate
+    /// changes the question names, if any.
+    pub fn ask_approval(&self, id: &str, step: &str, question: &str, print: &str) -> Result<Task> {
+        self.wait_for_user(id, question, step, print, "waiting for your approval")
     }
 
-    fn wait_for_user(&self, id: &str, question: &str, step: &str, why: &str) -> Result<Task> {
+    /// Ask to approve delicate changes of finished work, instead of what was asked about them before. The
+    /// task stays where it is.
+    pub fn ask_to_approve(&self, id: &str, asked: Question) -> Result<()> {
+        let question = asked.question.clone();
+        let mut new = false;
+        self.update_recovery(id, |r| {
+            // Approved just now, or asked by another thread?
+            let known = r.risk.as_ref().is_some_and(|risk| risk.approved == asked.print);
+            if known || r.open_question().is_some_and(|q| q.print == asked.print) {
+                return;
+            }
+            if r.open_question().is_some() {
+                r.questions.pop();
+            }
+            r.questions.push(asked);
+            new = true;
+        })?;
+        if new { self.event(Some(id), None, "asked", &question) } else { Ok(()) }
+    }
+
+    /// Nothing waits for the approval of delicate changes any more.
+    pub fn withdraw_approval(&self, id: &str) -> Result<()> {
+        self.update_recovery(id, |r| {
+            if r.open_question().is_some_and(|q| q.step == crate::risk::STEP) {
+                r.questions.pop();
+            }
+        })
+    }
+
+    /// The user approved the delicate changes with this fingerprint by landing them.
+    pub fn approve_changes(&self, id: &str, print: &str) -> Result<()> {
+        self.update_recovery(id, |r| r.risk.get_or_insert_default().approved = print.to_string())?;
+        self.event(Some(id), None, "approved", "its delicate changes, when landing it")
+    }
+
+    fn wait_for_user(&self, id: &str, question: &str, step: &str, print: &str, why: &str) -> Result<Task> {
         // Before it is ready again, so that it is never started without the answer.
-        let asked = Question { question: question.to_string(), answer: String::new(), step: step.to_string() };
+        let asked = Question {
+            question: question.to_string(),
+            answer: String::new(),
+            step: step.to_string(),
+            print: print.to_string(),
+        };
         self.update_recovery(id, |r| r.questions.push(asked))?;
         self.put_off(id, why)?;
         self.event(Some(id), None, "asked", question)?;
@@ -1314,6 +1363,9 @@ impl Store {
             let Some(q) = r.questions.last_mut().filter(|q| q.answer.is_empty() && !q.step.is_empty()) else { return };
             q.answer = changes.unwrap_or(APPROVED).to_string();
             open = true;
+            if changes.is_none() && !q.print.is_empty() {
+                r.risk.get_or_insert_default().approved = q.print.clone();
+            }
             let Some(s) = r.flow.as_mut().and_then(|f| f.steps.get_mut(&q.step)) else { return };
             (s.state, s.note) = match changes {
                 None => (State::Passed, "you approved it".into()),
@@ -1338,7 +1390,7 @@ impl Store {
     /// Forget an approval asked by a process the task no longer uses.
     fn drop_approval(&self, id: &str) -> Result<()> {
         self.update_recovery(id, |r| {
-            if r.open_question().is_some_and(|q| !q.step.is_empty()) {
+            if r.open_question().is_some_and(|q| !q.step.is_empty() && q.step != crate::risk::STEP) {
                 r.questions.pop();
             }
         })
@@ -1940,6 +1992,11 @@ impl Store {
                 self.task(&t.id)
             }
             "backlog" | "ready" => self.transition(&t.id, "cancelled", Some("cancelled by user")),
+            // Its delicate changes wait for an approval that the user does not give.
+            "completed" if t.recovery.open_question().is_some() => {
+                self.transition_requeuing(&t.id, "failed", Some("its delicate changes were not approved"))?;
+                self.transition(&t.id, "cancelled", Some("closed by user: its delicate changes were not approved"))
+            }
             "failed" => {
                 let why = match t.last_error.as_deref() {
                     Some(e) => format!("closed by user after failure: {e}"),

@@ -154,6 +154,8 @@ pub fn event_label(kind: &str) -> &str {
         "train_started" => "Train started",
         "train_rebuilt" => "Train rebuilt",
         "land_failed" => "Landing failed",
+        "land_held" => "Waits for your approval to land",
+        "delicate" => "Delicate changes",
         "pr_requested" => "Pull request opened",
         "pr_closed" => "Pull request closed",
         "pr_checks_failed" => "Checks of the pull request failed",

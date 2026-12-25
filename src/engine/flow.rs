@@ -283,6 +283,9 @@ impl Engine {
         if !found.is_empty() {
             text.push_str(&format!("\n\nReviewed:{found}"));
         }
+        if let Some(risk) = task.recovery.risk.as_ref().filter(|r| r.head == head && !r.found.is_empty()) {
+            text.push_str(&format!("\n\nDelicate changes, which this approves too:\n{}", risk.list().trim_end()));
+        }
         if let Ok(files) = gitops::changed_files(&self.root, start, head) {
             text.push_str(&format!("\n\nFiles changed ({}):", files.len()));
             for f in files.iter().take(FILES_SHOWN) {
@@ -577,7 +580,7 @@ fn with_provider(cfg: AgentConfig, provider: &str) -> AgentConfig {
     }
 }
 
-fn one_line(text: &str) -> String {
+pub(super) fn one_line(text: &str) -> String {
     let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
     match line.char_indices().nth(300) {
         Some((at, _)) => format!("{}…", &line[..at]),

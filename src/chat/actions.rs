@@ -265,6 +265,10 @@ fn diff(old: &str, new: &str) -> String {
 impl Engine {
     /// The settings change `changes` of ForgeTrain.toml as it would be made now.
     fn settings_preview(&self, changes: &Map<String, Value>) -> Result<Value> {
+        // Among other changes it could be confirmed without noticing.
+        if let Some(key) = changes.keys().find(|k| k.starts_with("validation.risk")) {
+            bail!("{key} decides what needs the user's approval: only they change it, in Settings");
+        }
         let path = Config::path(&self.root);
         let text = std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
         let (new, cfg) = Config::edit_settings(&text, changes)?;
@@ -451,7 +455,8 @@ impl Engine {
             }
             "forgetrain_start_train" => {
                 let batch = args.get("batch").and_then(Value::as_u64).filter(|b| *b > 0);
-                let tasks = self.store.tasks(Some("completed"))?;
+                let mut tasks = self.store.tasks(Some("completed"))?;
+                tasks.retain(|t| t.recovery.open_question().is_none());
                 if tasks.is_empty() {
                     bail!("no checked tasks to integrate");
                 }
@@ -600,6 +605,9 @@ impl Engine {
         }
         if self.store.count("completed")? == 0 {
             return Err(ChatError::Busy("no checked tasks to integrate".into()).into());
+        }
+        if self.store.tasks(Some("completed"))?.iter().all(|t| t.recovery.open_question().is_some()) {
+            return Err(ChatError::Busy("the checked tasks wait for your approval".into()).into());
         }
         let me = Arc::clone(self);
         std::thread::spawn(move || {
