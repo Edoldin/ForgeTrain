@@ -186,7 +186,11 @@ fn a_message_as_the_run_ends_is_delivered_once_or_refused() {
                     std::thread::sleep(Duration::from_millis(wait));
                     let sent: Vec<String> =
                         (0..3).map(|n| format!("MSG-{i}-{n}.")).filter(|text| l.send(&id, text)).collect();
-                    wait_for("the end", Duration::from_secs(90), || status_of(root, &id) == "completed");
+                    let end = Instant::now() + Duration::from_secs(60);
+                    while status_of(root, &id) != "completed" {
+                        assert!(Instant::now() < end, "{wait}: {}\n{}", task_of(root, &id), l.log(&id));
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
                     let log = l.log(&id);
                     assert_eq!(field(root, &id, "attempts"), 1, "{log}");
                     for text in &sent {
@@ -306,6 +310,20 @@ fn a_message_survives_a_server_that_stops() {
     wait_for("the task", Duration::from_secs(60), || status_of(root, &id) == "completed");
     assert_eq!(l.told(&id, "STOP-MSG"), 1, "{}", l.log(&id));
     assert_eq!(field(root, &id, "attempts"), 1);
+}
+
+#[test]
+fn a_message_does_not_wait_for_work_on_the_same_files() {
+    let l = lab(Kind::Deaf, "commands = []\njudge = \"off\"", "");
+    // Finished, but not landed: a new task on work.txt would be held.
+    let other = add(&l.r.root, "work");
+    assert_eq!(l.run(&other, || ())["status"], "completed");
+    let id = add(&l.r.root, "LONG work");
+    let t = l.run(&id, || {
+        l.wait_log(&id, WORKING);
+        assert!(l.send(&id, "NOW-MSG"));
+    });
+    assert_eq!((&t["status"], l.told(&id, "NOW-MSG")), (&"completed".into(), 1), "{}", l.log(&id));
 }
 
 #[test]

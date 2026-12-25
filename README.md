@@ -669,7 +669,7 @@ Tasks that change the same files in parallel tend to conflict in the train, so t
   released when that task fails or its work lands (or enters the candidate new work starts from), or after
   `scheduler.overlap_max_wait_minutes` (120; 0 = no limit). `task show`, `task list` and the dashboard say
   "waiting: overlaps 1a2b3c4d on src/engine.rs", and the history gets a `waiting` event. Files merged with
-  `merge=union` (see `union_files`) do not count. Conflict repairs never wait.
+  `merge=union` (see `union_files`) do not count. Conflict repairs and tasks with a message of yours to read never wait.
 - When a train lands, the branches of `completed` tasks are rebased onto the new base, without an agent. A
   branch is left as it is if the rebase conflicts (the train handles that, see below), if it contains merge
   commits, or if it builds on a candidate that has not landed.

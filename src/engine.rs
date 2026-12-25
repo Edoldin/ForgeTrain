@@ -5135,7 +5135,7 @@ impl Engine {
     /// Up to `free` runnable tasks to start now, in queue order. A task whose dependencies' work is
     /// not in the code it would start from is held. With `scheduler.avoid_overlap`, so is a task
     /// expected to touch the same files as a running or unlanded one, until that one fails or lands,
-    /// or for `scheduler.overlap_max_wait_minutes`. Conflict repairs never wait for overlaps.
+    /// or for `scheduler.overlap_max_wait_minutes`. Conflict repairs and tasks with a message to read never wait for overlaps.
     fn pick_tasks(&self, free: usize) -> Result<Vec<String>> {
         let active = self.active_tasks();
         let ready: Vec<Task> = self.store.runnable()?.into_iter().filter(|t| !active.contains(&t.id)).collect();
@@ -5183,7 +5183,9 @@ impl Engine {
             // A conflict repair finishes work already paid for: holding it back only lets it fall
             // further behind.
             let repairs = t.repair.is_some() || t.recovery.fix.as_ref().is_some_and(|f| f.conflict);
-            let found = blockers.iter().filter(|_| !repairs).find_map(|(id, other)| {
+            // So does a task back only for a message of the user, who waits for it.
+            let goes_on = repairs || t.recovery.unread().next().is_some();
+            let found = blockers.iter().filter(|_| !goes_on).find_map(|(id, other)| {
                 overlap::first_overlap(&files, other).map(|file| (id.clone(), file.to_string()))
             });
             if let Some((other, file)) = &found
@@ -5369,9 +5371,6 @@ fn needs_work_of(ids: &[String]) -> String {
     format!("needs the work of {}, which is not in the code it would start from", ids.join(", "))
 }
 
-/// Files `task` is expected to change: those its text names, those its earlier runs changed, and
-/// those changed by the other subtasks of its epic.
-/// What an agent session was told the task is: it is not resumed once that was edited.
 /// `prompt` for a session that knows the task, with the messages it has not been told.
 fn with_messages(prompt: &str, task: &Task) -> String {
     let unread: Vec<&str> = task.recovery.unread().map(|m| m.text.as_str()).collect();
@@ -5382,6 +5381,9 @@ fn with_messages(prompt: &str, task: &Task) -> String {
     }
 }
 
+/// Files `task` is expected to change: those its text names, those its earlier runs changed, and
+/// those changed by the other subtasks of its epic.
+/// What an agent session was told the task is: it is not resumed once that was edited.
 fn task_text(task: &Task) -> String {
     format!("{}\n{}", task.title, task.description)
 }
