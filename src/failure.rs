@@ -36,6 +36,8 @@ fn kind(head: &str, combined: bool) -> (&'static str, &'static str) {
     let has = |words: &[&str]| words.iter().any(|w| h.contains(w));
     if h.starts_with("the work does not do what was asked") {
         ("judge", "Falls short of the task")
+    } else if h.starts_with(crate::flow::TURNED_DOWN) {
+        ("judge", "Turned down in review")
     } else if has(&["usage limit"]) {
         ("usage_limit", "Usage limit")
     } else if has(&["budget exhausted", "budget is exhausted", "spending limit", "max_budget"])
@@ -52,6 +54,8 @@ fn kind(head: &str, combined: bool) -> (&'static str, &'static str) {
         ("timeout", "Timed out")
     } else if h.starts_with("check '") {
         ("task_check", "Task check failed")
+    } else if h.starts_with("step '") {
+        ("agent", "A step could not run")
     } else {
         ("agent", "Agent error")
     }
@@ -119,6 +123,13 @@ pub fn event_label(kind: &str) -> &str {
         "tests_weakened" => "Tests may be weaker",
         "judged" => "Work judged",
         "judged_unmet" => "Work falls short",
+        "approved" => "You approved it",
+        "sent_back" => "You sent it back",
+        "step_passed" => "Step passed",
+        "step_rejected" => "Step turned the work down",
+        "step_noted" => "Step found something",
+        "step_skipped" => "Step skipped",
+        "step_failed" => "Step could not run",
         "rule_proposed" => "Rule proposed",
         "rule_accepted" => "Rule in force",
         "rule_rejected" => "Rule refused or removed",

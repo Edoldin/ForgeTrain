@@ -106,6 +106,8 @@ pub enum Commands {
         #[command(subcommand)]
         command: Option<RuleCommands>,
     },
+    /// List the processes tasks can follow: graphs of steps set in [[agent.process]]
+    Processes,
     /// List recent integration trains
     Trains,
     /// Queue summary
@@ -241,6 +243,9 @@ pub enum TaskCommands {
         /// Runs on: local, or the provider's cloud; auto follows agent.default_execution
         #[arg(long, value_name = "WHERE", value_parser = ["local", "cloud", "auto"])]
         execution: Option<String>,
+        /// Process it follows (see 'forgetrain processes'): a name, standard, or auto (by its labels)
+        #[arg(long, value_name = "NAME")]
+        process: Option<String>,
     },
     /// Change a task's title, description, model, budget, labels, priority, epic or dependencies
     /// ("" / 0 clears)
@@ -274,6 +279,9 @@ pub enum TaskCommands {
         /// Runs on: local | cloud | auto (follow agent.default_execution)
         #[arg(long, value_name = "WHERE", value_parser = ["local", "cloud", "auto"])]
         execution: Option<String>,
+        /// Process it follows (see 'forgetrain processes'): a name, standard, or auto (by its labels)
+        #[arg(long, value_name = "NAME")]
+        process: Option<String>,
         /// How complex it is, for agent.model = "auto": simple | standard | hard | auto (estimate again)
         #[arg(long, value_name = "LEVEL", value_parser = ["simple", "standard", "hard", "auto"])]
         complexity: Option<String>,
@@ -345,6 +353,10 @@ pub enum TaskCommands {
     Cancel { id: String },
     /// Answer what the agent of a task asked; the task then goes on
     Answer { id: String, answer: String },
+    /// Approve what the process of a task asks you to
+    Approve { id: String },
+    /// Send back what the process of a task asks you to approve, saying what to change
+    SendBack { id: String, changes: String },
     /// Close as not needed: the task needs no change (already solved, obsolete); it is not retried
     Resolve {
         id: String,
@@ -576,7 +588,13 @@ pub fn main(cli: Cli) -> Result<()> {
             for t in e.store.tasks(Some("ready"))? {
                 if let Some(q) = t.recovery.open_question() {
                     println!("\nTask {} ({}) asks:\n{}", t.id, t.title, q.question);
-                    println!("Answer with: forgetrain task answer {} \"...\"", t.id);
+                    match q.step.is_empty() {
+                        true => println!("Answer with: forgetrain task answer {} \"...\"", t.id),
+                        false => println!(
+                            "Approve with: forgetrain task approve {0}, or forgetrain task send-back {0} \"...\"",
+                            t.id
+                        ),
+                    }
                 }
                 if t.open_proposal().is_some() {
                     print_proposal(&t);
@@ -631,6 +649,27 @@ pub fn main(cli: Cli) -> Result<()> {
             let n = n + landed as usize;
             flush_reports(&e, &root);
             println!("{n} task(s) marked landed (target branch: {}).", e.cfg.project.base_ref());
+            Ok(())
+        }
+        Commands::Processes => {
+            let e = Engine::open(&root)?;
+            if e.cfg.agent.process.is_empty() {
+                println!("No processes yet. Draw one in the dashboard (Settings) or add [[agent.process]] tables.");
+            }
+            for p in &e.cfg.agent.process {
+                let when = match (p.default, p.labels.is_empty()) {
+                    (true, _) => " (default)".to_string(),
+                    (_, false) => format!(" (labels: {})", p.labels.join(", ")),
+                    _ => String::new(),
+                };
+                println!("{}{when}{}{}", p.name, if p.description.is_empty() { "" } else { ": " }, p.description);
+                for s in &p.steps {
+                    let what = if s.focus.is_empty() { s.kind.clone() } else { format!("{} {}", s.kind, s.focus) };
+                    let after =
+                        if s.after.is_empty() { String::new() } else { format!("  after {}", s.after.join(", ")) };
+                    println!("  {:<14} {what}{after}", s.id);
+                }
+            }
             Ok(())
         }
         Commands::Rules { command } => {
@@ -1054,8 +1093,13 @@ fn task(root: &Path, command: TaskCommands) -> Result<()> {
             parent,
             depends_on,
             execution,
+            process,
         } => {
-            let t = e.store.create_task(&title, &description, !backlog, parent.as_deref(), &depends_on)?;
+            let process = process.unwrap_or_default();
+            e.check_process(&process)?;
+            // Its process must be known when it starts, and its labels may choose it.
+            let hold = !backlog && (!process.is_empty() || !labels.is_empty());
+            let t = e.store.create_task(&title, &description, !backlog && !hold, parent.as_deref(), &depends_on)?;
             let t = match execution.as_deref() {
                 Some(x) => set_execution(&e.store, &t.id, x)?,
                 None => t,
@@ -1074,6 +1118,11 @@ fn task(root: &Path, command: TaskCommands) -> Result<()> {
             } else {
                 t
             };
+            let t = match process.as_str() {
+                "" => t,
+                p => e.store.edit(&t.id, &TaskEdit { process: Some(p), ..Default::default() })?,
+            };
+            let t = if hold { e.store.transition(&t.id, "ready", None)? } else { t };
             let (limits, total) = e.limits_for(&t);
             println!(
                 "Created task {} [{}]: {}{}{}",
@@ -1085,6 +1134,9 @@ fn task(root: &Path, command: TaskCommands) -> Result<()> {
             );
             if let Some(p) = t.priority {
                 println!("  priority {p}");
+            }
+            if let Some(p) = e.process_of(&t)? {
+                println!("  process {}", p.name);
             }
             if let Some(x) = &t.execution {
                 println!("  runs on {x}");
@@ -1111,6 +1163,7 @@ fn task(root: &Path, command: TaskCommands) -> Result<()> {
             parent,
             depends_on,
             execution,
+            process,
             complexity,
         } => {
             let description = match description_file {
@@ -1119,13 +1172,19 @@ fn task(root: &Path, command: TaskCommands) -> Result<()> {
             };
             let text = title.is_some() || description.is_some();
             let links = parent.is_some() || depends_on.is_some();
-            let other = priority.is_none() && execution.is_none() && complexity.is_none() && !links && !text;
+            let other = priority.is_none()
+                && execution.is_none()
+                && complexity.is_none()
+                && process.is_none()
+                && !links
+                && !text;
             if model.is_none() && budget.is_none() && labels.is_none() && other {
                 bail!(
                     "nothing to change; pass --title, --description, --description-file, --model, --budget, \
-                     --label, --priority, --parent, --depends-on, --execution or --complexity"
+                     --label, --priority, --parent, --depends-on, --execution, --process or --complexity"
                 );
             }
+            process.as_deref().map_or(Ok(()), |p| e.check_process(p))?;
             // Checked before anything changes; written last.
             if text {
                 e.store.check_text(&id, title.as_deref())?;
@@ -1152,6 +1211,10 @@ fn task(root: &Path, command: TaskCommands) -> Result<()> {
                 if t.status == "running" {
                     println!("{}", store::RUNNING_EDIT_NOTE);
                 }
+            }
+            if let Some(p) = process.as_deref() {
+                t = e.store.edit(&id, &TaskEdit { process: Some(p), ..Default::default() })?;
+                println!("Task {}: process={}", t.id, t.process.as_deref().unwrap_or("auto"));
             }
             // Last, so that the user's word outlives the other changes.
             if let Some(c) = complexity.as_deref() {
@@ -1268,6 +1331,18 @@ fn task(root: &Path, command: TaskCommands) -> Result<()> {
                     engine::usd(r.fix_cost_usd)
                 );
             }
+            match e.process_of(&t) {
+                Ok(Some(p)) => {
+                    println!("Process:   {}", p.name);
+                    for s in &p.steps {
+                        let how = r.flow.as_ref().and_then(|f| f.steps.get(&s.id));
+                        let how = how.map(|h| format!(": {} {}", json_word(&h.state), h.note)).unwrap_or_default();
+                        println!("  {} ({}){how}", s.id, s.kind);
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => println!("Process:   {e:#}"),
+            }
             if let Some(j) = &r.judgement {
                 let cost = if r.judge_cost_usd > 0.0 {
                     format!(" (cost {})", engine::usd(r.judge_cost_usd))
@@ -1304,6 +1379,12 @@ fn task(root: &Path, command: TaskCommands) -> Result<()> {
             }
             if let Some(w) = e.waiting_reasons(std::slice::from_ref(&t))?.get(&t.id) {
                 println!("Waiting:   {}", w.reason);
+                if w.kind == "approval" {
+                    if let Some(q) = t.recovery.open_question() {
+                        println!("\n{}\n", q.question);
+                    }
+                    println!("Next:      forgetrain task approve {0}, or forgetrain task send-back {0} \"...\"", t.id);
+                }
                 if w.kind == "question" {
                     println!("Next:      forgetrain task answer {} \"...\"", t.id);
                 }
@@ -1411,6 +1492,8 @@ fn task(root: &Path, command: TaskCommands) -> Result<()> {
             print_proposal(&t);
         }
         TaskCommands::Answer { id, answer } => report(e.store.answer(&id, &answer)?),
+        TaskCommands::Approve { id } => report(e.store.decide(&id, None)?),
+        TaskCommands::SendBack { id, changes } => report(e.store.decide(&id, Some(&changes))?),
         TaskCommands::Resolve { id, reason } => report(e.resolve(&id, reason.as_deref())?),
         TaskCommands::Cancel { id } => {
             let was_failed = e.store.task(&id)?.status == "failed";
@@ -2560,4 +2643,9 @@ fn connector_cmd(root: &Path, command: ConnectorCommands) -> Result<()> {
             Ok(())
         }
     }
+}
+
+/// The name of an enum value, as in JSON.
+fn json_word(v: &impl serde::Serialize) -> String {
+    serde_json::to_value(v).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default()
 }

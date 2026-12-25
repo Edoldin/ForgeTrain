@@ -402,7 +402,9 @@ impl Engine {
         let conflict = unfinished && t.last_error.as_deref().is_some_and(|e| e.contains(MERGE_CONFLICT));
         // If staleness cannot be checked now, the retry checks again.
         let stale = unfinished && self.stale_dependencies(t).is_ok_and(|m| !m.is_empty());
-        let (action, reason) = if conflict && can_reintegrate {
+        // What its process turned down is only taken when the user asks for just that.
+        let refused = t.recovery.flow.as_ref().is_some_and(|f| f.refused.is_some() && f.refused == t.head_commit);
+        let (action, reason) = if conflict && can_reintegrate && !refused {
             ("reintegrate", "re-validate: it was rejected for a merge conflict; no agent is needed to try".into())
         } else if stale {
             ("retry-fresh", "from scratch: its branch was started without the work of its dependencies".into())

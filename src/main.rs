@@ -9,6 +9,7 @@ mod connectors;
 mod engine;
 mod epics;
 mod failure;
+mod flow;
 mod github;
 mod gitops;
 mod judge;

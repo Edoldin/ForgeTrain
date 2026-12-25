@@ -153,6 +153,11 @@ impl Engine {
                 found.insert(t.id.clone(), Waiting::new("splitting", "being split into subtasks".into()));
                 continue;
             }
+            if let Some(q) = t.recovery.open_question().filter(|q| !q.step.is_empty()) {
+                let why = format!("waiting for your approval ({})", q.step);
+                found.insert(t.id.clone(), Waiting::new("approval", why));
+                continue;
+            }
             if let Some(q) = t.recovery.open_question() {
                 let why = format!("waiting for your answer: {}", q.question);
                 found.insert(t.id.clone(), Waiting::new("question", why));
@@ -225,6 +230,13 @@ impl Engine {
             .iter()
             .map(|t| {
                 let mut v = json!(t);
+                if !self.cfg.agent.process.is_empty() || t.process.is_some() {
+                    v["process_used"] = match self.process_of(t) {
+                        Ok(p) => json!(p.map(|p| p.name)),
+                        // It cannot run until another is chosen.
+                        Err(_) => json!(t.process),
+                    };
+                }
                 // The model the next attempt would get, or the one the latest attempt got.
                 if !matches!(t.status.as_str(), "backlog" | "ready") {
                     if let Some(run) = &t.recovery.auto {

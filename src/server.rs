@@ -279,6 +279,7 @@ pub fn status_json(e: &Engine) -> Result<Value> {
         "accounts_exhausted": e.accounts_exhausted(true),
         "counts": counts,
         "sandbox": { "mode": e.cfg.agent.sandbox, "problem": e.sandbox_problem() },
+        "processes": e.cfg.agent.process,
         "rules_proposed": e.store.rules("proposed")?.len(),
         "active": e.active_tasks(),
         "train_running": e.train_running(),
@@ -287,7 +288,9 @@ pub fn status_json(e: &Engine) -> Result<Value> {
 }
 
 fn settings_json(cfg: &Config) -> Value {
-    json!({ "values": cfg.settings(), "options": Config::setting_options(), "help": Config::setting_help() })
+    json!({ "values": cfg.settings(), "options": Config::setting_options(), "help": Config::setting_help(),
+        "process_templates": crate::flow::templates(),
+        "process_focuses": crate::flow::FOCUSES.iter().map(|f| json!({ "id": f.0, "label": f.1 })).collect::<Vec<_>>() })
 }
 
 async fn get_settings(Extension(st): Extension<Arc<Project>>) -> ApiResult {
@@ -440,6 +443,7 @@ struct NewTask {
     #[serde(default)]
     depends_on: Vec<String>,
     execution: Option<String>,
+    process: Option<String>,
 }
 
 async fn add_task(Extension(st): Extension<Arc<Project>>, Json(body): Json<NewTask>) -> ApiResult {
@@ -447,10 +451,14 @@ async fn add_task(Extension(st): Extension<Arc<Project>>, Json(body): Json<NewTa
     let t = blocking(move || {
         // Checked first, so that a bad value creates nothing.
         let execution = body.execution.as_deref().map(crate::cloud::choice).transpose()?.flatten();
+        let process = body.process.as_deref().unwrap_or_default();
+        e.check_process(process)?;
+        // Its process must be known when it starts, and its labels may choose it.
+        let hold = body.ready && (!process.is_empty() || !body.labels.is_empty());
         let mut t = e.store.create_task(
             &body.title,
             &body.description,
-            body.ready,
+            body.ready && !hold,
             body.parent_id.as_deref(),
             &body.depends_on,
         )?;
@@ -462,7 +470,13 @@ async fn add_task(Extension(st): Extension<Arc<Project>>, Json(body): Json<NewTa
         }
         if body.model.is_some() || body.max_budget_usd.is_some() || !body.labels.is_empty() {
             let labels = (!body.labels.is_empty()).then_some(body.labels.as_slice());
-            return e.store.set_options(&t.id, body.model.as_deref(), body.max_budget_usd, labels);
+            t = e.store.set_options(&t.id, body.model.as_deref(), body.max_budget_usd, labels)?;
+        }
+        if !process.is_empty() {
+            t = e.store.edit(&t.id, &TaskEdit { process: Some(process), ..Default::default() })?;
+        }
+        if hold {
+            t = e.store.transition(&t.id, "ready", None)?;
         }
         Ok(t)
     })
@@ -486,6 +500,8 @@ async fn show_task(Extension(st): Extension<Arc<Project>>, UrlPath(id): UrlPath<
 struct LogQuery {
     /// Only what the log gained since this byte (see the `X-Log-Offset` header of the answer).
     offset: Option<u64>,
+    /// The log of this step of the task's process, instead of the task's own.
+    step: Option<String>,
 }
 
 /// How much of a log one answer carries at most.
@@ -499,6 +515,15 @@ async fn task_log(
     let e = Arc::clone(&st.engine);
     let chunk = blocking(move || {
         let name = if id.starts_with("train-") { id } else { e.store.task(&id)?.id };
+        let name = match &q.step {
+            None => name,
+            Some(step) if step.chars().all(|c| c.is_ascii_alphanumeric() || "-_".contains(c)) => {
+                let own = format!("step-{step}-{name}");
+                // Plans have theirs under another name.
+                if e.log_path(&own).exists() { own } else { format!("plan-{step}-{name}") }
+            }
+            Some(_) => bail!("no such step"),
+        };
         let path = e.log_path(&name);
         Ok(match q.offset {
             Some(offset) => procs::read_from(&path, offset, LOG_TAIL),
@@ -554,7 +579,10 @@ pub fn task_action(e: &Engine, id: &str, action: &str, args: &Value) -> Result<(
                     None => bail!("max_budget_usd must be a number of US dollars (0 clears it)"),
                 },
             };
+            let process = text("process")?;
+            process.map_or(Ok(()), |p| e.check_process(p))?;
             let change = TaskEdit {
+                process,
                 title: text("title")?,
                 description: text("description")?,
                 priority,
@@ -571,7 +599,7 @@ pub fn task_action(e: &Engine, id: &str, action: &str, args: &Value) -> Result<(
             if change == TaskEdit::default() {
                 bail!(
                     "nothing to change; pass title, description, priority, model, max_budget_usd, labels, \
-                     parent_id, depends_on and/or complexity"
+                     parent_id, depends_on, process and/or complexity"
                 );
             }
             e.store.edit(id, &change)
@@ -599,6 +627,15 @@ pub fn task_action(e: &Engine, id: &str, action: &str, args: &Value) -> Result<(
             }
             None => bail!("pass answer: what to tell the agent"),
         },
+        "approve" | "send-back" => {
+            if let Some(shown) = text("question")?
+                && e.store.task(id)?.recovery.open_question().is_some_and(|q| q.question != shown)
+            {
+                bail!("there is something else to approve by now: close this and open the task again");
+            }
+            let changes = text("changes")?.unwrap_or_default();
+            e.store.decide(id, (action == "send-back").then_some(changes))
+        }
         // The server runs it in the background instead (see `refine_task`).
         "refine" => e.refine(id),
         "refine-accept" => {
@@ -612,7 +649,7 @@ pub fn task_action(e: &Engine, id: &str, action: &str, args: &Value) -> Result<(
         }
         other => bail!(
             "unknown action '{other}' (ready, backlog, retry, retry-keep-branch, retry-fresh, retry-dependency, \
-             answer, refine, refine-accept, refine-discard, reintegrate, cancel, resolve, edit, budget, execution-local, execution-cloud, execution-auto)"
+             answer, approve, send-back, refine, refine-accept, refine-discard, reintegrate, cancel, resolve, edit, budget, execution-local, execution-cloud, execution-auto)"
         ),
     };
     Ok((task?, None))
@@ -2421,7 +2458,7 @@ mod tests {
         assert!(function("closeEdit").contains("editDirty() && !confirm"));
         assert!(DASHBOARD.contains(r#"<select id="aProvider" required></select>"#));
         assert!(DASHBOARD.contains("const PROVIDER_NAMES = {};"));
-        assert!(function("loadLog").contains("?offset=${target.offset}"));
+        assert!(function("loadLog").contains("offset=${target.offset}"));
     }
 
     #[test]

@@ -1,5 +1,6 @@
 use crate::agent::AttemptType;
 use crate::automodel::Tier;
+use crate::flow::ProcessConfig;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
@@ -45,6 +46,8 @@ pub enum SettingKind {
     List,
     /// The `[[agent.route]]` rules.
     Routes,
+    /// The `[[agent.process]]` tables.
+    Processes,
     /// The `[agent.tiers.<provider>]` tables.
     Tiers,
 }
@@ -101,6 +104,7 @@ pub const SETTINGS: &[(&str, SettingKind)] = &[
     ("agent.cloud_environment", SettingKind::Text),
     ("agent.instructions", SettingKind::Text),
     ("agent.route", SettingKind::Routes),
+    ("agent.process", SettingKind::Processes),
     ("integration.max_batch", SettingKind::Count),
     ("integration.auto_train", SettingKind::Flag),
     ("integration.isolation", SettingKind::Text),
@@ -247,6 +251,48 @@ fn write_routes(agent: &mut dyn toml_edit::TableLike, old: &[RouteConfig], new: 
         out.push(table);
     }
     agent.insert("route", Item::ArrayOfTables(out));
+}
+
+/// Replace the `process` tables of `[agent]` with `new`. One that stays the same keeps its table, with
+/// its comments.
+fn write_processes(agent: &mut dyn toml_edit::TableLike, old: &[ProcessConfig], new: &[ProcessConfig]) -> Result<()> {
+    let tables: Vec<toml_edit::Table> = match agent.get("process") {
+        Some(Item::ArrayOfTables(a)) => a.iter().cloned().collect(),
+        _ => vec![],
+    };
+    if new.is_empty() {
+        agent.remove("process");
+        return Ok(());
+    }
+    if old == new {
+        return Ok(());
+    }
+    let mut out = toml_edit::ArrayOfTables::new();
+    for p in new {
+        let kept = old.iter().position(|o| o == p).and_then(|i| tables.get(i));
+        out.push(match kept {
+            Some(t) => t.clone(),
+            None => {
+                let text = toml::to_string(p).context("writing the process")?;
+                unplaced(text.parse::<DocumentMut>().context("writing the process")?.as_table())
+            }
+        });
+    }
+    agent.insert("process", Item::ArrayOfTables(out));
+    Ok(())
+}
+
+/// `table` without the places its parts had in another file: it is written where it is inserted.
+fn unplaced(table: &toml_edit::Table) -> toml_edit::Table {
+    let mut out = toml_edit::Table::new();
+    for (key, item) in table {
+        let item = match item {
+            Item::ArrayOfTables(list) => Item::ArrayOfTables(list.iter().map(unplaced).collect()),
+            other => other.clone(),
+        };
+        out.insert(key, item);
+    }
+    out
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -454,6 +500,10 @@ pub struct AgentConfig {
     pub cloud_poll_seconds: u64,
     /// Model/budget rules by task label and kind of run, first match wins (`[[agent.route]]`).
     pub route: Vec<RouteConfig>,
+    /// Your own ways to get a task done: a graph of steps (plan, work, checks, reviews in parallel, your
+    /// approval), each with its own settings. A task uses the one it names, else the first that shares a
+    /// label with it, else the default one (`[[agent.process]]`).
+    pub process: Vec<ProcessConfig>,
 }
 
 /// The models of one provider for `agent.model = "auto"`. Empty = the default.
@@ -686,6 +736,7 @@ impl Default for AgentConfig {
             cloud_environment: String::new(),
             cloud_poll_seconds: 30,
             route: vec![],
+            process: vec![],
         }
     }
 }
@@ -870,6 +921,7 @@ impl Config {
         if budgets.into_iter().any(|b| !b.is_finite() || b < 0.0) {
             bail!("budgets must be zero (no limit) or positive amounts in USD");
         }
+        crate::flow::check(&self.agent.process).context("[[agent.process]]")?;
         for r in &self.agent.route {
             let model = &r.model;
             if r.labels.is_empty() && r.attempts.is_empty() {
@@ -991,6 +1043,13 @@ impl Config {
                         .with_context(|| format!("{key} must be a list of routing rules"))?;
                     let old: Config = toml::from_str(text).with_context(|| format!("parsing {CONFIG_FILE}"))?;
                     write_routes(table, &old.agent.route, &routes);
+                    continue;
+                }
+                SettingKind::Processes => {
+                    let new: Vec<ProcessConfig> = serde_json::from_value(new.clone())
+                        .with_context(|| format!("{key} must be a list of processes"))?;
+                    let old: Config = toml::from_str(text).with_context(|| format!("parsing {CONFIG_FILE}"))?;
+                    write_processes(table, &old.agent.process, &new)?;
                     continue;
                 }
                 SettingKind::Tiers => {
@@ -1211,6 +1270,18 @@ auto_floor_pct = 5
 # attempts = ["repair", "port"]
 # model = "sonnet"
 #   model by kind of run: first | warm_fix | repair | port | redo (labels optional; no budget here)
+# [[agent.process]]
+# name = "careful"
+# labels = ["risky"]
+# [[agent.process.step]]
+# id = "work"
+# kind = "work"
+# [[agent.process.step]]
+# id = "security"
+# kind = "review"
+# focus = "security"
+# after = ["work"]
+#   how such tasks get done, as a graph of steps with its own settings; easier to draw in the dashboard
 
 [validation]
 commands = [{commands}]
@@ -1594,6 +1665,35 @@ mod tests {
         for bad in [r#"{"agent.route": [{"model": "opus"}]}"#, r#"{"project.target_branch": ""}"#] {
             assert!(Config::edit_settings(&out, &change(bad)).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn dashboard_edits_processes_and_keeps_the_others_as_they_are() {
+        let text = Config::render_template("main", "", &[]).replace(
+            "\n[validation]",
+            "\n[[agent.process]]\nname = \"mine\" # hand made\n[[agent.process.step]]\nid = \"work\"\nkind = \"work\"\n\n[validation]",
+        );
+        let mut all = toml::from_str::<Config>(&text).unwrap().settings()["agent.process"].clone();
+        let save = |text: &str, all: &Json| {
+            Config::edit_settings(text, serde_json::json!({ "agent.process": all }).as_object().unwrap())
+        };
+        assert_eq!(save(&text, &all).unwrap().0, text, "unchanged");
+        let templates = crate::flow::templates();
+        all.as_array_mut().unwrap().extend(templates.as_array().unwrap().iter().cloned());
+        let (out, cfg) = save(&text, &all).unwrap();
+        assert!(out.contains("name = \"mine\" # hand made"), "{out}");
+        assert_eq!(cfg.agent.process.len(), 4);
+        assert_eq!(cfg.agent.process[2].name, "careful");
+        assert_eq!(cfg.agent.process[2].steps.len(), 7);
+        assert_eq!(cfg.validation.judge, "report", "the tables after them are not touched");
+        assert!(out.find("[[agent.process]]").unwrap() > out.find("[agent]").unwrap());
+        // Again, over its own output.
+        all[2]["max_fixes"] = 5.into();
+        let (out, cfg) = save(&out, &all).unwrap();
+        assert_eq!((cfg.agent.process[2].max_fixes, cfg.agent.process.len()), (5, 4), "{out}");
+        let (out, cfg) = save(&out, &serde_json::json!([])).unwrap();
+        assert!(cfg.agent.process.is_empty() && !out.contains("name = \"careful\"\nmax"), "{out}");
+        assert!(save(&out, &serde_json::json!([{ "name": "x" }])).is_err(), "has no work step");
     }
 
     #[test]

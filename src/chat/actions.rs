@@ -41,8 +41,18 @@ const TASK_ACTIONS: [&str; 18] = [
     "execution-cloud",
     "execution-auto",
 ];
-const EDITABLE: [&str; 9] =
-    ["title", "description", "complexity", "priority", "model", "max_budget_usd", "labels", "parent_id", "depends_on"];
+const EDITABLE: [&str; 10] = [
+    "title",
+    "description",
+    "complexity",
+    "priority",
+    "model",
+    "max_budget_usd",
+    "labels",
+    "parent_id",
+    "depends_on",
+    "process",
+];
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Link {
@@ -378,6 +388,9 @@ impl Engine {
                     bail!("pass max_budget_usd");
                 }
                 let open = t.recovery.open_question();
+                if action == "answer" && open.is_some_and(|q| !q.step.is_empty()) {
+                    bail!("the task waits for the user's approval, which only they give on the task itself");
+                }
                 if action == "answer" && (open.is_none() || text_of(args, "answer").is_none_or(|a| a.trim().is_empty()))
                 {
                     bail!("pass answer, for a task that is waiting for one");

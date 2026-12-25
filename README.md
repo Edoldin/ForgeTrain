@@ -851,6 +851,73 @@ rejected as it is, use *Re-validate* in the task's menu (`forgetrain task reinte
 The history has `tests_weakened`, `judged`, `judged_unmet`, `judge_failed` and `judge_skipped`; the judge's
 output is in `.forgetrain/logs/judge-<id>.log`.
 
+
+### Processes
+
+A **process** is your own way to get a task done, drawn as a graph of steps. Steps that do not depend on each other run
+at the same time. Draw one in *Settings > Processes* (three templates to start from), or write it:
+
+```toml
+[[agent.process]]
+name = "careful"
+labels = ["risky"]          # tasks with any of these labels use it; default = true: every other task too
+model = "opus"              # also provider, permissions, max_budget_usd (per task, all its steps included),
+max_fixes = 3               # timeout_minutes, questions, instructions; what is left out is the project's
+parallel = 3                # agents reviewing one task at the same time
+
+[[agent.process.step]]
+id = "plan"
+kind = "plan"
+
+[[agent.process.step]]
+id = "plan-ok"
+kind = "approval"
+after = ["plan"]
+
+[[agent.process.step]]
+id = "work"
+kind = "work"
+after = ["plan-ok"]
+
+[[agent.process.step]]
+id = "task"
+kind = "review"
+focus = "acceptance"
+after = ["work"]
+
+[[agent.process.step]]
+id = "security"
+kind = "review"
+focus = "security"
+provider = "codex"          # another agent than the one that did the work
+after = ["work"]
+```
+
+| `kind` | What it does |
+|---|---|
+| `work` | The agent does the task and the project's task checks run. Exactly one. |
+| `plan` | Before the work: a read-only agent writes a plan, which the work follows. |
+| `check` | After the work: more `commands`, besides the task checks. |
+| `review` | After the work: a read-only agent looks at one thing, its `focus`: `acceptance` (was the task done?), `security`, `tests`, `quality`, `performance` or `custom` (your `prompt`). |
+| `approval` | Waits for you, before the work (the plan) or after it (the result). |
+
+Plans and reviews take `prompt`, `provider`, `model` (empty: the mid-tier one) and `max_budget_usd` (0.30 by default).
+
+- **What is turned down** by checks and reviews goes back to the agent together, as a [targeted fix](#reviews), and all of
+  them look at the new work. After `max_fixes` the task fails with its work kept. `blocks = false` only notes it.
+- **Approvals** wait as a question does: the task shows *Needs your approval*, your phone is notified and other tasks go
+  on. Approve, or send it back saying what to change (`forgetrain task approve <id>`, `forgetrain task send-back <id>
+  "..."`). Sending back does not count as a fix. Chats and MCP clients cannot approve.
+- **A step that cannot run** (a failing CLI, no usable answer) fails the task instead of letting the work through, unless it
+  has `blocks = false`. A retry only runs the steps that are left.
+- **Which process**: the one set on the task (`--process`, *More options* in the dashboard; `standard` for none), else the first
+  with one of its labels, else the default one. Subtasks start with that of their epic.
+- With a process, `validation.judge` does not run: add an `acceptance` review instead. Conflict and combined repairs by
+  trains are not reviewed again. Tasks run in the cloud use the project's agent, whatever the process says.
+
+`forgetrain processes` lists them. Each step has a log, `.forgetrain/logs/step-<step>-<id>.log` (`plan-<step>-<id>.log` for
+plans).
+
 ### Reviews
 
 Redoing a task costs a full agent run, so before that happens ForgeTrain asks a cheap **read-only**
@@ -953,6 +1020,8 @@ environment, push or session start), the task runs local with a `cloud_fallback`
 | `forgetrain train [--batch N] [--no-chain]` | Run an integration train |
 | `forgetrain train --drop TRAIN_ID` | Discard an accepted candidate and the trains stacked on it |
 | `forgetrain train land TRAIN_ID` | With `land = "manual"`, fast-forward the target with a candidate |
+| `forgetrain task approve ID`, `forgetrain task send-back ID TEXT` | Decide on what [its process](#processes) asks you to approve |
+| `forgetrain processes` | List the [processes](#processes) |
 | `forgetrain rules [accept ID [--text TEXT]\|reject ID\|add TEXT]` | [Rules learned from failures](#rules-learned-from-failures): list, accept, refuse or remove, add |
 | `forgetrain trains` | List integration trains |
 | `forgetrain sync` | Fetch the base, mark landed tasks as landed (`merged`) and land waiting trains (without a server) |
@@ -1223,13 +1292,14 @@ All endpoints are JSON. Send `Authorization: Bearer <token>` when a token is con
 | `GET /api/connectors` | The `github` issues connector (`import`, `labels`, `import_as`, `report`; `name` is null while there is none), the report `events` and the `others` |
 | `POST /api/connectors/github` `{import, labels, import_as, report}` | Save the GitHub issues connector to `ForgeTrain.toml` and apply it |
 | `POST /api/connectors/test[?name=N]` | Test a connector without side effects (`ok`, `checks`); without `name`, the body may hold unsaved GitHub settings |
-| `GET /api/settings` | Editable settings of the project (`values`, keyed `table.key`: `project.max_parallel`, `project.keep_worktrees`, `agent.provider`, `agent.model`, `agent.tiers` (`{provider: {simple, standard, hard}}`), `agent.auto_low_quota_pct`, `agent.auto_surplus_pct`, `agent.auto_floor_pct`, `agent.permissions`, `agent.timeout_minutes`, `agent.max_budget_usd`, `agent.daily_budget_usd`, `agent.budget_banner`, `agent.fix_rounds`, `agent.sandbox`, `agent.sandbox_write`, `agent.sandbox_read`, `agent.sandbox_hide`, `agent.sandbox_env` (lists), `agent.default_execution`, `agent.cloud_environment`, `agent.instructions`, `agent.route` (a list of `{labels, attempts, model, max_budget_usd}`), `project.target_branch`, `project.base`, `validation.task`, `validation.train` (lists of commands), `integration.conflict_retries`, `integration.max_batch`, `integration.auto_train`, `integration.isolation`, `integration.chain`, `integration.land`, `integration.auto_merge`, `integration.union_files` (a list), `integration.suggest_union_files`, `integration.max_unlanded`, `integration.auto_reintegrate`, `integration.conflict_repair`, `integration.combined_repair`, `integration.repair_model`, `integration.repair_budget_usd`, `integration.mid_model`, `integration.second_repair_budget_usd`, `integration.review`, `integration.review_model`, `integration.review_budget_usd`, `validation.flaky_retries`, `scheduler.avoid_overlap`, `scheduler.overlap_max_wait_minutes`, `scheduler.fresh_on_stale_start`, `scheduler.skip_blocked`, `server.poll_seconds`, `accounts.usage_refresh_minutes`, `chat.max_budget_usd`) and the allowed `options` of enumerations; `union_suggestions` lists `{path, conflicts}` worth adding to `integration.union_files`; `auto` has the `stats` of automatic model choices and `suggestions` |
+| `GET /api/settings` | Editable settings of the project (`values`, keyed `table.key`: `project.max_parallel`, `project.keep_worktrees`, `agent.provider`, `agent.model`, `agent.tiers` (`{provider: {simple, standard, hard}}`), `agent.auto_low_quota_pct`, `agent.auto_surplus_pct`, `agent.auto_floor_pct`, `agent.permissions`, `agent.timeout_minutes`, `agent.max_budget_usd`, `agent.daily_budget_usd`, `agent.budget_banner`, `agent.fix_rounds`, `agent.sandbox`, `agent.sandbox_write`, `agent.sandbox_read`, `agent.sandbox_hide`, `agent.sandbox_env` (lists), `agent.default_execution`, `agent.cloud_environment`, `agent.instructions`, `agent.route` (a list of `{labels, attempts, model, max_budget_usd}`), `agent.process` (a list of [processes](#processes)), `project.target_branch`, `project.base`, `validation.task`, `validation.train` (lists of commands), `integration.conflict_retries`, `integration.max_batch`, `integration.auto_train`, `integration.isolation`, `integration.chain`, `integration.land`, `integration.auto_merge`, `integration.union_files` (a list), `integration.suggest_union_files`, `integration.max_unlanded`, `integration.auto_reintegrate`, `integration.conflict_repair`, `integration.combined_repair`, `integration.repair_model`, `integration.repair_budget_usd`, `integration.mid_model`, `integration.second_repair_budget_usd`, `integration.review`, `integration.review_model`, `integration.review_budget_usd`, `validation.flaky_retries`, `scheduler.avoid_overlap`, `scheduler.overlap_max_wait_minutes`, `scheduler.fresh_on_stale_start`, `scheduler.skip_blocked`, `server.poll_seconds`, `accounts.usage_refresh_minutes`, `chat.max_budget_usd`) and the allowed `options` of enumerations; `union_suggestions` lists `{path, conflicts}` worth adding to `integration.union_files`; `auto` has the `stats` of automatic model choices and `suggestions` |
 | `POST /api/settings` `{"project.max_parallel": 3, ...}` | Change any of those settings: validated (400 if invalid), written to `ForgeTrain.toml` keeping comments, and applied to the running project. A new `agent.provider` or `agent.permissions` reloads it instead (`reloaded: true`), requeueing its running tasks: 409 while any runs, unless `?confirm=true` |
 | `GET /api/tasks[?status=S]`, `POST /api/tasks` `{title, description, ready, parent_id?, depends_on?, execution?}` | List (with `parent_id`, `depends_on`, `execution`, `execution_reason`, `ran_on`, `ran_reason`; epics add `derived_status`, `progress`; waiting tasks `waiting_reason`, `waiting_kind`, `waiting_until`, `blocked_by`; failed ones `failure`: `{kind, label, cause, output, action, action_label}`) / add |
-| `GET /api/tasks/{id}`, `GET /api/tasks/{id}/log[?offset=N]` | Details + events / log text (its last 256 KiB). With `offset`, only what was written since that byte: continue from the `X-Log-Offset` header, and replace what you have when `X-Log-Reset` is `1` |
-| `POST /api/tasks/{id}/{ready\|backlog\|retry\|retry-keep-branch\|retry-fresh\|retry-dependency\|reintegrate\|cancel\|resolve\|edit\|budget\|answer\|execution-local\|execution-cloud\|execution-auto}` | Actions; `retry` chooses by the failure (`retry-smart` is the same) and retries answer with `chosen`; `budget` takes `{max_budget_usd}`; `answer` takes `{answer, question?}` (with `question`, only if that is still what the agent asks); `edit` takes any of `{title, description, priority, model, max_budget_usd, labels, parent_id, depends_on}` (null clears `priority` and `parent_id`, `""` the model, `0` the budget), all applied or none. Failed, cancelled and no_change tasks listed by `GET /api/tasks` carry `retry`: `{action, reason, conflict, can_reintegrate}`, the suggested way to retry them |
+| `GET /api/tasks/{id}`, `GET /api/tasks/{id}/log[?offset=N&step=ID]` | Details + events / log text (its last 256 KiB; with `step`, that of a step of its process). With `offset`, only what was written since that byte: continue from the `X-Log-Offset` header, and replace what you have when `X-Log-Reset` is `1` |
+| `POST /api/tasks/{id}/{ready\|backlog\|retry\|retry-keep-branch\|retry-fresh\|retry-dependency\|reintegrate\|cancel\|resolve\|edit\|budget\|answer\|approve\|send-back\|execution-local\|execution-cloud\|execution-auto}` | Actions; `retry` chooses by the failure (`retry-smart` is the same) and retries answer with `chosen`; `budget` takes `{max_budget_usd}`; `answer` takes `{answer, question?}` (with `question`, only if that is still what the agent asks); `edit` takes any of `{title, description, priority, model, max_budget_usd, labels, parent_id, depends_on}` (null clears `priority` and `parent_id`, `""` the model, `0` the budget), all applied or none. Failed, cancelled and no_change tasks listed by `GET /api/tasks` carry `retry`: `{action, reason, conflict, can_reintegrate}`, the suggested way to retry them |
 | `POST /api/tasks/bulk` `{action, ids}` | `retry-smart` or `reintegrate` for several tasks; `results` has `{id, ok, action, message}` for each |
 | `POST /api/tasks/{id}/refine` | Improve its text in the background; the proposal shows as `recovery.proposal`. Then `refine-accept` `{title?, description?, replace?}` or `refine-discard` |
+| `POST /api/tasks/{id}/approve`, `POST /api/tasks/{id}/send-back` `{changes}` | Decide on what [its process](#processes) asks you to approve |
 | `POST /api/tasks/{id}/split` `{ready?}` | Split into subtasks in the background; the result is in the task's history and log |
 | `GET /api/trains`, `POST /api/trains` `{batch?}`, `GET /api/trains/{id}/log` | Trains |
 | `POST /api/trains/{id}/drop`, `POST /api/sync` | Drop a candidate / detect landed tasks |

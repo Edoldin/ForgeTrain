@@ -146,6 +146,9 @@ pub struct Recovery {
     /// `agent.sandbox` applied to it as imported: it does until its work landed.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub sandboxed: bool,
+    /// How far it is in its process.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub flow: Option<crate::flow::FlowState>,
 }
 
 impl Recovery {
@@ -162,6 +165,9 @@ pub struct Question {
     pub question: String,
     /// Empty until the user answers.
     pub answer: String,
+    /// The approval step asking, if it is not an agent: see [`Store::decide`].
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub step: String,
 }
 
 /// A session of an agent CLI that a later run can resume.
@@ -236,6 +242,8 @@ pub struct Task {
     pub model: Option<String>,
     /// Spending limit over all attempts (USD; overrides routes and agent.max_budget_usd).
     pub max_budget_usd: Option<f64>,
+    /// The process it uses, "standard" for none. Unset: by its labels, see [`crate::flow::of`].
+    pub process: Option<String>,
     pub labels: Vec<String>,
     /// Agent cost reported so far, summed over attempts (USD).
     pub cost_usd: f64,
@@ -405,7 +413,7 @@ pub struct Store {
     path: PathBuf,
 }
 
-const TASK_COLS: &str = "id,title,description,status,branch,workspace,head_commit,train_id,attempts,last_error,cancel_requested,created_at,updated_at,started_at,finished_at,start_commit,source,ext_id,ext_url,model,max_budget_usd,labels,cost_usd,account,priority,parent_id,(SELECT json_group_array(depends_on) FROM task_deps WHERE task_id=tasks.id),repair,repairs,files,touched_files,execution,execution_reason,ran_on,ran_reason,recovery,waiting,waiting_since,complexity,complexity_reason";
+const TASK_COLS: &str = "id,title,description,status,branch,workspace,head_commit,train_id,attempts,last_error,cancel_requested,created_at,updated_at,started_at,finished_at,start_commit,source,ext_id,ext_url,model,max_budget_usd,labels,cost_usd,account,priority,parent_id,(SELECT json_group_array(depends_on) FROM task_deps WHERE task_id=tasks.id),repair,repairs,files,touched_files,execution,execution_reason,ran_on,ran_reason,recovery,waiting,waiting_since,complexity,complexity_reason,process";
 
 fn map_task(r: &Row<'_>) -> rusqlite::Result<Task> {
     Ok(Task {
@@ -449,6 +457,7 @@ fn map_task(r: &Row<'_>) -> rusqlite::Result<Task> {
         waiting_since: r.get(37)?,
         complexity: r.get(38)?,
         complexity_reason: r.get(39)?,
+        process: r.get(40)?,
         derived_status: None,
         progress: None,
     })
@@ -492,11 +501,19 @@ pub struct TaskEdit<'a> {
     /// Zero clears the budget.
     pub max_budget_usd: Option<f64>,
     pub labels: Option<Vec<String>>,
+    /// Empty or "auto": by its labels.
+    pub process: Option<&'a str>,
     /// simple | standard | hard; "auto" or empty has it estimated again.
     pub complexity: Option<&'a str>,
     /// Some(None) detaches the task from its parent.
     pub parent: Option<Option<&'a str>>,
     pub depends_on: Option<Vec<String>>,
+}
+
+/// A new subtask uses the process of its epic.
+fn inherit_process(c: &Connection, id: &str) -> Result<()> {
+    c.execute("UPDATE tasks SET process=(SELECT e.process FROM tasks e WHERE e.id=tasks.parent_id) WHERE id=?1", [id])?;
+    Ok(())
 }
 
 /// `complexity_reason` of a complexity the user chose.
@@ -685,6 +702,7 @@ impl Store {
             ("tasks", "waiting_since", "TEXT"),
             ("tasks", "complexity", "TEXT"),
             ("tasks", "complexity_reason", "TEXT"),
+            ("tasks", "process", "TEXT"),
             ("events", "train_id", "TEXT"),
             ("trains", "parent", "TEXT"),
         ];
@@ -787,6 +805,7 @@ impl Store {
         let linked = parent.is_some_and(|p| !p.trim().is_empty()) || depends_on.iter().any(|d| !d.trim().is_empty());
         if linked {
             apply_links(&tx, &id, Some(parent), Some(depends_on))?;
+            inherit_process(&tx, &id)?;
         }
         tx.commit()?;
         self.event(Some(&id), None, "created", &format!("{title} [{status}]"))?;
@@ -826,6 +845,7 @@ impl Store {
             }
             if parent.is_some() || !deps.is_empty() {
                 apply_links(&tx, id, Some(parent.as_deref()), Some(&deps))?;
+                inherit_process(&tx, id)?;
             }
         }
         tx.commit()?;
@@ -885,6 +905,7 @@ impl Store {
                 deps.push(ids.get(d).ok_or_else(|| anyhow!("invalid depends_on index {d}"))?.clone());
             }
             apply_links(&tx, id, Some(Some(&parent)), Some(&deps))?;
+            inherit_process(&tx, id)?;
         }
         tx.commit()?;
         for id in &ids {
@@ -1213,10 +1234,19 @@ impl Store {
     /// Send a running task back to the queue until the user answers `question`. As with
     /// [`Store::put_off`], the attempt is given back: the next run goes on with it.
     pub fn ask(&self, id: &str, question: &str) -> Result<Task> {
+        self.wait_for_user(id, question, "", "the agent asked a question")
+    }
+
+    /// As [`Store::ask`], for the approval step `step` of the task's process.
+    pub fn ask_approval(&self, id: &str, step: &str, question: &str) -> Result<Task> {
+        self.wait_for_user(id, question, step, "waiting for your approval")
+    }
+
+    fn wait_for_user(&self, id: &str, question: &str, step: &str, why: &str) -> Result<Task> {
         // Before it is ready again, so that it is never started without the answer.
-        let asked = Question { question: question.to_string(), answer: String::new() };
+        let asked = Question { question: question.to_string(), answer: String::new(), step: step.to_string() };
         self.update_recovery(id, |r| r.questions.push(asked))?;
-        self.put_off(id, "the agent asked a question")?;
+        self.put_off(id, why)?;
         self.event(Some(id), None, "asked", question)?;
         self.task(id)
     }
@@ -1226,8 +1256,13 @@ impl Store {
         let t = self.task(id)?;
         let answer = answer.trim();
         let not_asked = || anyhow!("task {} is not waiting for an answer", t.id);
-        if t.recovery.open_question().is_none() {
-            return Err(not_asked());
+        match t.recovery.open_question() {
+            None => return Err(not_asked()),
+            // A text is no yes or no, and agents may answer questions through other tools.
+            Some(q) if !q.step.is_empty() => {
+                bail!("task {} waits for your approval: approve it or send it back", t.id)
+            }
+            Some(_) => {}
         }
         if answer.is_empty() {
             bail!("the answer is empty");
@@ -1249,6 +1284,52 @@ impl Store {
         self.conn()?.execute("UPDATE tasks SET last_error=NULL WHERE id=?1", [&t.id])?;
         self.event(Some(&t.id), None, "answered", answer)?;
         self.task(&t.id)
+    }
+
+    /// The user approves what task `id` waits for, or sends it back saying what to change.
+    pub fn decide(&self, id: &str, changes: Option<&str>) -> Result<Task> {
+        use crate::flow::State;
+        let t = self.task(id)?;
+        let changes = changes.map(str::trim);
+        if changes.is_some_and(str::is_empty) {
+            bail!("say what to change");
+        }
+        if changes.is_some_and(|c| c.chars().count() > ANSWER_MAX) {
+            bail!("too long (at most {ANSWER_MAX} characters)");
+        }
+        let mut open = false;
+        self.update_recovery(&t.id, |r| {
+            let Some(q) = r.questions.last_mut().filter(|q| q.answer.is_empty() && !q.step.is_empty()) else { return };
+            q.answer = changes.unwrap_or("approved").to_string();
+            open = true;
+            let Some(s) = r.flow.as_mut().and_then(|f| f.steps.get_mut(&q.step)) else { return };
+            (s.state, s.note) = match changes {
+                None => (State::Passed, "you approved it".into()),
+                Some(c) => (State::Rejected, format!("you sent it back: {c}")),
+            };
+            s.judgement = changes.map(|c| crate::judge::Judgement {
+                verdict: Some(crate::judge::Verdict::Unmet),
+                reason: "the user wants changes".into(),
+                instruction: c.to_string(),
+                ..Default::default()
+            });
+        })?;
+        if !open {
+            bail!("task {} is not waiting for your approval", t.id);
+        }
+        self.conn()?.execute("UPDATE tasks SET last_error=NULL WHERE id=?1", [&t.id])?;
+        let (kind, note) = changes.map_or(("approved", "approved"), |c| ("sent_back", c));
+        self.event(Some(&t.id), None, kind, note)?;
+        self.task(&t.id)
+    }
+
+    /// Forget an approval asked by a process the task no longer uses.
+    fn drop_approval(&self, id: &str) -> Result<()> {
+        self.update_recovery(id, |r| {
+            if r.open_question().is_some_and(|q| !q.step.is_empty()) {
+                r.questions.pop();
+            }
+        })
     }
 
     /// Remember that a train deferred this task because it conflicts with `others`. Cleared by the
@@ -1375,7 +1456,8 @@ impl Store {
         if exists {
             return Ok(None);
         }
-        let t = self.add_task(title, description, ready)?;
+        // Queued last: its labels may choose its process.
+        let t = self.add_task(title, description, false)?;
         c.execute(
             "UPDATE tasks SET source=?2, ext_id=?3, ext_url=?4 WHERE id=?1",
             params![t.id, source, ext_id, ext_url],
@@ -1384,6 +1466,9 @@ impl Store {
             self.set_options(&t.id, None, None, Some(labels))?;
         }
         self.event(Some(&t.id), None, "imported", &format!("{source} #{ext_id}"))?;
+        if ready {
+            self.transition(&t.id, "ready", None)?;
+        }
         Ok(Some(self.task(&t.id)?))
     }
 
@@ -1661,6 +1746,10 @@ impl Store {
         let description = change.description.filter(|new| *new != t.description);
         let priority = change.priority.filter(|new| *new != t.priority);
         let model = change.model.map(str::trim).filter(|new| *new != t.model.as_deref().unwrap_or(""));
+        let process = change
+            .process
+            .map(|p| if p.trim().eq_ignore_ascii_case("auto") { "" } else { p.trim() })
+            .filter(|new| *new != t.process.as_deref().unwrap_or(""));
         let budget = change.max_budget_usd.filter(|new| *new != t.max_budget_usd.unwrap_or(0.0));
         let labels: Option<Vec<String>> = change
             .labels
@@ -1710,6 +1799,7 @@ impl Store {
             ("priority", priority.is_some()),
             ("model", model.is_some()),
             ("budget", budget.is_some()),
+            ("process", process.is_some()),
             ("labels", labels.is_some()),
             ("parent", parent.is_some()),
             ("dependencies", depends_on.is_some()),
@@ -1731,6 +1821,9 @@ impl Store {
         }
         if let Some(m) = model {
             tx.execute("UPDATE tasks SET model=?2 WHERE id=?1", params![id, (!m.is_empty()).then_some(m)])?;
+        }
+        if let Some(p) = process {
+            tx.execute("UPDATE tasks SET process=?2 WHERE id=?1", params![id, (!p.is_empty()).then_some(p)])?;
         }
         if let Some(b) = budget {
             tx.execute("UPDATE tasks SET max_budget_usd=?2 WHERE id=?1", params![id, (b > 0.0).then_some(b)])?;
@@ -1765,6 +1858,9 @@ impl Store {
         if linked {
             self.event(Some(&id), None, "linked", &links_note(&self.task(&id)?))?;
             self.refresh_epics(&id)?;
+        }
+        if process.is_some() {
+            self.drop_approval(&id)?;
         }
         self.task(&id)
     }

@@ -2,7 +2,7 @@
 //! Lets coding agents (Claude Code, Codex, Cursor, ...) manage the ForgeTrain queue.
 
 use crate::engine::Engine;
-use crate::store::RUNNING_EDIT_NOTE;
+use crate::store::{RUNNING_EDIT_NOTE, TaskEdit};
 use crate::{failure, procs, server};
 use anyhow::{Result, anyhow};
 use serde_json::{Value, json};
@@ -38,6 +38,7 @@ fn tools() -> Value {
                     "priority": { "type": "integer", "description": "Lower runs first (0 = most urgent); omit for normal order" },
                     "parent_id": { "type": "string", "description": "Epic this is a subtask of. An epic (a task with subtasks) is never run itself; its derived_status and progress follow them" },
                     "depends_on": { "type": "array", "items": { "type": "string" }, "description": "Task ids that must be validated, landed or have nothing to do (integrable, merged, no_change) before this one starts" },
+                    "process": { "type": "string", "description": "Process it follows: the name of one of the [[agent.process]] graphs (see processes in forgetrain_status); omit to choose by labels" },
                     "execution": { "type": "string", "enum": ["local", "cloud", "auto"], "description": "Where it runs: local (needs this machine: local binaries, hardware, local tools or files), the provider's cloud agent, or auto (default)" }
                 },
                 "required": ["title"]
@@ -241,10 +242,13 @@ fn call(engine: &Engine, name: &str, args: &Value) -> Result<String> {
                 }
             };
             let execution = s("execution").map(|x| crate::cloud::choice(&x)).transpose()?.flatten();
+            let process = s("process").unwrap_or_default();
+            engine.check_process(&process)?;
             let mut t = engine.store.create_task(
                 &title,
                 &s("description").unwrap_or_default(),
-                ready,
+                // Queued last: how it is done depends on what is set below.
+                false,
                 s("parent_id").as_deref(),
                 &depends_on,
             )?;
@@ -264,6 +268,12 @@ fn call(engine: &Engine, name: &str, args: &Value) -> Result<String> {
             if let Some(p) = args.get("priority").and_then(Value::as_i64) {
                 t = engine.store.set_priority(&t.id, Some(p))?;
             }
+            if !process.is_empty() {
+                t = engine.store.edit(&t.id, &TaskEdit { process: Some(&process), ..Default::default() })?;
+            }
+            if ready {
+                t = engine.store.transition(&t.id, "ready", None)?;
+            }
             let mut out = format!("Created task {} [{}]: {}", t.id, t.status, t.title);
             if ready && server::running_server(&engine.root).is_none() {
                 out.push_str("\nNote: no ForgeTrain server is running; call forgetrain_start_server to execute it.");
@@ -282,6 +292,12 @@ fn call(engine: &Engine, name: &str, args: &Value) -> Result<String> {
         "forgetrain_task_action" => {
             let id = s("id").ok_or_else(|| anyhow!("id is required"))?;
             let action = s("action").ok_or_else(|| anyhow!("action is required"))?;
+            if matches!(action.as_str(), "approve" | "send-back") || args.get("process").is_some() {
+                anyhow::bail!(
+                    "only the user approves work or changes a task's process: in the dashboard, or with \
+                     forgetrain task approve, send-back and edit --process"
+                );
+            }
             let (t, chosen) = server::task_action(engine, &id, &action, args)?;
             if let (true, Some(p)) = (action == "refine", &t.recovery.proposal) {
                 let next = "The user decides on it: refine-accept, refine-discard. A queued task waits for that.";

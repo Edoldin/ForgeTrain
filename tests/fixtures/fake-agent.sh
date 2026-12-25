@@ -38,6 +38,7 @@ if head -n 1 prompt-received.txt | grep -q 'You are judging the finished work'; 
   case "$FORGETRAIN_TASK_TITLE" in
     *JUDGE-MUTE*) result false 'I cannot say'; exit 0 ;;
     *JUDGE-SLOW*) sleep 120 ;;
+    *JUDGE-TOGETHER*) sleep 2 ;;
     *JUDGE-NEVER*) verdict=unmet ;;
     *JUDGE-LACKS*) test -f fix.txt || verdict=unmet ;;
   esac
@@ -45,6 +46,14 @@ if head -n 1 prompt-received.txt | grep -q 'You are judging the finished work'; 
   if [ $verdict = met ]; then result false '{\"verdict\": \"met\", \"reason\": \"all there\"}'; exit 0; fi
   result false '{\"verdict\": \"unmet\", \"reason\": \"JUDGE-SAYS no flag\", \"missing\": [\"the --json flag\"], \"instruction\": \"JUDGE-NOTES: add it\", \"rule\": \"List new flags in FLAGS.md\"}'
   exit 0
+fi
+# Planning a task: the plan names the user's remarks, if any.
+if head -n 1 prompt-received.txt | grep -q 'You are planning a ForgeTrain task'; then
+  plan='# Fake plan\n1. Edit README.md'
+  if grep -q 'PLAN-REMARK' prompt-received.txt; then plan='# Second plan\n1. Edit docs.md'; fi
+  cat prompt-received.txt; rm -f prompt-received.txt
+  printf '\nmodel=%s budget=%s\n' "$FORGETRAIN_MODEL" "$FORGETRAIN_BUDGET_USD"
+  result false "$(printf '%s' "$plan")"; exit 0
 fi
 # Improving a task's text: a REFINE-MUTE task gets no usable answer. It takes a moment.
 if head -n 1 prompt-received.txt | grep -q 'You are improving the text of a ForgeTrain task'; then

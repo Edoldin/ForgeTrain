@@ -298,6 +298,11 @@ impl Watcher {
                 if t.recovery.open_question().is_none_or(|q| q.question != e.details) {
                     continue;
                 }
+                if t.recovery.open_question().is_some_and(|q| !q.step.is_empty()) {
+                    let title = "Waits for your approval".into();
+                    self.push(message(s, name, title, t.title.clone(), 4, "question", Some(&t.id)));
+                    continue;
+                }
                 let body = format!("{}\n{}", t.title, e.details);
                 self.push(message(s, name, "An agent asks you".into(), body, 4, "question", Some(&t.id)));
             }
@@ -360,8 +365,9 @@ impl Watcher {
             }
         }
         // With "enforce" the work is fixed by itself; if that does not help, the failure is notified.
-        if wants("judged") && cfg.validation.judge == "report" {
-            for e in events.iter().filter(|e| e.kind == "judged_unmet") {
+        if wants("judged") {
+            let report = cfg.validation.judge == "report";
+            for e in events.iter().filter(|e| e.kind == "step_noted" || report && e.kind == "judged_unmet") {
                 let Some(t) = e.task_id.as_deref().and_then(|id| store.task(id).ok()) else { continue };
                 let body = format!("{}\n{}", t.title, e.details);
                 self.push(message(s, name, "Work falls short".into(), body, 3, "mag", Some(&t.id)));

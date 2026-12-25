@@ -27,7 +27,7 @@
   --accent: #bd3800; --accent-ink: #ffffff; --focus: #1557c9; --warn-bg: #ffe9c7;
   --s-backlog: #566866; --s-ready: #1557c9; --s-running: #b83700; --s-completed: #815300;
   --s-integrable: #08713a; --s-merged: #6a3cc0; --s-no_change: #0b6a80; --s-failed: #b3141f; --s-cancelled: #5f6b6a;
-  --s-blocked: var(--s-failed); --s-question: var(--s-merged);
+  --s-blocked: var(--s-failed); --s-question: var(--s-merged); --s-approval: var(--s-merged);
   /* The signal board (header and stages) is the same enamel green in both themes. */
   --board: #0b3b3a; --board-ink: #f2fbf9; --board-muted: #a9cbc7; --rail: #5f9a95;
   /* Signage: counts, stations and states. Only faces the device already has. */
@@ -386,16 +386,16 @@ button.help { flex: none; width: 18px; height: 18px; padding: 0; border-radius: 
 .notice.error { border-color: var(--s-failed); color: var(--s-failed); }
 .section-error { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 6px 0; font-size: 12px; color: var(--s-failed); overflow-wrap: anywhere; }
 .section-error:not([hidden]) + * .loading { display: none; }
-#tokenDlg, #legendDlg, #newDlg, #answerDlg, #refineDlg, #rulesDlg { height: auto; }
-#newDlg, #answerDlg, #refineDlg, #rulesDlg { width: min(640px, 94vw); max-height: 90vh; }
-#refineDlg { width: min(760px, 94vw); }
+#tokenDlg, #legendDlg, #newDlg, #answerDlg, #approveDlg, #refineDlg, #rulesDlg, #procDlg { height: auto; }
+#newDlg, #answerDlg, #approveDlg, #refineDlg, #rulesDlg, #procDlg { width: min(640px, 94vw); max-height: 90vh; }
+#refineDlg, #procDlg { width: min(760px, 94vw); }
 #refineDesc { min-height: min(320px, 40vh); }
 #refineAssumed ul { margin: 4px 0 0; padding-left: 20px; }
 #refineOld { white-space: pre-wrap; overflow-wrap: anywhere; }
 .rules { overflow-y: auto; padding: 0 16px 16px; }
 .rule { border-bottom: 1px solid var(--line); padding: 10px 0; display: grid; gap: 8px; }
 .rules form.new { padding: 14px 0 0; }
-#newDlg[open], #answerDlg[open], #refineDlg[open], #rulesDlg[open] { display: flex; flex-direction: column; }
+#newDlg[open], #answerDlg[open], #approveDlg[open], #refineDlg[open], #rulesDlg[open], #procDlg[open] { display: flex; flex-direction: column; }
 #tokenDlg { width: min(420px, 94vw); }
 #tokenForm { display: grid; gap: 10px; padding: 16px; }
 #logDlg[open] { display: flex; flex-direction: column; }
@@ -405,6 +405,33 @@ button.help { flex: none; width: 18px; height: 18px; padding: 0; border-radius: 
 .deps legend { font-size: 12px; color: var(--muted); }
 .picker { display: grid; max-height: 150px; overflow: auto; }
 .picker label { display: flex; gap: 8px; align-items: center; padding: 3px 0; font-size: 13px; overflow-wrap: anywhere; }
+/* A process, drawn as lines of track: each row of steps runs once those above it are done. */
+.flow { overflow-x: auto; overscroll-behavior-x: contain; }
+.flow > ol { position: relative; list-style: none; margin: 0; padding: 0; height: calc(var(--rows) * var(--step-h)); min-width: calc(var(--cols) * 76px); --step-h: 78px; }
+.flow svg { position: absolute; inset: 0; width: 100%; height: 100%; }
+.flow path { fill: none; stroke: var(--control); stroke-width: 2; vector-effect: non-scaling-stroke; }
+.flow li { position: absolute; top: calc(var(--row) * var(--step-h) + 8px); left: calc(var(--x) * 1%); width: calc(100% / var(--in-row) - 8px); max-width: 180px; height: calc(var(--step-h) - 28px); transform: translateX(-50%); }
+.flow .step { display: grid; align-content: center; width: 100%; height: 100%; padding: 2px 8px; text-align: left; border: 1px solid var(--control); border-left: 5px solid var(--c, var(--control)); border-radius: 6px; background: var(--panel); color: var(--ink); font-size: 13px; line-height: 1.25; }
+.flow .step > * { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.flow .step b { font: 700 15px/1.25 var(--display); }
+.flow .step.work { background: var(--board); color: var(--board-ink); border-color: var(--rail); }
+.flow .step.work .small { color: var(--board-muted); }
+.flow .step[aria-pressed="true"] { outline: 3px solid var(--focus); outline-offset: 1px; }
+.flow.small-flow > ol { --step-h: 74px; }
+.s-running { --c: var(--s-running); } .s-passed { --c: var(--s-integrable); } .s-rejected, .s-failed { --c: var(--s-failed); }
+.s-noted, .s-skipped { --c: var(--s-completed); } .s-waiting { --c: var(--s-question); }
+.proc { border-top: 1px solid var(--line); padding: 12px 0; display: grid; gap: 8px; grid-template-columns: minmax(0, 1fr); }
+.proc:last-child { padding-bottom: 0; }
+.proc-head { display: flex; flex-wrap: wrap; gap: 4px 10px; align-items: center; }
+.proc-head h3 { font-size: 15px; margin: 0; overflow-wrap: anywhere; }
+.add-steps { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+#procForm fieldset { border: 1px solid var(--line); border-radius: 7px; margin: 0; padding: 10px 12px 12px; display: grid; gap: 10px; min-width: 0; }
+#procForm legend { font-weight: 600; font-size: 13px; padding: 0 4px; }
+.after { display: flex; flex-wrap: wrap; gap: 4px 14px; }
+.steps { list-style: none; margin: 8px 0 0; padding: 0; display: grid; gap: 6px; }
+.steps li { border-left: 4px solid var(--c, var(--control)); padding: 2px 0 2px 8px; overflow-wrap: anywhere; }
+#approveWhat { max-height: 45vh; overflow: auto; }
+
 /* Chat: the conversation list, the messages and the composer fill the window. */
 body.on-chat main { padding-bottom: 12px; }
 body.on-chat #savers:empty { display: none; }
@@ -709,12 +736,12 @@ body.typing :is(header, .tabbar, #savers) { display: none; }
 
 /* Dialogs on phones: full-screen sheets, their actions in a footer. */
 @media (max-width: 600px), (max-height: 500px) {
-  dialog:is(#tokenDlg, #legendDlg, #logDlg, #editDlg, #newDlg, #answerDlg, #refineDlg, #rulesDlg) { width: 100%; max-width: 100%; height: 100%; height: 100dvh; max-height: 100dvh; margin: 0; border: 0; border-radius: 0; padding: var(--safe-t) var(--safe-r) 0 var(--safe-l); }
+  dialog:is(#tokenDlg, #legendDlg, #logDlg, #editDlg, #newDlg, #answerDlg, #approveDlg, #refineDlg, #rulesDlg, #procDlg) { width: 100%; max-width: 100%; height: 100%; height: 100dvh; max-height: 100dvh; margin: 0; border: 0; border-radius: 0; padding: var(--safe-t) var(--safe-r) 0 var(--safe-l); }
   dialog .head { flex-wrap: wrap; }
   .dlg-actions { position: fixed; z-index: 2; left: 0; right: 0; bottom: 0; padding: 10px calc(14px + var(--safe-r)) calc(10px + var(--safe-b)) calc(14px + var(--safe-l)); background: var(--panel); border-top: 1px solid var(--line); }
   .dlg-actions > button { flex: 1; min-height: 44px; }
-  #newTask, #refineForm { flex: 1; min-height: 0; }
-  #editForm, #newTask, #refineForm, #legendBody, #answerForm, .rules { padding-bottom: calc(76px + var(--safe-b)); }
+  #newTask, #refineForm, #procForm { flex: 1; min-height: 0; }
+  #editForm, #newTask, #refineForm, #legendBody, #answerForm, #approveForm, #procForm, .rules { padding-bottom: calc(76px + var(--safe-b)); }
   #tokenForm { display: flex; flex-direction: column; min-height: 100%; }
   #tokenSave { position: sticky; bottom: 0; margin-top: auto; margin-bottom: var(--safe-b); min-height: 44px; }
   #logBody { padding-bottom: calc(80px + var(--safe-b)); }
@@ -950,6 +977,11 @@ body.typing :is(header, .tabbar, #savers) { display: none; }
     <div id="cOthers"></div>
     <div class="small" id="cResult" role="status"></div>
   </section>
+  <section aria-labelledby="procHead">
+    <div class="section-head"><h2 id="procHead">Processes</h2><div class="spacer"></div><button type="button" data-proc="new">New process</button></div>
+    <div class="small">Your own way to get a task done: plan, work, checks, reviews at the same time and your approval, each process with its own settings.</div>
+    <div id="procList"></div>
+  </section>
   <section aria-labelledby="rulesHead">
     <div class="section-head"><h2 id="rulesHead">Learned rules</h2><div class="spacer"></div><button type="button" data-rules="open">See rules</button></div>
     <div class="small">What agents should know after earlier failures. Rules only apply once you accept them.</div>
@@ -1106,6 +1138,7 @@ body.typing :is(header, .tabbar, #savers) { display: none; }
         <label class="field wide">Epic
           <select id="parent"><option value="">None</option></select>
         </label>
+        <label class="field wide" id="processField" hidden>Process <select id="process"></select></label>
       </div>
       <div class="row">
         <label class="field">Runs on <select id="execution"><option value="">Auto</option><option value="local">Local</option><option value="cloud">Cloud</option></select></label>
@@ -1136,6 +1169,24 @@ body.typing :is(header, .tabbar, #savers) { display: none; }
       <textarea id="answerText" rows="4" maxlength="10000" required placeholder="The agent goes on with it"></textarea>
     </label>
     <div><button type="button" id="answerDecide">Let the agent decide</button></div>
+  </form>
+</dialog>
+<dialog id="approveDlg" aria-labelledby="approveHeading">
+  <div class="head"><b id="approveHeading">Your approval</b><div class="spacer"></div><div class="dlg-actions"><button type="button" id="approveClose">Cancel</button><button type="button" id="approveBack">Send back</button><button class="primary" type="submit" form="approveForm" id="approveBtn">Approve</button></div></div>
+  <form class="new" id="approveForm">
+    <div class="err" id="approveError" role="alert" hidden></div>
+    <b id="approveTask"></b>
+    <div class="asks" id="approveWhat" tabindex="0" role="region" aria-label="What to approve"></div>
+    <label class="field">What to change (only to send it back)
+      <textarea id="approveText" rows="4" maxlength="10000"></textarea>
+    </label>
+  </form>
+</dialog>
+<dialog id="procDlg" aria-labelledby="procHeading">
+  <div class="head"><b id="procHeading">Process</b><div class="spacer"></div><div class="dlg-actions"><button type="button" id="procClose">Cancel</button><button class="primary" type="submit" form="procForm" id="procSave">Save</button></div></div>
+  <form class="new" id="procForm" novalidate>
+    <div class="err" id="procError" role="alert" hidden></div>
+    <div id="procFields"></div>
   </form>
 </dialog>
 <dialog id="refineDlg" aria-labelledby="refineHeading">
@@ -1172,6 +1223,7 @@ body.typing :is(header, .tabbar, #savers) { display: none; }
     <div class="row">
       <label class="field wide">Labels <input type="text" id="editLabels" placeholder="comma separated" autocomplete="off"></label>
       <label class="field wide">Epic <select id="editParent"></select></label>
+      <label class="field wide" id="editProcessField" hidden>Process <select id="editProcess"></select></label>
     </div>
     <fieldset class="deps">
       <legend>Depends on <span id="editDepsCount"></span></legend>
@@ -1182,7 +1234,7 @@ body.typing :is(header, .tabbar, #savers) { display: none; }
 </dialog>
 <script>
 const STATUSES = ["backlog","ready","running","completed","integrable","merged","no_change","failed","cancelled"];
-const LABELS = { completed: "checked", integrable: "validated (not landed)", merged: "landed", no_change: "nothing to do", question: "needs your answer" };
+const LABELS = { completed: "checked", integrable: "validated (not landed)", merged: "landed", no_change: "nothing to do", question: "needs your answer", approval: "needs your approval" };
 const POLL_MS = 2500, TIMEOUT_MS = 8000, LONG_TIMEOUT_MS = 120000, STALE_MS = 10000, SETTINGS_MS = 15000;
 const NOTICE_MS = 8000, LOG_KEEP_CHARS = 1 << 20;
 const $ = (id) => document.getElementById(id);
@@ -1332,6 +1384,7 @@ const HELP = {
   "task:failed": "Failed: the agent, the checks or a train rejected it.",
   "task:cancelled": "Cancelled: stopped or closed by the user. It does not run unless retried.",
   "task:blocked": "Blocked: it cannot progress. A dependency (or, for an epic, what is left of it) failed, was cancelled, or waits for something that did.",
+  "task:approval": "Needs your approval: its process waits for you to approve the plan or the work, or to send it back.",
   "task:question": "Needs your answer: its agent asked something only you can decide. Its work is kept, and it goes on when you answer.",
   "train:running": "Running: the train is being assembled and checked.",
   "train:passed": "Passed: no task was rejected. The candidate branch passed the train checks and has not landed yet.",
@@ -1674,10 +1727,11 @@ function actionsFor(t, waits) {
   if (t.status === "running" && log) main.push(log);
   const blocked = waits.length && ["backlog","ready"].includes(t.status);
   if (t.waiting_kind === "question") main.push(b("answer", "Answer", "Answer what the agent asked; the task then goes on."));
+  if (t.waiting_kind === "approval") main.push(b("approve", "Look and decide", "See what is ready: approve it or send it back."));
   if (proposalOf(t)) main.push(b("proposal", "Review", "See the improved text: edit it, use it or discard it."));
   if (t.waiting_kind === "blocked") main.push(b("retry-dependency", "Retry dependency", `Retry ${(t.blocked_by || []).join(", ")}, each the way that fits its failure.`));
   if (t.status === "backlog") { if (blocked) more.push("ready"); else main.push(b("ready", "Queue", "Queue it: an agent starts when a slot is free.")); }
-  if (t.status === "ready") (t.waiting_kind === "question" ? more : main).push(t.waiting_kind === "question" ? "backlog" : b("backlog", "Unqueue", "Move it back to the backlog."));
+  if (t.status === "ready") (asksYou(t) ? more : main).push(asksYou(t) ? "backlog" : b("backlog", "Unqueue", "Move it back to the backlog."));
   if (["backlog","ready","running"].includes(t.status)) main.push(b("cancel", "Cancel", "Stop or dequeue it."));
   if (["failed","cancelled","no_change"].includes(t.status)) {
     // The main button does what the server advises for this failure; the menu has every choice.
@@ -1717,6 +1771,7 @@ function openEdit(id) {
   $("editTitle").value = t.title;
   $("editDesc").value = t.description;
   $("editPriority").value = t.priority ?? "";
+  processOptions("editProcess", t.process || "");
   $("editModel").value = t.model || "";
   $("editBudget").value = t.max_budget_usd || "";
   $("editComplexity").value = t.complexity || "";
@@ -1754,7 +1809,7 @@ function editValues() {
     title: $("editTitle").value, description: $("editDesc").value, priority: $("editPriority").value.trim(),
     model: $("editModel").value.trim(), budget: $("editBudget").value.trim(),
     labels: splitList($("editLabels").value).join(","), parent: $("editParent").value, depends_on: [...editDeps].sort().join(","),
-    complexity: $("editComplexity").value,
+    complexity: $("editComplexity").value, process: $("editProcess").value,
   };
 }
 const splitList = (text) => text.split(",").map(x => x.trim()).filter(Boolean);
@@ -1784,6 +1839,7 @@ function editChanges() {
   if (changed("labels")) body.labels = splitList(now.labels);
   if (changed("parent")) body.parent_id = now.parent || null;
   if (changed("depends_on")) body.depends_on = splitList(now.depends_on);
+  if (changed("process")) body.process = now.process || "auto";
   if (changed("complexity")) body.complexity = now.complexity || "auto";
   return body;
 }
@@ -1813,7 +1869,8 @@ const EDITABLE = ["backlog","ready","running","failed","cancelled"]; // the serv
 // The improved text of a task that waits for the user, if any.
 function proposalOf(t) { return ["backlog","ready","failed"].includes(t.status) && !t.improving && t.recovery?.proposal || null; }
 const isStale = (t, p) => p.old_title !== t.title || p.old_description !== t.description;
-const needsYou = (t) => t.waiting_kind === "question" || !!proposalOf(t);
+const asksYou = (t) => t.waiting_kind === "question" || t.waiting_kind === "approval";
+const needsYou = (t) => asksYou(t) || !!proposalOf(t);
 function stateOf(t) { return t.derived_status || t.status; }
 // "blocked" has no filter of its own: it counts and is filtered as failed.
 function filterState(t) { return stateOf(t) === "blocked" ? "failed" : stateOf(t); }
@@ -1914,7 +1971,10 @@ const JUDGED = { met: "does what was asked", unmet: "falls short", unsure: "coul
 // tests that no judge found justified. A failed task already says it.
 function doubts(t) {
   const j = t.recovery?.judgement;
-  if (!j || !["completed","integrable"].includes(t.status)) return "";
+  if (!["completed","integrable"].includes(t.status)) return "";
+  const noted = Object.entries(t.recovery?.flow?.steps || {}).filter(([, s]) => s.state === "noted");
+  if (noted.length) return `<div class="doubt">${noted.map(([id, s]) => `<b>${esc(id)}:</b> ${esc([s.note, ...(s.judgement?.missing || [])].filter(Boolean).join(" · "))}`).join("<br>")}</div>`;
+  if (!j) return "";
   if (j.verdict === "unmet") return `<div class="doubt"><b>Falls short:</b> ${esc([j.reason, ...j.missing.map(m => `missing: ${m}`)].filter(Boolean).join(" · "))}</div>`;
   return j.tests.length && j.verdict !== "met" ? `<div class="doubt"><b>Tests may be weaker:</b> ${esc(j.tests.join(" · "))}</div>` : "";
 }
@@ -1924,6 +1984,7 @@ function taskFacts(t) {
   const fact = (name, html) => html ? `<dt>${name}</dt><dd>${html}</dd>` : "";
   return `<dl class="facts">` + (t.description ? `<dd class="full">${esc(t.description)}</dd>` : "") +
     (f?.output ? `<dt>Last lines of the failing check</dt><dd><pre class="failout" tabindex="0">${esc(f.output)}</pre></dd>` : "") +
+    flowFacts(t) +
     fact("Answered", (t.recovery?.questions || []).filter(q => q.answer).map(q => `${esc(q.question)}<br><b>${esc(q.answer)}</b>`).join("<br>")) +
     fact("Judge", judgement?.verdict ? esc(`${JUDGED[judgement.verdict]}${judgement.reason ? `: ${judgement.reason}` : ""}`) : "") +
     fact("Tests", judgement?.tests?.length ? judgement.tests.map(esc).join("<br>") : "") +
@@ -1944,8 +2005,9 @@ function taskRow(t, tree) {
     ? `<a href="${esc(t.ext_url)}" target="_blank" rel="noopener">${esc(t.source)} #${esc(t.ext_id)}</a>`
     : `<span>${esc(t.source)} #${esc(t.ext_id)}</span>`) : "";
   const f = t.failure;
-  const asks = t.waiting_kind === "question";
-  const why = asks ? `<div class="asks">${esc(t.recovery.questions.at(-1).question)}</div>` : f ? `<div class="err"><b>${esc(f.label)}:</b> ${esc(f.cause)}</div>`
+  const asks = asksYou(t);
+  // The whole of what to approve is in its dialog.
+  const why = asks ? `<div class="asks">${esc(t.waiting_kind === "approval" ? t.recovery.questions.at(-1).question.split("\n")[0] : t.recovery.questions.at(-1).question)}</div>` : f ? `<div class="err"><b>${esc(f.label)}:</b> ${esc(f.cause)}</div>`
     : !t.last_error ? "" : t.status === "no_change" ? `<div class="note">${esc(t.last_error)}</div>`
     : ["cancelled","ready"].includes(t.status) ? `<div class="err">${esc(t.last_error)}</div>` : "";
   const proposal = proposalOf(t);
@@ -1958,11 +2020,11 @@ function taskRow(t, tree) {
     return `<span${tip("waits", `task-${t.id}-waits-${id}`, `${id}${d ? ` (${label(stateOf(d))})` : ""}`)}>${esc(d?.title || id)}</span>`;
   }).join(", ")}</div>` : "";
   const epic = t.progress ? progressBar(t.progress, t.id) + disclosure(t, tree) : "";
-  const state = ["blocked", "question"].includes(t.waiting_kind) ? t.waiting_kind : stateOf(t);
-  return `<tr class="is-${state}${tree.depth ? " nested" : ""}"${tree.depth ? ` style="--depth:${Math.min(tree.depth, 4)}"` : ""}>
+  const state = ["blocked", "question", "approval"].includes(t.waiting_kind) ? t.waiting_kind : stateOf(t);
+  return `<tr class="is-${state === "approval" ? "question" : state}${tree.depth ? " nested" : ""}"${tree.depth ? ` style="--depth:${Math.min(tree.depth, 4)}"` : ""}>
     <td class="post"><span class="sig" aria-hidden="true"></span></td>
     <td class="main"><div class="tree"><div class="state">${statusChip(state, false, `task-${t.id}-status`, state === "failed" && t.last_error ? `Last error: ${t.last_error.slice(0, 400)}${t.last_error.length > 400 ? "…" : ""}` : "")}${t.priority != null ? `<span class="chip"${tip("priority", `task-${t.id}-priority`)}>P${t.priority}</span>` : ""}${t.repair && ["ready","running"].includes(state) ? `<span class="chip"${tip("repair", `task-${t.id}-repair`)}>repair</span>` : ""}${fix && ["ready","running"].includes(state) ? `<span class="chip"${tip("fix", `task-${t.id}-fix`, fix.check ? `Failing combined: ${fix.check}` : fix.instruction)}>fix</span>` : ""}${t.cancel_requested ? `<span${tip("cancelling", `task-${t.id}-cancelling`)}>cancelling…</span>` : ""}<span>${ago(t.updated_at)}</span>${t.cost_usd > 0 ? `<span>${money(t.cost_usd)}</span>` : ""}<button type="button" class="more" data-facts="${t.id}" aria-expanded="${open}" aria-label="Details of ${esc(t.title)}">Details</button></div>
-    <div class="title">${esc(t.title)}</div>${why}${improved}${doubts(t)}${held}${waits}${ticket ? `<div class="sub">${ticket}</div>` : ""}${epic}${open ? taskFacts(t) : ""}</div></td>
+    <div class="title">${esc(t.title)}</div>${why}${improved}${doubts(t)}${stepsNow(t)}${held}${waits}${ticket ? `<div class="sub">${ticket}</div>` : ""}${epic}${open ? taskFacts(t) : ""}</div></td>
     <td class="act"><div class="actions">${actionsFor(t, tree.waits)}</div></td></tr>`;
 }
 
@@ -3005,7 +3067,8 @@ const settingId = (key, prefix = "set-") => prefix + key.replace(".", "-");
 
 function settingGroups(values) {
   const groups = SETTING_GROUPS.map(([group, fields]) => [group, fields.filter(f => f[0] in values)]);
-  const listed = new Set(SETTING_GROUPS.flatMap(([, fields]) => fields.map(f => f[0])));
+  // Processes have an editor of their own.
+  const listed = new Set(["agent.process", ...SETTING_GROUPS.flatMap(([, fields]) => fields.map(f => f[0]))]);
   for (const key of Object.keys(values).filter(k => !listed.has(k))) {
     const table = key.split(".")[0];
     (groups.find(([group]) => group.toLowerCase() === table) || groups[0])[1].push([key, key, 0]);
@@ -3156,7 +3219,9 @@ function showSettings(name, s) {
   const found = s.union_suggestions || [];
   // The answer to a save carries no report: keep the one shown.
   const auto = s.auto || (settings?.project === name ? settings.auto : null);
-  settings = { project: name, values: s.values, options: s.options, help: s.help || {}, union_suggestions: found, auto };
+  settings = { project: name, values: s.values, options: s.options, help: s.help || {}, union_suggestions: found, auto,
+    process_templates: s.process_templates || [], process_focuses: s.process_focuses || [] };
+  renderProcesses();
   const suggested = found.map(f => `<div class="row small" style="align-items:center"><span><span class="mono">${esc(f.path)}</span> conflicted ${f.conflicts} times, both sides only adding lines.</span><button type="button" data-union="${esc(f.path)}"${tip("", `union-add-${f.path}`, "Add it to the append-only files and save.")}>Add</button></div>`).join("");
   const field = (f) => settingField(f, s.values[f[0]], s.options[f[0]], settings.help[f[0]]) + (f[0] === "integration.union_files" ? suggested : "");
   $("settingsTitle").textContent = name ? `Project settings · ${name}` : "Project settings";
@@ -3170,6 +3235,7 @@ function resetSettings() {
   sectionError("settings", "");
   $("settingsFields")._html = null;
   $("settingsFields").innerHTML = `<div class="empty loading">Loading…</div>`;
+  render("procList", "");
   $("settingsTitle").textContent = "Project settings";
   $("settingsNote").textContent = "Saved to ForgeTrain.toml";
   settingsError("");
@@ -4537,7 +4603,7 @@ async function loadLog() {
   if (!target || target.loading) return;
   target.loading = true;
   try {
-    const { r, text } = await request(`${target.url}?offset=${target.offset}`);
+    const { r, text } = await request(`${target.url}${target.url.includes("?") ? "&" : "?"}offset=${target.offset}`);
     if (target !== logTarget) return;
     if (!r.ok) {
       let data; try { data = JSON.parse(text); } catch {}
@@ -4680,7 +4746,7 @@ function showLegend() {
     `<dt><span class="status"><span class="dot" style="background:var(--s-${chip(s)})"></span>${esc(label(s))}</span></dt>` +
     `<dd>${esc(about(`${kind}:${s}`))}</dd>`).join("")}</dl>`;
   const trains = Object.keys(HELP).filter(k => k.startsWith("train:")).map(k => k.slice(6));
-  render("legendBody", `<h3>Task statuses</h3>${list("task", [...STATUSES, "blocked", "question"], s => s)}` +
+  render("legendBody", `<h3>Task statuses</h3>${list("task", [...STATUSES, "blocked", "question", "approval"], s => s)}` +
     `<h3>Train statuses</h3>${list("train", trains, s => TRAIN_COLORS[s] || "failed")}`);
   hideTip();
   showDialog($("legendDlg"));
@@ -4691,7 +4757,7 @@ $("legendClose").onclick = () => $("legendDlg").close();
 document.addEventListener("click", (ev) => {
   // Close an open action menu when clicking elsewhere.
   document.querySelectorAll("details.menu[open]").forEach(m => { if (!m.contains(ev.target) || ev.target === m) m.open = false; }); // the menu itself: its scrim on phones
-  const el = ev.target.closest("[data-act],[data-stage],[data-facts],[data-rules],[data-new],[data-log],[data-trainlog],[data-droptrain],[data-chip],[data-showall],[data-acct],[data-install],[data-github],[data-copy],[data-epic],[data-edit],[data-remote],[data-notify],[data-landtrain],[data-bulk],[data-budget],[data-union],[data-landalways],[data-retry],[data-ctest],[data-addroute],[data-removeroute],[data-proj],[data-chat]");
+  const el = ev.target.closest("[data-act],[data-stage],[data-facts],[data-rules],[data-proc],[data-step],[data-addstep],[data-steplog],[data-new],[data-log],[data-trainlog],[data-droptrain],[data-chip],[data-showall],[data-acct],[data-install],[data-github],[data-copy],[data-epic],[data-edit],[data-remote],[data-notify],[data-landtrain],[data-bulk],[data-budget],[data-union],[data-landalways],[data-retry],[data-ctest],[data-addroute],[data-removeroute],[data-proj],[data-chat]");
   // A button whose request is under way ignores clicks.
   if (!el || el.getAttribute("aria-disabled") === "true") return;
   if (el.dataset.retry) { retrySection(el); return; }
@@ -4745,6 +4811,10 @@ document.addEventListener("click", (ev) => {
   if (el.dataset.bulk) { runBulk(el.dataset.bulk); return; }
   if (el.dataset.proj) { projectAction(el); return; }
   if (el.dataset.rules) { ruleAction(el); return; }
+  if (el.dataset.proc) { processAction(el); return; }
+  if (el.dataset.step) { selectStep(el.dataset.step); return; }
+  if (el.dataset.addstep) { addStep(el.dataset.addstep); return; }
+  if (el.dataset.steplog) { openLog(`/api/tasks/${el.dataset.id}/log?step=${encodeURIComponent(el.dataset.steplog)}`, `Task ${el.dataset.id} · ${el.dataset.steplog}`); return; }
   if (el.dataset.budget) { changeBudget(el.dataset.budget); return; }
   if (el.dataset.union) { addUnionFile(el.dataset.union); return; }
   if (el.matches("[data-addroute],[data-removeroute]")) { editRoutes(el); return; }
@@ -4756,6 +4826,7 @@ document.addEventListener("click", (ev) => {
     // The focus stays on the row when its menu closes.
     if (menu) { menu.open = false; menu.querySelector("summary").focus({ preventScroll: true }); }
     if (el.dataset.act === "answer") openAnswer(el.dataset.id);
+    else if (el.dataset.act === "approve") openApproval(el.dataset.id);
     else if (el.dataset.act === "proposal") openProposal(el.dataset.id);
     else if (el.dataset.act === "refine") refine(el.dataset.id);
     else if (el.dataset.act === "resolve") {
@@ -4858,6 +4929,289 @@ async function sendAnswer(answer) {
 $("answerForm").addEventListener("submit", (ev) => { ev.preventDefault(); sendAnswer($("answerText").value); });
 $("answerDecide").onclick = () => sendAnswer("Decide it yourself: take the option you consider best, and say in your final message which one and why.");
 $("answerClose").onclick = () => $("answerDlg").close();
+// ---------------------------------------------------------------- approving
+let approving = null;
+function openApproval(id) {
+  const t = allTasks?.find(x => x.id === id), asked = t?.recovery?.questions?.at(-1);
+  if (!asked) return;
+  const key = `${id}:${t.recovery.questions.length}`;
+  if (approving?.key !== key) $("approveText").value = "";
+  approving = { id, key, question: asked.question };
+  $("approveTask").textContent = t.title;
+  $("approveWhat").textContent = asked.question;
+  $("approveError").hidden = true;
+  showDialog($("approveDlg"));
+  $("approveWhat").scrollTop = 0;
+}
+async function decideApproval(action) {
+  const { id, question } = approving, changes = $("approveText").value.trim(), buttons = [$("approveBtn"), $("approveBack")];
+  const wrong = action === "approve" && changes ? "You wrote what to change: send it back, or clear the text to approve it."
+    : action === "send-back" && !changes ? "Say what to change." : "";
+  $("approveError").textContent = wrong; $("approveError").hidden = !wrong;
+  if (wrong) { $("approveText").focus(); return; }
+  for (const b of buttons) b.disabled = true;
+  try {
+    await api(`/api/tasks/${id}/${action}`, { method: "POST", body: JSON.stringify({ question, changes }) });
+    $("approveText").value = "";
+    $("approveDlg").close();
+    await refresh();
+  } catch (e) { $("approveError").textContent = e.message; $("approveError").hidden = false; }
+  finally { for (const b of buttons) b.disabled = false; }
+}
+$("approveForm").addEventListener("submit", (ev) => { ev.preventDefault(); decideApproval("approve"); });
+$("approveBack").onclick = () => decideApproval("send-back");
+$("approveClose").onclick = () => $("approveDlg").close();
+// ---------------------------------------------------------------- processes
+const STEP_KINDS = { plan: "Plan", work: "Work", check: "Checks", review: "Review", approval: "Your approval" };
+const STEP_STATES = { running: "running", passed: "passed", rejected: "turned it down", noted: "found something", skipped: "could not run", failed: "could not run", waiting: "waits for you" };
+const focusName = (id) => settings?.process_focuses?.find(f => f.id === id)?.label || id;
+// The steps in rows: each one below all those it comes after.
+function flowRows(steps) {
+  const depth = new Map(), byId = new Map(steps.map(s => [s.id, s]));
+  const of = (s, seen = new Set()) => {
+    if (depth.has(s.id)) return depth.get(s.id);
+    if (seen.has(s.id)) return 0;
+    seen.add(s.id);
+    const d = Math.max(-1, ...(s.after || []).map(a => byId.get(a)).filter(Boolean).map(a => of(a, seen))) + 1;
+    depth.set(s.id, d);
+    return d;
+  };
+  const rows = [];
+  for (const s of steps) (rows[of(s)] ||= []).push(s);
+  // A long row goes on below: on a phone three steps fit side by side.
+  const fit = innerWidth <= 600 ? 3 : 5;
+  return rows.filter(Boolean).flatMap(row => Array.from({ length: Math.ceil(row.length / fit) }, (_, i) => row.slice(i * fit, (i + 1) * fit)));
+}
+// `node` says how to draw a step: { state, note, attrs (makes it a button) }.
+function flowGraph(steps, name, node = () => ({}), small = true) {
+  const rows = flowRows(steps), at = new Map();
+  rows.forEach((row, y) => row.forEach((s, i) => at.set(s.id, { x: (i + .5) * 100 / row.length, y })));
+  const h = small ? 74 : 78;
+  const lines = steps.flatMap(s => (s.after || []).filter(a => at.has(a)).map(a => {
+    const from = at.get(a), to = at.get(s.id), y1 = from.y * h + h - 20, y2 = to.y * h + 8;
+    return `<path d="M${from.x} ${y1} C${from.x} ${y1 + 12} ${to.x} ${y2 - 12} ${to.x} ${y2}"/>`;
+  }));
+  const items = rows.flatMap((row, y) => row.map(s => {
+    const n = node(s), tag = n.attrs ? "button" : "div", about = s.kind === "review" ? focusName(s.focus) : STEP_KINDS[s.kind] || s.kind;
+    const inner = `<b>${esc(s.id)}</b><span class="small">${esc(n.state ? STEP_STATES[n.state] : about)}</span>`;
+    return `<li style="--row:${y};--x:${at.get(s.id).x};--in-row:${row.length}"><${tag} class="step ${esc(s.kind)}${n.state ? ` s-${n.state}` : ""}"${n.attrs ? ` type="button" ${n.attrs}` : ""}>${inner}</${tag}></li>`;
+  }));
+  const cols = Math.max(1, ...rows.map(r => r.length));
+  return `<div class="flow${small ? " small-flow" : ""}"><ol aria-label="${esc(name)}" style="--rows:${rows.length};--cols:${cols}"><svg viewBox="0 0 100 ${rows.length * h}" preserveAspectRatio="none" aria-hidden="true">${lines.join("")}</svg>${items.join("")}</ol></div>`;
+}
+const processes = () => snap.status?.processes || [];
+const processOf = (t) => t.process_used && processes().find(p => p.name === t.process_used);
+// The state of a step of a task's process; none until its turn comes.
+function stepState(t, s) {
+  const flow = t.recovery?.flow, of = flow?.steps?.[s.id];
+  if (s.kind === "work") {
+    if (flow?.head || ["completed","integrable","merged"].includes(t.status)) return "passed";
+    return t.status === "running" && !Object.values(flow?.steps || {}).some(x => x.state === "running") ? "running" : "";
+  }
+  if (!of || of.state === "running" && t.status !== "running" || of.state === "waiting" && t.waiting_kind !== "approval") return "";
+  return of.state;
+}
+function stepsNow(t) {
+  const p = t.status === "running" && processOf(t);
+  const now = p ? p.step.filter(s => stepState(t, s) === "running") : [];
+  return now.length ? `<div class="small waiting">now: ${now.map(s => esc(s.id)).join(", ")}</div>` : "";
+}
+function flowFacts(t) {
+  const p = processOf(t);
+  if (!p) return t.process_used ? `<dt>Process</dt><dd>${esc(t.process_used)} (no longer exists)</dd>` : "";
+  const known = t.recovery?.flow?.steps || {};
+  const said = p.step.filter(s => stepState(t, s) && known[s.id]).map(s => {
+    const k = known[s.id], missing = (k.judgement?.missing || []).map(m => `<br>missing: ${esc(m)}`).join("");
+    const log = s.kind !== "approval" ? ` <button type="button" class="link" data-steplog="${esc(s.id)}" data-id="${t.id}" aria-label="Log of ${esc(s.id)}">Log</button>` : "";
+    return `<li class="s-${stepState(t, s)}"><b>${esc(s.id)}</b> ${STEP_STATES[stepState(t, s)]}${k.note ? `: ${esc(k.note)}` : ""}${k.cost_usd ? ` (${money(k.cost_usd)})` : ""}${missing}${log}</li>`;
+  }).join("");
+  return `<dt>Process</dt><dd>${esc(p.name)}</dd><dd class="full" style="white-space:normal">${flowGraph(p.step, `Steps of ${p.name}`, s => ({ state: stepState(t, s) }))}${said ? `<ul class="steps">${said}</ul>` : ""}</dd>`;
+}
+function processOptions(id, value) {
+  const names = processes().map(p => p.name), all = [["", "By its labels"], ["standard", "None (standard)"], ...names.map(n => [n, n])];
+  if (value && !all.some(([v]) => v === value)) all.push([value, `${value} (no longer exists)`]);
+  $(id).innerHTML = all.map(([v, text]) => `<option value="${esc(v)}">${esc(text)}</option>`).join("");
+  $(id).value = value;
+  $(`${id}Field`).hidden = !names.length && !value;
+}
+function renderProcesses() {
+  const list = settings.values["agent.process"] || [];
+  render("procList", list.map((p, i) => `<div class="proc"><div class="proc-head"><h3>${esc(p.name)}</h3>${p.default ? `<span class="chip">default</span>` : ""}${(p.labels || []).map(l => `<span class="chip">${esc(l)}</span>`).join("")}<div class="spacer"></div><button type="button" data-proc="edit" data-id="${i}" aria-label="Edit the process ${esc(p.name)}">Edit</button></div>` +
+    (p.description ? `<div class="small">${esc(p.description)}</div>` : "") + flowGraph(p.step, `Steps of ${p.name}`) + `</div>`).join(""));
+}
+// The process in the editor: { project, list, at (its index; none for a new one), p, step, start }.
+let drawing = null;
+const copyOf = (v) => JSON.parse(JSON.stringify(v));
+async function processAction(el) {
+  const action = el.dataset.proc;
+  if (action === "remove") { removeStep(); return; }
+  if (action === "delete") { deleteProcess(); return; }
+  if (action === "template") { startProcess(copyOf(drawing.templates[el.dataset.id])); return; }
+  const name = project, at = action === "edit" ? Number(el.dataset.id) : null;
+  try {
+    // As it is now: it may have changed on another device.
+    const s = await api("/api/settings" + (name ? `?project=${encodeURIComponent(name)}` : ""));
+    const list = s.values["agent.process"] || [], was = at === null ? null : settings?.values["agent.process"]?.[at]?.name;
+    const now = at === null ? null : list.findIndex(p => p.name === was);
+    if (now === -1) throw new Error("This process no longer exists.");
+    drawing = { project: name, list, at: now, templates: s.process_templates, options: s.options, focuses: s.process_focuses };
+    $("procError").hidden = true;
+    if (now === null) renderTemplates(); else startProcess(copyOf(list[now]));
+    showDialog($("procDlg"));
+  } catch (e) { showError(e); }
+}
+function renderTemplates() {
+  $("procHeading").textContent = "New process";
+  $("procSave").hidden = true;
+  $("procFields").innerHTML = `<div>Start from one of these. You can change every step.</div>` + drawing.templates.map((p, i) =>
+    `<div class="proc"><div class="proc-head"><h3>${esc(p.name)}</h3><div class="spacer"></div><button type="button" data-proc="template" data-id="${i}" aria-label="Start from ${esc(p.name)}">Use this one</button></div><div class="small">${esc(p.description)}</div>${flowGraph(p.step, `Steps of ${p.name}`)}</div>`).join("");
+}
+function startProcess(p) {
+  if (drawing.at === null) {
+    const taken = drawing.list.map(x => x.name.toLowerCase()), base = p.name;
+    for (let n = 2; taken.includes(p.name.toLowerCase()); n++) p.name = `${base}-${n}`;
+  }
+  Object.assign(drawing, { p, step: p.step.find(s => s.kind === "work")?.id, start: drawing.at === null ? null : JSON.stringify(p) });
+  $("procHeading").textContent = drawing.at === null ? "New process" : `Process ${p.name}`;
+  $("procSave").hidden = false;
+  renderDrawing();
+  $("procForm").scrollTop = 0;
+}
+// Steps that come after `id`, directly or not.
+function stepsAfter(id) {
+  const found = new Set([id]);
+  for (let more = true; more;) {
+    more = false;
+    for (const s of drawing.p.step) if (!found.has(s.id) && (s.after || []).some(a => found.has(a))) { found.add(s.id); more = true; }
+  }
+  found.delete(id);
+  return found;
+}
+function renderDrawing() {
+  const { p, options } = drawing, s = p.step.find(x => x.id === drawing.step);
+  const input = (name, label, value, more = "") => `<label class="field">${label} <input type="text" name="${name}" value="${esc(value ?? "")}" autocomplete="off" spellcheck="false" ${more}></label>`;
+  const number = (name, label, value, max = "") => `<label class="field">${label} <input type="number" name="${name}" value="${value ?? 0}" min="0" ${max && `max="${max}"`} step="${name.endsWith("usd") ? "any" : 1}"></label>`;
+  const select = (name, label, value, all) => `<label class="field">${label} <select name="${name}">${all.map(([v, t]) => `<option value="${esc(v)}"${v === (value ?? "") ? " selected" : ""}>${esc(t)}</option>`).join("")}</select></label>`;
+  const text = (name, label, value, hint = "") => `<label class="field">${label} <textarea name="${name}" rows="3" placeholder="${esc(hint)}">${esc(value ?? "")}</textarea></label>`;
+  const check = (name, label, on) => `<label class="small"><input type="checkbox" name="${name}"${on ? " checked" : ""}> ${label}</label>`;
+  const providers = (empty) => [["", empty], ...options["agent.provider"].filter(x => x !== "custom").map(x => [x, x])];
+  const later = s ? stepsAfter(s.id) : new Set(), agent = s && ["plan", "review"].includes(s.kind);
+  const step = !s ? "" : `<fieldset id="procStep"><legend>${STEP_KINDS[s.kind]}: ${esc(s.id)}</legend>` +
+    input("s.id", "Name", s.id, `maxlength="24"`) +
+    (s.kind === "work" ? `<div class="small">The agent does the task here and the project's own checks run. Its settings are those of the process, below.</div>` : "") +
+    (s.kind === "review" ? select("s.focus", "Looks at", s.focus, drawing.focuses.map(f => [f.id, f.label])) : "") +
+    (s.kind === "check" ? text("s.commands", "Commands, one per line", (s.commands || []).join("\n"), "npm run lint") : "") +
+    (agent || s.kind === "approval" ? text("s.prompt", s.kind === "approval" ? "What to ask you" : "Instructions", s.prompt, s.kind === "approval" ? "Approve this work?" : s.focus === "custom" ? "What to look at" : "Optional") : "") +
+    (agent ? `<div class="row">${select("s.provider", "Agent", s.provider, providers("As the work"))}${input("s.model", "Model", s.model, `placeholder="mid-tier"`)}${number("s.max_budget_usd", "Budget (USD, 0 = none)", s.max_budget_usd ?? 0.3)}</div>` : "") +
+    (["review", "check"].includes(s.kind) ? check("s.blocks", "Send the work back when it fails (otherwise only note it)", s.blocks !== false) : "") +
+    `<div class="field" role="group" aria-label="Runs after"><span>Runs after</span><div class="after">${p.step.filter(x => x.id !== s.id && !later.has(x.id)).map(x =>
+      `<label class="small"><input type="checkbox" name="s.after" value="${esc(x.id)}"${(s.after || []).includes(x.id) ? " checked" : ""}> ${esc(x.id)}</label>`).join("") || `<span class="small">nothing: it starts the process</span>`}</div></div>` +
+    (s.kind === "work" ? "" : `<div><button type="button" data-proc="remove">Remove this step</button></div>`) + `</fieldset>`;
+  const add = (kind, label) => `<button type="button" data-addstep="${kind}">${label}</button>`;
+  render("procFields", `<div style="display:grid;gap:12px;grid-template-columns:minmax(0,1fr)">` +
+    flowGraph(p.step, "Steps", x => ({ attrs: `data-step="${esc(x.id)}" aria-pressed="${x.id === drawing.step}"` }), false) +
+    `<div class="add-steps" role="group" aria-label="Add a step"><span class="small">Add:</span>${add("review", "Review")}${add("check", "Checks")}${add("plan", "Plan")}${add("before", "Approve the plan")}${add("after", "Approve the work")}</div>` +
+    step + `<fieldset><legend>Settings of the process</legend>` + input("name", "Name", p.name, `maxlength="40"`) + input("description", "Description", p.description) +
+    input("labels", "Used by tasks with these labels", (p.labels || []).join(", "), `placeholder="comma separated"`) + check("default", "Use it for every other task too", p.default) +
+    `<div class="row">${select("provider", "Agent", p.provider, providers("As the project"))}${input("model", "Model", p.model, `placeholder="as the project"`)}${select("permissions", "Permissions", p.permissions, [["", "As the project"], ...options["agent.permissions"].map(x => [x, x])])}</div>` +
+    `<div class="row">${number("max_budget_usd", "Budget per task (USD, 0 = project's)", p.max_budget_usd)}${number("timeout_minutes", "Minutes per run (0 = project's)", p.timeout_minutes)}</div>` +
+    `<div class="row">${number("max_fixes", "Corrections before it fails", p.max_fixes ?? 2, 10)}${number("parallel", "Reviews at the same time", p.parallel ?? 3, 10)}${select("questions", "Its agents may ask you", p.questions == null ? "" : String(p.questions), [["", "As the project"], ["true", "Yes"], ["false", "No"]])}</div>` +
+    text("instructions", "Instructions for its agents", p.instructions, "Added to the project's instructions") +
+    (drawing.at === null ? "" : `<div><button type="button" data-proc="delete">Delete process</button></div>`) + `</fieldset></div>`);
+}
+// A field changed: `s.` ones are of the step shown. Returns whether the graph has to be drawn again.
+function readDrawing(el) {
+  const own = el.name.startsWith("s."), key = own ? el.name.slice(2) : el.name, { p } = drawing;
+  const on = own ? p.step.find(x => x.id === drawing.step) : p;
+  if (!key || !on) return false;
+  const value = el.type === "checkbox" ? el.checked : el.type === "number" ? Number(el.value) || 0 : el.value;
+  if (key === "after") { on.after = [...document.querySelectorAll('#procStep [name="s.after"]:checked')].map(x => x.value); return true; }
+  if (own && key === "id") {
+    const id = value.trim().replace(/[^A-Za-z0-9_-]+/g, "-");
+    if (!id || p.step.some(x => x !== on && x.id.toLowerCase() === id.toLowerCase())) { procError(id ? `Another step is called \u201c${id}\u201d.` : "A step needs a name."); return true; }
+    for (const x of p.step) x.after = (x.after || []).map(a => a === on.id ? id : a);
+    on.id = drawing.step = id;
+    return true;
+  }
+  if (key === "labels") on.labels = splitList(value);
+  else if (key === "commands") on.commands = cleanList(value.split("\n"));
+  else if (key === "questions") { if (value) on.questions = value === "true"; else delete on.questions; }
+  else on[key] = value;
+  return key === "focus";
+}
+function procError(message) { $("procError").textContent = message; $("procError").hidden = !message; if (message) $("procError").scrollIntoView({ block: "nearest" }); }
+function selectStep(id) {
+  drawing.step = id;
+  procError("");
+  renderDrawing();
+  document.querySelector(`#procFields [data-step="${CSS.escape(id)}"]`)?.focus({ preventScroll: true });
+}
+function addStep(what) {
+  const { p } = drawing, work = p.step.find(s => s.kind === "work"), kind = ["before", "after"].includes(what) ? "approval" : what;
+  const base = { before: "plan-ok", after: "result-ok" }[what] || what;
+  let id = base;
+  for (let n = 2; p.step.some(s => s.id === id); n++) id = `${base}-${n}`;
+  const s = { id, kind, after: [], max_budget_usd: 0.3, blocks: true };
+  if (kind === "review") s.focus = drawing.focuses.map(f => f.id).find(f => f !== "custom" && !p.step.some(x => x.focus === f)) || "acceptance";
+  const done = stepsAfter(work.id);
+  if (kind === "plan" || what === "before") {
+    // Just before the work; a plan goes before the approvals of plans.
+    const gates = kind === "plan" ? p.step.filter(x => x.kind === "approval" && !done.has(x.id)) : [];
+    const next = gates.length ? gates : [work];
+    s.after = kind === "plan" ? [] : work.after || [];
+    for (const x of next) x.after = kind === "plan" ? [...(x.after || []), id] : [id];
+  } else if (what === "after") {
+    const last = p.step.filter(x => (x === work || done.has(x.id)) && !p.step.some(y => (y.after || []).includes(x.id)));
+    s.after = last.map(x => x.id);
+  } else {
+    // Beside the other reviews; the approvals of the work wait for it too.
+    s.after = [work.id];
+    for (const x of p.step) if (x.kind === "approval" && done.has(x.id)) x.after = [...x.after.filter(a => a !== work.id), id];
+  }
+  p.step.push(s);
+  selectStep(id);
+}
+function removeStep() {
+  const { p } = drawing, gone = p.step.find(s => s.id === drawing.step);
+  if (!gone || gone.kind === "work") return;
+  p.step = p.step.filter(s => s !== gone);
+  for (const s of p.step) if ((s.after || []).includes(gone.id)) s.after = [...new Set([...s.after.filter(a => a !== gone.id), ...(gone.after || [])])];
+  selectStep(p.step.find(s => s.kind === "work").id);
+}
+async function storeProcesses(list, done) {
+  const { project: name } = drawing;
+  $("procSave").disabled = true;
+  try {
+    const saved = await postSettings(name ? `?project=${encodeURIComponent(name)}` : "", { "agent.process": list });
+    if (!saved) return;
+    drawing = null;
+    $("procDlg").close();
+    showSuccess(done);
+    // The rest of the settings form may have changes that are not saved yet.
+    if (settings?.project === name) { settings.values["agent.process"] = saved.values["agent.process"]; renderProcesses(); }
+    refresh();
+  } catch (e) { procError(e.message.replace(/^.*\[\[agent\.process\]\]: /s, "")); }
+  finally { $("procSave").disabled = false; }
+}
+function saveProcess() {
+  const { p, list, at } = drawing;
+  const rest = p.default ? list.map(x => ({ ...x, default: false })) : list;
+  storeProcesses(at === null ? [...rest, p] : rest.map((x, i) => i === at ? p : x), `Process ${p.name} saved.`);
+}
+function deleteProcess() {
+  const { list, at } = drawing, name = list[at].name;
+  if (confirm(`Delete the process ${name}? Tasks set to it do not run until you choose another for them.`)) storeProcesses(list.filter((_, i) => i !== at), `Process ${name} deleted.`);
+}
+function closeProcess() {
+  if (drawing?.p && JSON.stringify(drawing.p) !== drawing.start && !confirm("Discard your changes to this process?")) return;
+  drawing = null;
+  $("procDlg").close();
+}
+$("procForm").addEventListener("submit", (ev) => { ev.preventDefault(); if (drawing?.p) { procError(""); saveProcess(); } });
+$("procForm").addEventListener("input", (ev) => { if (drawing?.p && ev.target.name !== "s.id" && ev.target.type !== "checkbox" && ev.target.tagName !== "SELECT") readDrawing(ev.target); });
+$("procForm").addEventListener("change", (ev) => { if (!drawing?.p || !ev.target.name) return; procError(""); if (readDrawing(ev.target)) renderDrawing(); });
+$("procClose").onclick = closeProcess;
+$("procDlg").addEventListener("cancel", (ev) => { ev.preventDefault(); closeProcess(); });
 // ---------------------------------------------------------------- the improved text of a task
 let reviewing = null;
 function openProposal(id) {
@@ -4897,7 +5251,8 @@ $("refineForm").addEventListener("submit", (ev) => { ev.preventDefault(); decide
 $("refineDrop").onclick = () => decideProposal(false);
 $("refineClose").onclick = () => $("refineDlg").close();
 $("improve").onchange = () => { $("ready").disabled = $("improve").checked; $("improveNote").hidden = !$("improve").checked; };
-function openNew() { newError(""); showDialog($("newDlg")); $("title").focus(); }
+function openNew() {
+  processOptions("process", $("process").value); newError(""); showDialog($("newDlg")); $("title").focus(); }
 function newError(message) { $("newError").textContent = message; $("newError").hidden = !message; }
 $("newBtn").onclick = openNew;
 $("newClose").onclick = () => $("newDlg").close(); // what was typed stays for the next time
@@ -4970,14 +5325,14 @@ function showDialog(dialog) {
   backDialog = dialog;
   try { history.pushState(null, "", location.href); } catch { backDialog = null; }
 }
-for (const id of ["logDlg", "editDlg", "newDlg", "legendDlg", "answerDlg", "refineDlg", "rulesDlg"]) $(id).addEventListener("close", () => {
+for (const id of ["logDlg", "editDlg", "newDlg", "legendDlg", "answerDlg", "approveDlg", "refineDlg", "rulesDlg", "procDlg"]) $(id).addEventListener("close", () => {
   if (backDialog === $(id)) { backDialog = null; history.back(); }
 });
 window.addEventListener("popstate", () => {
   const dialog = backDialog;
   if (!dialog) return;
   backDialog = null;
-  if (dialog.id === "editDlg") closeEdit(); else dialog.close();
+  if (dialog.id === "editDlg") closeEdit(); else if (dialog.id === "procDlg") closeProcess(); else dialog.close();
   // Its unsaved changes were kept.
   if (dialog.open) { backDialog = dialog; history.pushState(null, "", location.href); }
 });
@@ -5091,13 +5446,14 @@ $("newTask").addEventListener("submit", async (ev) => {
     const labels = $("labels").value.split(",").map(s => s.trim()).filter(Boolean);
     if (labels.length) body.labels = labels;
     if ($("parent").value) body.parent_id = $("parent").value;
+    if ($("process").value) body.process = $("process").value;
     if ($("execution").value) body.execution = $("execution").value;
     const dependsOn = $("dependsOn").value.split(/[\s,]+/).filter(Boolean);
     if (dependsOn.length) body.depends_on = dependsOn;
     const added = await api("/api/tasks", { method: "POST", body: JSON.stringify(body) });
     if ($("improve").checked) refine(added.id);
     showSuccess($("improve").checked ? `Task ${added.id} added to the backlog. Its improved text will show on it.` : `Task ${added.id} added.`);
-    for (const id of ["title", "desc", "priority", "model", "budget", "labels", "parent", "execution", "dependsOn"]) $(id).value = "";
+    for (const id of ["title", "desc", "priority", "model", "budget", "labels", "parent", "process", "execution", "dependsOn"]) $(id).value = "";
     $("newDlg").close();
     refresh();
   } catch (e) { newError(e.message); }

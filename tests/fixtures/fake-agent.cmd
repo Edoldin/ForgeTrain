@@ -6,6 +6,7 @@ set "T=%FORGETRAIN_TASK_TITLE%"
 findstr /c:"You are a classification step" prompt-received.txt >NUL && goto classify
 findstr /c:"You are reviewing a failed ForgeTrain task" prompt-received.txt >NUL && goto review
 findstr /c:"You are judging the finished work" prompt-received.txt >NUL && goto judge
+findstr /c:"You are planning a ForgeTrain task" prompt-received.txt >NUL && goto plan
 findstr /c:"You are improving the text of a ForgeTrain task" prompt-received.txt >NUL && goto refine
 findstr /c:"You are repairing an integration failure" prompt-received.txt >NUL && goto integration
 findstr /c:"You are fixing a failed ForgeTrain task" prompt-received.txt >NUL && goto fix
@@ -34,6 +35,15 @@ echo model=%FORGETRAIN_MODEL% budget=%FORGETRAIN_BUDGET_USD% account=%FORGETRAIN
 if exist prompt-received.txt del prompt-received.txt
 echo fake agent done: %T%
 echo {"type":"result","total_cost_usd":0.25,"is_error":false,"result":"fake done","usage":{"input_tokens":100,"output_tokens":20}}
+exit /b 0
+:plan
+set "P=# Fake plan\n1. Edit README.md"
+findstr /c:"PLAN-REMARK" prompt-received.txt >NUL && set "P=# Second plan\n1. Edit docs.md"
+type prompt-received.txt
+del prompt-received.txt
+echo.
+echo model=%FORGETRAIN_MODEL% budget=%FORGETRAIN_BUDGET_USD%
+echo {"type":"result","total_cost_usd":0.25,"is_error":false,"result":"%P%"}
 exit /b 0
 :judge
 rem A JUDGE-LACKS task falls short until a targeted fix adds fix.txt, a JUDGE-NEVER one always, and

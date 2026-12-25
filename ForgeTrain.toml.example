@@ -90,6 +90,18 @@ auto_floor_pct = 5
 # attempts = ["repair", "port"]
 # model = "sonnet"
 #   model by kind of run: first | warm_fix | repair | port | redo (labels optional; no budget here)
+# [[agent.process]]
+# name = "careful"
+# labels = ["risky"]
+# [[agent.process.step]]
+# id = "work"
+# kind = "work"
+# [[agent.process.step]]
+# id = "security"
+# kind = "review"
+# focus = "security"
+# after = ["work"]
+#   how such tasks get done, as a graph of steps with its own settings; easier to draw in the dashboard
 
 [validation]
 commands = ["cargo test"]

@@ -28,6 +28,10 @@ configuration keys but existing `ForgeTrain.toml` files keep working.
 - **Improve a request first**: a read-only agent proposes a clearer text for a task, with acceptance criteria that can be
   checked and what it assumed. You edit, use or discard it (*Improve* and *Improve it first* in the dashboard,
   `forgetrain task refine`).
+- **Processes** (`[[agent.process]]`): draw how a task gets done as a graph of steps (plan, work, checks, reviews that
+  run at the same time, your approval), each process with its own agent, model, budget, permissions and instructions.
+  What the reviews find goes back to the agent in one go. Tasks choose one by name, by label or by default; without
+  processes nothing changes. *Settings > Processes* in the dashboard, `forgetrain processes`.
 - Tasks that need attention are listed first by default. Stopping a running agent asks first, and landing names
   the tasks it lands.
 - Fixed: the *Add task* row covered the title while typing on a phone, and the chat had almost no room in

@@ -928,6 +928,8 @@ pub struct PromptContext<'a> {
     pub retriage: bool,
     /// Finished work of this task to re-apply instead of doing it again, see [`crate::review::port_notes`].
     pub port: Option<&'a str>,
+    /// The plan made by earlier steps of the task's process (may be empty).
+    pub plan: &'a str,
 }
 
 fn bullet_list(cmds: &[String]) -> String {
@@ -996,6 +998,13 @@ pub fn prompt(task: &Task, ctx: &PromptContext) -> String {
 
     if !ctx.extra.trim().is_empty() {
         p.push_str(&format!("\nProject instructions:\n{}\n", ctx.extra.trim()));
+    }
+    if !ctx.plan.is_empty() {
+        p.push_str(&format!(
+            "\nThe plan for this task, made beforehand. Follow it unless the code proves it wrong, and then say so in \
+             your final message:\n{}\n",
+            ctx.plan
+        ));
     }
     p.push_str(&answers(task));
     if let Some(err) = task.previous_failure().filter(|_| task.attempts > 1) {
@@ -1104,7 +1113,7 @@ pub fn answers(task: &Task) -> String {
         .recovery
         .questions
         .iter()
-        .filter(|q| !q.answer.is_empty())
+        .filter(|q| !q.answer.is_empty() && q.step.is_empty())
         .map(|q| format!("Question: {}\nAnswer: {}\n", q.question, q.answer))
         .collect();
     if answered.is_empty() {
@@ -1418,6 +1427,7 @@ mod tests {
 
     fn task() -> Task {
         Task {
+            process: None,
             repair: None,
             repairs: 0,
             recovery: Default::default(),
@@ -1652,6 +1662,7 @@ mod tests {
         let p = prompt(
             &task(),
             &PromptContext {
+                plan: "",
                 provider: "claude",
                 port: None,
                 target: "main",
@@ -1671,6 +1682,7 @@ mod tests {
         let same = prompt(
             &task(),
             &PromptContext {
+                plan: "",
                 provider: "claude",
                 port: None,
                 target: "main",
@@ -1693,6 +1705,7 @@ mod tests {
     fn prompts_ask_only_for_reading_and_checks_that_are_needed() {
         let checks = vec!["cargo check".to_string()];
         let ctx = |provider: &'static str, port| PromptContext {
+            plan: "",
             provider,
             port,
             target: "main",

@@ -5288,3 +5288,153 @@ fn an_answer_does_not_go_to_a_later_question() {
     assert!(code >= 400 && body.contains("asked something else"), "{code} {body}");
     assert_eq!(answer(&asked).0, 200);
 }
+
+/// A repo whose tasks follow this process (its `[[agent.process]]` body, name "p", the default one).
+fn flow_repo(checks: &str, process: &str) -> Repo {
+    let r = setup(1, "");
+    write_config(
+        &r.root,
+        1,
+        &format!("commands = [{checks}]\njudge = \"off\""),
+        &format!("[[agent.process]]\nname = \"p\"\ndefault = true\n{process}"),
+    );
+    r
+}
+
+fn step(id: &str, kind: &str, after: &str, more: &str) -> String {
+    let after = after.split_whitespace().map(|a| format!("{a:?}")).collect::<Vec<_>>().join(", ");
+    format!("[[agent.process.step]]\nid = {id:?}\nkind = {kind:?}\nafter = [{after}]\n{more}\n")
+}
+
+#[test]
+fn a_process_reviews_in_parallel_and_sends_back_everything_at_once() {
+    let review = |id: &str, focus: &str| step(id, "review", "work", &format!("focus = {focus:?}"));
+    let steps = [step("work", "work", "", ""), review("task", "acceptance"), review("safe", "security")].concat();
+    let r = flow_repo("", &steps);
+    let id = add(&r.root, "JUDGE-TOGETHER");
+    ft_ok(&r.root, &["run"]);
+    assert_eq!(status_of(&r.root, &id), "completed");
+    let log = std::fs::read_to_string(r.root.join(format!(".forgetrain/logs/{id}.log"))).unwrap();
+    let first_end = log.find("--- step_passed").unwrap();
+    for s in ["task", "safe"] {
+        assert!(log.find(&format!("--- step {s} (review) started")).unwrap() < first_end, "{log}");
+    }
+    assert!(prompt_of(&r.root, &format!("{id}.step-safe")).contains("Look only at this: security"));
+    let t = task_of(&r.root, &id);
+    assert_eq!((&t["process_used"], &t["cost_usd"]), (&"p".into(), &0.75.into()));
+    assert_eq!(t["recovery"]["flow"]["steps"]["safe"]["state"], "passed");
+
+    let id = add(&r.root, "JUDGE-LACKS");
+    ft_ok(&r.root, &["run"]);
+    assert_eq!(status_of(&r.root, &id), "ready", "a fix is queued");
+    ft_ok(&r.root, &["run"]);
+    assert_eq!(status_of(&r.root, &id), "completed");
+    let fix = prompt_of(&r.root, &format!("{id}.fix"));
+    assert!(fix.contains("From \"task\"") && fix.contains("From \"safe\"") && fix.contains("JUDGE-NOTES"), "{fix}");
+
+    // It gives up after its two fixes; the user may still take the work.
+    let id = add(&r.root, "JUDGE-NEVER");
+    for expected in ["ready", "ready", "failed"] {
+        let _ = ft(&r.root, &["run"]);
+        assert_eq!(status_of(&r.root, &id), expected);
+    }
+    let error = task_of(&r.root, &id)["last_error"].as_str().unwrap().to_string();
+    assert!(error.starts_with("the work was turned down: task: the --json flag | safe:"), "{error}");
+    ft_ok(&r.root, &["task", "reintegrate", &id]);
+    assert_eq!(status_of(&r.root, &id), "completed");
+
+    // Another task can do without the process.
+    let out = ft_ok(&r.root, &["task", "add", "JUDGE-NEVER", "--process", "standard"]);
+    let id = out.split_whitespace().nth(2).unwrap().to_string();
+    ft_ok(&r.root, &["run"]);
+    assert_eq!(status_of(&r.root, &id), "completed");
+    assert!(!ft(&r.root, &["task", "add", "x", "--process", "nope"]).status.success());
+}
+
+#[test]
+fn a_process_waits_for_the_user_to_approve_the_plan_and_the_work() {
+    let steps = [
+        step("plan", "plan", "", ""),
+        step("ok", "approval", "plan", ""),
+        step("work", "work", "ok", ""),
+        step("task", "review", "work", "focus = \"acceptance\""),
+        step("done", "approval", "task", ""),
+    ]
+    .concat();
+    let r = flow_repo("", &steps);
+    let id = add(&r.root, "JUDGE-OK fine");
+    ft_ok(&r.root, &["run"]);
+    let asks = |t: &Value| t["recovery"]["questions"].as_array().unwrap().last().unwrap()["question"].to_string();
+    let t = task_of(&r.root, &id);
+    assert_eq!((&t["status"], &t["waiting_kind"], &t["attempts"]), (&"ready".into(), &"approval".into(), &0.into()));
+    assert!(asks(&t).contains("Fake plan"), "{t}");
+    // Text is no approval, and nothing goes on without one.
+    assert!(!ft(&r.root, &["task", "answer", &id, "yes"]).status.success());
+    ft_ok(&r.root, &["run"]);
+    assert_eq!(field(&r.root, &id, "cost_usd"), 0.25);
+
+    ft_ok(&r.root, &["task", "send-back", &id, "PLAN-REMARK: the docs"]);
+    ft_ok(&r.root, &["run"]);
+    assert!(asks(&task_of(&r.root, &id)).contains("Second plan"));
+    ft_ok(&r.root, &["task", "approve", &id]);
+    ft_ok(&r.root, &["run"]);
+    assert!(prompt_of(&r.root, &id).contains("# Second plan"));
+    let t = task_of(&r.root, &id);
+    assert_eq!((&t["waiting_kind"], &t["cost_usd"]), (&"approval".into(), &1.0.into()));
+    assert!(asks(&t).contains(&format!("task-{id}.txt")) && asks(&t).contains("task: all there"), "{t}");
+
+    ft_ok(&r.root, &["task", "send-back", &id, "USER-WANTS a title"]);
+    ft_ok(&r.root, &["run"]);
+    assert_eq!(status_of(&r.root, &id), "ready");
+    ft_ok(&r.root, &["run"]);
+    assert!(prompt_of(&r.root, &format!("{id}.fix")).contains("USER-WANTS a title"));
+    let before = field(&r.root, &id, "cost_usd");
+    ft_ok(&r.root, &["task", "approve", &id]);
+    ft_ok(&r.root, &["run"]);
+    assert_eq!(status_of(&r.root, &id), "completed");
+    assert_eq!(field(&r.root, &id, "cost_usd"), before, "an approval runs nothing again");
+    assert!(!ft(&r.root, &["task", "approve", &id]).status.success());
+    assert!(ft_ok(&r.root, &["train"]).contains("1 accepted"));
+}
+
+#[test]
+fn a_process_has_checks_of_its_own_and_steps_that_only_report() {
+    let steps = [
+        step("work", "work", "", ""),
+        step("fixed", "check", "work", "commands = [\"git cat-file -e HEAD:fix.txt\"]"),
+        step("note", "review", "work", "focus = \"quality\"\nblocks = false"),
+        step("last", "check", "fixed note", "commands = [\"git --version\"]"),
+    ]
+    .concat();
+    let r = flow_repo("", &steps);
+    let id = add(&r.root, "JUDGE-NEVER");
+    ft_ok(&r.root, &["run"]);
+    assert_eq!(status_of(&r.root, &id), "ready");
+    ft_ok(&r.root, &["run"]);
+    assert_eq!(status_of(&r.root, &id), "completed");
+    let t = task_of(&r.root, &id);
+    let steps = &t["recovery"]["flow"]["steps"];
+    assert_eq!((&steps["fixed"]["state"], &steps["last"]["state"]), (&"passed".into(), &"passed".into()));
+    assert_eq!(steps["note"]["state"], "noted");
+    assert_eq!(events_of(&r.root, &id, "step_rejected").len(), 1);
+}
+
+#[test]
+fn a_review_that_cannot_run_holds_the_work_and_a_retry_only_runs_what_is_left() {
+    let steps = [
+        step("work", "work", "", ""),
+        step("ok", "check", "work", "commands = [\"git --version\"]"),
+        step("task", "review", "ok", "focus = \"acceptance\""),
+    ]
+    .concat();
+    let r = flow_repo("", &steps);
+    let id = add(&r.root, "JUDGE-MUTE");
+    let _ = ft(&r.root, &["run"]);
+    let t = task_of(&r.root, &id);
+    assert_eq!(t["status"], "failed");
+    assert!(t["last_error"].as_str().unwrap().starts_with("step 'task' could not run"), "{t}");
+    ft_ok(&r.root, &["task", "retry", &id]);
+    let _ = ft(&r.root, &["run"]);
+    assert_eq!(field(&r.root, &id, "cost_usd"), 0.75, "the work is not done again");
+    assert_eq!(events_of(&r.root, &id, "step_passed").len(), 1, "nor the check");
+}
