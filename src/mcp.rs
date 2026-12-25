@@ -50,7 +50,7 @@ fn tools() -> Value {
         },
         {
             "name": "forgetrain_task_action",
-            "description": "Change a task: ready (queue it), backlog, retry (smart, the default: re-validates without an agent, keeps the branch or starts fresh, whichever fits the failure; the answer says what it chose), retry-keep-branch (the agent continues from its previous work), retry-fresh (discard branch), retry-dependency (retry the failed dependencies that block this task), answer (what its agent asked the user, shown as waiting_kind \"question\": only with what the user decided), budget (set max_budget_usd), reintegrate (no agent: rebase a branch that failed for an external reason, such as a merge conflict, and mark it checked), cancel (also: Close a failed task), resolve (Close as not needed, e.g. already solved; optional reason), execution-local / execution-cloud / execution-auto (Runs on), edit (change title, description and/or complexity of a backlog, ready, running, failed or cancelled task; on a running task it applies to the next attempt).",
+            "description": "Change a task: ready (queue it), backlog, retry (smart, the default: re-validates without an agent, keeps the branch or starts fresh, whichever fits the failure; the answer says what it chose), retry-keep-branch (the agent continues from its previous work), retry-fresh (discard branch), retry-dependency (retry the failed dependencies that block this task), answer (what its agent asked the user, shown as waiting_kind \"question\": only with what the user decided), refine (for a vague backlog, ready or failed task: a read-only agent proposes a clearer text with acceptance criteria; returns it when done, may take minutes), refine-accept (use the proposed text, or your title and/or description instead) / refine-discard: only as the user decides, budget (set max_budget_usd), reintegrate (no agent: rebase a branch that failed for an external reason, such as a merge conflict, and mark it checked), cancel (also: Close a failed task), resolve (Close as not needed, e.g. already solved; optional reason), execution-local / execution-cloud / execution-auto (Runs on), edit (change title, description and/or complexity of a backlog, ready, running, failed or cancelled task; on a running task it applies to the next attempt).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -59,8 +59,9 @@ fn tools() -> Value {
                     "answer": { "type": "string", "description": "For answer: the user's answer" },
                     "reason": { "type": "string", "description": "For resolve (Close as not needed): why no change is needed" },
                     "max_budget_usd": { "type": "number", "description": "For budget: the task's spending limit over all attempts (0 clears it)" },
-                    "title": { "type": "string", "description": "For edit: the new title" },
-                    "description": { "type": "string", "description": "For edit: the new description, replacing the whole old one" },
+                    "title": { "type": "string", "description": "For edit: the new title. For refine-accept: used instead of the proposed one" },
+                    "description": { "type": "string", "description": "For edit: the new description, replacing the whole old one. For refine-accept: used instead of the proposed one" },
+                    "replace": { "type": "boolean", "description": "For refine-accept: also if the task was edited after the text was proposed, which that edit loses" },
                     "complexity": { "type": "string", "enum": ["simple", "standard", "hard", "auto"], "description": "For edit: how complex the task is, which agent.model = \"auto\" chooses the model from (auto: estimate it again)" }
                 },
                 "required": ["id", "action"]
@@ -282,6 +283,10 @@ fn call(engine: &Engine, name: &str, args: &Value) -> Result<String> {
             let id = s("id").ok_or_else(|| anyhow!("id is required"))?;
             let action = s("action").ok_or_else(|| anyhow!("action is required"))?;
             let (t, chosen) = server::task_action(engine, &id, &action, args)?;
+            if let (true, Some(p)) = (action == "refine", &t.recovery.proposal) {
+                let next = "The user decides on it: refine-accept, refine-discard. A queued task waits for that.";
+                return Ok(format!("Proposed text for task {}:\n\n{}\n\n{next}", t.id, p.text()));
+            }
             if action != "edit" {
                 let chosen = chosen.map(|c| format!("chosen: {c}\n")).unwrap_or_default();
                 return Ok(format!("{chosen}Task {} is now {}", t.id, t.status));

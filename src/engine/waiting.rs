@@ -13,7 +13,7 @@ use std::collections::{HashMap, HashSet};
 /// Why a backlog or ready task does not run now.
 #[derive(Debug, Clone, Serialize)]
 pub struct Waiting {
-    /// question | blocked | splitting | epic | dependency | overlap | unlanded | budget | accounts | slot
+    /// question | proposal | blocked | splitting | improving | epic | dependency | overlap | unlanded | budget | accounts | slot
     pub kind: &'static str,
     pub reason: String,
     /// When a pause is expected to end (RFC 3339), if known.
@@ -145,6 +145,10 @@ impl Engine {
                 }
                 continue;
             }
+            if self.store.is_refining(&t.id) {
+                found.insert(t.id.clone(), Waiting::new("improving", "an agent is improving its text".into()));
+                continue;
+            }
             if self.store.is_splitting(&t.id) {
                 found.insert(t.id.clone(), Waiting::new("splitting", "being split into subtasks".into()));
                 continue;
@@ -152,6 +156,11 @@ impl Engine {
             if let Some(q) = t.recovery.open_question() {
                 let why = format!("waiting for your answer: {}", q.question);
                 found.insert(t.id.clone(), Waiting::new("question", why));
+                continue;
+            }
+            if ready && t.open_proposal().is_some() {
+                let why = "waiting for you to accept or discard its improved text".to_string();
+                found.insert(t.id.clone(), Waiting::new("proposal", why));
                 continue;
             }
             let mut roots = vec![];
@@ -231,6 +240,10 @@ impl Engine {
                 }
                 if let Some(advice) = advice {
                     v["retry"] = json!(advice);
+                }
+                // Failed tasks can be improved too, and do not wait for anything.
+                if crate::refine::STATUSES.contains(&t.status.as_str()) && self.store.is_refining(&t.id) {
+                    v["improving"] = json!(true);
                 }
                 if let Some(w) = waiting.remove(&t.id) {
                     v["waiting_reason"] = json!(w.reason);

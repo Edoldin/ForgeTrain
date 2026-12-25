@@ -198,6 +198,12 @@ pub struct SplitJob {
     _lock: File,
 }
 
+/// A task about to have its text improved, locked like one being split.
+pub struct RefineJob {
+    pub task: Task,
+    _locks: [File; 2],
+}
+
 /// What splitting a task produced.
 pub struct SplitOutcome {
     pub created: Vec<Task>,
@@ -2769,9 +2775,9 @@ impl Engine {
         Ok(decision)
     }
 
-    /// Ask a read-only agent something about `task`, in a throwaway worktree of commit `at`: a "review"
-    /// or a "judge". Its output goes to a log of its own (`<what>-<id>`), apart from the task's.
-    /// It may propose a rule for future agents along with its answer.
+    /// Ask a read-only agent something about `task`, in a throwaway worktree of commit `at`: a "review",
+    /// a "judge" or a "refine". Its output goes to a log of its own (`<what>-<id>`), apart from the
+    /// task's. The first two may propose a rule for future agents along with their answer.
     fn ask(&self, task: &Task, what: &str, at: &str, prompt: &str, limits: agent::RunLimits) -> Result<String> {
         let id = &task.id;
         let ws = self.cfg.work_root(&self.root).join(format!("{what}-{id}"));
@@ -2781,17 +2787,23 @@ impl Engine {
             gitops::add_detached_worktree(&self.root, &ws, at).with_context(|| format!("creating {what} worktree"))?;
         }
         let log = self.log_path(&format!("{what}-{id}"));
-        let learn = self.cfg.agent.learn_rules;
+        let learn = self.cfg.agent.learn_rules && what != "refine";
         let prompt = &if learn { format!("{prompt}{}", self.store.rules_hint()?) } else { prompt.to_string() };
         let result = (|| {
             let prompt_file = state_dir(&self.root).join("logs").join(format!("{id}.{what}.prompt.md"));
-            std::fs::write(&prompt_file, prompt)?;
             procs::log_line(&log, &format!("\n=== forgetrain: {what} started {} ===", crate::store::now()));
+            // After the first log line, which creates the folder.
+            std::fs::write(&prompt_file, prompt)?;
             if what == "review" {
                 self.store.update_recovery(id, |r| r.reviews += 1)?;
             }
             let cfg = agent::read_only(&self.cfg.agent);
-            let stop = || self.stopping() || self.store.cancel_requested(id);
+            // Nothing runs while a task is improved: closing it changes its status at once.
+            let closed = || {
+                what == "refine"
+                    && self.store.task(id).is_ok_and(|t| !crate::refine::STATUSES.contains(&t.status.as_str()))
+            };
+            let stop = || self.stopping() || self.store.cancel_requested(id) || closed();
             let run = match self.run_agent(&cfg, task, &ws, prompt, &prompt_file, &log, limits, None, &stop)? {
                 AgentRun::Deferred(why) | AgentRun::LimitHit(why) => bail!("{why}"),
                 AgentRun::Ran(run) => run,
@@ -2905,8 +2917,15 @@ impl Engine {
         let id = self.store.task(id)?.id;
         let lock = self.store.split_lock(&id)?;
         let task = self.store.task(&id)?;
-        if !matches!(task.status.as_str(), "backlog" | "ready" | "failed") {
-            bail!("only backlog, ready or failed tasks can be split (task {id} is {})", task.status);
+        self.check_triage(&task, "split")?;
+        Ok(SplitJob { task, _lock: lock })
+    }
+
+    /// Whether a read-only agent may work on the text of `task` now: `done` to it.
+    fn check_triage(&self, task: &Task, done: &str) -> Result<()> {
+        let id = &task.id;
+        if !crate::refine::STATUSES.contains(&task.status.as_str()) {
+            bail!("only backlog, ready or failed tasks can be {done} (task {id} is {})", task.status);
         }
         if task.progress.is_some() {
             bail!("task {id} already has subtasks");
@@ -2914,7 +2933,7 @@ impl Engine {
         if let Some(why) = self.daily_budget_reached()? {
             bail!("{why}");
         }
-        if let (_, Some(total)) = self.limits_for(&task)
+        if let (_, Some(total)) = self.limits_for(task)
             && task.cost_usd >= total
         {
             bail!(
@@ -2923,7 +2942,7 @@ impl Engine {
                 usd(total)
             );
         }
-        Ok(SplitJob { task, _lock: lock })
+        Ok(())
     }
 
     /// Run a split in a fresh worktree of the integration tip. Whatever the agent changes there is
@@ -3054,6 +3073,67 @@ impl Engine {
         std::thread::spawn(move || {
             if let Err(e) = me.split_run(job, ready) {
                 eprintln!("[forgetrain] split of task {id}: {e:#}");
+            }
+            me.active.lock().unwrap().remove(&id);
+            finished();
+        });
+    }
+
+    // ---------------------------------------------------------------- improving a task's text
+
+    /// Have a read-only agent propose a better text for a task; the user decides on it.
+    pub fn refine(&self, id: &str) -> Result<Task> {
+        self.refine_run(self.refine_begin(id)?)
+    }
+
+    /// Check that a task can be improved now and lock it.
+    pub fn refine_begin(&self, id: &str) -> Result<RefineJob> {
+        let id = self.store.task(id)?.id;
+        let locks = self.store.refine_lock(&id)?;
+        let task = self.store.task(&id)?;
+        self.check_triage(&task, "improved")?;
+        Ok(RefineJob { task, _locks: locks })
+    }
+
+    /// A failure leaves the task as it was, with the reason in its history.
+    pub fn refine_run(&self, job: RefineJob) -> Result<Task> {
+        let task = &job.task;
+        let id = &task.id;
+        self.store.update_recovery(id, |r| r.refine_error = None)?;
+        let propose = || -> Result<()> {
+            let limits = self.mid_limits(task, self.cfg.integration.review_budget_usd)?;
+            let tip = {
+                let _g = self.git_lock.lock().unwrap();
+                self.integration_tip()?.0
+            };
+            let prompt = crate::refine::prompt(task, &self.cfg.agent.provider, &self.prompt_extra());
+            let said = self.ask(task, "refine", &tip, &prompt, limits)?;
+            let proposal = crate::refine::parse(&said, task)?;
+            // The user closed the task meanwhile.
+            if !crate::refine::STATUSES.contains(&self.store.task(id)?.status.as_str()) {
+                bail!("the task was closed meanwhile");
+            }
+            let title = proposal.title.clone();
+            self.store.update_recovery(id, |r| r.proposal = Some(proposal))?;
+            self.store.event(Some(id), None, "improve_proposed", &title)
+        };
+        if let Err(e) = propose() {
+            let why = format!("{e:#}");
+            self.store.event(Some(id), None, "improve_failed", &why)?;
+            self.store.update_recovery(id, |r| r.refine_error = Some(why))?;
+            return Err(e);
+        }
+        self.store.task(id)
+    }
+
+    /// Server: improve a task's text in the background, using one of the parallel slots.
+    pub fn spawn_refine(self: &Arc<Self>, job: RefineJob, finished: impl FnOnce() + Send + 'static) {
+        let me = Arc::clone(self);
+        let id = job.task.id.clone();
+        self.active.lock().unwrap().insert(id.clone());
+        std::thread::spawn(move || {
+            if let Err(e) = me.refine_run(job) {
+                eprintln!("[forgetrain] improving task {id}: {e:#}");
             }
             me.active.lock().unwrap().remove(&id);
             finished();

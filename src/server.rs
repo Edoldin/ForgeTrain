@@ -588,13 +588,20 @@ pub fn task_action(e: &Engine, id: &str, action: &str, args: &Value) -> Result<(
             Some(answer) => e.store.answer(id, answer),
             None => bail!("pass answer: what to tell the agent"),
         },
+        // The server runs it in the background instead (see `refine_task`).
+        "refine" => e.refine(id),
+        "refine-accept" => {
+            let replace = args.get("replace").and_then(Value::as_bool).unwrap_or(false);
+            e.store.accept_proposal(id, text("title")?, text("description")?, replace)
+        }
+        "refine-discard" => e.store.discard_proposal(id),
         "resolve" => e.resolve(id, args.get("reason").and_then(Value::as_str)),
         "execution-local" | "execution-cloud" | "execution-auto" => {
             crate::cli::set_execution(&e.store, id, action.trim_start_matches("execution-"))
         }
         other => bail!(
             "unknown action '{other}' (ready, backlog, retry, retry-keep-branch, retry-fresh, retry-dependency, \
-             answer, reintegrate, cancel, resolve, edit, budget, execution-local, execution-cloud, execution-auto)"
+             answer, refine, refine-accept, refine-discard, reintegrate, cancel, resolve, edit, budget, execution-local, execution-cloud, execution-auto)"
         ),
     };
     Ok((task?, None))
@@ -608,6 +615,18 @@ async fn split_task(Extension(st): Extension<Arc<Project>>, UrlPath(id): UrlPath
     let task = json!(job.task);
     let wake = st.wake.clone();
     st.engine.spawn_split(job, ready, move || {
+        let _ = wake.send(());
+    });
+    Ok(Json(task))
+}
+
+/// Start improving a task's text in the background; the proposal is kept with the task.
+async fn refine_task(Extension(st): Extension<Arc<Project>>, UrlPath(id): UrlPath<String>) -> ApiResult {
+    let e = Arc::clone(&st.engine);
+    let job = blocking(move || e.refine_begin(&id)).await?;
+    let task = json!(job.task);
+    let wake = st.wake.clone();
+    st.engine.spawn_refine(job, move || {
         let _ = wake.send(());
     });
     Ok(Json(task))
@@ -1411,6 +1430,7 @@ fn router(hub: Arc<Hub>) -> Router {
         .route("/api/tasks/{id}", get(show_task))
         .route("/api/tasks/{id}/log", get(task_log))
         .route("/api/tasks/{id}/split", post(split_task))
+        .route("/api/tasks/{id}/refine", post(refine_task))
         .route("/api/tasks/{id}/{action}", post(act))
         .route("/api/trains", get(list_trains).post(start_train))
         .route(

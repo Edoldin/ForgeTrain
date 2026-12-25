@@ -106,7 +106,8 @@ browser's *Add to Home Screen* opens it like an app (it may ask for the token on
 **Why isn't it running?** The dashboard row, `task list`, `task show` and the MCP tools say it for every
 task: a dependency that is not done, or failed (the task shows as **blocked**, with *Retry dependency*), an
 overlapping task, a pause with the time it ends (daily budget, all accounts out of usage, too much work
-waiting to land), no free agent slot, or being split. `status` prints those pauses as `PAUSED:` lines.
+waiting to land), no free agent slot, being split or
+improved, or [your decision](#improving-a-request-first) on its improved text. `status` prints those pauses as `PAUSED:` lines.
 
 A failed task shows what kind of failure it was (agent error, task check, broke the train checks, fails
 only combined with other work, merge conflict, budget, timeout or usage limit), the cause in one line, the
@@ -190,7 +191,7 @@ ForgeTrain can tell your phone when something needs you, through the free [ntfy]
 You choose what is notified: [questions from an agent](#questions-from-the-agent), failures (a task, or a train that cannot land), work that the
 [judge](#judging-finished-work) finds lacking, work ready to land or a pull
 request ready to merge, pauses (budget, usage limits, too much waiting to land) and, off by default, landed
-work. What happens at the same time arrives as one notification, and a lasting pause is notified once.
+work and [improved texts](#improving-a-request-first) to review. What happens at the same time arrives as one notification, and a lasting pause is notified once.
 Tapping one opens the task or project in the dashboard, if the phone can reach it (see
 [remote access](#remote-access)).
 
@@ -797,6 +798,24 @@ or remove them or add your own. In a terminal: `forgetrain rules`, `rules accept
   `CLAUDE.md` or `AGENTS.md`.
 - MCP clients and chats cannot accept rules.
 
+### Improving a request first
+
+An agent does what the text says, so a vague one costs a run to find out. **Improve** (in the *More* menu of a
+backlog, ready or failed task, *Improve it first* when adding one, or `forgetrain task refine <id>`) has a read-only
+agent read the code and propose a clearer title, a self-contained description with **acceptance criteria** that can
+be checked, and the list of what it assumed where the request was open.
+
+**It is only a proposal.** *Review* on the task shows it to edit, use or discard. Once used, the criteria are part of
+the description, so the agent and the [judge](#judging-finished-work) both get them.
+
+- The task does not run meanwhile, nor while a queued one waits for your decision.
+- If you edit the task before deciding, the proposal no longer holds it, and replaces your text only if you confirm.
+- It costs one run of the mid-tier model (`integration.mid_model`) with at most `integration.review_budget_usd`, which
+  counts towards the task's cost and the daily budget. An unusable answer changes nothing.
+- The history keeps the text that was replaced (`improve_proposed`, `improved`, `improve_discarded`,
+  `improve_failed`); the agent's output is in `.forgetrain/logs/refine-<id>.log`.
+- Your [phone](#phone-notifications) can tell you when a proposal is ready (off by default).
+
 ### Judging finished work
 
 Passing the checks does not mean that the work does what you asked. So before a train takes a finished task,
@@ -925,6 +944,7 @@ environment, push or session start), the task runs local with a `cloud_fallback`
 | `forgetrain task list [--status S] [--json]` | List tasks, subtasks indented under their epic |
 | `forgetrain task show ID` / `task log ID` | Details, dependencies, subtasks with progress, history / full log |
 | `forgetrain task ready\|backlog\|cancel ID` | Queue, unqueue, cancel (also stops a running agent, or closes a failed task) |
+| `forgetrain task refine ID [--accept [--replace] \| --discard]` | Have a read-only agent [propose a clearer text](#improving-a-request-first), then use it or not |
 | `forgetrain task answer ID TEXT` | Answer [what its agent asked](#questions-from-the-agent); the task goes on |
 | `forgetrain task resolve ID [--reason TEXT]` | Close as not needed: the task needs no change (already solved, obsolete) |
 | `forgetrain task retry ID [--keep-branch\|--fresh]` / `task retry --all-failed` | Retry a failed, cancelled or no_change task the way that [fits the failure](#retrying-re-validating-and-cleaning-up), or keeping / discarding its branch |
@@ -1208,6 +1228,7 @@ All endpoints are JSON. Send `Authorization: Bearer <token>` when a token is con
 | `GET /api/tasks/{id}`, `GET /api/tasks/{id}/log[?offset=N]` | Details + events / log text (its last 256 KiB). With `offset`, only what was written since that byte: continue from the `X-Log-Offset` header, and replace what you have when `X-Log-Reset` is `1` |
 | `POST /api/tasks/{id}/{ready\|backlog\|retry\|retry-keep-branch\|retry-fresh\|retry-dependency\|reintegrate\|cancel\|resolve\|edit\|budget\|answer\|execution-local\|execution-cloud\|execution-auto}` | Actions; `retry` chooses by the failure (`retry-smart` is the same) and retries answer with `chosen`; `budget` takes `{max_budget_usd}`; `answer` takes `{answer}`; `edit` takes any of `{title, description, priority, model, max_budget_usd, labels, parent_id, depends_on}` (null clears `priority` and `parent_id`, `""` the model, `0` the budget), all applied or none. Failed, cancelled and no_change tasks listed by `GET /api/tasks` carry `retry`: `{action, reason, conflict, can_reintegrate}`, the suggested way to retry them |
 | `POST /api/tasks/bulk` `{action, ids}` | `retry-smart` or `reintegrate` for several tasks; `results` has `{id, ok, action, message}` for each |
+| `POST /api/tasks/{id}/refine` | Improve its text in the background; the proposal shows as `recovery.proposal`. Then `refine-accept` `{title?, description?, replace?}` or `refine-discard` |
 | `POST /api/tasks/{id}/split` `{ready?}` | Split into subtasks in the background; the result is in the task's history and log |
 | `GET /api/trains`, `POST /api/trains` `{batch?}`, `GET /api/trains/{id}/log` | Trains |
 | `POST /api/trains/{id}/drop`, `POST /api/sync` | Drop a candidate / detect landed tasks |

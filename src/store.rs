@@ -139,6 +139,10 @@ pub struct Recovery {
     /// What its agents asked the user, oldest first. Only the last one can be unanswered: the task
     /// then waits for the answer.
     pub questions: Vec<Question>,
+    /// A better text for the task, until the user accepts or discards it.
+    pub proposal: Option<crate::refine::Proposal>,
+    /// Why the latest try to improve its text gave none.
+    pub refine_error: Option<String>,
 }
 
 impl Recovery {
@@ -900,9 +904,35 @@ impl Store {
     pub fn split_lock(&self, id: &str) -> Result<File> {
         let f = File::options().create(true).truncate(false).write(true).open(self.split_lock_path(id))?;
         if f.try_lock().is_err() {
-            bail!("task {id} is already being split");
+            bail!("task {id} is already being split or improved");
         }
         Ok(f)
+    }
+
+    fn refine_lock_path(&self, id: &str) -> PathBuf {
+        self.path.with_file_name(format!("refine-{id}.lock"))
+    }
+
+    /// Like [`Store::split_lock`], to improve the text of the task. It holds the lock of a split too,
+    /// so one excludes the other and the task is not run; the second lock tells them apart.
+    pub fn refine_lock(&self, id: &str) -> Result<[File; 2]> {
+        let split = self.split_lock(id)?;
+        let f = File::options().create(true).truncate(false).write(true).open(self.refine_lock_path(id))?;
+        // Only somebody looking at it can hold it now, for an instant.
+        f.lock()?;
+        Ok([f, split])
+    }
+
+    pub fn is_refining(&self, id: &str) -> bool {
+        File::open(self.refine_lock_path(id)).is_ok_and(|f| f.try_lock_shared().is_err())
+    }
+
+    pub fn drop_proposal(&self, id: &str) -> Result<()> {
+        self.conn()?.execute(
+            "UPDATE tasks SET recovery=json_remove(recovery, '$.proposal', '$.refine_error') WHERE id=?1",
+            params![id],
+        )?;
+        Ok(())
     }
 
     pub fn is_splitting(&self, id: &str) -> bool {
@@ -945,7 +975,7 @@ impl Store {
     }
 
     /// Ready tasks an agent may start now, in queue order: epics are never run, and tasks wait for
-    /// their dependencies and for the answer to what they asked.
+    /// their dependencies and for the user: an answer, or a decision on their improved text.
     pub fn runnable(&self) -> Result<Vec<Task>> {
         let ready = self.tasks(Some("ready"))?;
         if ready.is_empty() {
@@ -954,7 +984,7 @@ impl Store {
         let mut graph = load_graph(&self.conn()?)?;
         Ok(ready
             .into_iter()
-            .filter(|t| t.recovery.open_question().is_none())
+            .filter(|t| t.recovery.open_question().is_none() && t.open_proposal().is_none())
             .filter(|t| !graph.is_container(&t.id) && graph.dependencies_satisfied(&t.id) && !self.is_splitting(&t.id))
             .collect())
     }
@@ -1169,6 +1199,9 @@ impl Store {
         if !matches!(to, "ready" | "backlog") && t.recovery.open_question().is_some() {
             self.update_recovery(&t.id, |r| drop(r.questions.pop()))?;
         }
+        if !matches!(to, "ready" | "backlog") && (t.recovery.proposal.is_some() || t.recovery.refine_error.is_some()) {
+            self.drop_proposal(&t.id)?;
+        }
         self.event(Some(&t.id), None, "state", &detail)?;
         self.enqueue_report(&t.id, to)?;
         self.task(&t.id)
@@ -1236,7 +1269,8 @@ impl Store {
 
     /// Atomically claim a ready task for execution.
     pub fn claim(&self, id: &str) -> Result<bool> {
-        if self.is_splitting(id) || self.task(id)?.recovery.open_question().is_some() {
+        let t = self.task(id)?;
+        if self.is_splitting(id) || t.recovery.open_question().is_some() || t.open_proposal().is_some() {
             return Ok(false);
         }
         let stamp = now();

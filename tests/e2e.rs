@@ -2647,6 +2647,88 @@ fn split_with_invalid_output_fails_cleanly() {
 }
 
 #[test]
+fn an_improved_text_is_used_only_once_accepted() {
+    let r = setup(1, "");
+    let root = &r.root;
+    let id = add(root, "export orders");
+    let out = ft_ok(root, &["task", "refine", &id]);
+    assert!(out.contains("Title: Export the orders as CSV") && out.contains("- The first line is a header"), "{out}");
+    assert!(out.contains("Assumed (check it):\n- Comma separated") && out.contains("--accept"), "{out}");
+    let t = task_of(root, &id);
+    assert_eq!((t["title"].as_str(), t["waiting_kind"].as_str()), (Some("export orders"), Some("proposal")));
+    assert_eq!((t["cost_usd"].as_f64(), t["attempts"].as_i64()), (Some(0.25), Some(0)));
+    let prompt = prompt_of(root, &format!("{id}.refine"));
+    assert!(prompt.contains("export orders") && !prompt.contains("\"rule\""), "{prompt}");
+    // The agent's changes are discarded with its worktree.
+    assert_eq!(std::fs::read_to_string(root.join("README.md")).unwrap(), "test project\n");
+    assert!(!root.join(format!(".forgetrain/worktrees/refine-{id}")).exists());
+
+    // It does not run with the old text while the user decides.
+    let out = ft_ok(root, &["run"]);
+    assert!(out.contains("waiting for their dependencies or for you") && out.contains("--accept"), "{out}");
+    assert_eq!(status_of(root, &id), "ready");
+    ft_ok(root, &["task", "refine", &id, "--accept"]);
+    let t = task_of(root, &id);
+    assert_eq!(t["title"], "Export the orders as CSV");
+    ft_ok(root, &["run"]);
+    assert_eq!(status_of(root, &id), "completed");
+    let prompt = prompt_of(root, &id);
+    assert!(prompt.contains("Acceptance criteria:\n- The first line is a header"), "{prompt}");
+    assert_eq!(events_of(root, &id, "improved").len(), 1);
+}
+
+#[test]
+fn a_proposal_can_be_discarded_and_an_unusable_one_changes_nothing() {
+    let r = setup(1, "");
+    let root = &r.root;
+    let id = add(root, "export orders");
+    ft_ok(root, &["task", "refine", &id]);
+    ft_ok(root, &["task", "edit", &id, "--description", "as JSON"]);
+    let refused = ft(root, &["task", "refine", &id, "--accept"]);
+    assert!(!refused.status.success() && text(&refused).contains("was edited after"), "{}", text(&refused));
+    ft_ok(root, &["task", "refine", &id, "--discard"]);
+    let t = task_of(root, &id);
+    assert_eq!((t["title"].as_str(), t["description"].as_str()), (Some("export orders"), Some("as JSON")));
+    assert!(t["waiting_kind"] != "proposal", "{t}");
+
+    let mute = add(root, "REFINE-MUTE");
+    let out = ft(root, &["task", "refine", &mute]);
+    assert!(!out.status.success() && text(&out).contains("no JSON object with the improved task"), "{}", text(&out));
+    assert_eq!(events_of(root, &mute, "improve_failed").len(), 1);
+    let recovery = &task_of(root, &mute)["recovery"];
+    assert!(recovery["proposal"].is_null() && recovery["refine_error"].is_string(), "{recovery}");
+}
+
+#[test]
+fn improving_over_http_runs_in_the_background_and_holds_the_task() {
+    let r = setup(1, "[server]\nbind = \"127.0.0.1:0\"\npoll_seconds = 1\n");
+    let id = ft_ok(&r.root, &["task", "add", "export", "--backlog"]);
+    let id = id.split_whitespace().nth(2).unwrap().to_string();
+    ft_ok(&r.root, &["serve", "--detach"]);
+    struct Guard(PathBuf);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let _ = ft(&self.0, &["stop"]);
+        }
+    }
+    let _guard = Guard(r.root.clone());
+    let url = server_url(&r.root);
+    let post = |action: &str, body: &str| http(&url, "POST", &format!("/api/tasks/{id}/{action}"), None, Some(body));
+    let (code, body) = post("refine", "{}");
+    assert_eq!(code, 200, "{body}");
+    assert_eq!(post("ready", "{}").0, 200);
+    wait_for("a proposal", Duration::from_secs(60), || task_of(&r.root, &id)["waiting_kind"] == "proposal");
+    // Several polls of the scheduler later it has not started.
+    std::thread::sleep(Duration::from_millis(2500));
+    assert_eq!(task_of(&r.root, &id)["attempts"], 0);
+    let (code, body) = post("refine-accept", r#"{"title": "Export", "description": "My version"}"#);
+    assert_eq!(code, 200, "{body}");
+    wait_for("the run", Duration::from_secs(60), || task_of(&r.root, &id)["attempts"] == 1);
+    assert_eq!(task_of(&r.root, &id)["description"], "My version");
+    assert!(post("refine-discard", "{}").0 >= 400);
+}
+
+#[test]
 fn retriage_asks_subtasks_to_check_they_are_still_open() {
     let r = setup(1, "");
     let root = &r.root;

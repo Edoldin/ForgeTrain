@@ -23,6 +23,9 @@ configuration keys but existing `ForgeTrain.toml` files keep working.
 - **Rules learned from failures** (`agent.learn_rules`, on by default): reviews and the judge may propose a rule that
   would have prevented a failure, at no extra run. It reaches agents only once you accept it, in the dashboard or with
   `forgetrain rules`.
+- **Improve a request first**: a read-only agent proposes a clearer text for a task, with acceptance criteria that can be
+  checked and what it assumed. You edit, use or discard it (*Improve* and *Improve it first* in the dashboard,
+  `forgetrain task refine`).
 - Tasks that need attention are listed first by default. Stopping a running agent asks first, and landing names
   the tasks it lands.
 - Fixed: the *Add task* row covered the title while typing on a phone, and the chat had almost no room in

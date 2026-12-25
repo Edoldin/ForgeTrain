@@ -285,6 +285,19 @@ pub enum TaskCommands {
         #[arg(long)]
         ready: bool,
     },
+    /// Have a read-only agent propose a clearer text with acceptance criteria, then use it or not
+    Refine {
+        id: String,
+        /// Use the proposed text
+        #[arg(long, conflicts_with = "discard")]
+        accept: bool,
+        /// With --accept: also if the task was edited after the proposal (that edit is lost)
+        #[arg(long, requires = "accept")]
+        replace: bool,
+        /// Drop the proposal; the task keeps its text
+        #[arg(long)]
+        discard: bool,
+    },
     /// List tasks
     List {
         #[arg(long)]
@@ -556,7 +569,7 @@ pub fn main(cli: Cli) -> Result<()> {
                 match e.store.count("ready")? {
                     0 => println!("No ready tasks. Add one with: forgetrain task add \"...\""),
                     n => println!(
-                        "{n} ready task(s) cannot start yet: epics, or waiting for their dependencies or your answer."
+                        "{n} ready task(s) cannot start yet: epics, or waiting for their dependencies or for you."
                     ),
                 }
             }
@@ -564,6 +577,9 @@ pub fn main(cli: Cli) -> Result<()> {
                 if let Some(q) = t.recovery.open_question() {
                     println!("\nTask {} ({}) asks:\n{}", t.id, t.title, q.question);
                     println!("Answer with: forgetrain task answer {} \"...\"", t.id);
+                }
+                if t.open_proposal().is_some() {
+                    print_proposal(&t);
                 }
             }
             if train && !engine::shutting_down() {
@@ -1382,6 +1398,18 @@ fn task(root: &Path, command: TaskCommands) -> Result<()> {
                 println!("No server running; start one with 'forgetrain serve --detach' or run 'forgetrain run'.");
             }
         }
+        TaskCommands::Refine { id, accept: true, replace, .. } => {
+            let t = e.store.accept_proposal(&id, None, None, replace)?;
+            println!("Task {} [{}] has its new text: {}", t.id, crate::store::status_label(&t.status), t.title);
+        }
+        TaskCommands::Refine { id, discard: true, .. } => {
+            println!("Task {} keeps its text.", e.store.discard_proposal(&id)?.id);
+        }
+        TaskCommands::Refine { id, .. } => {
+            println!("An agent is reading the code to improve the task (it changes nothing)...");
+            let t = e.refine(&id)?;
+            print_proposal(&t);
+        }
         TaskCommands::Answer { id, answer } => report(e.store.answer(&id, &answer)?),
         TaskCommands::Resolve { id, reason } => report(e.resolve(&id, reason.as_deref())?),
         TaskCommands::Cancel { id } => {
@@ -1397,6 +1425,17 @@ fn task(root: &Path, command: TaskCommands) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn print_proposal(t: &Task) {
+    let Some(p) = &t.recovery.proposal else { return };
+    let (stale, replace) = match p.is_stale(t) {
+        true => (" (the task was edited since)", " --replace"),
+        false => ("", ""),
+    };
+    println!("\nProposed text for task {}{stale}:\n\n{}\n", t.id, p.text());
+    println!("Use it:     forgetrain task refine {} --accept{replace}", t.id);
+    println!("Or not:     forgetrain task refine {} --discard", t.id);
 }
 
 /// Tasks with subtasks listed right under their epic, with their nesting depth. A task whose epic

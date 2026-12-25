@@ -45,6 +45,18 @@ if head -n 1 prompt-received.txt | grep -q 'You are judging the finished work'; 
   result false '{\"verdict\": \"unmet\", \"reason\": \"JUDGE-SAYS no flag\", \"missing\": [\"the --json flag\"], \"instruction\": \"JUDGE-NOTES: add it\", \"rule\": \"List new flags in FLAGS.md\"}'
   exit 0
 fi
+# Improving a task's text: a REFINE-MUTE task gets no usable answer. It takes a moment.
+if head -n 1 prompt-received.txt | grep -q 'You are improving the text of a ForgeTrain task'; then
+  cat prompt-received.txt; rm -f prompt-received.txt
+  printf '\nmodel=%s budget=%s\n' "$FORGETRAIN_MODEL" "$FORGETRAIN_BUDGET_USD"
+  echo changed > README.md
+  sleep "${FAKE_REFINE_SECONDS:-1}"
+  case "$FORGETRAIN_TASK_TITLE" in
+    *REFINE-MUTE*) result false 'I cannot say' ;;
+    *) result false '{\"title\": \"Export the orders as CSV\", \"description\": \"The orders cannot be exported. Add an export command.\", \"criteria\": [\"The first line is a header\", \"No orders: only the header\"], \"assumptions\": [\"Comma separated\"]}' ;;
+  esac
+  exit 0
+fi
 # Integration repair: echo the prompt and make both tasks' flags compatible.
 if head -n 1 prompt-received.txt | grep -q 'You are repairing an integration failure'; then
   cat prompt-received.txt; rm -f prompt-received.txt

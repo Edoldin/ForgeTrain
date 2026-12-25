@@ -21,7 +21,7 @@ pub const FAILED: &str = "error";
 
 /// Most tasks one action creates.
 const TASKS_MAX: usize = 50;
-const TASK_ACTIONS: [&str; 15] = [
+const TASK_ACTIONS: [&str; 18] = [
     "ready",
     "backlog",
     "retry",
@@ -30,6 +30,9 @@ const TASK_ACTIONS: [&str; 15] = [
     "retry-dependency",
     "budget",
     "answer",
+    "refine",
+    "refine-accept",
+    "refine-discard",
     "reintegrate",
     "cancel",
     "resolve",
@@ -379,8 +382,25 @@ impl Engine {
                 {
                     bail!("pass answer, for a task that is waiting for one");
                 }
+                let proposal = t.recovery.proposal.as_ref().filter(|_| action == "refine-accept");
+                if action.starts_with("refine-") && t.recovery.proposal.is_none() {
+                    bail!("task {} has no proposed text", t.id);
+                }
+                let changes = match proposal {
+                    Some(p) => ["title", "description"]
+                        .map(|f| {
+                            let proposed = if f == "title" { &p.title } else { &p.description };
+                            json!({ "field": f, "from": current[f], "to": args.get(f).unwrap_or(&json!(proposed)) })
+                        })
+                        .to_vec(),
+                    None => changes,
+                };
                 let mut args = args.clone();
                 args["id"] = json!(t.id);
+                // What the user confirms is what they see, whatever is proposed by then.
+                for c in changes.iter().filter(|_| proposal.is_some()) {
+                    args[c["field"].as_str().unwrap_or_default()] = c["to"].clone();
+                }
                 let summary = format!("{} task {}: {}", action_words(&action), t.id, t.title);
                 let preview = json!({
                     "task": { "id": t.id, "title": t.title, "status": t.status }, "action": action,
@@ -479,6 +499,13 @@ impl Engine {
             "create_tasks" => self.create_proposed(serde_json::from_value(args.clone())?)?,
             "task_action" => {
                 let verb = text_of(args, "action").context("the action has no verb")?;
+                if verb == "refine" {
+                    let job = self.refine_begin(&id()?)?;
+                    let task = job.task.clone();
+                    self.spawn_refine(job, || {});
+                    let text = format!("Improving the text of task {} started", task.id);
+                    return Ok(Applied { text, links: vec![task_link(&task)] });
+                }
                 let (t, chosen) = crate::server::task_action(self, &id()?, &verb, args)?;
                 let chosen = chosen.map(|c| format!(" (chosen: {c})")).unwrap_or_default();
                 Applied { text: format!("Task {} is now {}{chosen}", t.id, t.status), links: vec![task_link(&t)] }
@@ -591,6 +618,9 @@ fn action_words(action: &str) -> &'static str {
         "retry-dependency" => "Retry the dependencies of",
         "budget" => "Set the budget of",
         "answer" => "Answer the question of",
+        "refine" => "Improve the text of",
+        "refine-accept" => "Use the improved text of",
+        "refine-discard" => "Discard the improved text of",
         "reintegrate" => "Re-validate",
         "cancel" => "Cancel",
         "resolve" => "Close as not needed",

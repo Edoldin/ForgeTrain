@@ -6,6 +6,7 @@ set "T=%FORGETRAIN_TASK_TITLE%"
 findstr /c:"You are a classification step" prompt-received.txt >NUL && goto classify
 findstr /c:"You are reviewing a failed ForgeTrain task" prompt-received.txt >NUL && goto review
 findstr /c:"You are judging the finished work" prompt-received.txt >NUL && goto judge
+findstr /c:"You are improving the text of a ForgeTrain task" prompt-received.txt >NUL && goto refine
 findstr /c:"You are repairing an integration failure" prompt-received.txt >NUL && goto integration
 findstr /c:"You are fixing a failed ForgeTrain task" prompt-received.txt >NUL && goto fix
 findstr /c:"You are resolving a merge conflict" prompt-received.txt >NUL && goto repair
@@ -47,6 +48,15 @@ if not "%T:JUDGE-NEVER=%"=="%T%" set V=unmet
 if not "%T:JUDGE-LACKS=%"=="%T%" if not exist fix.txt set V=unmet
 if %V%==met (echo {"type":"result","total_cost_usd":0.25,"is_error":false,"result":"{\"verdict\": \"met\", \"reason\": \"all there\"}"}& exit /b 0)
 echo {"type":"result","total_cost_usd":0.25,"is_error":false,"result":"{\"verdict\": \"unmet\", \"reason\": \"JUDGE-SAYS no flag\", \"missing\": [\"the --json flag\"], \"instruction\": \"JUDGE-NOTES: add it\", \"rule\": \"List new flags in FLAGS.md\"}"}
+exit /b 0
+:refine
+rem A REFINE-MUTE task gets no usable answer.
+type prompt-received.txt
+del prompt-received.txt
+echo model=%FORGETRAIN_MODEL% budget=%FORGETRAIN_BUDGET_USD%
+echo changed> README.md
+if not "%T:REFINE-MUTE=%"=="%T%" (echo {"type":"result","total_cost_usd":0.25,"is_error":false,"result":"I cannot say"}& exit /b 0)
+echo {"type":"result","total_cost_usd":0.25,"is_error":false,"result":"{\"title\": \"Export the orders as CSV\", \"description\": \"The orders cannot be exported. Add an export command.\", \"criteria\": [\"The first line is a header\", \"No orders: only the header\"], \"assumptions\": [\"Comma separated\"]}"}
 exit /b 0
 :ask
 rem Asks until the answer reaches it.

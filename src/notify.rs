@@ -25,6 +25,7 @@ pub const KINDS: &[(&str, &str, bool)] = &[
     ("ready", "Work is ready for you to land or merge", true),
     ("paused", "New runs are paused (budget, usage limits, too much waiting to land)", true),
     ("landed", "Work lands", false),
+    ("improved", "The improved text of a task waits for you", false),
 ];
 /// A pause is recorded again every half hour while it lasts, but notified once.
 const SAME_PAUSE: Duration = Duration::from_secs(45 * 60);
@@ -299,6 +300,22 @@ impl Watcher {
                 }
                 let body = format!("{}\n{}", t.title, e.details);
                 self.push(message(s, name, "An agent asks you".into(), body, 4, "question", Some(&t.id)));
+            }
+        }
+        if wants("improved") {
+            for e in events.iter().filter(|e| e.kind == "improve_proposed") {
+                let Some(t) = e.task_id.as_deref().and_then(|id| store.task(id).ok()) else { continue };
+                if let Some(p) = t.open_proposal() {
+                    self.push(message(
+                        s,
+                        name,
+                        "Improved text to review".into(),
+                        p.title.clone(),
+                        3,
+                        "memo",
+                        Some(&t.id),
+                    ));
+                }
             }
         }
         if wants("paused") {
@@ -585,6 +602,22 @@ mod tests {
         f.store.ask(&id, "Which separator?").unwrap();
         f.store.answer(&id, "commas").unwrap();
         assert!(f.look().is_empty(), "answered in the meantime");
+    }
+
+    #[test]
+    fn improved_text_is_notified_if_chosen_until_it_is_decided() {
+        let mut f = Fixture::new();
+        for (chosen, decided, expected) in [(false, false, 0), (true, false, 1), (true, true, 0)] {
+            f.settings.events = if chosen { vec!["improved".into()] } else { Settings::default().events };
+            let t = f.store.add_task("export", "", true).unwrap();
+            let p = crate::refine::Proposal { title: "Export CSV".into(), old_title: t.title, ..Default::default() };
+            f.store.update_recovery(&t.id, |r| r.proposal = Some(p)).unwrap();
+            f.store.event(Some(&t.id), None, "improve_proposed", "Export CSV").unwrap();
+            if decided {
+                f.store.discard_proposal(&t.id).unwrap();
+            }
+            assert_eq!(f.look().len(), expected, "{chosen} {decided}");
+        }
     }
 
     #[test]

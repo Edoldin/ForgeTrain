@@ -385,12 +385,16 @@ button.help { flex: none; width: 18px; height: 18px; padding: 0; border-radius: 
 .notice.error { border-color: var(--s-failed); color: var(--s-failed); }
 .section-error { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 6px 0; font-size: 12px; color: var(--s-failed); overflow-wrap: anywhere; }
 .section-error:not([hidden]) + * .loading { display: none; }
-#tokenDlg, #legendDlg, #newDlg, #answerDlg, #rulesDlg { height: auto; }
-#newDlg, #answerDlg, #rulesDlg { width: min(640px, 94vw); max-height: 90vh; }
+#tokenDlg, #legendDlg, #newDlg, #answerDlg, #refineDlg, #rulesDlg { height: auto; }
+#newDlg, #answerDlg, #refineDlg, #rulesDlg { width: min(640px, 94vw); max-height: 90vh; }
+#refineDlg { width: min(760px, 94vw); }
+#refineDesc { min-height: min(320px, 40vh); }
+#refineAssumed ul { margin: 4px 0 0; padding-left: 20px; }
+#refineOld { white-space: pre-wrap; overflow-wrap: anywhere; }
 .rules { overflow-y: auto; padding: 0 16px 16px; }
 .rule { border-bottom: 1px solid var(--line); padding: 10px 0; display: grid; gap: 8px; }
 .rules form.new { padding: 14px 0 0; }
-#newDlg[open], #answerDlg[open], #rulesDlg[open] { display: flex; flex-direction: column; }
+#newDlg[open], #answerDlg[open], #refineDlg[open], #rulesDlg[open] { display: flex; flex-direction: column; }
 #tokenDlg { width: min(420px, 94vw); }
 #tokenForm { display: grid; gap: 10px; padding: 16px; }
 #logDlg[open] { display: flex; flex-direction: column; }
@@ -702,12 +706,12 @@ body.typing :is(header, .tabbar, #savers) { display: none; }
 
 /* Dialogs on phones: full-screen sheets, their actions in a footer. */
 @media (max-width: 600px), (max-height: 500px) {
-  dialog:is(#tokenDlg, #legendDlg, #logDlg, #editDlg, #newDlg, #answerDlg, #rulesDlg) { width: 100%; max-width: 100%; height: 100%; height: 100dvh; max-height: 100dvh; margin: 0; border: 0; border-radius: 0; padding: var(--safe-t) var(--safe-r) 0 var(--safe-l); }
+  dialog:is(#tokenDlg, #legendDlg, #logDlg, #editDlg, #newDlg, #answerDlg, #refineDlg, #rulesDlg) { width: 100%; max-width: 100%; height: 100%; height: 100dvh; max-height: 100dvh; margin: 0; border: 0; border-radius: 0; padding: var(--safe-t) var(--safe-r) 0 var(--safe-l); }
   dialog .head { flex-wrap: wrap; }
   .dlg-actions { position: fixed; z-index: 2; left: 0; right: 0; bottom: 0; padding: 10px calc(14px + var(--safe-r)) calc(10px + var(--safe-b)) calc(14px + var(--safe-l)); background: var(--panel); border-top: 1px solid var(--line); }
   .dlg-actions > button { flex: 1; min-height: 44px; }
-  #newTask { flex: 1; min-height: 0; }
-  #editForm, #newTask, #legendBody { padding-bottom: calc(76px + var(--safe-b)); }
+  #newTask, #refineForm { flex: 1; min-height: 0; }
+  #editForm, #newTask, #refineForm, #legendBody { padding-bottom: calc(76px + var(--safe-b)); }
   #tokenForm { display: flex; flex-direction: column; min-height: 100%; }
   #tokenSave { position: sticky; bottom: 0; margin-top: auto; margin-bottom: var(--safe-b); min-height: 44px; }
   #logBody { padding-bottom: calc(80px + var(--safe-b)); }
@@ -1086,6 +1090,8 @@ body.typing :is(header, .tabbar, #savers) { display: none; }
       <textarea id="desc" rows="5" placeholder="Constraints and acceptance criteria (optional, but agents do better with them)"></textarea>
     </label>
     <label class="small"><input type="checkbox" id="ready" checked> Queue immediately</label>
+    <label class="small"><input type="checkbox" id="improve" aria-describedby="improveNote"> Improve it first</label>
+    <div class="small" id="improveNote" hidden>An agent reads the code and proposes a clearer text with acceptance criteria. The task stays in the backlog until you have looked at it.</div>
     <details class="panel"><summary>More options</summary>
       <div class="row">
         <label class="field">Priority <input type="number" id="priority" min="0" step="1" placeholder="none (0 first)"></label>
@@ -1127,6 +1133,22 @@ body.typing :is(header, .tabbar, #savers) { display: none; }
       <textarea id="answerText" rows="4" maxlength="10000" required placeholder="The agent goes on with it"></textarea>
     </label>
     <div><button type="button" id="answerDecide">Let the agent decide</button></div>
+  </form>
+</dialog>
+<dialog id="refineDlg" aria-labelledby="refineHeading">
+  <div class="head"><b id="refineHeading">Improved text</b><div class="spacer"></div><div class="dlg-actions"><button type="button" id="refineClose">Cancel</button><button type="button" id="refineDrop">Discard</button><button class="primary" type="submit" form="refineForm" id="refineUse">Use it</button></div></div>
+  <form class="new" id="refineForm">
+    <div class="err" id="refineError" role="alert" hidden></div>
+    <div class="doubt" id="refineStale" hidden>You edited the task after this was written. Using it replaces your text.</div>
+    <div class="doubt" id="refineAssumed" hidden></div>
+    <label class="field">Title
+      <input type="text" id="refineTitle" required maxlength="300" autocomplete="off">
+    </label>
+    <label class="field">Description
+      <textarea id="refineDesc" rows="12" required></textarea>
+    </label>
+    <label class="small" id="refineRunLabel"><input type="checkbox" id="refineRun" checked> <span id="refineRunText"></span></label>
+    <details class="panel"><summary>The text now</summary><div class="small" id="refineOld"></div></details>
   </form>
 </dialog>
 <dialog id="editDlg" aria-labelledby="editHeading">
@@ -1588,6 +1610,13 @@ function split(id) {
     await refresh();
   });
 }
+// The proposal shows on the task when the agent has it.
+function refine(id) {
+  return once(`${id}:refine`, async () => {
+    await api(`/api/tasks/${id}/refine`, { method: "POST", body: "{}" });
+    await refresh();
+  });
+}
 function landTrain(id, base) {
   const titles = (snap.trains?.find(t => t.id === id)?.accepted || []).map(task => `• ${allTasks?.find(t => t.id === task)?.title || task}`);
   if (!confirm(`Land train ${id}? ${base} is fast-forwarded to it (and the trains it is stacked on land first).${titles.length ? `\n\n${titles.join("\n")}` : ""}`)) return;
@@ -1624,6 +1653,7 @@ const MENU = {
   cancel: ["Close", "Keep it in the history; it is not retried"],
   resolve: ["Close as not needed", "Already solved or not needed: nothing to do"],
   backlog: ["Unqueue", "Move it back to the backlog"],
+  refine: ["Improve", "An agent proposes a clearer text with acceptance criteria"],
   split: ["Split", "An agent breaks it into subtasks"],
   plan: ["Plan this", "A chat agent writes a plan for it"],
   "execution-local": ["Run on this computer", "For tasks that need its programs, hardware or files"],
@@ -1638,6 +1668,7 @@ function actionsFor(t, waits) {
   if (t.status === "running" && log) main.push(log);
   const blocked = waits.length && ["backlog","ready"].includes(t.status);
   if (t.waiting_kind === "question") main.push(b("answer", "Answer", "Answer what the agent asked; the task then goes on."));
+  if (proposalOf(t)) main.push(b("proposal", "Review", "See the improved text: edit it, use it or discard it."));
   if (t.waiting_kind === "blocked") main.push(b("retry-dependency", "Retry dependency", `Retry ${(t.blocked_by || []).join(", ")}, each the way that fits its failure.`));
   if (t.status === "backlog") { if (blocked) more.push("ready"); else main.push(b("ready", "Queue", "Queue it: an agent starts when a slot is free.")); }
   if (t.status === "ready") (t.waiting_kind === "question" ? more : main).push(t.waiting_kind === "question" ? "backlog" : b("backlog", "Unqueue", "Move it back to the backlog."));
@@ -1656,7 +1687,7 @@ function actionsFor(t, waits) {
   if (t.status !== "running" && log) main.push(log);
   if (t.status === "failed") more.push("cancel");
   if (["failed","cancelled","backlog","ready"].includes(t.status)) more.push("resolve");
-  if (["backlog","ready","failed"].includes(t.status) && !t.progress) more.push("split");
+  if (["backlog","ready","failed"].includes(t.status) && !t.progress && !t.improving) more.push("refine", "split");
   if (["backlog","ready","failed"].includes(t.status)) more.push("plan");
   if (["backlog","ready","failed","cancelled","no_change"].includes(t.status) && !t.progress) {
     more.push(...["local", "cloud", "auto"].filter(x => x !== (t.execution || "auto")).map(x => `execution-${x}`));
@@ -1773,6 +1804,10 @@ async function saveEdit(ev) {
 const DONE = ["integrable","merged","no_change"];
 const EDITABLE = ["backlog","ready","running","failed","cancelled"]; // the server refuses a new title or description otherwise
 // What a task is really doing: epics (tasks with subtasks) have a status derived from them.
+// The improved text of a task that waits for the user, if any.
+function proposalOf(t) { return ["backlog","ready","failed"].includes(t.status) && !t.improving && t.recovery?.proposal || null; }
+const isStale = (t, p) => p.old_title !== t.title || p.old_description !== t.description;
+const needsYou = (t) => t.waiting_kind === "question" || !!proposalOf(t);
 function stateOf(t) { return t.derived_status || t.status; }
 // "blocked" has no filter of its own: it counts and is filtered as failed.
 function filterState(t) { return stateOf(t) === "blocked" ? "failed" : stateOf(t); }
@@ -1907,7 +1942,10 @@ function taskRow(t, tree) {
   const why = asks ? `<div class="asks">${esc(t.recovery.questions.at(-1).question)}</div>` : f ? `<div class="err"><b>${esc(f.label)}:</b> ${esc(f.cause)}</div>`
     : !t.last_error ? "" : t.status === "no_change" ? `<div class="note">${esc(t.last_error)}</div>`
     : ["cancelled","ready"].includes(t.status) ? `<div class="err">${esc(t.last_error)}</div>` : "";
-  const held = t.waiting_reason && !asks ? `<div class="small waiting">${t.waiting_kind === "blocked" ? "" : "waiting: "}${esc(t.waiting_reason)}</div>` : "";
+  const proposal = proposalOf(t);
+  const improved = t.improving ? `<div class="small waiting">An agent is improving its text…</div>` : proposal ? `<div class="asks"><b>Improved text ${isStale(t, proposal) ? "from before your edit" : "to review"}:</b> ${esc(proposal.title)}</div>`
+    : t.recovery?.refine_error ? `<div class="note">Its text could not be improved: ${esc(t.recovery.refine_error)}</div>` : "";
+  const held = t.waiting_reason && !asks && !["improving", "proposal"].includes(t.waiting_kind) ? `<div class="small waiting">${t.waiting_kind === "blocked" ? "" : "waiting: "}${esc(t.waiting_reason)}</div>` : "";
   const fix = t.recovery?.fix, open = factsOpen.has(t.id);
   const waits = tree.waits.length ? `<div class="waits small">waits for ${tree.waits.map(id => {
     const d = tree.byId.get(id);
@@ -1918,7 +1956,7 @@ function taskRow(t, tree) {
   return `<tr class="is-${state}${tree.depth ? " nested" : ""}"${tree.depth ? ` style="--depth:${Math.min(tree.depth, 4)}"` : ""}>
     <td class="post"><span class="sig" aria-hidden="true"></span></td>
     <td class="main"><div class="tree"><div class="state">${statusChip(state, false, `task-${t.id}-status`, state === "failed" && t.last_error ? `Last error: ${t.last_error.slice(0, 400)}${t.last_error.length > 400 ? "…" : ""}` : "")}${t.priority != null ? `<span class="chip"${tip("priority", `task-${t.id}-priority`)}>P${t.priority}</span>` : ""}${t.repair && ["ready","running"].includes(state) ? `<span class="chip"${tip("repair", `task-${t.id}-repair`)}>repair</span>` : ""}${fix && ["ready","running"].includes(state) ? `<span class="chip"${tip("fix", `task-${t.id}-fix`, fix.check ? `Failing combined: ${fix.check}` : fix.instruction)}>fix</span>` : ""}${t.cancel_requested ? `<span${tip("cancelling", `task-${t.id}-cancelling`)}>cancelling…</span>` : ""}<span>${ago(t.updated_at)}</span>${t.cost_usd > 0 ? `<span>${money(t.cost_usd)}</span>` : ""}<button type="button" class="more" data-facts="${t.id}" aria-expanded="${open}" aria-label="Details of ${esc(t.title)}">Details</button></div>
-    <div class="title">${esc(t.title)}</div>${why}${doubts(t)}${held}${waits}${ticket ? `<div class="sub">${ticket}</div>` : ""}${epic}${open ? taskFacts(t) : ""}</div></td>
+    <div class="title">${esc(t.title)}</div>${why}${improved}${doubts(t)}${held}${waits}${ticket ? `<div class="sub">${ticket}</div>` : ""}${epic}${open ? taskFacts(t) : ""}</div></td>
     <td class="act"><div class="actions">${actionsFor(t, tree.waits)}</div></td></tr>`;
 }
 
@@ -1928,7 +1966,7 @@ const DEFAULT_STATUSES = ["backlog","ready","running","integrable","failed"];
 // What a person can move forward comes first: failures, then running and validated work.
 const ATTENTION = ["failed","running","integrable","completed","ready","backlog","no_change","merged","cancelled"];
 const SORTS = {
-  attention: (a, b) => (b.waiting_kind === "question") - (a.waiting_kind === "question") || ATTENTION.indexOf(filterState(a)) - ATTENTION.indexOf(filterState(b)) || SORTS.priority(a, b),
+  attention: (a, b) => needsYou(b) - needsYou(a) || ATTENTION.indexOf(filterState(a)) - ATTENTION.indexOf(filterState(b)) || SORTS.priority(a, b),
   // The API lists tasks oldest first and sorting is stable, so ties keep creation order.
   priority: (a, b) => (a.priority == null) - (b.priority == null) || a.priority - b.priority,
   oldest: () => 0,
@@ -2043,9 +2081,9 @@ function renderChips(tasks) {
     stage.classList.toggle("hot", s === "running" && n > 0);
     stage.classList.toggle("alert", s === "failed" && n > 0);
     if (s === "failed") {
-      const asking = (allTasks || []).filter(t => t.waiting_kind === "question").length;
+      const asking = (allTasks || []).filter(t => needsYou(t) && t.status !== "failed").length;
       $("workBadge").hidden = !(n + asking);
-      $("workBadge").innerHTML = `${n + asking}<span class="sr-only"> need you: ${n} failed, ${asking} waiting for your answer</span>`;
+      $("workBadge").innerHTML = `${n + asking}<span class="sr-only"> need you: ${n} failed, ${asking} waiting for your answer or review</span>`;
     }
   }
 }
@@ -4707,6 +4745,8 @@ document.addEventListener("click", (ev) => {
     // The focus stays on the row when its menu closes.
     if (menu) { menu.open = false; menu.querySelector("summary").focus({ preventScroll: true }); }
     if (el.dataset.act === "answer") openAnswer(el.dataset.id);
+    else if (el.dataset.act === "proposal") openProposal(el.dataset.id);
+    else if (el.dataset.act === "refine") refine(el.dataset.id);
     else if (el.dataset.act === "resolve") {
       const reason = prompt("Close as not needed. Why does this task need no change? (kept with the task and sent to its ticket)", "already solved");
       if (reason !== null) act(el.dataset.id, "resolve", { reason });
@@ -4802,6 +4842,45 @@ async function sendAnswer(answer) {
 $("answerForm").addEventListener("submit", (ev) => { ev.preventDefault(); sendAnswer($("answerText").value); });
 $("answerDecide").onclick = () => sendAnswer("Decide it yourself: take the option you consider best, and say in your final message which one and why.");
 $("answerClose").onclick = () => $("answerDlg").close();
+// ---------------------------------------------------------------- the improved text of a task
+let reviewing = null;
+function openProposal(id) {
+  const t = allTasks?.find(x => x.id === id), p = t && proposalOf(t);
+  if (!p) return;
+  // What was changed stays for the same proposal.
+  const key = JSON.stringify([id, p]), stale = isStale(t, p);
+  if (reviewing?.key !== key) { $("refineTitle").value = p.title; $("refineDesc").value = p.description; $("refineRun").checked = true; }
+  reviewing = { id, key, stale, then: t.status === "failed" ? "retry" : t.status === "backlog" ? "ready" : null };
+  $("refineStale").hidden = !stale;
+  $("refineAssumed").hidden = !p.assumptions.length;
+  $("refineAssumed").innerHTML = `<b>Assumed, check it:</b><ul>${p.assumptions.map(a => `<li>${esc(a)}</li>`).join("")}</ul>`;
+  $("refineOld").textContent = `${t.title}\n\n${t.description}`.trim();
+  $("refineRunLabel").hidden = !reviewing.then;
+  $("refineRunText").textContent = reviewing.then === "retry" ? "Retry the task with it" : "Queue the task with it";
+  $("refineUse").textContent = stale ? "Replace my text" : "Use it";
+  $("refineError").hidden = true;
+  showDialog($("refineDlg"));
+}
+async function decideProposal(use) {
+  const { id, stale, then } = reviewing, buttons = [$("refineUse"), $("refineDrop")];
+  const send = (action, body = {}, timeout) => api(`/api/tasks/${id}/${action}`, { method: "POST", body: JSON.stringify(body) }, timeout);
+  $("refineError").hidden = true;
+  for (const b of buttons) b.disabled = true;
+  try {
+    if (use) await send("refine-accept", { title: $("refineTitle").value.trim(), description: $("refineDesc").value, replace: stale });
+    else await send("refine-discard");
+    $("refineDlg").close();
+    reviewing = null;
+    // The text is in place by now: what goes wrong here is about running it.
+    if (use && then && $("refineRun").checked) await send(then, {}, LONG_TIMEOUT_MS).catch(showError);
+    await refresh();
+  } catch (e) { $("refineError").textContent = e.message; $("refineError").hidden = false; }
+  finally { for (const b of buttons) b.disabled = false; }
+}
+$("refineForm").addEventListener("submit", (ev) => { ev.preventDefault(); decideProposal(true); });
+$("refineDrop").onclick = () => decideProposal(false);
+$("refineClose").onclick = () => $("refineDlg").close();
+$("improve").onchange = () => { $("ready").disabled = $("improve").checked; $("improveNote").hidden = !$("improve").checked; };
 function openNew() { newError(""); showDialog($("newDlg")); $("title").focus(); }
 function newError(message) { $("newError").textContent = message; $("newError").hidden = !message; }
 $("newBtn").onclick = openNew;
@@ -4875,7 +4954,7 @@ function showDialog(dialog) {
   backDialog = dialog;
   try { history.pushState(null, "", location.href); } catch { backDialog = null; }
 }
-for (const id of ["logDlg", "editDlg", "newDlg", "legendDlg", "answerDlg", "rulesDlg"]) $(id).addEventListener("close", () => {
+for (const id of ["logDlg", "editDlg", "newDlg", "legendDlg", "answerDlg", "refineDlg", "rulesDlg"]) $(id).addEventListener("close", () => {
   if (backDialog === $(id)) { backDialog = null; history.back(); }
 });
 window.addEventListener("popstate", () => {
@@ -4989,7 +5068,7 @@ $("newTask").addEventListener("submit", async (ev) => {
   newError("");
   btn.disabled = true; btn.textContent = "Adding…";
   try {
-    const body = { title: $("title").value.trim(), description: $("desc").value, ready: $("ready").checked };
+    const body = { title: $("title").value.trim(), description: $("desc").value, ready: $("ready").checked && !$("improve").checked };
     if ($("priority").value !== "") body.priority = Number($("priority").value);
     if ($("model").value.trim()) body.model = $("model").value.trim();
     if (budget) body.max_budget_usd = parseFloat(budget);
@@ -5000,7 +5079,8 @@ $("newTask").addEventListener("submit", async (ev) => {
     const dependsOn = $("dependsOn").value.split(/[\s,]+/).filter(Boolean);
     if (dependsOn.length) body.depends_on = dependsOn;
     const added = await api("/api/tasks", { method: "POST", body: JSON.stringify(body) });
-    showSuccess(`Task ${added.id} added.`);
+    if ($("improve").checked) refine(added.id);
+    showSuccess($("improve").checked ? `Task ${added.id} added to the backlog. Its improved text will show on it.` : `Task ${added.id} added.`);
     for (const id of ["title", "desc", "priority", "model", "budget", "labels", "parent", "execution", "dependsOn"]) $(id).value = "";
     $("newDlg").close();
     refresh();
