@@ -276,6 +276,7 @@ pub fn status_json(e: &Engine) -> Result<Value> {
         "validated": e.validated()?,
         "budget_banner": e.cfg.agent.budget_banner,
         "unlanded": e.unlanded_pause()?,
+        "config_unapplied": e.config_unapplied(),
         "accounts_exhausted": e.accounts_exhausted(true),
         "counts": counts,
         "sandbox": { "mode": e.cfg.agent.sandbox, "problem": e.sandbox_problem() },
@@ -1535,6 +1536,7 @@ fn system_json(hub: &Hub) -> Value {
     let mut v = monitor.machine_json();
     v["server"] = json!({
         "version": env!("CARGO_PKG_VERSION"),
+        "build": env!("FORGETRAIN_VERSION"),
         "pid": std::process::id(),
         "uptime_seconds": hub.started.elapsed().as_secs(),
         "memory": monitor.process_memory(std::process::id()),
@@ -1998,7 +2000,11 @@ impl Hub {
             }
         }
         // Nothing to apply when the running project already uses these values: leave it alone.
-        let changed = changes.keys().any(|k| p.engine.cfg.settings().get(k) != cfg.settings().get(k));
+        // Without changes, it is what was edited by hand that is to be applied.
+        let changed = match changes.is_empty() {
+            true => !p.engine.cfg.same_as(&cfg),
+            false => changes.keys().any(|k| p.engine.cfg.settings().get(k) != cfg.settings().get(k)),
+        };
         let reload = changed && p.engine.cfg.needs_reload(&cfg);
         let agents = p.engine.active_tasks().len();
         let train = p.engine.train_running();
@@ -2317,7 +2323,7 @@ pub fn serve(root: &Path, opts: ServeOptions) -> Result<()> {
             "version": env!("CARGO_PKG_VERSION"), "scheduler": opts.scheduler,
         }))?,
     )?;
-    println!("ForgeTrain {} serving {} project(s)", env!("CARGO_PKG_VERSION"), hub.projects.read().unwrap().len());
+    println!("ForgeTrain {} serving {} project(s)", env!("FORGETRAIN_VERSION"), hub.projects.read().unwrap().len());
     println!("Dashboard: {url}/");
     if hub.token.is_some() {
         println!("API token required (Authorization: Bearer <token>).");

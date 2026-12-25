@@ -440,6 +440,16 @@ impl Engine {
         *self.last_sync.lock().unwrap() = None;
     }
 
+    /// What to tell the user when ForgeTrain.toml is no longer what this engine uses: it was edited by
+    /// hand, or a train landed changes to it.
+    pub fn config_unapplied(&self) -> Option<String> {
+        match Config::load(&self.root) {
+            Ok(cfg) if self.cfg.same_as(&cfg) => None,
+            Ok(_) => Some("ForgeTrain.toml changed and is not applied yet; apply it with: forgetrain reload".into()),
+            Err(e) => Some(format!("ForgeTrain.toml cannot be used, so the settings from before still apply: {e:#}")),
+        }
+    }
+
     /// True when this engine must wind down: process shutdown or detached from the server.
     pub fn stopping(&self) -> bool {
         shutting_down() || self.stop.load(Ordering::SeqCst)
@@ -2995,7 +3005,7 @@ impl Engine {
                     let cfg = self.agent_for(&task);
                     let said = self.small_limits(&task, &v.judge_model, v.judge_budget_usd).and_then(|limits| {
                         let model = match v.judge_model.trim() {
-                            "" => self.mid_model(&task),
+                            "" => judge::default_model(&cfg.provider, self.mid_model(&task)),
                             _ => limits.model.clone(),
                         };
                         let prompt = judge::prompt(&self.root, &task, &start, &head, checks, &j.tests, None, "");
@@ -3022,7 +3032,16 @@ impl Engine {
                         // A server that stops is no reason to let work through unjudged.
                         Err(_) if v.judge == "enforce" && self.stopping() => return Ok((Ok(End::Interrupted), false)),
                         Err(_) if self.store.has_messages(id) => return Ok((Ok(self.stop_reason(id)), false)),
-                        Err(e) => record("judge_failed", &format!("no verdict{cost}: {e:#}"))?,
+                        Err(e) => {
+                            let why = format!("{e:#}");
+                            let hint = match why.contains("the remaining budget") {
+                                true => {
+                                    "; raise validation.judge_budget_usd or choose a cheaper validation.judge_model"
+                                }
+                                false => "",
+                            };
+                            record("judge_failed", &format!("no verdict{cost}: {why}{hint}"))?
+                        }
                     }
                 }
             }
@@ -5340,7 +5359,9 @@ impl Engine {
             }
             if picked.len() < free {
                 fixing.extend(t.recovery.pull_fix.clone());
-                blockers.push((t.id.clone(), files));
+                if self.cfg.scheduler.avoid_overlap {
+                    blockers.push((t.id.clone(), files));
+                }
                 picked.push(t.id);
             } else if t.waiting.is_some() {
                 self.store.set_waiting(&t.id, None, false)?;

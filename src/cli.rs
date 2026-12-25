@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 #[derive(Parser)]
-#[command(name = "forgetrain", version, about = "Autonomous software engineering pipeline for AI coding agents")]
+#[command(name = "forgetrain", version = env!("FORGETRAIN_VERSION"), about = "Autonomous software engineering pipeline for AI coding agents")]
 pub struct Cli {
     /// Repository to operate on (default: the git repository containing the current directory)
     #[arg(long, global = true, value_name = "PATH")]
@@ -63,6 +63,12 @@ pub enum Commands {
         /// Stop the whole server, for every repository
         #[arg(long)]
         all: bool,
+    },
+    /// Apply what was changed by hand in ForgeTrain.toml to the running server
+    Reload {
+        /// Also when that stops the running agents (their tasks are requeued)
+        #[arg(long)]
+        confirm: bool,
     },
     /// Update ForgeTrain to the latest GitHub release (the running server restarts on it)
     Update {
@@ -604,6 +610,7 @@ pub fn main(cli: Cli) -> Result<()> {
             server::serve(&root, server::ServeOptions { bind, scheduler: !no_scheduler, previous: previous_bind })
         }
         Commands::Stop { .. } => stop(&root),
+        Commands::Reload { confirm } => reload(&root, confirm),
         Commands::Projects { .. } => unreachable!(),
         Commands::Github { .. } => unreachable!(),
         Commands::Open => {
@@ -786,6 +793,10 @@ pub fn main(cli: Cli) -> Result<()> {
             let e = Engine::open(&root)?;
             let mut v = server::status_json(&e)?;
             let srv = server::running_server(&root);
+            // What this reads from the file is not what a server started before is using.
+            let served = srv.as_ref().and_then(|s| served_status(&root, s));
+            let unapplied = served.and_then(|s| s["config_unapplied"].as_str().map(str::to_string));
+            v["config_unapplied"] = serde_json::json!(unapplied);
             if json {
                 v["server"] = srv.unwrap_or(serde_json::Value::Null);
                 println!("{}", serde_json::to_string_pretty(&v)?);
@@ -795,6 +806,9 @@ pub fn main(cli: Cli) -> Result<()> {
             match srv {
                 Some(s) => println!("Server:     running at {}/ (pid {})", s["url"].as_str().unwrap_or("?"), s["pid"]),
                 None => println!("Server:     not running (start with: forgetrain serve --detach)"),
+            }
+            if let Some(why) = &unapplied {
+                println!("CONFIG:     {why}");
             }
             println!(
                 "Agent:      {} ({})   max_parallel={}",
@@ -1818,6 +1832,45 @@ pub fn spawn_server(
     cmd.spawn().context("starting background server")
 }
 
+/// The status of the running server `v` for this repository, if it answers.
+fn served_status(root: &Path, v: &Value) -> Option<Value> {
+    let token = Config::load(root).map_or_else(|_| hub_token(), |c| c.token());
+    let path = format!("/api/status?project={}", v["project"].as_str().unwrap_or_default());
+    match server::local_request(v["url"].as_str()?, "GET", &path, token.as_deref(), None) {
+        Ok((200, body)) => serde_json::from_str(&body).ok(),
+        _ => None,
+    }
+}
+
+/// Have the running server use ForgeTrain.toml as it is now.
+fn reload(root: &Path, confirm: bool) -> Result<()> {
+    let cfg = Config::load(root)?;
+    let Some(v) = server::running_server(root) else {
+        println!("No server running for this repository; it reads ForgeTrain.toml when it starts.");
+        return Ok(());
+    };
+    let path = format!("/api/settings?confirm={confirm}&project={}", v["project"].as_str().unwrap_or_default());
+    let url = v["url"].as_str().unwrap_or_default();
+    let (code, body) = server::local_request(url, "POST", &path, cfg.token().as_deref(), Some("{}"))?;
+    let said: Value = serde_json::from_str(&body).unwrap_or_default();
+    match code {
+        200 if said["reloaded"] == true => println!("Applied ForgeTrain.toml; the project was reloaded."),
+        200 => println!("Applied ForgeTrain.toml."),
+        409 if !confirm => {
+            bail!(
+                "{}",
+                said["error"]
+                    .as_str()
+                    .unwrap_or(&body)
+                    .replace("not saved: ", "")
+                    .replace("repeat with ?confirm=true", "add --confirm")
+            )
+        }
+        _ => bail!("the server refused ({code}): {}", said["error"].as_str().unwrap_or(&body)),
+    }
+    Ok(())
+}
+
 fn stop(root: &Path) -> Result<()> {
     let Some(v) = server::running_server(root) else {
         println!("No server running for this repository.");
@@ -2256,7 +2309,7 @@ fn doctor(root: &Path) -> Result<()> {
     line(
         Some(true),
         "forgetrain",
-        format!("{} ({} {})", env!("CARGO_PKG_VERSION"), std::env::consts::OS, std::env::consts::ARCH),
+        format!("{} ({} {})", env!("FORGETRAIN_VERSION"), std::env::consts::OS, std::env::consts::ARCH),
     );
     match gitops::git(root, &["--version"]) {
         Ok(v) => line(Some(true), "git", v),
@@ -2305,6 +2358,9 @@ fn doctor(root: &Path) -> Result<()> {
             "base",
             format!("local '{target}' has {ahead} commit(s) that are not in {base}; tasks will not see them"),
         );
+    }
+    if let Some(why) = crate::judge::costly(&cfg) {
+        line(None, "judge", why);
     }
     match crate::agent::resolve(&cfg.agent, root) {
         Ok(p) => {

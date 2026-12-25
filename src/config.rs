@@ -1188,6 +1188,12 @@ impl Config {
         Self::edited(text, &doc)
     }
 
+    /// Whether `other` has the same values, all of them.
+    pub fn same_as(&self, other: &Config) -> bool {
+        // As text: a value that cannot be compared (NaN) must not look like a change.
+        serde_json::to_string(self).ok() == serde_json::to_string(other).ok()
+    }
+
     /// Whether a running project has to be reloaded (stopping its agents) to use `new`; every other
     /// setting applies to it as it is.
     pub fn needs_reload(&self, new: &Config) -> bool {

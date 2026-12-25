@@ -1029,6 +1029,65 @@ fn overlap_avoidance_can_be_turned_off() {
     assert!(events_of(&r.root, &first, "waiting").is_empty());
 }
 
+/// With it turned off, tasks picked in the same pass do not hold each other either.
+#[test]
+fn without_overlap_avoidance_the_same_file_is_worked_on_at_once() {
+    let r = setup(
+        2,
+        "[integration]\nauto_train = false\n\n[scheduler]\navoid_overlap = false\n\n\
+         [server]\nbind = \"127.0.0.1:0\"\npoll_seconds = 1\n",
+    );
+    let ids = [add(&r.root, "SLEEP on shared.txt"), add(&r.root, "SLEEP again on shared.txt")];
+    ft_ok(&r.root, &["serve", "--detach"]);
+    let _guard = Stop(r.root.clone());
+    wait_for("both at once", Duration::from_secs(30), || ids.iter().all(|id| status_of(&r.root, id) == "running"));
+    assert!(ids.iter().all(|id| events_of(&r.root, id, "waiting").is_empty()));
+}
+
+struct Stop(PathBuf);
+impl Drop for Stop {
+    fn drop(&mut self) {
+        let _ = ft(&self.0, &["stop"]);
+    }
+}
+
+/// What is edited by hand is not applied by itself: the server says so until it is told to use it.
+#[test]
+fn a_config_edited_by_hand_is_pointed_out_and_applied() {
+    let r = setup(1, "[server]\nbind = \"127.0.0.1:0\"\npoll_seconds = 1\n");
+    ft_ok(&r.root, &["serve", "--detach"]);
+    let _guard = Stop(r.root.clone());
+    let url = server_url(&r.root);
+    let status = || serde_json::from_str::<Value>(&http(&url, "GET", "/api/status", None, None).1).unwrap();
+    assert!(status()["config_unapplied"].is_null(), "{}", status());
+    let file = r.root.join("ForgeTrain.toml");
+    let before = std::fs::read_to_string(&file).unwrap();
+    std::fs::write(&file, format!("# only a comment\n{before}")).unwrap();
+    assert!(status()["config_unapplied"].is_null());
+
+    std::fs::write(&file, before.replacen("max_parallel = 1", "max_parallel = 3", 1)).unwrap();
+    assert!(status()["config_unapplied"].as_str().unwrap().contains("not applied yet"));
+    assert_eq!(status()["max_parallel"], 1);
+    assert!(ft_ok(&r.root, &["status"]).contains("forgetrain reload"));
+    assert!(ft_ok(&r.root, &["reload"]).contains("Applied"));
+    assert_eq!(status()["max_parallel"], 3);
+    assert!(status()["config_unapplied"].is_null());
+    assert!(!ft_ok(&r.root, &["status"]).contains("CONFIG:"));
+
+    // A change that stops the agents at work asks first.
+    let id = add(&r.root, "SLEEP");
+    wait_for("the agent", Duration::from_secs(30), || status_of(&r.root, &id) == "running");
+    std::fs::write(&file, before.replacen("[agent]\n", "[agent]\npermissions = \"full\"\n", 1)).unwrap();
+    let out = ft(&r.root, &["reload"]);
+    assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("--confirm"), "{out:?}");
+    assert!(ft_ok(&r.root, &["reload", "--confirm"]).contains("reloaded"));
+    assert!(status()["config_unapplied"].is_null());
+
+    std::fs::write(&file, "[project\n").unwrap();
+    assert!(status()["config_unapplied"].as_str().unwrap().contains("cannot be used"));
+    std::fs::write(&file, before).unwrap();
+}
+
 #[test]
 fn completed_tasks_are_rebased_when_a_train_lands() {
     let r = setup(3, "[integration]\nbatch_size = 1\n");
@@ -4370,7 +4429,7 @@ fn waiting_and_failed_tasks_say_why_and_what_to_do() {
         &r.root,
         1,
         &format!("commands = [{:?}]", "echo the-check-output && exit 1"),
-        "[integration]\nauto_train = false\nreview = false\n",
+        "[integration]\nauto_train = false\nreview = false\n\n[server]\nbind = \"127.0.0.1:0\"\n",
     );
     ft(&r.root, &["run", "--limit", "1"]);
     let failed = task_of(&r.root, &checked)["failure"].clone();
@@ -5794,7 +5853,12 @@ fn judged_repo(mode: &str) -> Repo {
     std::fs::write(r.root.join("tests/test_a.py"), "def test_a():\n    assert True\n").unwrap();
     git(&r.root, &["add", "tests"]);
     git(&r.root, &["commit", "-q", "-m", "a test"]);
-    write_config(&r.root, 1, &format!("commands = []\njudge = {mode:?}"), "[integration]\nauto_reintegrate = false\n");
+    write_config(
+        &r.root,
+        1,
+        &format!("commands = []\njudge = {mode:?}"),
+        "[integration]\nauto_reintegrate = false\n\n[server]\nbind = \"127.0.0.1:0\"\n",
+    );
     r
 }
 

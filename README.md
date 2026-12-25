@@ -599,6 +599,14 @@ is ignored unless a waiting candidate failed to land (or to be set to auto-merge
 Restarting is safe. If the server dies, tasks left `running` are requeued on the next start. On
 `forgetrain stop`, Ctrl+C or a service stop, running agents are stopped and their tasks go back to `ready`.
 
+An agent that is stopped takes along every command it started. Those it leaves in the background in the task's
+worktree when it finishes (a test run, a development server) are ended too, and the log says how many. What you
+run there yourself is left alone.
+
+The server reads `ForgeTrain.toml` when it starts. If you edit it by hand, or a train lands changes to it, the
+dashboard (**Apply**) and `forgetrain status` say that it is not applied yet; `forgetrain reload` applies it. Few changes
+stop the running agents (provider, permissions, base, target branch and `work_dir`), and those ask first.
+
 ### Retrying, re-validating and cleaning up
 
 `forgetrain task retry ID` (the **Retry** button, the `retry` action of the API and MCP) chooses what fits
@@ -924,7 +932,8 @@ and whether the task justifies the changes to the tests.
 Start with `report` and see how often you agree with it before choosing `enforce`. To take work that the judge
 rejected as it is, use *Re-validate* in the task's menu (`forgetrain task reintegrate <id>`).
 
-- **Cost.** One more run per finished task, with `judge_model` (empty = the mid-tier model, `mid_model`) and at
+- **Cost.** One more run per finished task, with `judge_model` (empty = the mid-tier model, `mid_model`; Claude's
+  own, Sonnet, when that is a dearer one, which would use up the limit before the verdict) and at
   most `judge_budget_usd` (0.3; 0 = no limit). It counts against the task's budget and the daily budget.
 - **Without a verdict** (no budget left, the agent failed or its answer cannot be used) the work goes on, also
   with `enforce`; the history says so. If the server is stopped meanwhile, `enforce` runs the task again instead.
@@ -1163,6 +1172,7 @@ environment, push or session start), the task runs local with a `cloud_fallback`
 | `forgetrain init [--force] [--land manual\|push\|pr]` | Create `ForgeTrain.toml` (and git-exclude `.forgetrain/`) |
 | `forgetrain doctor` | Verify the setup: base freshness, agent permissions, checks per stage |
 | `forgetrain serve [--detach\|--foreground] [--bind ADDR] [--no-scheduler]` | Server: scheduler, dashboard, API. Detaches by itself when no server runs and the output is not a terminal |
+| `forgetrain reload [--confirm]` | Apply what was edited by hand in `ForgeTrain.toml` to the running server; `--confirm` also when that stops its agents |
 | `forgetrain stop [--all]` / `forgetrain open` | Stop serving this repository (or everything) / open its dashboard |
 | `forgetrain projects [--json]` | Repositories served by the running server |
 | `forgetrain task add TITLE [-d TEXT] [--backlog] [--model M] [--budget USD] [--label L] [--priority N] [--parent ID] [--depends-on ID] [--execution local\|cloud\|auto]` | Add a task (queued unless `--backlog`), optionally as a subtask and after other tasks |
@@ -1261,7 +1271,7 @@ shell = []                           # default: sh -c / cmd /C. e.g. ["pwsh", "-
 timeout_minutes = 120
 flaky_retries = 1                    # re-run a failing check once before blaming a task
 judge = "report"                     # does finished work do what was asked? off | report | enforce
-judge_model = ""                     # empty = the mid-tier model (integration.mid_model)
+judge_model = ""                     # empty = the mid-tier model (integration.mid_model), at most Sonnet for Claude
 judge_budget_usd = 0.3               # spending limit of one judgement, 0 = none
 test_guard = true                    # point out removed or skipped tests and changed checks (no cost)
 risk = "report"                      # delicate changes: off | report | approve (never land before you approve them)
@@ -1462,7 +1472,7 @@ All endpoints are JSON. Send `Authorization: Bearer <token>` when a token is con
 | `POST /api/connectors/github` `{import, labels, import_as, report}` | Save the GitHub issues connector to `ForgeTrain.toml` and apply it |
 | `POST /api/connectors/test[?name=N]` | Test a connector without side effects (`ok`, `checks`); without `name`, the body may hold unsaved GitHub settings |
 | `GET /api/settings` | Editable settings of the project (`values`, keyed `table.key`: `project.max_parallel`, `project.keep_worktrees`, `agent.provider`, `agent.model`, `agent.tiers` (`{provider: {simple, standard, hard}}`), `agent.auto_low_quota_pct`, `agent.auto_surplus_pct`, `agent.auto_floor_pct`, `agent.permissions`, `agent.timeout_minutes`, `agent.max_budget_usd`, `agent.daily_budget_usd`, `agent.budget_banner`, `agent.fix_rounds`, `agent.sandbox`, `agent.sandbox_write`, `agent.sandbox_read`, `agent.sandbox_hide`, `agent.sandbox_env` (lists), `agent.default_execution`, `agent.cloud_environment`, `agent.instructions`, `agent.route` (a list of `{labels, attempts, model, max_budget_usd}`), `agent.process` (a list of [processes](#processes)), `project.target_branch`, `project.base`, `validation.task`, `validation.train` (lists of commands), `integration.conflict_retries`, `integration.max_batch`, `integration.auto_train`, `integration.isolation`, `integration.chain`, `integration.land`, `integration.auto_merge`, `integration.pr_fixes`, `integration.union_files` (a list), `integration.suggest_union_files`, `integration.max_unlanded`, `integration.auto_reintegrate`, `integration.conflict_repair`, `integration.combined_repair`, `integration.repair_model`, `integration.repair_budget_usd`, `integration.mid_model`, `integration.second_repair_budget_usd`, `integration.review`, `integration.review_model`, `integration.review_budget_usd`, `validation.flaky_retries`, `scheduler.avoid_overlap`, `scheduler.overlap_max_wait_minutes`, `scheduler.fresh_on_stale_start`, `scheduler.skip_blocked`, `server.poll_seconds`, `accounts.usage_refresh_minutes`, `chat.max_budget_usd`) and the allowed `options` of enumerations; `union_suggestions` lists `{path, conflicts}` worth adding to `integration.union_files`; `auto` has the `stats` of automatic model choices and `suggestions` |
-| `POST /api/settings` `{"project.max_parallel": 3, ...}` | Change any of those settings: validated (400 if invalid), written to `ForgeTrain.toml` keeping comments, and applied to the running project. A new `agent.provider` or `agent.permissions` reloads it instead (`reloaded: true`), requeueing its running tasks: 409 while any runs, unless `?confirm=true` |
+| `POST /api/settings` `{"project.max_parallel": 3, ...}` | Change any of those settings: validated (400 if invalid), written to `ForgeTrain.toml` keeping comments, and applied to the running project. `{}` applies what was edited by hand in the file. A new `agent.provider` or `agent.permissions` reloads it instead (`reloaded: true`), requeueing its running tasks: 409 while any runs, unless `?confirm=true` |
 | `GET /api/tasks[?status=S]`, `POST /api/tasks` `{title, description, ready, parent_id?, depends_on?, execution?}` | List (with `parent_id`, `depends_on`, `execution`, `execution_reason`, `ran_on`, `ran_reason`; epics add `derived_status`, `progress`; waiting tasks `waiting_reason`, `waiting_kind`, `waiting_until`, `blocked_by`; failed ones `failure`: `{kind, label, cause, output, action, action_label}`) / add |
 | `GET /api/tasks/{id}`, `GET /api/tasks/{id}/log[?offset=N&step=ID]` | Details + events / log text (its last 256 KiB; with `step`, that of a step of its process). With `offset`, only what was written since that byte: continue from the `X-Log-Offset` header, and replace what you have when `X-Log-Reset` is `1` |
 | `POST /api/tasks/{id}/{ready\|backlog\|retry\|retry-keep-branch\|retry-fresh\|retry-dependency\|reintegrate\|cancel\|resolve\|edit\|budget\|answer\|message\|approve\|send-back\|execution-local\|execution-cloud\|execution-auto}` | Actions; `retry` chooses by the failure (`retry-smart` is the same) and retries answer with `chosen`; `budget` takes `{max_budget_usd}`; `answer` takes `{answer, question?}` (with `question`, only if that is still what the agent asks); `edit` takes any of `{title, description, priority, model, max_budget_usd, labels, parent_id, depends_on}` (null clears `priority` and `parent_id`, `""` the model, `0` the budget), all applied or none. Failed, cancelled and no_change tasks listed by `GET /api/tasks` carry `retry`: `{action, reason, conflict, can_reintegrate}`, the suggested way to retry them |

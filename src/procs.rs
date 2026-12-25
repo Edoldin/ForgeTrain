@@ -41,6 +41,9 @@ pub struct Spec {
     pub timeout: Option<Duration>,
     /// Also end what it left running in the background (macOS: elsewhere the sandbox does).
     pub reap: bool,
+    /// Also end what it started and still works in `cwd` when it is over, even from a process group
+    /// of its own. What went elsewhere (build daemons serve other tasks too) is left alone.
+    pub tidy: bool,
 }
 
 impl Spec {
@@ -57,6 +60,7 @@ impl Spec {
             log: log.to_path_buf(),
             timeout: None,
             reap: false,
+            tidy: false,
         }
     }
 }
@@ -155,8 +159,94 @@ pub fn run(spec: Spec, should_stop: &dyn Fn() -> bool) -> Result<Outcome> {
     run_talking(spec, should_stop, &mut || Say::End)
 }
 
+/// Tells the processes of one run apart: every process started from it inherits the variable.
+const RUN_VAR: &str = "FORGETRAIN_RUN";
+
+/// End the processes that `pick` chooses, again until none is left: one may just have started another.
+fn end_picked(what: sysinfo::ProcessRefreshKind, pick: &mut dyn FnMut(&sysinfo::Process) -> bool) -> usize {
+    use sysinfo::{ProcessStatus, ProcessesToUpdate, System};
+    let mut system = System::new();
+    let mut ended = std::collections::HashSet::new();
+    for _ in 0..5 {
+        system.refresh_processes_specifics(ProcessesToUpdate::All, true, what.without_tasks());
+        let found: Vec<_> = system
+            .processes()
+            .values()
+            .filter(|p| p.pid().as_u32() != std::process::id())
+            .filter(|p| !matches!(p.status(), ProcessStatus::Zombie | ProcessStatus::Dead))
+            .filter(|p| pick(p) && p.kill())
+            .map(|p| p.pid())
+            .collect();
+        if found.is_empty() {
+            break;
+        }
+        ended.extend(found);
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    ended.len()
+}
+
+/// End every process that works in the throwaway worktree `ws`: what an agent leaves in the
+/// background is often in no process group of ours any more.
+pub fn end_leftovers(ws: &Path) -> usize {
+    use sysinfo::{ProcessRefreshKind, UpdateKind};
+    let ws = std::fs::canonicalize(ws).unwrap_or_else(|_| ws.to_path_buf());
+    end_picked(ProcessRefreshKind::nothing().with_cwd(UpdateKind::Always), &mut |p| {
+        p.cwd().is_some_and(|d| d.starts_with(&ws))
+    })
+}
+
+/// Like [`end_leftovers`], but only what the run marked `mark` started: the user may have a shell or an
+/// editor open in the worktree of a task.
+fn end_marked(mark: &str, ws: &Path) -> usize {
+    use sysinfo::{ProcessRefreshKind, UpdateKind};
+    let ws = std::fs::canonicalize(ws).unwrap_or_else(|_| ws.to_path_buf());
+    let var = format!("{RUN_VAR}={mark}");
+    let what = ProcessRefreshKind::nothing().with_cwd(UpdateKind::Always).with_environ(UpdateKind::Always);
+    end_picked(what, &mut |p| {
+        p.cwd().is_some_and(|d| d.starts_with(&ws)) && p.environ().iter().any(|v| v.to_str() == Some(&var))
+    })
+}
+
+/// Kill a child with all that descends from it, also what has a process group of its own (Claude Code
+/// gives one to each command it runs).
+fn kill_all(child: &mut std::process::Child) {
+    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
+    let mut system = System::new();
+    system.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing().without_tasks());
+    // By start time too: a number freed meanwhile may name another process.
+    let mut known = std::collections::HashMap::new();
+    let mut parents = vec![Pid::from_u32(child.id())];
+    while let Some(parent) = parents.pop() {
+        for p in system.processes().values().filter(|p| p.parent() == Some(parent)) {
+            if known.insert(p.pid(), p.start_time()).is_none() {
+                parents.push(p.pid());
+            }
+        }
+    }
+    platform::kill_tree(child);
+    if !known.is_empty() {
+        end_picked(ProcessRefreshKind::nothing(), &mut |p| known.get(&p.pid()) == Some(&p.start_time()));
+    }
+}
+
 /// [`run`], asking `say` as often for what to write to the child's stdin (with [`Spec::live`]).
-pub fn run_talking(spec: Spec, should_stop: &dyn Fn() -> bool, say: &mut dyn FnMut() -> Say) -> Result<Outcome> {
+pub fn run_talking(mut spec: Spec, should_stop: &dyn Fn() -> bool, say: &mut dyn FnMut() -> Say) -> Result<Outcome> {
+    if !spec.tidy {
+        return supervise(spec, should_stop, say);
+    }
+    let mark = uuid::Uuid::new_v4().to_string();
+    spec.env.push((RUN_VAR.into(), mark.clone()));
+    let (cwd, log) = (spec.cwd.clone(), spec.log.clone());
+    let outcome = supervise(spec, should_stop, say);
+    let ended = end_marked(&mark, &cwd);
+    if ended > 0 {
+        log_line(&log, &format!("--- ended {ended} process(es) left running in the background"));
+    }
+    outcome
+}
+
+fn supervise(spec: Spec, should_stop: &dyn Fn() -> bool, say: &mut dyn FnMut() -> Say) -> Result<Outcome> {
     let log = open_log(&spec.log)?;
     let mut cmd = Command::new(&spec.program);
     cmd.args(&spec.args)
@@ -203,13 +293,13 @@ pub fn run_talking(spec: Spec, should_stop: &dyn Fn() -> bool, say: &mut dyn FnM
             return Ok(Outcome::Exited(status.code()));
         }
         if spec.timeout.is_some_and(|t| start.elapsed() >= t) {
-            platform::kill_tree(&mut child);
+            kill_all(&mut child);
             return Ok(Outcome::TimedOut);
         }
         if last_poll.elapsed() >= Duration::from_millis(500) {
             last_poll = Instant::now();
             if should_stop() {
-                platform::kill_tree(&mut child);
+                kill_all(&mut child);
                 return Ok(Outcome::Cancelled);
             }
             while let Some(tx) = &talk {
@@ -440,6 +530,51 @@ mod tests {
         let out = run(shell_spec(&[], "echo hello-forge", d.path(), &log), &|| false).unwrap();
         assert!(out.success());
         assert!(tail(&log, 1000).contains("hello-forge"));
+    }
+
+    /// Whether the process whose number is in `file` still runs.
+    #[cfg(unix)]
+    fn runs(file: &Path) -> bool {
+        let pid = std::fs::read_to_string(file).unwrap();
+        let out = Command::new("ps").args(["-o", "stat=", "-p", pid.trim()]).output().unwrap();
+        let state = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        !state.is_empty() && !state.starts_with('Z')
+    }
+
+    /// A command that gives a `sleep` a process group of its own, as Claude Code does with commands.
+    #[cfg(unix)]
+    fn own_group(then: &str) -> String {
+        format!("set -m; sleep 60 & echo $! > pid.tmp; mv pid.tmp pid; set +m; {then}")
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stopping_ends_what_has_a_process_group_of_its_own() {
+        let d = tmp();
+        let pid = d.path().join("pid");
+        let spec = shell_spec(&[], &own_group("wait"), d.path(), &d.path().join("x.log"));
+        assert_eq!(run(spec, &|| pid.exists()).unwrap(), Outcome::Cancelled);
+        assert!(!runs(&pid));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_tidy_run_leaves_nothing_of_its_own_behind() {
+        let d = tmp();
+        let (pid, log) = (d.path().join("pid"), d.path().join("x.log"));
+        // The user's own process in that directory.
+        let mut users = Command::new("sleep").arg("60").current_dir(d.path()).spawn().unwrap();
+        let mut spec = shell_spec(&[], &own_group("exit 0"), d.path(), &log);
+        assert!(run(shell_spec(&[], &own_group("exit 0"), d.path(), &log), &|| false).unwrap().success());
+        assert!(runs(&pid), "only agents are tidied up after");
+        Command::new("kill").arg(std::fs::read_to_string(&pid).unwrap().trim()).status().unwrap();
+        spec.tidy = true;
+        assert!(run(spec, &|| false).unwrap().success());
+        assert!(!runs(&pid));
+        assert!(tail(&log, 1000).contains("ended 1 process(es)"));
+        assert!(users.try_wait().unwrap().is_none());
+        users.kill().unwrap();
+        users.wait().unwrap();
     }
 
     #[test]

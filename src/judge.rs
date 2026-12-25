@@ -2,6 +2,8 @@
 //! agent decides, see [`crate::engine::Engine::accept`]) and whether it weakened the tests that vouch
 //! for it (found in the diff, without an agent).
 
+use crate::agent;
+use crate::config::{Config, ValidationConfig};
 use crate::gitops;
 use crate::store::Task;
 use anyhow::Result;
@@ -94,6 +96,37 @@ pub fn parse(text: &str) -> Option<Judgement> {
         _ => missing.clear(),
     }
     Some(Judgement { verdict: Some(verdict), reason: line(&v["reason"]), missing, instruction, tests: vec![] })
+}
+
+/// How many times the price of the mid-tier model of `provider` `model` costs, if both are known.
+fn times_mid_price(provider: &str, model: &str) -> Option<f64> {
+    Some(agent::claude_price(model).0 / agent::claude_price(agent::mid_model(provider)?).0)
+}
+
+/// The judge's model without `validation.judge_model`: `mid`, the mid-tier one of the project, unless it
+/// is dearer than the provider's own. A judgement would then use up its limit before the verdict.
+pub fn default_model(provider: &str, mid: Option<String>) -> Option<String> {
+    match mid.as_deref().and_then(|m| times_mid_price(provider, m)) {
+        Some(times) if times > 1.0 => agent::mid_model(provider).map(str::to_string),
+        _ => mid,
+    }
+}
+
+/// Why the judge may spend its limit without reaching a verdict, if it is set up like that.
+pub fn costly(cfg: &Config) -> Option<String> {
+    let (v, usual) = (&cfg.validation, ValidationConfig::default().judge_budget_usd);
+    let model = v.judge_model.trim();
+    if v.judge == "off" || model.is_empty() || v.judge_budget_usd <= 0.0 {
+        return None;
+    }
+    let enough = usual * times_mid_price(&cfg.agent.provider, model)?;
+    (enough > usual && v.judge_budget_usd < enough).then(|| {
+        format!(
+            "validation.judge_budget_usd ({}) may run out before {model} gives a verdict; use {enough:.2} or more, \
+             or leave judge_model empty",
+            v.judge_budget_usd
+        )
+    })
 }
 
 /// The prompt of the judge, whose worktree is at `head`.
@@ -416,6 +449,24 @@ fn is_check_file(path: &str, checks: &[String]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_dear_mid_model_does_not_use_up_the_judge() {
+        let of = |provider: &str, mid: &str| default_model(provider, Some(mid.into())).unwrap();
+        assert_eq!(of("claude", "claude-opus-4-1"), "sonnet");
+        assert_eq!(of("claude", "claude-sonnet-4-5"), "claude-sonnet-4-5");
+        assert_eq!(of("claude", "haiku"), "haiku");
+        assert_eq!(of("opencode", "anthropic/opus"), "anthropic/opus");
+        assert_eq!(default_model("claude", None), None);
+        let mut cfg = Config::default();
+        cfg.agent.provider = "claude".into();
+        assert_eq!(costly(&cfg), None);
+        // Chosen for the judge it is used, with a warning while the limit is too low for it.
+        cfg.validation.judge_model = "opus".into();
+        assert!(costly(&cfg).unwrap().contains("use 0.50 or more"));
+        cfg.validation.judge_budget_usd = 0.5;
+        assert_eq!(costly(&cfg), None);
+    }
 
     fn patch(files: &[(&str, &str)]) -> String {
         files

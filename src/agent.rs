@@ -751,7 +751,7 @@ fn streamed_output_tokens(message: &serde_json::Value, chars: usize) -> u64 {
 }
 
 /// USD per million input and output tokens of a Claude model (an estimate by family).
-fn claude_price(model: &str) -> (f64, f64) {
+pub fn claude_price(model: &str) -> (f64, f64) {
     if model.contains("haiku") {
         (1.0, 5.0)
     } else if model.contains("opus") {
@@ -1001,6 +1001,7 @@ pub fn spec(
 ) -> Result<Spec> {
     let exe = resolve(cfg, repo_root)?;
     let mut s = Spec::new(exe, workspace, log);
+    s.tidy = true;
     s.args = effective_args(cfg, limits)
         .into_iter()
         .map(|a| if a.contains(PROMPT_ARG) { a.replace(PROMPT_ARG, prompt) } else { a })

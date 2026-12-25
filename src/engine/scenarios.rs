@@ -56,32 +56,6 @@ fn answers(url: &str) -> bool {
     all.into_iter().any(|a| TcpStream::connect_timeout(&a, Duration::from_secs(2)).is_ok())
 }
 
-/// End every process that works in the throwaway worktree `ws`: what an agent leaves in the
-/// background is often in no process group of ours any more.
-fn end_leftovers(ws: &Path) -> usize {
-    use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
-    let ws = std::fs::canonicalize(ws).unwrap_or_else(|_| ws.to_path_buf());
-    let mut system = System::new();
-    let mut ended = 0;
-    // Again until none is left: one may just have started another.
-    for _ in 0..5 {
-        let what = ProcessRefreshKind::nothing().with_cwd(UpdateKind::Always).without_tasks();
-        system.refresh_processes_specifics(ProcessesToUpdate::All, true, what);
-        let found: Vec<_> = system
-            .processes()
-            .values()
-            .filter(|p| p.pid().as_u32() != std::process::id() && p.cwd().is_some_and(|d| d.starts_with(&ws)))
-            .filter(|p| p.kill())
-            .collect();
-        if found.is_empty() {
-            break;
-        }
-        ended += found.len();
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    ended
-}
-
 impl Engine {
     /// Where the pictures of a task's latest try are.
     pub fn scenario_images(&self, id: &str) -> PathBuf {
@@ -300,7 +274,7 @@ impl Engine {
             drop(end);
             run
         });
-        let left = end_leftovers(ws);
+        let left = procs::end_leftovers(ws);
         if left > 0 {
             procs::log_line(log, &format!("--- ended {left} process(es) left running"));
         }
@@ -358,7 +332,7 @@ mod tests {
             std::process::Command::new("sleep").arg("60").current_dir(at).process_group(0).spawn().unwrap()
         };
         let (mut inside, mut outside) = (spawn(&ws), spawn(dir.path()));
-        assert!(end_leftovers(&ws) >= 1);
+        assert!(procs::end_leftovers(&ws) >= 1);
         inside.wait().unwrap();
         assert!(outside.try_wait().unwrap().is_none());
         outside.kill().unwrap();

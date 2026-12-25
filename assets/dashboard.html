@@ -1676,6 +1676,12 @@ function saverBanners(st) {
   if (st.sandbox?.problem) {
     banners.push(`<div class="banner warn b-sandbox"><span><b>The sandbox does not work: ${st.sandbox.mode === "all" ? "no task" : "no task from a ticket"} can run.</b> ${esc(st.sandbox.problem[0].toUpperCase() + st.sandbox.problem.slice(1))}.</span></div>`);
   }
+  if (st.config_unapplied) {
+    const usable = !st.config_unapplied.includes("cannot be used");
+    banners.push(usable
+      ? `<div class="banner warn b-config"><span><b>ForgeTrain.toml changed</b> and is not applied yet.</span><button type="button" data-applyconfig="1">Apply</button></div>`
+      : `<div class="banner warn b-config"><span><b>ForgeTrain.toml has an error.</b> ${esc(st.config_unapplied)}</span></div>`);
+  }
   if (st.rules_proposed) {
     banners.push(`<div class="banner warn b-rules"><span><b>${st.rules_proposed} ${st.rules_proposed === 1 ? "rule" : "rules"} proposed</b> after failures.</span><button type="button" data-rules="open">Review</button></div>`);
   }
@@ -3071,7 +3077,7 @@ function renderSystem(s) {
       `<div class="small"${tip("worktrees", `sys-worktrees-${p.name}`)}>worktrees ${p.worktrees_bytes == null ? "measuring…" : fmtBytes(p.worktrees_bytes)}</div></div>`).join("") +
     (s.agents.length ? `<div class="group"><b class="name">Running tasks</b>` + s.agents.map(a =>
       `<div class="small"${tip("agentUse", `sys-agent-${a.project}-${a.task}`, `${a.processes} process(es)`)}><span class="mono">${esc(a.task)}</span> ${esc(a.project)} · CPU ${a.cpu_percent.toFixed(0)}% · ${fmtBytes(a.memory)}</div>`).join("") + `</div>` : "") +
-    `<div class="group small wide"><div${tip("server", "sys-server")}>ForgeTrain v${esc(s.server.version)} · up ${duration(s.server.uptime_seconds)}${s.server.memory != null ? ` · uses ${fmtBytes(s.server.memory)}` : ""}</div>` +
+    `<div class="group small wide"><div${tip("server", "sys-server")}>ForgeTrain v${esc(s.server.build)} · up ${duration(s.server.uptime_seconds)}${s.server.memory != null ? ` · uses ${fmtBytes(s.server.memory)}` : ""}</div>` +
     (s.os ? `<div>${esc(s.os)}</div>` : "") + `</div>`);
 }
 async function loadSystem() {
@@ -4946,7 +4952,7 @@ $("legendClose").onclick = () => $("legendDlg").close();
 document.addEventListener("click", (ev) => {
   // Close an open action menu when clicking elsewhere.
   document.querySelectorAll("details.menu[open]").forEach(m => { if (!m.contains(ev.target) || ev.target === m) m.open = false; }); // the menu itself: its scrim on phones
-  const el = ev.target.closest("[data-act],[data-stage],[data-facts],[data-rules],[data-proc],[data-step],[data-addstep],[data-steplog],[data-diff],[data-new],[data-log],[data-trainlog],[data-droptrain],[data-chip],[data-showall],[data-acct],[data-install],[data-github],[data-copy],[data-epic],[data-edit],[data-remote],[data-notify],[data-landtrain],[data-bulk],[data-budget],[data-union],[data-landalways],[data-retry],[data-ctest],[data-addroute],[data-removeroute],[data-proj],[data-chat],[data-fixpull]");
+  const el = ev.target.closest("[data-act],[data-stage],[data-facts],[data-rules],[data-proc],[data-step],[data-addstep],[data-steplog],[data-diff],[data-new],[data-log],[data-trainlog],[data-droptrain],[data-chip],[data-showall],[data-acct],[data-install],[data-github],[data-copy],[data-epic],[data-edit],[data-remote],[data-notify],[data-landtrain],[data-bulk],[data-budget],[data-union],[data-landalways],[data-applyconfig],[data-retry],[data-ctest],[data-addroute],[data-removeroute],[data-proj],[data-chat],[data-fixpull]");
   // A button whose request is under way ignores clicks.
   if (!el || el.getAttribute("aria-disabled") === "true") return;
   if (el.dataset.retry) { retrySection(el); return; }
@@ -4960,6 +4966,7 @@ document.addEventListener("click", (ev) => {
   }
   if (el.dataset.facts) { toggleFacts(el.dataset.facts); return; }
   if (el.hasAttribute("data-new")) { openNew(); return; }
+  if (el.dataset.applyconfig) { saveSetting(project, {}).catch(showError); return; }
   if (el.dataset.epic) { toggleEpic(el.dataset.epic); return; }
   if (el.dataset.copy) { copyText(el.dataset.copy).then(() => { el.textContent = "copied"; setTimeout(() => el.textContent = "copy", 1500); }).catch(() => {}); return; }
   if (el.dataset.github) { githubAction(el); return; }

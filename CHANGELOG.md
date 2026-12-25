@@ -54,6 +54,12 @@ configuration keys but existing `ForgeTrain.toml` files keep working.
 - **Pull requests are followed** (`integration.pr_fixes`, with `land = "pr"`): failed checks are fixed by an agent on the
   pull request's branch and pushed once the train checks passed, at most 3 times; comments are shown with *Fix this*.
   Comments of people who cannot write to the repository never reach an agent. `"ask"` turns the automatic fixes off.
+- **Settings edited by hand**: the dashboard and `forgetrain status` say when `ForgeTrain.toml` is not what the server
+  uses, and `forgetrain reload` (or *Apply*) applies it without a restart.
+- Stopping an agent also ends the commands it runs in process groups of their own, and what it leaves running in
+  its worktree when it finishes is ended.
+- `scheduler.avoid_overlap = false` also applies to tasks picked at the same moment.
+- `forgetrain --version` names the commit in builds that are not a release (`0.3.0+5346cd9`).
 
 ## 0.3.0 - 2026-11-29
 
