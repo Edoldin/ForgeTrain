@@ -3,13 +3,6 @@
 ForgeTrain follows [semantic versioning](https://semver.org). Within 0.x, minor versions may add
 configuration keys but existing `ForgeTrain.toml` files keep working.
 
-## Unreleased
-
-- **Codex cloud next to Claude** (`agent.cloud_provider`, or a task label `cloud:codex` / `cloud:claude`): cloud tasks
-  can use another provider's cloud than the agent that runs on this machine.
-- Codex usage read from its last session puts each window where it belongs (some plans have a single 30-day one) and
-  ignores readings of other meters. `forgetrain account list` says when the long window is not a weekly one.
-
 ## 0.4.0 - 2026-12-25
 
 - **New look**: the dashboard opens with a signal board of the line from backlog to landed, with the tasks at
@@ -69,6 +62,10 @@ configuration keys but existing `ForgeTrain.toml` files keep working.
   reported as an error.
 - `scheduler.avoid_overlap = false` also applies to tasks picked at the same moment.
 - `forgetrain --version` names the commit in builds that are not a release (`0.4.0+5346cd9`).
+- **Codex cloud next to Claude** (`agent.cloud_provider`, or a task label `cloud:codex` / `cloud:claude`): cloud tasks
+  can use another provider's cloud than the agent that runs on this machine.
+- Codex usage read from its last session puts each window where it belongs (some plans have a single 30-day one) and
+  ignores readings of other meters. `forgetrain account list` says when the long window is not a weekly one.
 
 ## 0.3.0 - 2026-11-29
 
