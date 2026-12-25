@@ -85,6 +85,14 @@ if head -n 1 prompt-received.txt | grep -q 'You are fixing a failed ForgeTrain t
   printf '\nmodel=%s budget=%s\n' "$FORGETRAIN_MODEL" "$FORGETRAIN_BUDGET_USD"
   result false "fake fix"; exit 0
 fi
+# Changes the user asked for: echo the prompt and make one (CORRECT-BREAKS: one that breaks the check).
+if head -n 1 prompt-received.txt | grep -q 'You are correcting the work of a ForgeTrain task'; then
+  cat prompt-received.txt; rm -f prompt-received.txt
+  echo corrected >> corrected.txt
+  case "$FORGETRAIN_TASK_TITLE" in *CORRECT-BREAKS*) echo x > broken.flag ;; esac
+  printf '\nmodel=%s budget=%s\n' "$FORGETRAIN_MODEL" "$FORGETRAIN_BUDGET_USD"
+  result false "fake correction"; exit 0
+fi
 # Conflict repair: echo the prompt and keep both sides of shared.txt (unless KEEPMARKERS).
 if grep -q 'You are resolving a merge conflict' prompt-received.txt; then
   cat prompt-received.txt; rm -f prompt-received.txt

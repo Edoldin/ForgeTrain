@@ -1,5 +1,6 @@
 use anyhow::{Context, Result, bail};
 use std::collections::HashSet;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::{OnceLock, RwLock};
@@ -76,6 +77,45 @@ pub fn git(cwd: &Path, args: &[&str]) -> Result<String> {
         );
     }
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// At most `max` bytes of what a read-only git command prints, and whether there was more. It takes no
+/// lock an agent working in `cwd` could stumble over. `index`: another index file to use; `input`:
+/// what the command reads.
+pub fn read(cwd: &Path, args: &[&str], index: Option<&Path>, input: &[u8], max: usize) -> Result<(Vec<u8>, bool)> {
+    let args = &if hardened(cwd) { harden_args(args) } else { args.to_vec() }[..];
+    let mut c = base_cmd(cwd);
+    c.args(args).env("GIT_OPTIONAL_LOCKS", "0").stdout(Stdio::piped()).stderr(Stdio::piped());
+    if let Some(index) = index {
+        c.env("GIT_INDEX_FILE", index);
+    }
+    if !input.is_empty() {
+        c.stdin(Stdio::piped());
+    }
+    let mut child = c.spawn().with_context(|| format!("running git {} (is git installed?)", args.join(" ")))?;
+    let (stdin, stderr) = (child.stdin.take(), child.stderr.take());
+    let mut out = vec![];
+    // Each pipe on its own: a full one would stop git while another is waited for.
+    let error = std::thread::scope(|s| {
+        s.spawn(move || stdin.map(|mut p| p.write_all(input)));
+        let error = s.spawn(move || {
+            let mut text = vec![];
+            let _ = stderr.map(|mut p| p.read_to_end(&mut text));
+            text
+        });
+        let read = child.stdout.take().map_or(Ok(0), |p| p.take(max as u64 + 1).read_to_end(&mut out));
+        if out.len() > max || read.is_err() {
+            let _ = child.kill();
+        }
+        read.map(|_| error.join().unwrap_or_default())
+    })?;
+    let status = child.wait()?;
+    let more = out.len() > max;
+    if !more && !status.success() {
+        bail!("git {} failed: {}", args.join(" "), String::from_utf8_lossy(&error).trim());
+    }
+    out.truncate(max);
+    Ok((out, more))
 }
 
 pub fn git_ok(cwd: &Path, args: &[&str]) -> bool {

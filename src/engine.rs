@@ -25,6 +25,7 @@ use std::time::{Duration, Instant};
 /// Set on Ctrl+C / SIGTERM / API shutdown. Running agents are stopped and re-queued.
 pub static SHUTDOWN: AtomicBool = AtomicBool::new(false);
 
+mod changes;
 mod flow;
 mod ops;
 mod waiting;
@@ -2542,6 +2543,8 @@ impl Engine {
                 None if task.recovery.second_repair => {
                     self.mid_limits(task, self.cfg.integration.second_repair_budget_usd)?
                 }
+                // It may be more than the small correction a reviewer asks for.
+                Some(f) if f.by_user => self.mid_limits(task, self.cfg.integration.second_repair_budget_usd)?,
                 _ => self.repair_limits(task)?,
             };
             warm.cap = limits.budget_usd;
@@ -3054,7 +3057,7 @@ impl Engine {
                     instruction: d.instruction.clone(),
                     failure: failure.describe(),
                     conflict: failure.conflict,
-                    check: None,
+                    ..Default::default()
                 };
                 self.store.update_recovery(id, |r| r.fix = Some(step))?;
             }
@@ -3065,6 +3068,7 @@ impl Engine {
                     failure: failure.describe(),
                     conflict: failure.conflict,
                     check: failure.check.clone(),
+                    by_user: false,
                 };
                 self.store.update_recovery(id, |r| (r.fix, r.combined_used) = (Some(step), true))?;
             }

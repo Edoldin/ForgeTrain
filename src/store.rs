@@ -1,6 +1,6 @@
 use crate::automodel::Tier;
 use crate::epics::{self, Graph, Progress};
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use std::fs::File;
@@ -35,6 +35,8 @@ const EDITABLE: &[&str] = &["backlog", "ready", "running", "failed", "cancelled"
 pub const APPROVED: &str = "approved";
 /// Longest answer to an agent's question, in characters.
 const ANSWER_MAX: usize = 10_000;
+/// The `step` of a [`Question`] that only holds what the user asked to change in the work.
+pub const COMMENTS: &str = "your comments";
 
 /// Shown after editing the title or description of a running task.
 pub const RUNNING_EDIT_NOTE: &str = "The task is running: the change applies to its next attempt.";
@@ -204,6 +206,9 @@ pub struct FixStep {
     /// Set for an integration repair: the train check that fails when the work is combined with
     /// other work, which validates the repair.
     pub check: Option<String>,
+    /// The user asked for it, after reading what the work changes.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub by_user: bool,
 }
 
 /// A task of [`Store::create_tree`]: its parent and dependencies are other tasks of the same call
@@ -1325,6 +1330,57 @@ impl Store {
         self.task(&t.id)
     }
 
+    /// The user read the work of task `id`, which is in status `from`, and wants `changes`: they are
+    /// part of what the task asks for from now on. With `queue` it goes back to the queue. `then`
+    /// prepares its next run.
+    pub fn ask_changes(
+        &self,
+        id: &str,
+        from: &str,
+        changes: &str,
+        queue: bool,
+        then: impl FnOnce(&mut Recovery),
+    ) -> Result<Task> {
+        let t = self.task(id)?;
+        let changes = changes.trim();
+        if changes.is_empty() {
+            bail!("say what to change");
+        }
+        if changes.chars().count() > ANSWER_MAX {
+            bail!("too long (at most {ANSWER_MAX} characters)");
+        }
+        let mut c = self.conn()?;
+        let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut r = tx
+            .query_row(&format!("SELECT {TASK_COLS} FROM tasks WHERE id=?1 AND status=?2"), [&t.id, from], map_task)
+            .optional()?
+            .with_context(|| format!("task {} changed state meanwhile; try again", t.id))?
+            .recovery;
+        r.questions.push(Question {
+            question: "What you asked to change in its work".into(),
+            answer: changes.to_string(),
+            step: COMMENTS.into(),
+        });
+        // As when the user retries it: its reviews and automatic fixes start over.
+        (r.reviews, r.judge_fixes, r.flaky_used, r.second_repair, r.combined_used) = (0, 0, false, false, false);
+        if let Some(f) = &mut r.flow {
+            f.fixes = 0;
+        }
+        then(&mut r);
+        tx.execute(
+            "UPDATE tasks SET status=?2, recovery=?3, updated_at=?4, cancel_requested=0, deferred_on=NULL, waiting=NULL,
+             waiting_since=NULL, repair=CASE WHEN ?5 THEN NULL ELSE repair END WHERE id=?1",
+            params![t.id, if queue { "ready" } else { from }, serde_json::to_string(&r)?, now(), queue],
+        )?;
+        tx.commit()?;
+        self.event(Some(&t.id), None, "changes_asked", changes)?;
+        if queue && from != "ready" {
+            self.event(Some(&t.id), None, "state", &format!("{from} -> ready"))?;
+            self.refresh_epics(&t.id)?;
+        }
+        self.task(&t.id)
+    }
+
     /// Forget an approval asked by a process the task no longer uses.
     fn drop_approval(&self, id: &str) -> Result<()> {
         self.update_recovery(id, |r| {
@@ -2150,6 +2206,26 @@ mod tests {
             all.into_iter().map(|(_, t)| usize::from(t.join().unwrap())).sum()
         });
         assert_eq!(answered, 1);
+    }
+
+    #[test]
+    fn asking_for_changes_queues_finished_work_once() {
+        let (_d, s) = store();
+        let id = s.add_task("t", "", true).unwrap().id;
+        assert!(s.claim(&id).unwrap());
+        s.transition(&id, "completed", None).unwrap();
+        s.update_recovery(&id, |r| (r.judge_fixes, r.reviews) = (1, 2)).unwrap();
+        assert!(s.ask_changes(&id, "completed", "  ", true, |_| ()).is_err(), "nothing to change");
+        let fix = |r: &mut Recovery| r.fix = Some(FixStep { by_user: true, ..Default::default() });
+        let t = s.ask_changes(&id, "completed", "Use CSV", true, fix).unwrap();
+        assert_eq!((t.status.as_str(), t.recovery.judge_fixes, t.recovery.reviews), ("ready", 0, 0));
+        let asked = t.recovery.questions.last().unwrap();
+        assert_eq!((asked.step.as_str(), asked.answer.as_str()), (COMMENTS, "Use CSV"));
+        assert!(t.recovery.open_question().is_none());
+        // It moved on meanwhile.
+        assert!(s.ask_changes(&id, "completed", "again", true, |_| ()).is_err());
+        // Only this way back: a checked task is not queued again as it is.
+        assert!(!transition_allowed("completed", "ready"));
     }
 
     #[test]

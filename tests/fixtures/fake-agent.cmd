@@ -10,6 +10,7 @@ findstr /c:"You are planning a ForgeTrain task" prompt-received.txt >NUL && goto
 findstr /c:"You are improving the text of a ForgeTrain task" prompt-received.txt >NUL && goto refine
 findstr /c:"You are repairing an integration failure" prompt-received.txt >NUL && goto integration
 findstr /c:"You are fixing a failed ForgeTrain task" prompt-received.txt >NUL && goto fix
+findstr /c:"You are correcting the work of a ForgeTrain task" prompt-received.txt >NUL && goto correct
 findstr /c:"You are resolving a merge conflict" prompt-received.txt >NUL && goto repair
 if not "%T:WARM=%"=="%T%" goto warm
 if not "%T:ASK=%"=="%T%" goto ask
@@ -155,6 +156,14 @@ if not "%T:REVIEW-GIVEUP=%"=="%T%" echo {"type":"result","total_cost_usd":0.25,"
 if not "%T:REVIEW-COMBINED=%"=="%T%" echo {"type":"result","total_cost_usd":0.25,"is_error":false,"result":"{\"action\": \"integration_repair\", \"reason\": \"combined\", \"instruction\": \"REVIEWER-NOTES: rename your flag\"}"}
 if not "%T:REVIEW-FLAKY=%"=="%T%" echo {"type":"result","total_cost_usd":0.25,"is_error":false,"result":"{\"action\": \"flaky\", \"reason\": \"timing\"}"}
 exit /b 0
+:correct
+type prompt-received.txt
+del prompt-received.txt
+echo corrected>>corrected.txt
+if not "%T:CORRECT-BREAKS=%"=="%T%" echo x>broken.flag
+echo.
+echo model=%FORGETRAIN_MODEL% budget=%FORGETRAIN_BUDGET_USD%
+goto done
 :fix
 rem Targeted fix: echo the prompt and remove what breaks the check (unless STILLBROKEN).
 type prompt-received.txt

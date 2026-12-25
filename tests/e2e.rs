@@ -5383,7 +5383,9 @@ fn a_process_waits_for_the_user_to_approve_the_plan_and_the_work() {
     assert_eq!((&t["waiting_kind"], &t["cost_usd"]), (&"approval".into(), &1.0.into()));
     assert!(asks(&t).contains(&format!("task-{id}.txt")) && asks(&t).contains("task: all there"), "{t}");
 
-    ft_ok(&r.root, &["task", "send-back", &id, "USER-WANTS a title"]);
+    // Comments on the changes send it back as well.
+    assert!(ft_ok(&r.root, &["task", "diff", &id]).contains(&format!("b/task-{id}.txt")));
+    ft_ok(&r.root, &["task", "fix", &id, "USER-WANTS a title"]);
     ft_ok(&r.root, &["run"]);
     assert_eq!(status_of(&r.root, &id), "ready");
     ft_ok(&r.root, &["run"]);
@@ -5396,6 +5398,121 @@ fn a_process_waits_for_the_user_to_approve_the_plan_and_the_work() {
     assert_eq!(field(&r.root, &id, "cost_usd"), before, "an approval runs nothing again");
     assert!(!ft(&r.root, &["task", "approve", &id]).status.success());
     assert!(ft_ok(&r.root, &["train"]).contains("1 accepted"));
+}
+
+#[test]
+fn the_user_reads_the_changes_and_has_them_corrected() {
+    let r = setup(2, "[integration]\nauto_train = false\nreview = false\n");
+    write_config(
+        &r.root,
+        2,
+        &format!("commands = [{:?}]\njudge = \"enforce\"", no_file("broken.flag")),
+        "[integration]\nauto_train = false\nreview = false\n",
+    );
+    let (id, breaks) = (add(&r.root, "JUDGE-OK fine"), add(&r.root, "JUDGE-OK CORRECT-BREAKS"));
+    assert!(ft_ok(&r.root, &["task", "diff", &id]).contains("has no changes"));
+    assert!(!ft(&r.root, &["task", "fix", &id, "too early"]).status.success());
+    ft_ok(&r.root, &["run", "--limit", "2"]);
+    assert_eq!(status_of(&r.root, &id), "completed");
+    let file = format!("task-{id}.txt");
+    let diff = ft_ok(&r.root, &["task", "diff", &id]);
+    assert!(diff.contains(&format!("+++ b/{file}")) && diff.contains("+Task"), "{diff}");
+    assert!(ft_ok(&r.root, &["task", "diff", &id, "--stat"]).contains("1 file changed"));
+    let before = git(&r.root, &["rev-parse", &format!("forgetrain/task-{id}")]);
+
+    // It goes back to the queue with its work, which can still be read; more can be asked meanwhile.
+    ft_ok(&r.root, &["task", "fix", &id, "USER-WANTS a title"]);
+    ft_ok(&r.root, &["task", "fix", &id, "USER-ALSO a footer"]);
+    let t = task_of(&r.root, &id);
+    assert_eq!((&t["status"], &t["recovery"]["fix"]["work"]), (&"ready".into(), &before.trim().into()));
+    assert_eq!(ft_ok(&r.root, &["task", "diff", &id]), diff);
+    ft_ok(&r.root, &["task", "fix", &breaks, "anything"]);
+    let _ = ft(&r.root, &["run", "--limit", "2"]);
+    let t = task_of(&r.root, &id);
+    assert_eq!((&t["status"], &t["recovery"]["fix_runs"], &t["attempts"]), (&"completed".into(), &1.into(), &2.into()));
+    assert_eq!(t["recovery"]["judge_fixes"], 0, "it is no fix of the judge");
+    let prompt = prompt_of(&r.root, &format!("{id}.fix"));
+    assert!(prompt.contains("USER-WANTS a title") && prompt.contains("USER-ALSO a footer"), "{prompt}");
+    assert!(!prompt.contains("failed"), "{prompt}");
+    let judge = prompt_of(&r.root, &format!("{id}.judge"));
+    assert!(judge.contains("USER-WANTS a title") && judge.contains("USER-ALSO a footer"), "{judge}");
+    let stat = ft_ok(&r.root, &["task", "diff", &id, "--stat"]);
+    assert!(stat.contains("corrected.txt") && stat.contains(&file), "{stat}");
+
+    // One that fails leaves the work as it was, to be corrected again, taken as it is or retried.
+    let t = task_of(&r.root, &breaks);
+    assert_eq!(t["status"], "failed");
+    assert!(t["last_error"].as_str().unwrap().starts_with("targeted fix failed: check"), "{t}");
+    assert!(!ft_ok(&r.root, &["task", "diff", &breaks]).contains("b/broken.flag"));
+    ft_ok(&r.root, &["task", "fix", &breaks, "again"]);
+    assert!(prompt_of(&r.root, &format!("{breaks}.fix")).contains("anything"));
+    ft_ok(&r.root, &["task", "cancel", &breaks]);
+    ft_ok(&r.root, &["task", "reintegrate", &breaks]);
+
+    // Work in a train, or landed, can only be followed by another task; its changes can still be read.
+    assert!(ft_ok(&r.root, &["train"]).contains("2 accepted"));
+    let out = ft(&r.root, &["task", "fix", &id, "too late"]);
+    assert!(!out.status.success() && text(&out).contains("already in train"), "{}", text(&out));
+    let stat = ft_ok(&r.root, &["task", "diff", &id, "--stat"]);
+    assert!(stat.contains("corrected.txt"), "{stat}");
+    assert_eq!(status_of(&r.root, &id), "integrable");
+}
+
+#[test]
+fn the_dashboard_reads_changes_and_sends_comments() {
+    let r = setup(
+        1,
+        "[integration]\nauto_train = false\nreview = false\n\n[server]\nbind = \"127.0.0.1:0\"\npoll_seconds = 1\n",
+    );
+    ft_ok(&r.root, &["serve", "--detach"]);
+    struct Guard(PathBuf);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let _ = ft(&self.0, &["stop"]);
+        }
+    }
+    let _guard = Guard(r.root.clone());
+    let url = server_url(&r.root);
+    let id = add(&r.root, "Read me");
+    wait_for("checked", Duration::from_secs(60), || status_of(&r.root, &id) == "completed");
+    let get = |query: &str| -> Value {
+        let (code, body) = http(&url, "GET", &format!("/api/tasks/{id}/diff{query}"), None, None);
+        assert_eq!(code, 200, "{body}");
+        serde_json::from_str(&body).unwrap()
+    };
+    let d = get("");
+    let path = format!("task-{id}.txt");
+    assert_eq!((&d["total"], &d["live"], &d["correction"]["how"]), (&1.into(), &false.into(), &"fix".into()), "{d}");
+    assert_eq!((&d["files"][0]["path"], &d["files"][0]["status"]), (&path.as_str().into(), &"added".into()), "{d}");
+    let line = &get(&format!("?path={path}"))["hunks"][0]["lines"][0];
+    assert_eq!((&line["kind"], &line["old"], &line["new"]), (&"+".into(), &Value::Null, &1.into()), "{line}");
+    let send = |body: Value| http(&url, "POST", &format!("/api/tasks/{id}/fix"), None, Some(&body.to_string()));
+    // Only what was read is commented on, and only with something to say.
+    let (code, body) = send(json!({ "changes": "more", "head": "0123abcd" }));
+    assert!(code >= 400 && body.contains("changed since you read it"), "{code} {body}");
+    assert!(send(json!({ "changes": " " })).0 >= 400);
+    assert_eq!(status_of(&r.root, &id), "completed");
+    let (code, body) = send(json!({ "changes": "more", "head": d["head"] }));
+    assert_eq!(code, 200, "{body}");
+    wait_for("corrected", Duration::from_secs(60), || {
+        status_of(&r.root, &id) == "completed" && get("")["head"] != d["head"]
+    });
+    assert_eq!(get("")["total"], 2);
+}
+
+#[test]
+fn unfinished_work_goes_on_with_the_users_comments() {
+    let r = setup(1, "[integration]\nreview = false\n");
+    let id = add(&r.root, "PARTIAL-KEEP");
+    let _ = ft(&r.root, &["run"]);
+    assert_eq!(status_of(&r.root, &id), "failed");
+    assert!(ft_ok(&r.root, &["task", "diff", &id]).contains("b/partial.txt"));
+    ft_ok(&r.root, &["task", "fix", &id, "USER-WANTS more"]);
+    let t = task_of(&r.root, &id);
+    assert_eq!((&t["status"], &t["recovery"]["fix"]), (&"ready".into(), &Value::Null));
+    ft_ok(&r.root, &["run"]);
+    assert_eq!(status_of(&r.root, &id), "completed");
+    assert!(prompt_of(&r.root, &id).contains("USER-WANTS more"));
 }
 
 #[test]
