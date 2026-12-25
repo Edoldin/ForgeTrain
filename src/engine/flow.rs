@@ -28,6 +28,8 @@ struct Job<'a> {
     start: &'a str,
     tests: &'a [String],
     log: &'a Path,
+    /// A message of the user stops them: they plan or judge without it.
+    heeds: bool,
 }
 
 /// How far the steps of a phase got.
@@ -138,9 +140,24 @@ impl Engine {
             return Ok(Ok(String::new()));
         }
         let at = gitops::rev(ws, "HEAD")?;
-        let job = Job { at: &at, head: "", start: &at, tests: &[], log };
+        // Before there is a plan (or an approval of it), messages are for those who make it.
+        let heeds = steps.iter().any(|s| s.kind == PLAN);
+        let job = Job { at: &at, head: "", start: &at, tests: &[], log, heeds };
         loop {
-            match self.walk(id, p, &steps, &job)? {
+            let walk = self.walk(id, p, &steps, &job)?;
+            let unread = self.store.task(id)?.recovery.unread_ids();
+            if !unread.is_empty() && matches!(walk, Walk::Stopped(End::Messaged) | Walk::Approval(_)) {
+                self.store.read_messages(id, &unread, true)?;
+                // Every plan and every work prompt has it from now on.
+                if heeds {
+                    procs::log_line(log, "--- planning again with the user's message");
+                    self.store.update_recovery(id, |r| {
+                        r.flow.get_or_insert_default().steps.retain(|step, _| steps.iter().all(|s| s.id != *step));
+                    })?;
+                    continue;
+                }
+            }
+            match walk {
                 Walk::Done => {
                     let flow = self.store.task(id)?.recovery.flow.unwrap_or_default();
                     return Ok(Ok(flow::plans(p, &flow)));
@@ -191,7 +208,7 @@ impl Engine {
             f.head = Some(head.clone());
         })?;
         let steps = p.phase(false);
-        let job = Job { at: &head, head: &head, start, tests: &j.tests, log: &log };
+        let job = Job { at: &head, head: &head, start, tests: &j.tests, log: &log, heeds: true };
         let walk = self.walk(id, p, &steps, &job)?;
         let task = self.store.task(id)?;
         let flow = task.recovery.flow.clone().unwrap_or_default();
@@ -299,11 +316,13 @@ impl Engine {
     fn walk(&self, id: &str, p: &ProcessConfig, steps: &[&StepConfig], job: &Job) -> Result<Walk> {
         loop {
             let task = self.store.task(id)?;
-            if self.stopping() || self.store.cancel_requested(id) {
-                return Ok(Walk::Stopped(self.stop_reason()));
-            }
             let flow = task.recovery.flow.clone().unwrap_or_default();
             let done = |s: &StepConfig| flow.steps.get(&s.id).filter(|r| r.settled(s, job.head));
+            // Once all is planned, messages are for the agent that does the work.
+            let planned = job.head.is_empty() && steps.iter().all(|s| done(s).is_some());
+            if self.halts(id, job) && !(planned && !self.stopping() && !task.cancel_requested) {
+                return Ok(Walk::Stopped(self.stop_reason(id)));
+            }
             let rejected: Vec<(String, Judgement)> = steps
                 .iter()
                 .filter_map(|s| done(s).filter(|r| r.state == State::Rejected).map(|r| (s, r)))
@@ -363,13 +382,18 @@ impl Engine {
                     }
                 }
             }
-            if self.stopping() || self.store.cancel_requested(id) {
-                return Ok(Walk::Stopped(self.stop_reason()));
+            if failed.is_some() && self.halts(id, job) {
+                return Ok(Walk::Stopped(self.stop_reason(id)));
             }
             if let Some(why) = failed {
                 return Ok(Walk::Failed(why));
             }
         }
+    }
+
+    /// The steps of `job` must stop now.
+    fn halts(&self, id: &str, job: &Job) -> bool {
+        if job.heeds { self.interrupted(id) } else { self.stopping() || self.store.cancel_requested(id) }
     }
 
     fn set_step(&self, id: &str, step: &StepConfig, state: StepState) -> Result<()> {
@@ -390,7 +414,7 @@ impl Engine {
         among: usize,
     ) -> Result<()> {
         let id = &task.id;
-        if self.stopping() || self.store.cancel_requested(id) {
+        if self.halts(id, job) {
             return Ok(());
         }
         let new = |state| StepState::new(step, job.head, state);
@@ -407,7 +431,7 @@ impl Engine {
             Ok(Some(state)) => state,
             // Stopped: it runs again with the task.
             Ok(None) => return Ok(()),
-            Err(_) if self.stopping() || self.store.cancel_requested(id) => return Ok(()),
+            Err(_) if self.halts(id, job) => return Ok(()),
             Err(e) if e.is::<PutOff>() => return Err(e),
             Err(e) => {
                 let needed = step.kind == PLAN || step.blocks;
@@ -536,7 +560,7 @@ impl Engine {
         }
         let log = self.log_path(&format!("step-{}-{id}", step.id));
         procs::log_line(&log, &format!("\n=== forgetrain: step {} started {} ===", step.id, crate::store::now()));
-        let stop = || self.stopping() || self.store.cancel_requested(id);
+        let stop = || self.halts(id, job);
         Ok(match self.validate(Some(id), &ws, &log, &stop, &step.commands, Stage::Task)? {
             Check::Stopped => None,
             Check::Pass => {

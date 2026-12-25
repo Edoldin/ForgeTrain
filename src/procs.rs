@@ -8,6 +8,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{ChildStdin, Command, Stdio};
 use std::sync::Mutex;
+use std::sync::mpsc::{Sender, channel};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -34,6 +35,8 @@ pub struct Spec {
     pub env: Vec<(String, String)>,
     pub env_remove: Vec<String>,
     pub stdin: Option<String>,
+    /// Keep stdin open after `stdin`, for what [`run_talking`] says later.
+    pub live: bool,
     pub log: PathBuf,
     pub timeout: Option<Duration>,
     /// Also end what it left running in the background (macOS: elsewhere the sandbox does).
@@ -50,6 +53,7 @@ impl Spec {
             env: vec![],
             env_remove: vec![],
             stdin: None,
+            live: false,
             log: log.to_path_buf(),
             timeout: None,
             reap: false,
@@ -123,8 +127,36 @@ fn feed_stdin(mut pipe: ChildStdin, input: String) -> JoinHandle<()> {
     })
 }
 
+/// What to tell a running child, see [`run_talking`].
+pub enum Say {
+    Nothing,
+    Text(String),
+    /// Close its stdin: nothing more comes.
+    End,
+}
+
+/// Write to a child's stdin what is sent, on a thread of its own as it may take its time to read.
+/// Closed when the sender is dropped.
+fn talk_stdin(mut pipe: ChildStdin) -> Sender<String> {
+    let (tx, rx) = channel::<String>();
+    std::thread::spawn(move || {
+        platform::ignore_sigpipe(&pipe);
+        for text in rx {
+            if pipe.write_all(text.as_bytes()).and_then(|_| pipe.flush()).is_err() {
+                break;
+            }
+        }
+    });
+    tx
+}
+
 /// Run a supervised child. `should_stop` is polled a few times per second.
 pub fn run(spec: Spec, should_stop: &dyn Fn() -> bool) -> Result<Outcome> {
+    run_talking(spec, should_stop, &mut || Say::End)
+}
+
+/// [`run`], asking `say` as often for what to write to the child's stdin (with [`Spec::live`]).
+pub fn run_talking(spec: Spec, should_stop: &dyn Fn() -> bool, say: &mut dyn FnMut() -> Say) -> Result<Outcome> {
     let log = open_log(&spec.log)?;
     let mut cmd = Command::new(&spec.program);
     cmd.args(&spec.args)
@@ -145,9 +177,17 @@ pub fn run(spec: Spec, should_stop: &dyn Fn() -> bool) -> Result<Outcome> {
         .spawn()
         .with_context(|| format!("starting {} in {}", Path::new(&spec.program).display(), spec.cwd.display()))?;
     let _tracked = Tracked::new(&spec.cwd, child.id());
+    let mut talk = None;
     if let Some(input) = spec.stdin {
+        let pipe = child.stdin.take().expect("stdin piped");
         // Not joined: a child that never reads stdin must not block supervision.
-        feed_stdin(child.stdin.take().expect("stdin piped"), input);
+        if spec.live {
+            let tx = talk_stdin(pipe);
+            let _ = tx.send(input);
+            talk = Some(tx);
+        } else {
+            feed_stdin(pipe, input);
+        }
     }
     let start = Instant::now();
     let mut last_poll = Instant::now() - Duration::from_secs(10);
@@ -171,6 +211,13 @@ pub fn run(spec: Spec, should_stop: &dyn Fn() -> bool) -> Result<Outcome> {
             if should_stop() {
                 platform::kill_tree(&mut child);
                 return Ok(Outcome::Cancelled);
+            }
+            while let Some(tx) = &talk {
+                match say() {
+                    Say::Nothing => break,
+                    Say::Text(text) => drop(tx.send(text)),
+                    Say::End => talk = None,
+                }
             }
         }
         std::thread::sleep(Duration::from_millis(100));

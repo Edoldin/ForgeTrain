@@ -27,10 +27,12 @@ pub static SHUTDOWN: AtomicBool = AtomicBool::new(false);
 
 mod flow;
 mod ops;
+mod steer;
 mod waiting;
 use flow::PutOff;
 use ops::MERGE_CONFLICT;
 pub use ops::{CleanReport, RetryAdvice};
+use steer::MESSAGED;
 
 pub fn shutting_down() -> bool {
     SHUTDOWN.load(Ordering::SeqCst)
@@ -109,6 +111,8 @@ enum End {
     Failed(Box<Failure>),
     Cancelled,
     Interrupted,
+    /// The user sent a message no agent has read: back to the queue, where the next run gets it.
+    Messaged,
 }
 
 /// What to do with a failed task, once a review decided.
@@ -154,6 +158,13 @@ impl AgentOutput {
         }
     }
 
+    /// It failed at once, without cost: a resumed session that is gone, for one.
+    fn never_started(&self, timeout_minutes: u64) -> bool {
+        matches!(self.outcome, procs::Outcome::Exited(code) if code != Some(0))
+            && self.stopped_by_limit(timeout_minutes).is_none()
+            && self.result.as_ref().and_then(|r| r.cost_usd).unwrap_or(0.0) <= 0.0
+    }
+
     /// An error unless the agent finished successfully; false if it was stopped.
     fn check(&self, log: &Path, timeout_minutes: u64) -> Result<bool> {
         match self.outcome {
@@ -186,7 +197,7 @@ struct Warm<'a> {
 /// How an agent run ended, after resuming it as far as possible.
 enum Finished {
     Done(Box<AgentOutput>),
-    /// Cancelled, or shutting down.
+    /// Cancelled, shutting down, or stopped for a message its session cannot go on with now.
     Stopped,
     Failed {
         error: anyhow::Error,
@@ -1000,6 +1011,7 @@ impl Engine {
         }
         // Learn how the automatically chosen model did.
         let success = match &result {
+            _ if self.store.has_messages(id) => None,
             _ if unmet => Some(false),
             Ok(End::Completed(_) | End::NoChange(_)) => Some(true),
             Ok(End::Failed(_)) => Some(false),
@@ -1021,13 +1033,17 @@ impl Engine {
             },
             other => other,
         };
+        let result = result.and_then(|end| self.settle_messages(id, end));
         // Cancelled just as the agent ended: going back to the queue would forget it.
         let result = match result {
-            Ok(End::Asked(_) | End::Approval(..) | End::Deferred(_) | End::Requeue(..) | End::Interrupted)
-                if self.store.cancel_requested(id) =>
-            {
-                Ok(End::Cancelled)
-            }
+            Ok(
+                End::Asked(_)
+                | End::Approval(..)
+                | End::Deferred(_)
+                | End::Requeue(..)
+                | End::Interrupted
+                | End::Messaged,
+            ) if self.store.cancel_requested(id) => Ok(End::Cancelled),
             other => other,
         };
         // The task is done: nothing is left to tell a next attempt, to port or to resume.
@@ -1036,6 +1052,9 @@ impl Engine {
                 (r.output, r.port, r.session) = (String::new(), None, None);
                 r.quality_failed = false;
             })?;
+        } else if !matches!(result, Ok(End::Messaged)) {
+            // Only kept in case a message came until now.
+            self.store.update_recovery(id, |r| r.session = r.session.take().filter(|s| s.stopped != MESSAGED))?;
         }
         let final_status = match result {
             Ok(End::Completed(head)) => {
@@ -1080,6 +1099,11 @@ impl Engine {
             Ok(End::Interrupted) => {
                 self.store.put_off(id, "interrupted by shutdown; requeued")?;
                 procs::log_line(&log, "=== forgetrain: interrupted by shutdown, task requeued ===");
+                "ready"
+            }
+            Ok(End::Messaged) => {
+                self.store.put_off(id, MESSAGED)?;
+                procs::log_line(&log, &format!("=== forgetrain: task requeued: {MESSAGED} ==="));
                 "ready"
             }
             Err(e) => {
@@ -1355,9 +1379,10 @@ impl Engine {
         task: Option<&str>,
         needs: &sandbox::Needs,
         stop: &dyn Fn() -> bool,
+        say: &mut dyn FnMut() -> procs::Say,
     ) -> Result<procs::Outcome> {
         if !self.must_sandbox(task, &spec.cwd)? {
-            return procs::run(spec, stop);
+            return procs::run_talking(spec, stop, say);
         }
         if let Some(id) = task
             && self.cfg.agent.sandbox == "imported"
@@ -1369,7 +1394,7 @@ impl Engine {
         let log = spec.log.clone();
         let (spec, run) = sandbox::enter(&self.cfg, &self.root, spec, needs)?;
         procs::log_line(&log, "--- sandboxed");
-        let outcome = procs::run(spec, stop);
+        let outcome = procs::run_talking(spec, stop, say);
         for note in run.finish()? {
             procs::log_line(&log, &format!("--- sandbox: {note}"));
         }
@@ -1414,6 +1439,25 @@ impl Engine {
         limits: agent::RunLimits,
         resume: Option<&Session>,
         stop: &dyn Fn() -> bool,
+    ) -> Result<AgentRun> {
+        self.run_worker(cfg, task, ws, prompt, prompt_file, log, limits, resume, stop, None)
+    }
+
+    /// [`Engine::run_agent`] for the agent that does the work, which the user can write to meanwhile:
+    /// `told` are the messages that `prompt` has already.
+    #[allow(clippy::too_many_arguments)]
+    fn run_worker(
+        &self,
+        cfg: &AgentConfig,
+        task: &Task,
+        ws: &Path,
+        prompt: &str,
+        prompt_file: &Path,
+        log: &Path,
+        limits: agent::RunLimits,
+        resume: Option<&Session>,
+        stop: &dyn Fn() -> bool,
+        told: Option<&[String]>,
     ) -> Result<AgentRun> {
         let mut limits = limits;
         limits.resume = resume.map(|s| s.id.clone());
@@ -1460,6 +1504,9 @@ impl Engine {
         if account.is_none() {
             spec.env_remove.extend(accounts::env_remove_default(&cfg.provider));
         }
+        if told.is_some() {
+            agent::take_messages(&mut spec, cfg, prompt);
+        }
         procs::log_line(
             log,
             &format!(
@@ -1481,7 +1528,13 @@ impl Engine {
             write: agent::usage_file(&cfg.provider, log).into_iter().collect(),
             keep: true,
         };
-        let outcome = self.run_spec(spec, Some(&task.id), &needs, stop)?;
+        let outcome = match told {
+            Some(told) => {
+                let account = account.as_ref().map(|(a, _)| a.id.as_str());
+                self.run_open(spec, cfg, account, &task.id, told, &needs, stop)?
+            }
+            None => self.run_spec(spec, Some(&task.id), &needs, stop, &mut || procs::Say::End)?,
+        };
         let output = read_from(log, offset);
         let mut result = agent::parse_result(&output);
         let mut session = agent::session_id(&cfg.provider, &output).map(|id| Session {
@@ -1572,6 +1625,7 @@ impl Engine {
                     .min()
                     .unwrap_or_else(|| chrono::Utc::now() + chrono::Duration::hours(1));
                 accounts::Accounts::open_default()?.block(&a.id, until, &said)?;
+                self.store.read_messages(&task.id, told.unwrap_or_default(), false)?;
                 return Ok(AgentRun::LimitHit(format!(
                     "account '{}' hit its usage limit ({})",
                     a.name,
@@ -1599,7 +1653,13 @@ impl Engine {
     /// Resume the session of an attempt with `prompt` (`why`: what it is about). None if that is not
     /// possible: no session, no rounds or budget left, or no usable account.
     fn warm_round(&self, w: &mut Warm, prompt: &str, why: &str) -> Result<Option<Box<AgentOutput>>> {
-        if w.left == 0 || (w.stop)() {
+        if w.left == 0 { Ok(None) } else { self.resume_round(w, prompt, why, true) }
+    }
+
+    /// [`Engine::warm_round`], where only those that are fixes count (`counts`). The messages of the user
+    /// that wait are told after `prompt`.
+    fn resume_round(&self, w: &mut Warm, prompt: &str, why: &str, counts: bool) -> Result<Option<Box<AgentOutput>>> {
+        if (w.stop)() {
             return Ok(None);
         }
         let Some(session) = w.session.clone() else { return Ok(None) };
@@ -1619,14 +1679,33 @@ impl Engine {
             procs::log_line(w.log, &format!("--- no warm retry: {skip}"));
             return Ok(None);
         }
-        w.left -= 1;
-        let note = format!("resuming session {} ({} left after this): {why}", session.id, w.left);
-        procs::log_line(w.log, &format!("--- warm retry: {note}"));
-        self.store.event(Some(&task.id), None, "warm_retry", &note)?;
+        if counts {
+            w.left -= 1;
+            let note = format!("resuming session {} ({} left after this): {why}", session.id, w.left);
+            procs::log_line(w.log, &format!("--- warm retry: {note}"));
+            self.store.event(Some(&task.id), None, "warm_retry", &note)?;
+        } else {
+            let note = format!("continuing session {}: {why}", session.id);
+            procs::log_line(w.log, &format!("--- {note}"));
+            self.store.event(Some(&task.id), None, "resumed", &note)?;
+        }
+        let prompt = &with_messages(prompt, &task);
+        let told = task.recovery.unread_ids();
         let prompt_file = state_dir(&self.root).join("logs").join(format!("{}.warm.prompt.md", task.id));
         std::fs::write(&prompt_file, prompt)?;
         let limits = agent::RunLimits { model: self.warm_model(&task, &session), budget_usd, resume: None };
-        let run = self.run_agent(w.cfg, &task, w.ws, prompt, &prompt_file, w.log, limits, Some(&session), w.stop)?;
+        let run = self.run_worker(
+            w.cfg,
+            &task,
+            w.ws,
+            prompt,
+            &prompt_file,
+            w.log,
+            limits,
+            Some(&session),
+            w.stop,
+            Some(&told),
+        )?;
         match run {
             AgentRun::Deferred(why) | AgentRun::LimitHit(why) => {
                 procs::log_line(w.log, &format!("--- warm retry not possible: {why}"));
@@ -1640,13 +1719,19 @@ impl Engine {
         }
     }
 
-    /// See `run` to its end: while a timeout or the budget stops it, continue its session.
+    /// See `run` to its end: while a timeout, the budget or a message of the user stops it, continue its session.
     fn finish_run(&self, w: &mut Warm, mut run: Box<AgentOutput>) -> Result<Finished> {
         let minutes = w.cfg.timeout_minutes;
         loop {
             let error = match run.check(w.log, minutes) {
-                Ok(true) => return Ok(Finished::Done(run)),
-                Ok(false) => return Ok(Finished::Stopped),
+                Ok(done) => match self.message_round(w)? {
+                    Some(next) => {
+                        run = next;
+                        continue;
+                    }
+                    None if done => return Ok(Finished::Done(run)),
+                    None => return Ok(Finished::Stopped),
+                },
                 Err(e) => e,
             };
             let limit = run.stopped_by_limit(minutes);
@@ -1724,7 +1809,7 @@ impl Engine {
         match self.validate(Some(&task.id), ws, log, &stop, self.cfg.validation.task_checks(), Stage::Task)? {
             Check::Pass => Ok(End::Completed(head)),
             Check::Fail(f) => bail!("{}", f.why),
-            Check::Stopped => Ok(self.stop_reason()),
+            Check::Stopped => Ok(self.stop_reason(&task.id)),
         }
     }
 
@@ -1747,7 +1832,10 @@ impl Engine {
             return self.merge_run(id, &fix.work, &branch, &ws, &log, Some(fix));
         }
         let process = self.process_of(&task)?;
-        if let Some(head) = self.work_in_review(&task, &branch)? {
+        // With a message to follow, the work is not done yet.
+        if task.recovery.unread().next().is_none()
+            && let Some(head) = self.work_in_review(&task, &branch)?
+        {
             procs::log_line(&log, &format!("--- the work {} is done; going on with its reviews", short(&head)));
             return Ok(End::Completed(head));
         }
@@ -1812,7 +1900,7 @@ impl Engine {
         let (place, why) = match self.placement(&task, &log, &stop, rate)? {
             Placement::Run(place, why) => (place, why),
             Placement::Deferred(why) => return Ok(End::Deferred(why)),
-            Placement::Stopped => return Ok(self.stop_reason()),
+            Placement::Stopped => return Ok(self.stop_reason(id)),
         };
         self.store.set_ran(id, place, &why)?;
         let task = self.store.task(id)?;
@@ -1836,6 +1924,8 @@ impl Engine {
              If that work is complete and correct as it is, say so with one line `{} <reason>`.\n",
             agent::NO_CHANGE_MARKER
         );
+        // Told in the prompt; those that come later reach the agent while it works.
+        let told = task.recovery.unread_ids();
         let mut cold = agent::prompt(&task, &ctx);
         if ahead_before {
             cold.push_str(&kept_work_rule);
@@ -1860,8 +1950,10 @@ impl Engine {
                     .filter(|q| s.stopped == ASKED && !q.answer.is_empty() && q.step.is_empty());
                 let mut p = match answered {
                     Some(q) => agent::answer_prompt(&q.answer, ctx.task_checks, ctx.auto_commit),
+                    None if s.stopped == MESSAGED && !told.is_empty() => String::new(),
                     None => agent::continue_prompt(&s.stopped, ctx.task_checks, ctx.auto_commit),
                 };
+                p = with_messages(&p, &task);
                 if ahead_before {
                     p.push_str(&kept_work_rule);
                 }
@@ -1930,6 +2022,7 @@ impl Engine {
         let mut in_cloud = None;
         if place == cloud::CLOUD {
             let offset = log_len(&log);
+            self.store.read_messages(id, &told, true)?;
             let run = match self.run_cloud(&task, &ws, &branch, &prompt, &log, &stop) {
                 Ok(run) => run,
                 Err(e) => return Ok(self.agent_failed(&ws, &start, &log, offset, e)),
@@ -1937,7 +2030,7 @@ impl Engine {
             match run {
                 CloudRun::Done(said) => in_cloud = Some(said),
                 CloudRun::Deferred(why) => return Ok(End::Deferred(why)),
-                CloudRun::Stopped => return Ok(self.stop_reason()),
+                CloudRun::Stopped => return Ok(self.stop_reason(id)),
                 CloudRun::Unavailable(why) => {
                     procs::log_line(&log, &format!("--- cloud unavailable, running locally: {why}"));
                     self.store.event(Some(id), None, "cloud_fallback", &why)?;
@@ -1948,6 +2041,8 @@ impl Engine {
         let mut warm =
             Warm { cfg, task: &task, ws: &ws, log: &log, stop: &stop, left: cfg.fix_rounds, cap: None, session: None };
         // What the agent answered, and where its output starts in the log.
+        // A run only for a message may leave the work as it was.
+        let mut may_keep = false;
         let (said, offset) = match in_cloud {
             Some(said) => (Some(said), 0),
             None => {
@@ -1957,8 +2052,18 @@ impl Engine {
                     procs::log_line(&log, &format!("--- {note}"));
                     self.store.event(Some(id), None, "resumed", &note)?;
                     let limits = agent::RunLimits { model: self.warm_model(&task, session), ..limits.clone() };
-                    let resumed =
-                        self.run_agent(cfg, &task, &ws, &prompt, &prompt_file, &log, limits, Some(session), &stop)?;
+                    let resumed = self.run_worker(
+                        cfg,
+                        &task,
+                        &ws,
+                        &prompt,
+                        &prompt_file,
+                        &log,
+                        limits,
+                        Some(session),
+                        &stop,
+                        Some(&told),
+                    )?;
                     let r = match resumed {
                         AgentRun::Deferred(why) => return Ok(End::Deferred(why)),
                         AgentRun::LimitHit(why) => {
@@ -1967,15 +2072,14 @@ impl Engine {
                         AgentRun::Ran(r) => r,
                     };
                     // It failed at once, without cost or changes: the session is gone.
-                    let gone = matches!(r.outcome, procs::Outcome::Exited(code) if code != Some(0))
-                        && r.stopped_by_limit(cfg.timeout_minutes).is_none()
-                        && r.result.as_ref().and_then(|r| r.cost_usd).unwrap_or(0.0) <= 0.0
+                    let gone = r.never_started(cfg.timeout_minutes)
                         && !gitops::is_dirty(&ws)?
                         && gitops::tree(&ws, "HEAD")? == before;
                     if gone {
                         procs::log_line(&log, "--- could not resume the session; starting a new one");
                         std::fs::write(&prompt_file, &cold)?;
                     } else {
+                        may_keep = session.stopped == MESSAGED;
                         run = Some(r);
                     }
                 }
@@ -1984,20 +2088,37 @@ impl Engine {
                         r.session = r.session.take().or_else(|| resume.clone());
                         r
                     }
-                    None => match self.run_agent(cfg, &task, &ws, &cold, &prompt_file, &log, limits, None, &stop)? {
-                        AgentRun::Deferred(why) => return Ok(End::Deferred(why)),
-                        AgentRun::LimitHit(why) => {
-                            return Ok(End::Deferred(format!("{why}; requeued for another account")));
+                    None => {
+                        let run = self.run_worker(
+                            cfg,
+                            &task,
+                            &ws,
+                            &cold,
+                            &prompt_file,
+                            &log,
+                            limits,
+                            None,
+                            &stop,
+                            Some(&told),
+                        )?;
+                        match run {
+                            AgentRun::Deferred(why) => return Ok(End::Deferred(why)),
+                            AgentRun::LimitHit(why) => {
+                                return Ok(End::Deferred(format!("{why}; requeued for another account")));
+                            }
+                            AgentRun::Ran(run) => run,
                         }
-                        AgentRun::Ran(run) => run,
-                    },
+                    }
                 };
                 // This run supersedes the session kept by an earlier one.
                 self.store.update_recovery(id, |r| r.session = None)?;
                 warm.session = run.session.clone();
                 match self.finish_run(&mut warm, run)? {
                     Finished::Done(run) => (run.result.and_then(|r| r.text), run.offset),
-                    Finished::Stopped => return Ok(self.stop_reason()),
+                    Finished::Stopped => {
+                        self.keep_session(&warm, Some(MESSAGED.into()))?;
+                        return Ok(self.stop_reason(id));
+                    }
                     Finished::Failed { error, offset, limit } => {
                         self.keep_session(&warm, limit)?;
                         return Ok(self.agent_failed(&ws, &start, &log, offset, error));
@@ -2011,10 +2132,16 @@ impl Engine {
         }
         let message = format!("{}\n\nForgeTrain task {}", task.title, task.id);
         self.commit_leftovers(&ws, &message, "changes left in the worktree", &log)?;
+        // Not told in this run: whatever it did or not, it is not over.
+        if self.store.has_messages(id) {
+            self.keep_session(&warm, Some(MESSAGED.into()))?;
+            return Ok(End::Messaged);
+        }
         let ahead = gitops::commits_ahead(&ws, &start, "HEAD")?;
         if ahead > 0 && gitops::tree(&ws, "HEAD")? == before {
             let answer = said.clone().unwrap_or_else(|| read_from(&log, offset));
-            let Some(reason) = agent::no_change_reason(&answer) else {
+            let kept = || may_keep.then(|| "your message needed no change".to_string());
+            let Some(reason) = agent::no_change_reason(&answer).or_else(kept) else {
                 let mut why = "agent finished without changing the work of the previous attempt".to_string();
                 if let Some(text) = said.as_deref().map(excerpt).filter(|t| !t.is_empty()) {
                     why.push_str(&format!("; the agent said: {text}"));
@@ -2045,12 +2172,41 @@ impl Engine {
             };
             return Ok(End::Failed(Box::new(Failure { why, output: review::tail(&answer), ..Default::default() })));
         }
+        let halt = || self.interrupted(id);
+        // Until the end, the user may write: the session goes on then, now or in the next run.
         loop {
             let checks = self.cfg.validation.task_checks();
-            let f = match self.validate(Some(id), &ws, &log, &stop, checks, Stage::Task)? {
+            let f = match self.validate(Some(id), &ws, &log, &halt, checks, Stage::Task)? {
                 Check::Pass => break,
                 Check::Fail(f) => f,
-                Check::Stopped => return Ok(self.stop_reason()),
+                Check::Stopped => {
+                    let run = match stop() {
+                        true => None,
+                        false => self.message_round(&mut warm)?,
+                    };
+                    let done = match run {
+                        Some(run) => self.finish_run(&mut warm, run)?,
+                        None => Finished::Stopped,
+                    };
+                    match done {
+                        Finished::Done(run) => {
+                            let said = run.result.and_then(|r| r.text);
+                            if let Some(end) = self.asked(&warm, said.as_deref(), run.offset)? {
+                                return Ok(end);
+                            }
+                            self.commit_leftovers(&ws, &message, "what the message asked for", &log)?;
+                        }
+                        Finished::Stopped => {
+                            self.keep_session(&warm, Some(MESSAGED.into()))?;
+                            return Ok(self.stop_reason(id));
+                        }
+                        Finished::Failed { error, offset, limit } => {
+                            self.keep_session(&warm, limit)?;
+                            return Ok(self.agent_failed(&ws, &start, &log, offset, error));
+                        }
+                    }
+                    continue;
+                }
             };
             let mut failure = Failure {
                 why: f.why.clone(),
@@ -2073,7 +2229,10 @@ impl Engine {
                     }
                     self.commit_leftovers(&ws, &message, "the warm retry", &log)?;
                 }
-                Finished::Stopped => return Ok(self.stop_reason()),
+                Finished::Stopped => {
+                    self.keep_session(&warm, Some(MESSAGED.into()))?;
+                    return Ok(self.stop_reason(id));
+                }
                 Finished::Failed { error, offset, limit } => {
                     self.keep_session(&warm, limit)?;
                     // Commits what the retry left.
@@ -2086,6 +2245,7 @@ impl Engine {
                 }
             }
         }
+        self.keep_session(&warm, Some(MESSAGED.into()))?;
         Ok(End::Completed(gitops::rev(&ws, "HEAD")?))
     }
 
@@ -2355,7 +2515,7 @@ impl Engine {
         let offset = log_len(log);
         let result = self.merge_in(&task, work, branch, ws, log, fix);
         // A deferred or interrupted run does not count, just as it is no attempt.
-        if !matches!(result, Ok(End::Deferred(_) | End::Interrupted)) {
+        if !matches!(result, Ok(End::Deferred(_) | End::Interrupted | End::Messaged)) {
             match fix {
                 None => self.store.count_repair(id)?,
                 Some(_) => self.store.update_recovery(id, |r| r.fix_runs += 1)?,
@@ -2545,7 +2705,10 @@ impl Engine {
                 _ => self.repair_limits(task)?,
             };
             warm.cap = limits.budget_usd;
-            let run = match self.run_agent(cfg, task, ws, &prompt, &prompt_file, log, limits, None, &stop)? {
+            // A repair has its hands full with the conflict: it hears of the messages after that.
+            let told = if fix.is_some() { task.recovery.unread_ids() } else { vec![] };
+            let run = self.run_worker(cfg, task, ws, &prompt, &prompt_file, log, limits, None, &stop, Some(&told))?;
+            let run = match run {
                 AgentRun::Deferred(why) => return Ok(End::Deferred(why)),
                 AgentRun::LimitHit(why) => {
                     return Ok(End::Deferred(format!("{why}; requeued for another account")));
@@ -2555,7 +2718,7 @@ impl Engine {
             warm.session = run.session.clone();
             let run = match self.finish_run(&mut warm, run)? {
                 Finished::Done(run) => run,
-                Finished::Stopped => return Ok(self.stop_reason()),
+                Finished::Stopped => return Ok(self.stop_reason(id)),
                 Finished::Failed { error, .. } => return Err(error),
             };
             verify(warm.cap)?;
@@ -2586,16 +2749,35 @@ impl Engine {
         if let Some(check) = combined.filter(|c| !checks.iter().any(|t| t == c)) {
             wanted.push(check.to_string());
         }
+        // A message stops the checks only if the session can go on with it. Otherwise the work is finished
+        // first, for the next run to go on from, instead of merging again.
+        let mut open = warm.session.is_some();
         loop {
-            let mut result = self.validate(Some(id), ws, log, &stop, checks, Stage::Task)?;
+            let halt = || if open { self.interrupted(id) } else { stop() };
+            let mut result = self.validate(Some(id), ws, log, &halt, checks, Stage::Task)?;
             if let (Check::Pass, Some(check)) = (&result, combined) {
                 let command = [check.to_string()];
-                result = self.validate(Some(id), ws, log, &stop, &command, self.stage_of(check))?;
+                result = self.validate(Some(id), ws, log, &halt, &command, self.stage_of(check))?;
             }
             let f = match result {
                 Check::Pass => break,
                 Check::Fail(f) => f,
-                Check::Stopped => return Ok(self.stop_reason()),
+                Check::Stopped if stop() => return Ok(self.stop_reason(id)),
+                Check::Stopped => {
+                    let Some(run) = self.message_round(&mut warm)? else {
+                        open = false;
+                        continue;
+                    };
+                    match self.finish_run(&mut warm, run)? {
+                        Finished::Done(_) => {}
+                        Finished::Stopped => return Ok(self.stop_reason(id)),
+                        Finished::Failed { error, .. } => return Err(error),
+                    }
+                    verify(warm.cap)?;
+                    self.commit_leftovers(ws, &message, &what, log)?;
+                    merged()?;
+                    continue;
+                }
             };
             let failure =
                 Failure { why: f.why.clone(), check: Some(f.command), output: f.output, ..Default::default() };
@@ -2605,7 +2787,7 @@ impl Engine {
             };
             match self.finish_run(&mut warm, run)? {
                 Finished::Done(_) => {}
-                Finished::Stopped => return Ok(self.stop_reason()),
+                Finished::Stopped => return Ok(self.stop_reason(id)),
                 Finished::Failed { error, .. } => {
                     bail!("{}; warm retry failed: {error:#}", failure.why);
                 }
@@ -2686,6 +2868,9 @@ impl Engine {
             procs::log_line(&log, &format!("--- {kind}: {note}"));
             self.store.event(Some(id), None, kind, note)
         };
+        if self.store.has_messages(id) {
+            return Ok((Ok(End::Messaged), false));
+        }
         let checks = v.task_checks();
         let mut j = Judgement::default();
         if v.test_guard {
@@ -2742,6 +2927,7 @@ impl Engine {
                         }
                         // A server that stops is no reason to let work through unjudged.
                         Err(_) if v.judge == "enforce" && self.stopping() => return Ok((Ok(End::Interrupted), false)),
+                        Err(_) if self.store.has_messages(id) => return Ok((Ok(self.stop_reason(id)), false)),
                         Err(e) => record("judge_failed", &format!("no verdict{cost}: {e:#}"))?,
                     }
                 }
@@ -2801,7 +2987,7 @@ impl Engine {
                     procs::log_line(&log, "--- forgetrain: running the checks again without changes");
                     match self.validate(Some(id), ws, &log, &stop, self.cfg.validation.task_checks(), Stage::Task)? {
                         Check::Pass => return Ok(End::Completed(gitops::rev(ws, "HEAD")?)),
-                        Check::Stopped => return Ok(self.stop_reason()),
+                        Check::Stopped => return Ok(self.stop_reason(id)),
                         Check::Fail(f) => {
                             failure.why = format!("{} (again when run a second time)", f.why);
                             failure.check = Some(f.command);
@@ -2979,7 +3165,10 @@ impl Engine {
                 what == "refine"
                     && self.store.task(id).is_ok_and(|t| !crate::refine::STATUSES.contains(&t.status.as_str()))
             };
-            let stop = || self.stopping() || self.store.cancel_requested(id) || closed();
+            // A plan or a verdict made without what the user just said is of no use.
+            let heeds = what == "judge" || what.starts_with("step-") || what.starts_with("plan-");
+            let outdated = || heeds && self.store.has_messages(id);
+            let stop = || self.stopping() || self.store.cancel_requested(id) || closed() || outdated();
             let run = match self.run_agent(&cfg, task, &ws, prompt, &prompt_file, &log, limits, None, &stop)? {
                 AgentRun::Deferred(why) | AgentRun::LimitHit(why) => return Err(PutOff(why).into()),
                 AgentRun::Ran(run) => run,
@@ -3317,8 +3506,15 @@ impl Engine {
         });
     }
 
-    fn stop_reason(&self) -> End {
-        if self.stopping() { End::Interrupted } else { End::Cancelled }
+    /// Why the run of task `id` had to stop.
+    fn stop_reason(&self, id: &str) -> End {
+        if self.stopping() {
+            End::Interrupted
+        } else if !self.store.cancel_requested(id) && self.store.has_messages(id) {
+            End::Messaged
+        } else {
+            End::Cancelled
+        }
     }
 
     fn validate(
@@ -3342,20 +3538,21 @@ impl Engine {
                 if v.timeout_minutes > 0 {
                     spec.timeout = Some(Duration::from_secs(v.timeout_minutes * 60));
                 }
-                let failure = match self.run_spec(spec, task, &sandbox::Needs::default(), stop)? {
-                    procs::Outcome::Exited(Some(0)) => {
-                        if attempt > 0 {
-                            procs::log_line(log, &format!("--- '{command}' passed on retry {attempt} (flaky?)"));
-                            let _ = self.store.event(None, None, "flaky_check", command);
+                let failure =
+                    match self.run_spec(spec, task, &sandbox::Needs::default(), stop, &mut || procs::Say::End)? {
+                        procs::Outcome::Exited(Some(0)) => {
+                            if attempt > 0 {
+                                procs::log_line(log, &format!("--- '{command}' passed on retry {attempt} (flaky?)"));
+                                let _ = self.store.event(None, None, "flaky_check", command);
+                            }
+                            break;
                         }
-                        break;
-                    }
-                    procs::Outcome::Exited(code) => format!("check '{command}' failed with {}", fmt_code(code)),
-                    procs::Outcome::TimedOut => {
-                        format!("check '{command}' timed out after {} minutes", v.timeout_minutes)
-                    }
-                    procs::Outcome::Cancelled => return Ok(Check::Stopped),
-                };
+                        procs::Outcome::Exited(code) => format!("check '{command}' failed with {}", fmt_code(code)),
+                        procs::Outcome::TimedOut => {
+                            format!("check '{command}' timed out after {} minutes", v.timeout_minutes)
+                        }
+                        procs::Outcome::Cancelled => return Ok(Check::Stopped),
+                    };
                 if attempt >= v.flaky_retries {
                     let output = review::tail(&read_from(log, offset));
                     return Ok(Check::Fail(CheckFailure { why: failure, command: command.clone(), output }));
@@ -5175,6 +5372,16 @@ fn needs_work_of(ids: &[String]) -> String {
 /// Files `task` is expected to change: those its text names, those its earlier runs changed, and
 /// those changed by the other subtasks of its epic.
 /// What an agent session was told the task is: it is not resumed once that was edited.
+/// `prompt` for a session that knows the task, with the messages it has not been told.
+fn with_messages(prompt: &str, task: &Task) -> String {
+    let unread: Vec<&str> = task.recovery.unread().map(|m| m.text.as_str()).collect();
+    match (unread.is_empty(), prompt.is_empty()) {
+        (true, _) => prompt.to_string(),
+        (_, true) => agent::message_prompt(&unread),
+        _ => format!("{prompt}\n{}", agent::message_prompt(&unread)),
+    }
+}
+
 fn task_text(task: &Task) -> String {
     format!("{}\n{}", task.title, task.description)
 }

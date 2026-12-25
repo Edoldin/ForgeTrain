@@ -353,6 +353,8 @@ pub enum TaskCommands {
     Cancel { id: String },
     /// Answer what the agent of a task asked; the task then goes on
     Answer { id: String, answer: String },
+    /// Tell the agent of a running task something while it works (nothing is lost, and it is no new attempt)
+    Message { id: String, text: String },
     /// Approve what the process of a task asks you to
     Approve { id: String },
     /// Send back what the process of a task asks you to approve, saying what to change
@@ -1354,6 +1356,14 @@ fn task(root: &Path, command: TaskCommands) -> Result<()> {
                     println!("Tests:     may be weaker: {}", j.tests.join("; "));
                 }
             }
+            for m in &r.messages {
+                let state = match &m.delivered {
+                    Some(at) => format!("read {at}"),
+                    None if matches!(t.status.as_str(), "running" | "ready") => "waiting for the agent".into(),
+                    None => "not read: the agent gets it if you retry the task".into(),
+                };
+                println!("Message:   {} ({state})", m.text.replace('\n', "\n           "));
+            }
             if let Some(fix) = &r.fix {
                 match &fix.check {
                     Some(check) => println!("Next run:  integration repair of '{check}'"),
@@ -1492,6 +1502,12 @@ fn task(root: &Path, command: TaskCommands) -> Result<()> {
             print_proposal(&t);
         }
         TaskCommands::Answer { id, answer } => report(e.store.answer(&id, &answer)?),
+        TaskCommands::Message { id, text } => {
+            let t = e.store.tell_agent(&id, &text)?;
+            let note = e.conversation(&t.id)?["note"].as_str().unwrap_or_default().to_string();
+            let note = if note.is_empty() { "Its next run starts with it.".to_string() } else { note };
+            println!("Message to the agent of task {} noted. {note}", t.id);
+        }
         TaskCommands::Approve { id } => report(e.store.decide(&id, None)?),
         TaskCommands::SendBack { id, changes } => report(e.store.decide(&id, Some(&changes))?),
         TaskCommands::Resolve { id, reason } => report(e.resolve(&id, reason.as_deref())?),

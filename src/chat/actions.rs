@@ -21,7 +21,7 @@ pub const FAILED: &str = "error";
 
 /// Most tasks one action creates.
 const TASKS_MAX: usize = 50;
-const TASK_ACTIONS: [&str; 18] = [
+const TASK_ACTIONS: [&str; 19] = [
     "ready",
     "backlog",
     "retry",
@@ -30,6 +30,7 @@ const TASK_ACTIONS: [&str; 18] = [
     "retry-dependency",
     "budget",
     "answer",
+    "message",
     "refine",
     "refine-accept",
     "refine-discard",
@@ -395,6 +396,11 @@ impl Engine {
                 {
                     bail!("pass answer, for a task that is waiting for one");
                 }
+                if action == "message"
+                    && (t.status != "running" || text_of(args, "message").is_none_or(|m| m.trim().is_empty()))
+                {
+                    bail!("pass message, for a task that is running");
+                }
                 let proposal = t.recovery.proposal.as_ref().filter(|_| action == "refine-accept");
                 if action.starts_with("refine-") && t.recovery.proposal.is_none() {
                     bail!("task {} has no proposed text", t.id);
@@ -419,6 +425,7 @@ impl Engine {
                     "task": { "id": t.id, "title": t.title, "status": t.status }, "action": action,
                     "changes": changes, "reason": args.get("reason"), "max_budget_usd": args.get("max_budget_usd"),
                     "question": open.filter(|_| action == "answer").map(|q| &q.question), "answer": args.get("answer"),
+                    "message": args.get("message").filter(|_| action == "message"),
                 });
                 ("task_action", summary, args, preview)
             }
@@ -631,6 +638,7 @@ fn action_words(action: &str) -> &'static str {
         "retry-dependency" => "Retry the dependencies of",
         "budget" => "Set the budget of",
         "answer" => "Answer the question of",
+        "message" => "Send a message to the agent of",
         "refine" => "Improve the text of",
         "refine-accept" => "Use the improved text of",
         "refine-discard" => "Discard the improved text of",

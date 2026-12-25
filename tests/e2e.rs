@@ -7,6 +7,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
+#[path = "e2e/steer.rs"]
+mod steer;
+
 const BIN: &str = env!("CARGO_BIN_EXE_forgetrain");
 
 fn fixture_agent() -> PathBuf {

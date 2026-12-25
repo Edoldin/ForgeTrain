@@ -184,6 +184,7 @@ pub fn prompt(case: &Case) -> String {
              done again or given up.\n",
         );
     }
+    p.push_str(&crate::agent::messages(case.task));
     if !case.others.is_empty() {
         p.push_str(&format!("\nOther tasks integrated in the same train:\n{}\n", case.others));
     }

@@ -398,7 +398,9 @@ impl Engine {
             return None;
         }
         let unfinished = t.status != "no_change" && t.progress.is_none();
-        let can_reintegrate = unfinished && t.branch.is_some() && t.head_commit.is_some();
+        // A message no agent has read needs one.
+        let unread = t.recovery.unread().next().is_some();
+        let can_reintegrate = unfinished && !unread && t.branch.is_some() && t.head_commit.is_some();
         let conflict = unfinished && t.last_error.as_deref().is_some_and(|e| e.contains(MERGE_CONFLICT));
         // If staleness cannot be checked now, the retry checks again.
         let stale = unfinished && self.stale_dependencies(t).is_ok_and(|m| !m.is_empty());
@@ -523,6 +525,9 @@ impl Engine {
         }
         if self.train_running() {
             bail!("an integration train is running; try again when it finishes");
+        }
+        if t.recovery.unread().next().is_some() {
+            bail!("task {} has a message of yours that no agent has read: retry it with the agent", t.id);
         }
         match self.reintegrate_branch(&t.id) {
             Ok(note) => {
