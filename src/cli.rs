@@ -101,6 +101,11 @@ pub enum Commands {
     },
     /// Fetch the target branch and mark tasks whose changes already landed there as landed
     Sync,
+    /// Rules learned from failures, which agents get once you accept them (without a subcommand: list them)
+    Rules {
+        #[command(subcommand)]
+        command: Option<RuleCommands>,
+    },
     /// List recent integration trains
     Trains,
     /// Queue summary
@@ -334,6 +339,20 @@ pub enum TaskCommands {
         #[arg(long)]
         reason: Option<String>,
     },
+}
+
+#[derive(Subcommand)]
+pub enum RuleCommands {
+    /// Put a proposed rule in force, optionally with another text
+    Accept {
+        id: String,
+        #[arg(long)]
+        text: Option<String>,
+    },
+    /// Refuse a proposed rule, or remove one in force; it is not proposed again
+    Reject { id: String },
+    /// Add a rule of your own
+    Add { text: String },
 }
 
 #[derive(Subcommand)]
@@ -596,6 +615,31 @@ pub fn main(cli: Cli) -> Result<()> {
             let n = n + landed as usize;
             flush_reports(&e, &root);
             println!("{n} task(s) marked landed (target branch: {}).", e.cfg.project.base_ref());
+            Ok(())
+        }
+        Commands::Rules { command } => {
+            let e = Engine::open(&root)?;
+            match command {
+                Some(RuleCommands::Accept { id, text }) => {
+                    println!("In force: {}", e.store.accept_rule(&id, text.as_deref())?.text)
+                }
+                Some(RuleCommands::Reject { id }) => {
+                    println!("Refused or removed: {}", e.store.reject_rule(&id)?.text)
+                }
+                Some(RuleCommands::Add { text }) => println!("In force: {}", e.store.add_rule(&text)?.text),
+                None => {
+                    for (what, status) in [("Proposed", "proposed"), ("In force", "accepted")] {
+                        let rules = e.store.rules(status)?;
+                        println!("{what}: {}", if rules.is_empty() { "none" } else { "" });
+                        for r in rules {
+                            println!("  {}  {}", r.id, r.text);
+                            if let Some(task) = &r.task_id {
+                                println!("            seen {}x, first in task {task}: {}", r.seen, r.why);
+                            }
+                        }
+                    }
+                }
+            }
             Ok(())
         }
         Commands::Trains => {

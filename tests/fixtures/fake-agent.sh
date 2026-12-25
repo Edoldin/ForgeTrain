@@ -42,7 +42,7 @@ if head -n 1 prompt-received.txt | grep -q 'You are judging the finished work'; 
   esac
   if [ "$weak" != 0 ]; then verdict=unmet; fi
   if [ $verdict = met ]; then result false '{\"verdict\": \"met\", \"reason\": \"all there\"}'; exit 0; fi
-  result false '{\"verdict\": \"unmet\", \"reason\": \"JUDGE-SAYS no flag\", \"missing\": [\"the --json flag\"], \"instruction\": \"JUDGE-NOTES: add it\"}'
+  result false '{\"verdict\": \"unmet\", \"reason\": \"JUDGE-SAYS no flag\", \"missing\": [\"the --json flag\"], \"instruction\": \"JUDGE-NOTES: add it\", \"rule\": \"List new flags in FLAGS.md\"}'
   exit 0
 fi
 # Integration repair: echo the prompt and make both tasks' flags compatible.

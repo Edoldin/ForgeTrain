@@ -779,6 +779,24 @@ Asking does not count as an attempt; what it cost does count. The answers stay w
 repairs and targeted fixes cannot ask. For runs nobody attends, set `questions = false`: agents then decide by
 themselves or fail. The history has `asked` and `answered`.
 
+### Rules learned from failures
+
+The [reviewer](#reviews) of a failure and the [judge](#judging-finished-work) may propose a **rule** that would have
+prevented it, such as "Run `make gen` after editing a .proto file" (`agent.learn_rules`, on by default). It comes
+with the answer they give anyway, so it takes no extra run.
+
+**A rule applies only once you accept it.** The dashboard says when there are proposals: *Review* shows what each was
+learned from, and lets you edit, accept or refuse it. *Learned rules* in *Settings* lists those in force, to change
+or remove them or add your own. In a terminal: `forgetrain rules`, `rules accept`, `rules reject`, `rules add`.
+
+- Rules in force are part of the project instructions of every agent prompt, chats included. As each prompt pays for
+  them, there can be 30 at most, of 300 characters each.
+- The same rule proposed again is counted, not repeated: a high count on one in force means that agents do not follow
+  it. One you refused or removed is not proposed again.
+- They are kept in this machine's `.forgetrain`, not in the repository. What everyone should know belongs in
+  `CLAUDE.md` or `AGENTS.md`.
+- MCP clients and chats cannot accept rules.
+
 ### Judging finished work
 
 Passing the checks does not mean that the work does what you asked. So before a train takes a finished task,
@@ -915,6 +933,7 @@ environment, push or session start), the task runs local with a `cloud_fallback`
 | `forgetrain train [--batch N] [--no-chain]` | Run an integration train |
 | `forgetrain train --drop TRAIN_ID` | Discard an accepted candidate and the trains stacked on it |
 | `forgetrain train land TRAIN_ID` | With `land = "manual"`, fast-forward the target with a candidate |
+| `forgetrain rules [accept ID [--text TEXT]\|reject ID\|add TEXT]` | [Rules learned from failures](#rules-learned-from-failures): list, accept, refuse or remove, add |
 | `forgetrain trains` | List integration trains |
 | `forgetrain sync` | Fetch the base, mark landed tasks as landed (`merged`) and land waiting trains (without a server) |
 | `forgetrain import [--connector NAME]` | Import new tickets as tasks |
@@ -958,6 +977,7 @@ extra_args = ["--model", "sonnet"]
 timeout_minutes = 60
 auto_commit = true
 questions = true                     # agents may ask you what only you can decide
+learn_rules = true                   # failures may propose rules; they apply once you accept them
 retriage = false                     # subtasks first verify their point is still open on the base
 instructions = "Do not run the GPU tests; ForgeTrain runs them during integration."
 prompt_file = ""                     # more prompt text from a file in the repo
@@ -1215,6 +1235,7 @@ All endpoints are JSON. Send `Authorization: Bearer <token>` when a token is con
 | `POST /api/hub/restart` | Restart the server; it reads the configuration, listen address and token anew |
 | `GET /api/remote`, `POST /api/remote` `{mode, address?}` | [Remote access](#remote-access): `listen`, the `bind` and `mode` of the next start, `tailscale_ip`, `urls` and `next_urls` (`url`, `label`, `qr` as SVG), `token` (`required`, `source`, `external`, `pending`; never the token itself) and `restart_needed` / save the address (`mode`: `local`, `all`, `tailscale` or `custom`), applied on restart |
 | `GET /api/remote/token`, `POST /api/remote/token` `{}` | The token in force after a restart and QR codes that include it (403 on a server without token) / generate or rotate it, applied on restart (409 when `FORGETRAIN_TOKEN` or `server.token` set it) |
+| `GET /api/rules`, `POST /api/rules` `{text}`, `POST /api/rules/{id}/{accept\|reject}` `{text?}` | [Learned rules](#rules-learned-from-failures): each answers with those `proposed` and `accepted` |
 | `GET /api/notify`, `POST /api/notify` `{enabled, events, details, server?, token?, new_topic?}` | [Phone notifications](#phone-notifications): the settings, `topic`, `subscribe` address and `qr`, `has_token` (never the token), `last_sent` and `last_error` / save them |
 | `POST /api/notify/test` `{}` | Send a test notification with the saved settings (400 with the reason if it cannot be sent) |
 | `GET /api/system` | Server resources: `hostname`, `os`, `cpu` (`count`, `usage_percent`, `load_average`, null on Windows), `memory` and `swap`, `server` (`version`, `uptime_seconds`, own `memory`), `projects` (`disk` `total`/`free` of the repository's volume, `worktrees_bytes`, measured in the background at most once a minute and null until the first result) and `agents` (processes, `cpu_percent` of the machine and `memory` of each running task's process tree). Sizes in bytes |

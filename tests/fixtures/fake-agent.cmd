@@ -46,7 +46,7 @@ if not "%T:JUDGE-MUTE=%"=="%T%" (echo {"type":"result","total_cost_usd":0.25,"is
 if not "%T:JUDGE-NEVER=%"=="%T%" set V=unmet
 if not "%T:JUDGE-LACKS=%"=="%T%" if not exist fix.txt set V=unmet
 if %V%==met (echo {"type":"result","total_cost_usd":0.25,"is_error":false,"result":"{\"verdict\": \"met\", \"reason\": \"all there\"}"}& exit /b 0)
-echo {"type":"result","total_cost_usd":0.25,"is_error":false,"result":"{\"verdict\": \"unmet\", \"reason\": \"JUDGE-SAYS no flag\", \"missing\": [\"the --json flag\"], \"instruction\": \"JUDGE-NOTES: add it\"}"}
+echo {"type":"result","total_cost_usd":0.25,"is_error":false,"result":"{\"verdict\": \"unmet\", \"reason\": \"JUDGE-SAYS no flag\", \"missing\": [\"the --json flag\"], \"instruction\": \"JUDGE-NOTES: add it\", \"rule\": \"List new flags in FLAGS.md\"}"}
 exit /b 0
 :ask
 rem Asks until the answer reaches it.

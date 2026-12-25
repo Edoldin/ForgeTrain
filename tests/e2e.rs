@@ -5107,3 +5107,41 @@ fn questions_can_be_turned_off_and_end_with_a_cancelled_task() {
     assert_eq!(status_of(&r.root, &id), "completed", "what it did is taken as finished");
     assert!(!prompt_of(&r.root, &id).contains("QUESTION"));
 }
+
+#[test]
+fn rules_learned_from_failures_reach_agents_once_accepted() {
+    let r = judged_repo("report");
+    let id = add(&r.root, "JUDGE-LACKS");
+    ft_ok(&r.root, &["run"]);
+    let hint = "you may add \"rule\" to the object";
+    assert!(prompt_of(&r.root, &format!("{id}.judge")).contains(hint));
+    let rule = "List new flags in FLAGS.md";
+    assert!(events_of(&r.root, &id, "rule_proposed")[0].contains(rule));
+    let listed = ft_ok(&r.root, &["rules"]);
+    assert!(listed.contains(&format!("first in task {id}: JUDGE-SAYS no flag")), "{listed}");
+
+    // Not in force yet, and proposed once.
+    let second = add(&r.root, "JUDGE-LACKS again");
+    ft_ok(&r.root, &["run"]);
+    assert!(!prompt_of(&r.root, &second).contains(rule));
+    assert!(prompt_of(&r.root, &format!("{second}.judge")).contains(rule), "the judge knows it");
+    let listed = ft_ok(&r.root, &["rules"]);
+    assert!(listed.contains("seen 2x") && listed.matches(rule).count() == 1, "{listed}");
+
+    let rule_id = listed.lines().find(|l| l.contains(rule)).unwrap().split_whitespace().next().unwrap().to_string();
+    ft_ok(&r.root, &["rules", "accept", &rule_id, "--text", "List every flag in FLAGS.md"]);
+    let third = add(&r.root, "plain");
+    ft_ok(&r.root, &["run"]);
+    let prompt = prompt_of(&r.root, &third);
+    assert!(prompt.contains("learned from earlier failures:\n- List every flag in FLAGS.md"), "{prompt}");
+
+    ft_ok(&r.root, &["rules", "reject", &rule_id]);
+    let toml = std::fs::read_to_string(r.root.join("ForgeTrain.toml")).unwrap();
+    let toml = toml.replace("provider = \"custom\"", "provider = \"custom\"\nlearn_rules = false");
+    std::fs::write(r.root.join("ForgeTrain.toml"), toml).unwrap();
+    let fourth = add(&r.root, "JUDGE-LACKS once more");
+    ft_ok(&r.root, &["run"]);
+    assert!(!prompt_of(&r.root, &fourth).contains("FLAGS.md"));
+    assert!(!prompt_of(&r.root, &format!("{fourth}.judge")).contains(hint));
+    assert!(events_of(&r.root, &fourth, "rule_proposed").is_empty());
+}

@@ -278,6 +278,7 @@ pub fn status_json(e: &Engine) -> Result<Value> {
         "unlanded": e.unlanded_pause()?,
         "accounts_exhausted": e.accounts_exhausted(true),
         "counts": counts,
+        "rules_proposed": e.store.rules("proposed")?.len(),
         "active": e.active_tasks(),
         "train_running": e.train_running(),
         "shutting_down": e.stopping(),
@@ -627,6 +628,48 @@ async fn act(
         v["chosen"] = json!(chosen);
     }
     Ok(Json(v))
+}
+
+fn rules_json(e: &Engine) -> Result<Json<Value>> {
+    Ok(Json(json!({ "proposed": e.store.rules("proposed")?, "accepted": e.store.rules("accepted")? })))
+}
+
+/// Rules learned from failures: those waiting for the user and those in force.
+async fn list_rules(Extension(st): Extension<Arc<Project>>) -> ApiResult {
+    let e = Arc::clone(&st.engine);
+    blocking(move || rules_json(&e)).await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RuleReq {
+    text: Option<String>,
+}
+
+async fn add_rule(Extension(st): Extension<Arc<Project>>, Json(body): Json<RuleReq>) -> ApiResult {
+    let e = Arc::clone(&st.engine);
+    blocking(move || {
+        e.store.add_rule(&body.text.unwrap_or_default())?;
+        rules_json(&e)
+    })
+    .await
+}
+
+async fn decide_rule(
+    Extension(st): Extension<Arc<Project>>,
+    UrlPath((id, action)): UrlPath<(String, String)>,
+    Json(body): Json<RuleReq>,
+) -> ApiResult {
+    let e = Arc::clone(&st.engine);
+    blocking(move || {
+        match action.as_str() {
+            "accept" => e.store.accept_rule(&id, body.text.as_deref())?,
+            "reject" => e.store.reject_rule(&id)?,
+            other => bail!("unknown action '{other}' (accept, reject)"),
+        };
+        rules_json(&e)
+    })
+    .await
 }
 
 async fn list_trains(Extension(st): Extension<Arc<Project>>) -> ApiResult {
@@ -1361,6 +1404,8 @@ fn router(hub: Arc<Hub>) -> Router {
         .route("/api/connectors", get(get_connectors))
         .route("/api/connectors/github", post(save_github_connector))
         .route("/api/connectors/test", post(test_connector))
+        .route("/api/rules", get(list_rules).post(add_rule))
+        .route("/api/rules/{id}/{action}", post(decide_rule))
         .route("/api/tasks", get(list_tasks).post(add_task))
         .route("/api/tasks/bulk", post(bulk_tasks))
         .route("/api/tasks/{id}", get(show_task))

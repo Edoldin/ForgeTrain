@@ -385,9 +385,12 @@ button.help { flex: none; width: 18px; height: 18px; padding: 0; border-radius: 
 .notice.error { border-color: var(--s-failed); color: var(--s-failed); }
 .section-error { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 6px 0; font-size: 12px; color: var(--s-failed); overflow-wrap: anywhere; }
 .section-error:not([hidden]) + * .loading { display: none; }
-#tokenDlg, #legendDlg, #newDlg, #answerDlg { height: auto; }
-#newDlg, #answerDlg { width: min(640px, 94vw); max-height: 90vh; }
-#newDlg[open], #answerDlg[open] { display: flex; flex-direction: column; }
+#tokenDlg, #legendDlg, #newDlg, #answerDlg, #rulesDlg { height: auto; }
+#newDlg, #answerDlg, #rulesDlg { width: min(640px, 94vw); max-height: 90vh; }
+.rules { overflow-y: auto; padding: 0 16px 16px; }
+.rule { border-bottom: 1px solid var(--line); padding: 10px 0; display: grid; gap: 8px; }
+.rules form.new { padding: 14px 0 0; }
+#newDlg[open], #answerDlg[open], #rulesDlg[open] { display: flex; flex-direction: column; }
 #tokenDlg { width: min(420px, 94vw); }
 #tokenForm { display: grid; gap: 10px; padding: 16px; }
 #logDlg[open] { display: flex; flex-direction: column; }
@@ -699,7 +702,7 @@ body.typing :is(header, .tabbar, #savers) { display: none; }
 
 /* Dialogs on phones: full-screen sheets, their actions in a footer. */
 @media (max-width: 600px), (max-height: 500px) {
-  dialog:is(#tokenDlg, #legendDlg, #logDlg, #editDlg, #newDlg, #answerDlg) { width: 100%; max-width: 100%; height: 100%; height: 100dvh; max-height: 100dvh; margin: 0; border: 0; border-radius: 0; padding: var(--safe-t) var(--safe-r) 0 var(--safe-l); }
+  dialog:is(#tokenDlg, #legendDlg, #logDlg, #editDlg, #newDlg, #answerDlg, #rulesDlg) { width: 100%; max-width: 100%; height: 100%; height: 100dvh; max-height: 100dvh; margin: 0; border: 0; border-radius: 0; padding: var(--safe-t) var(--safe-r) 0 var(--safe-l); }
   dialog .head { flex-wrap: wrap; }
   .dlg-actions { position: fixed; z-index: 2; left: 0; right: 0; bottom: 0; padding: 10px calc(14px + var(--safe-r)) calc(10px + var(--safe-b)) calc(14px + var(--safe-l)); background: var(--panel); border-top: 1px solid var(--line); }
   .dlg-actions > button { flex: 1; min-height: 44px; }
@@ -940,6 +943,10 @@ body.typing :is(header, .tabbar, #savers) { display: none; }
     <div id="cOthers"></div>
     <div class="small" id="cResult" role="status"></div>
   </section>
+  <section aria-labelledby="rulesHead">
+    <div class="section-head"><h2 id="rulesHead">Learned rules</h2><div class="spacer"></div><button type="button" data-rules="open">See rules</button></div>
+    <div class="small">What agents should know after earlier failures. Rules only apply once you accept them.</div>
+  </section>
   <section aria-labelledby="settingsTitle">
     <div class="section-head"><h2 id="settingsTitle">Project settings</h2></div>
     <div class="meta" id="configMeta"></div>
@@ -1097,6 +1104,19 @@ body.typing :is(header, .tabbar, #savers) { display: none; }
       </div>
     </details>
   </form>
+</dialog>
+<dialog id="rulesDlg" aria-labelledby="rulesTitle">
+  <div class="head"><b id="rulesTitle">Learned rules</b><div class="spacer"></div><div class="dlg-actions"><button type="button" id="rulesClose">Close</button></div></div>
+  <div class="rules">
+    <div class="err" id="rulesError" role="alert" hidden></div>
+    <div id="rulesBody"><div class="empty loading">Loading…</div></div>
+    <form class="new" id="ruleForm">
+      <label class="field">Add your own rule
+        <textarea id="ruleText" rows="2" maxlength="300" required placeholder="e.g. Run `make gen` after editing a .proto file"></textarea>
+      </label>
+      <div><button type="submit">Add rule</button></div>
+    </form>
+  </div>
 </dialog>
 <dialog id="answerDlg" aria-labelledby="answerHeading">
   <div class="head"><b id="answerHeading">The agent asks</b><div class="spacer"></div><div class="dlg-actions"><button type="button" id="answerClose">Cancel</button><button class="primary" type="submit" form="answerForm" id="answerBtn">Answer</button></div></div>
@@ -1470,6 +1490,9 @@ function saverBanners(st) {
   }
   if (st.accounts_exhausted) {
     banners.push(`<div class="banner warn b-accounts"><span><b>All ${esc(st.provider)} accounts are out of usage</b>${resumes(st, "accounts")}. Tasks wait until one has usage left again. ${esc(st.accounts_exhausted)}</span></div>`);
+  }
+  if (st.rules_proposed) {
+    banners.push(`<div class="banner warn b-rules"><span><b>${st.rules_proposed} ${st.rules_proposed === 1 ? "rule" : "rules"} proposed</b> after failures.</span><button type="button" data-rules="open">Review</button></div>`);
   }
   return banners.join("");
 }
@@ -2876,6 +2899,7 @@ const SETTING_GROUPS = [
     ["agent.budget_banner", "Banner when the daily budget is reached"],
     ["agent.fix_rounds", "Warm retries per attempt (0 = none)", 0],
     ["agent.questions", "Agents may ask you"],
+    ["agent.learn_rules", "Propose rules after failures"],
     ["agent.default_execution", "Runs on (default for tasks)"],
     ["agent.cloud_environment", "Codex cloud environment"],
     ["agent.instructions", "Instructions added to every prompt"],
@@ -4618,7 +4642,7 @@ $("legendClose").onclick = () => $("legendDlg").close();
 document.addEventListener("click", (ev) => {
   // Close an open action menu when clicking elsewhere.
   document.querySelectorAll("details.menu[open]").forEach(m => { if (!m.contains(ev.target) || ev.target === m) m.open = false; }); // the menu itself: its scrim on phones
-  const el = ev.target.closest("[data-act],[data-stage],[data-facts],[data-new],[data-log],[data-trainlog],[data-droptrain],[data-chip],[data-showall],[data-acct],[data-install],[data-github],[data-copy],[data-epic],[data-edit],[data-remote],[data-notify],[data-landtrain],[data-bulk],[data-budget],[data-union],[data-landalways],[data-retry],[data-ctest],[data-addroute],[data-removeroute],[data-proj],[data-chat]");
+  const el = ev.target.closest("[data-act],[data-stage],[data-facts],[data-rules],[data-new],[data-log],[data-trainlog],[data-droptrain],[data-chip],[data-showall],[data-acct],[data-install],[data-github],[data-copy],[data-epic],[data-edit],[data-remote],[data-notify],[data-landtrain],[data-bulk],[data-budget],[data-union],[data-landalways],[data-retry],[data-ctest],[data-addroute],[data-removeroute],[data-proj],[data-chat]");
   // A button whose request is under way ignores clicks.
   if (!el || el.getAttribute("aria-disabled") === "true") return;
   if (el.dataset.retry) { retrySection(el); return; }
@@ -4671,6 +4695,7 @@ document.addEventListener("click", (ev) => {
   }
   if (el.dataset.bulk) { runBulk(el.dataset.bulk); return; }
   if (el.dataset.proj) { projectAction(el); return; }
+  if (el.dataset.rules) { ruleAction(el); return; }
   if (el.dataset.budget) { changeBudget(el.dataset.budget); return; }
   if (el.dataset.union) { addUnionFile(el.dataset.union); return; }
   if (el.matches("[data-addroute],[data-removeroute]")) { editRoutes(el); return; }
@@ -4720,6 +4745,33 @@ const stage = (s, short) => `<button type="button" data-stage="${s}" class="zero
 $("mainLine").innerHTML = ["backlog","ready","running","completed"].map(s => stage(s)).join("") + stage("integrable", "validated") + stage("merged");
 $("siding").innerHTML = ["failed","no_change","cancelled"].map(s => stage(s)).join("");
 $("filterBtn").onclick = () => $("filterBtn").setAttribute("aria-expanded", $("filters").classList.toggle("open"));
+// ---------------------------------------------------------------- learned rules
+function renderRules(r) {
+  const row = (rule, proposed) => `<div class="rule"><label class="field"><span class="small">${proposed ? `Seen in ${rule.seen} ${rule.seen === 1 ? "failure" : "failures"}${rule.why ? `: ${esc(rule.why)}` : ""}` : rule.task_id ? `Learned from task ${esc(rule.task_id)}` : "Yours"}</span>` +
+    `<textarea rows="3" maxlength="300" id="rule-${rule.id}">${esc(rule.text)}</textarea></label>` +
+    `<div class="row"><button type="button"${proposed ? ` class="primary"` : ""} data-rules="accept" data-id="${rule.id}">${proposed ? "Accept" : "Save changes"}</button>` +
+    `<button type="button" data-rules="reject" data-id="${rule.id}">${proposed ? "Refuse" : "Remove"}</button></div></div>`;
+  const list = (title, rules, proposed, none) => `<h3>${title}</h3>${rules.map(x => row(x, proposed)).join("") || `<div class="small">${none}</div>`}`;
+  render("rulesBody", list("Proposed", r.proposed, true, "Nothing proposed. Reviews of failures and the judge propose rules when they find one.") +
+    list("In force", r.accepted, false, "None yet. Every agent prompt includes the rules in force."));
+}
+async function changeRules(path, body) {
+  $("rulesError").hidden = true;
+  try {
+    renderRules(await api(path, body && { method: "POST", body: JSON.stringify(body) }));
+    if (body) refresh();
+    return true;
+  } catch (e) { $("rulesError").textContent = e.message; $("rulesError").hidden = false; return false; }
+}
+async function ruleAction(el) {
+  const id = el.dataset.id, action = el.dataset.rules;
+  if (action === "open") { showDialog($("rulesDlg")); changeRules("/api/rules"); return; }
+  el.disabled = true;
+  await changeRules(`/api/rules/${id}/${action}`, action === "accept" ? { text: $(`rule-${id}`).value } : {});
+  el.disabled = false;
+}
+$("ruleForm").addEventListener("submit", async (ev) => { ev.preventDefault(); if (await changeRules("/api/rules", { text: $("ruleText").value })) $("ruleText").value = ""; });
+$("rulesClose").onclick = () => $("rulesDlg").close();
 // ---------------------------------------------------------------- answering an agent
 let answering = null;
 function openAnswer(id) {
@@ -4823,7 +4875,7 @@ function showDialog(dialog) {
   backDialog = dialog;
   try { history.pushState(null, "", location.href); } catch { backDialog = null; }
 }
-for (const id of ["logDlg", "editDlg", "newDlg", "legendDlg", "answerDlg"]) $(id).addEventListener("close", () => {
+for (const id of ["logDlg", "editDlg", "newDlg", "legendDlg", "answerDlg", "rulesDlg"]) $(id).addEventListener("close", () => {
   if (backDialog === $(id)) { backDialog = null; history.back(); }
 });
 window.addEventListener("popstate", () => {

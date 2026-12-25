@@ -734,7 +734,10 @@ impl Store {
              CREATE TABLE IF NOT EXISTS chat_actions (
                 id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL, message_id INTEGER, kind TEXT NOT NULL,
                 summary TEXT NOT NULL, args TEXT NOT NULL, preview TEXT NOT NULL, status TEXT NOT NULL, result TEXT,
-                links TEXT, error TEXT, created_at TEXT NOT NULL, decided_at TEXT);",
+                links TEXT, error TEXT, created_at TEXT NOT NULL, decided_at TEXT);
+             CREATE TABLE IF NOT EXISTS rules (
+                id TEXT PRIMARY KEY, text TEXT NOT NULL, status TEXT NOT NULL, why TEXT NOT NULL DEFAULT '',
+                task_id TEXT, seen INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL);",
         )?;
         Ok(())
     }

@@ -20,6 +20,7 @@ mod procs;
 mod projects;
 mod remote;
 mod review;
+mod rules;
 mod server;
 mod split;
 mod store;

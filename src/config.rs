@@ -91,6 +91,7 @@ pub const SETTINGS: &[(&str, SettingKind)] = &[
     ("agent.budget_banner", SettingKind::Flag),
     ("agent.fix_rounds", SettingKind::Count),
     ("agent.questions", SettingKind::Flag),
+    ("agent.learn_rules", SettingKind::Flag),
     ("agent.default_execution", SettingKind::Text),
     ("agent.cloud_environment", SettingKind::Text),
     ("agent.instructions", SettingKind::Text),
@@ -392,6 +393,9 @@ pub struct AgentConfig {
     /// Let agents ask you when only you can decide something: the task waits for your answer and then goes
     /// on. Off: they decide by themselves or fail.
     pub questions: bool,
+    /// Let reviews of failures and the judge propose rules for future agents. They only apply once you
+    /// accept them, and cost no extra run.
+    pub learn_rules: bool,
     /// Project-specific text appended to every task prompt.
     pub instructions: String,
     /// File (relative to the repository root) whose contents are appended to every task prompt.
@@ -643,6 +647,7 @@ impl Default for AgentConfig {
             auto_commit: true,
             retriage: false,
             questions: true,
+            learn_rules: true,
             instructions: String::new(),
             prompt_file: String::new(),
             model: String::new(),
@@ -1123,6 +1128,8 @@ retriage = false
 #   subtasks: first verify the point is still open on the current base
 questions = true
 #   agents may ask you what only you can decide; the task waits for the answer and goes on
+learn_rules = true
+#   reviews of failures and the judge may propose rules for future agents; they only apply once you accept them
 instructions = ""
 #   text appended to every task prompt, e.g. "Do not run the GPU tests."
 prompt_file = ""

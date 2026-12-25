@@ -1253,6 +1253,16 @@ impl Engine {
                 Err(e) => eprintln!("[forgetrain] warning: cannot read agent.prompt_file {}: {e}", p.display()),
             }
         }
+        match self.store.rules_prompt() {
+            Ok(rules) if !rules.is_empty() => {
+                if !extra.is_empty() {
+                    extra.push_str("\n\n");
+                }
+                extra.push_str(&rules);
+            }
+            Ok(_) => {}
+            Err(e) => eprintln!("[forgetrain] warning: cannot read the learned rules: {e:#}"),
+        }
         extra
     }
 
@@ -2761,6 +2771,7 @@ impl Engine {
 
     /// Ask a read-only agent something about `task`, in a throwaway worktree of commit `at`: a "review"
     /// or a "judge". Its output goes to a log of its own (`<what>-<id>`), apart from the task's.
+    /// It may propose a rule for future agents along with its answer.
     fn ask(&self, task: &Task, what: &str, at: &str, prompt: &str, limits: agent::RunLimits) -> Result<String> {
         let id = &task.id;
         let ws = self.cfg.work_root(&self.root).join(format!("{what}-{id}"));
@@ -2770,6 +2781,8 @@ impl Engine {
             gitops::add_detached_worktree(&self.root, &ws, at).with_context(|| format!("creating {what} worktree"))?;
         }
         let log = self.log_path(&format!("{what}-{id}"));
+        let learn = self.cfg.agent.learn_rules;
+        let prompt = &if learn { format!("{prompt}{}", self.store.rules_hint()?) } else { prompt.to_string() };
         let result = (|| {
             let prompt_file = state_dir(&self.root).join("logs").join(format!("{id}.{what}.prompt.md"));
             std::fs::write(&prompt_file, prompt)?;
@@ -2796,6 +2809,13 @@ impl Engine {
             if let Err(e) = gitops::remove_worktree(&self.root, &ws) {
                 procs::log_line(&log, &format!("--- forgetrain: could not remove the {what} worktree: {e:#}"));
             }
+        }
+        if learn
+            && let Ok(said) = &result
+            && let Some((rule, why)) = crate::rules::proposed(said)
+            && let Err(e) = self.store.propose_rule(id, &rule, &why)
+        {
+            procs::log_line(&log, &format!("--- forgetrain: could not note the proposed rule: {e:#}"));
         }
         result
     }
