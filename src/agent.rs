@@ -1191,12 +1191,25 @@ pub fn integration_prompt(task: &Task, fix: &FixStep, check: &str, files: &[Stri
 /// The short prompt of a targeted fix: the worktree holds the task's work merged into the current code,
 /// with conflict markers left in `files`.
 pub fn fix_prompt(task: &Task, fix: &FixStep, files: &[String], ctx: &PromptContext) -> String {
+    let (what, by, failed) = match fix.by_user {
+        false => ("fixing a failed ForgeTrain task", "A reviewer found the work mostly right.", "What failed:"),
+        true => (
+            "correcting the work of a ForgeTrain task",
+            "The user read what the work changes. Line numbers are those they saw: find each place by the code \
+             quoted with it.",
+            "How it failed before, which may still need fixing:",
+        ),
+    };
+    let failure = match fix.failure.trim() {
+        "" => String::new(),
+        failure => format!("{failed}\n{failure}\n\n"),
+    };
     let mut p = format!(
-        "You are fixing a failed ForgeTrain task in an isolated git worktree. The worktree holds the work of the \
+        "You are {what} in an isolated git worktree. The worktree holds the work of the \
          task merged into the current code.\n\n\
          Task {id}: {title}\n\n\
-         A reviewer found the work mostly right. Do this:\n{instruction}\n\n\
-         What failed:\n{failure}\n\n\
+         {by} Do this:\n{instruction}\n\n\
+         {failure}\
          Rules:\n\
          - Make only this targeted fix. Do not redo the task or make unrelated edits.\n\
          - Never weaken, skip or delete tests or validation to make them pass.\n\
@@ -1205,7 +1218,6 @@ pub fn fix_prompt(task: &Task, fix: &FixStep, files: &[String], ctx: &PromptCont
         id = task.id,
         title = task.title,
         instruction = fix.instruction,
-        failure = fix.failure,
     );
     if !files.is_empty() {
         p.push_str(&format!(

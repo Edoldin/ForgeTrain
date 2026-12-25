@@ -6,6 +6,7 @@ mod cli;
 mod cloud;
 mod config;
 mod connectors;
+mod diff;
 mod engine;
 mod epics;
 mod failure;

@@ -213,7 +213,7 @@ codex mcp add forgetrain -- forgetrain mcp           # Codex
 
 For other MCP clients, run `forgetrain mcp` (stdio) with the repository as working directory, or pass
 `--repo <path>`. Tools: `forgetrain_status`, `forgetrain_add_task`, `forgetrain_list_tasks`,
-`forgetrain_show_task`, `forgetrain_task_action`, `forgetrain_split_task`,
+`forgetrain_show_task`, `forgetrain_task_diff`, `forgetrain_task_action`, `forgetrain_split_task`,
 `forgetrain_import_tickets`, `forgetrain_list_trains`, `forgetrain_start_server`.
 
 The [chat](#chat) runs it as `forgetrain mcp --chat <conversation>`, which adds `artifact_write`,
@@ -1020,6 +1020,27 @@ reviewer's output is in `.forgetrain/logs/review-<id>.log`. If the agent of a fa
 changes, they are committed (with `auto_commit`) so that a fix can build on them. With providers other
 than Claude Code and Codex, "read-only" is only asked for, and the reviewer's changes are discarded.
 
+### Read the changes and have them corrected
+
+*Changes* on a task shows what it changed since it started, file by file: while its agent works, once it is checked, before
+you approve or land it, after it failed with its work kept, and later while its commits exist. It is also in the approval
+dialog and in the list of what a passed train lands. Long, binary and generated files open only when asked.
+
+Tap a line to comment on it, and another one to include those between. Comments stay in your browser until you send
+them. *Send to the agent* gives them to it as one instruction, with the file, the line and what it says:
+
+- **Finished work that is not in a train** (checked, or failed after its agent finished) goes back to the queue with its
+  work kept. The agent makes only what you ask, as in a [targeted fix](#reviews), with the mid-tier model and at most
+  `second_repair_budget_usd` ($2); then the result is checked and judged again, by judges that know what you asked for. If the correction fails, the task
+  fails and keeps the work you read.
+- **Work waiting for your approval** is [sent back](#processes).
+- **Unfinished work**: a new attempt goes on from it with your comments. It counts as an attempt.
+- **While an agent or a train works on it**, comments wait.
+- **Work in a train or landed** cannot be corrected in place: write a follow-up task, filled in with your comments.
+
+Corrections of finished work do not count as attempts nor as automatic fixes. From a terminal: `forgetrain task diff <id>` and
+`forgetrain task fix <id> "..."`. Chats and MCP clients can read changes but not ask for corrections.
+
 ## Local or cloud
 
 Each attempt of a task runs either on this computer or in the provider's cloud agent:
@@ -1081,6 +1102,8 @@ environment, push or session start), the task runs local with a `cloud_fallback`
 | `forgetrain train --drop TRAIN_ID` | Discard an accepted candidate and the trains stacked on it |
 | `forgetrain train land TRAIN_ID` | With `land = "manual"`, fast-forward the target with a candidate |
 | `forgetrain task approve ID`, `forgetrain task send-back ID TEXT` | Decide on what [its process](#processes) asks you to approve, or on its [delicate changes](#delicate-changes) |
+| `forgetrain task diff ID [FILE] [--stat]` | Show [what a task changed](#read-the-changes-and-have-them-corrected), in any state |
+| `forgetrain task fix ID TEXT` | Have its agent correct work that is not in a train yet; it is checked and judged again |
 | `forgetrain processes` | List the [processes](#processes) |
 | `forgetrain rules [accept ID [--text TEXT]\|reject ID\|add TEXT]` | [Rules learned from failures](#rules-learned-from-failures): list, accept, refuse or remove, add |
 | `forgetrain trains` | List integration trains |
@@ -1365,6 +1388,8 @@ All endpoints are JSON. Send `Authorization: Bearer <token>` when a token is con
 | `POST /api/tasks/bulk` `{action, ids}` | `retry-smart` or `reintegrate` for several tasks; `results` has `{id, ok, action, message}` for each |
 | `POST /api/tasks/{id}/refine` | Improve its text in the background; the proposal shows as `recovery.proposal`. Then `refine-accept` `{title?, description?, replace?}` or `refine-discard` |
 | `POST /api/tasks/{id}/approve`, `POST /api/tasks/{id}/send-back` `{changes}` | Decide on what [its process](#processes) asks you to approve, or on its [delicate changes](#delicate-changes) |
+| `GET /api/tasks/{id}/diff[?path=FILE&old=OLD_PATH&lines=N]` | What the task changed since it started: its files (at most 1000 listed; `total` counts all), `head`, and `correction` `{how, why}`: what comments lead to now. With `path`, the lines of that file in `hunks` (1000 unless `lines` asks for more, at most 20000; `more` if cut) |
+| `POST /api/tasks/{id}/fix` `{changes, head?}` | Have the agent correct the work; with `head`, only if the work is still that commit |
 | `POST /api/tasks/{id}/split` `{ready?}` | Split into subtasks in the background; the result is in the task's history and log |
 | `GET /api/trains`, `POST /api/trains` `{batch?}`, `GET /api/trains/{id}/log` | Trains |
 | `POST /api/trains/{id}/drop`, `POST /api/sync` | Drop a candidate / detect landed tasks |

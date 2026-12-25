@@ -357,6 +357,17 @@ pub enum TaskCommands {
     Approve { id: String },
     /// Send back what the process of a task asks you to approve, saying what to change
     SendBack { id: String, changes: String },
+    /// Show what a task changed since it started, in any state
+    Diff {
+        id: String,
+        /// Only this file
+        path: Option<String>,
+        /// Only the files and how much they changed
+        #[arg(long)]
+        stat: bool,
+    },
+    /// Have the agent of a task change its work, before it is in a train; it is checked and judged again
+    Fix { id: String, changes: String },
     /// Close as not needed: the task needs no change (already solved, obsolete); it is not retried
     Resolve {
         id: String,
@@ -1547,6 +1558,16 @@ fn task(root: &Path, command: TaskCommands) -> Result<()> {
             report(e.decide(&id, None)?)
         }
         TaskCommands::SendBack { id, changes } => report(e.decide(&id, Some(&changes))?),
+        TaskCommands::Diff { id, path, stat } => {
+            let t = e.store.task(&id)?;
+            let Some(work) = e.changes(&t)? else {
+                println!("Task {} has no changes.", t.id);
+                return Ok(());
+            };
+            let args: &[&str] = if stat { &["--stat"] } else { &[] };
+            print!("{}", work.range.text(args, path.as_deref(), usize::MAX - 1)?.0);
+        }
+        TaskCommands::Fix { id, changes } => report(e.request_changes(&id, &changes, None)?),
         TaskCommands::Resolve { id, reason } => report(e.resolve(&id, reason.as_deref())?),
         TaskCommands::Cancel { id } => {
             let was_failed = e.store.task(&id)?.status == "failed";

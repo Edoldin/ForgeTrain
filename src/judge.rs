@@ -183,7 +183,7 @@ fn changes(repo: &Path, start: &str, head: &str) -> String {
     let range = format!("{start}..{head}");
     let git = |args: &[&str]| gitops::git(repo, args).unwrap_or_else(|e| format!("(unavailable: {e:#})"));
     let stat = git(&["diff", "--stat", &range]);
-    let patch = git(&["diff", "--no-color", "--no-ext-diff", &range]);
+    let patch = git(&[crate::diff::DIFF, &[range.as_str()]].concat());
     let mut out = format!("Files changed:\n{}\n\nDiff:\n", crate::review::head(&stat, 80));
     for (i, file) in patch.split("\ndiff --git ").enumerate() {
         let part = crate::review::head(file, FILE_LINES);
@@ -207,22 +207,7 @@ fn changes(repo: &Path, start: &str, head: &str) -> String {
 /// each is something to look at, not a verdict.
 pub fn weakened(repo: &Path, start: &str, head: &str, checks: &[String]) -> Result<Vec<String>> {
     let range = format!("{start}..{head}");
-    let patch = gitops::git(
-        repo,
-        &[
-            "-c",
-            "core.quotePath=false",
-            "diff",
-            "--no-color",
-            "--no-ext-diff",
-            "--no-textconv",
-            "--src-prefix=a/",
-            "--dst-prefix=b/",
-            "-M",
-            "-U0",
-            &range,
-        ],
-    )?;
+    let patch = gitops::git(repo, &[crate::diff::DIFF, &["-U0", &range]].concat())?;
     Ok(signs(&patch, checks))
 }
 

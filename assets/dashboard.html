@@ -436,6 +436,42 @@ button.help { flex: none; width: 18px; height: 18px; padding: 0; border-radius: 
 #procForm fieldset { border: 1px solid var(--line); border-radius: 7px; margin: 0; padding: 10px 12px 12px; display: grid; gap: 10px; min-width: 0; }
 #procForm legend { font-weight: 600; font-size: 13px; padding: 0 4px; }
 .after { display: flex; flex-wrap: wrap; gap: 4px 14px; }
+/* What a task changed: one scrolling column of files, whose long lines wrap. */
+#diffDlg { width: min(1200px, 96vw); height: 94vh; max-height: 94vh; overflow: hidden; }
+#diffDlg[open] { display: flex; flex-direction: column; }
+#diffDlg .head > b { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#diffBody { position: relative; flex: 1; min-height: 0; overflow: hidden auto; overscroll-behavior: contain; }
+#diffTop, #diffNotes { padding: 10px 14px; display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; }
+#diffTop p, #diffNotes p { margin: 0; overflow-wrap: anywhere; }
+#diffTop p button { display: block; margin-top: 6px; }
+#diffNotes h3 { font-size: 15px; margin: 0; }
+.dfile, #diffNotes { margin: 0; border: 0; border-top: 1px solid var(--line); border-radius: 0; }
+.dfile { padding: 0; }
+.dfile h3 { position: sticky; top: 0; z-index: 1; margin: 0; font-size: inherit; }
+.dfile h3 button { display: flex; gap: 4px 8px; align-items: baseline; width: 100%; padding: 10px 12px; text-align: left; border: 0; border-radius: 0; background: var(--panel); color: var(--ink); font-size: 13px; white-space: normal; }
+.dfile h3 button:focus-visible { outline-offset: -2px; }
+.dfile h3 button::before { content: "\25B8"; color: var(--muted); }
+.dfile h3 button[aria-expanded="true"]::before { content: "\25BE"; }
+.dfile h3 .path { flex: 1; min-width: 0; font-family: var(--mono); overflow-wrap: anywhere; font-weight: 400; }
+.dfile h3 .path b { font-weight: 700; }
+.dfile h3 .count { white-space: nowrap; font-variant-numeric: tabular-nums; font-weight: 600; }
+.dplus { color: var(--s-integrable); } .dminus { color: var(--s-failed); }
+.dwhat { flex: none; font-size: 12px; font-weight: 600; }
+.dfile > .small { padding: 6px 12px; overflow-wrap: anywhere; }
+.dh { padding: 3px 12px; background: var(--field); color: var(--muted); font: 12px/1.5 var(--mono); overflow-wrap: anywhere; }
+.dl { display: grid; grid-template-columns: 4.6ch 2ch minmax(0, 1fr); padding: 1px 8px 1px 0; border-left: 4px solid transparent; font: 12.5px/1.5 var(--mono); cursor: pointer; }
+.dl .no { color: var(--muted); text-align: right; font-size: 11px; line-height: 1.7; user-select: none; -webkit-user-select: none; }
+.dl i { font-style: normal; font-weight: 700; text-align: center; user-select: none; -webkit-user-select: none; }
+.dl code { font: inherit; white-space: pre-wrap; overflow-wrap: anywhere; tab-size: 2; }
+.dl.add { background: color-mix(in srgb, var(--s-integrable) 13%, var(--panel)); border-left-color: var(--s-integrable); }
+.dl.del { background: color-mix(in srgb, var(--s-failed) 15%, var(--panel)); border-left: 4px double var(--s-failed); }
+.dl.picked { box-shadow: inset 0 0 0 100px color-mix(in srgb, var(--focus) 20%, transparent); }
+.dl:focus-visible { outline-offset: -2px; }
+.dl .ctl { background: var(--warn-bg); color: var(--ink); font-size: 10px; border-radius: 3px; padding: 0 2px; }
+.dnote { margin: 6px 10px; padding: 8px 12px; display: grid; gap: 6px; border: 1px solid var(--control); border-left: 5px solid var(--focus); border-radius: 6px; background: var(--panel); }
+.dnote .said { white-space: pre-wrap; overflow-wrap: anywhere; }
+.dnote .quoted { font: 12px/1.5 var(--mono); color: var(--muted); white-space: pre-wrap; overflow-wrap: anywhere; }
+.dnote .do { display: flex; flex-wrap: wrap; gap: 8px; }
 .steps { list-style: none; margin: 8px 0 0; padding: 0; display: grid; gap: 6px; }
 .steps li { border-left: 4px solid var(--c, var(--control)); padding: 2px 0 2px 8px; overflow-wrap: anywhere; }
 #approveWhat { max-height: 45vh; overflow: auto; }
@@ -744,7 +780,7 @@ body.typing :is(header, .tabbar, #savers) { display: none; }
 
 /* Dialogs on phones: full-screen sheets, their actions in a footer. */
 @media (max-width: 600px), (max-height: 500px) {
-  dialog:is(#tokenDlg, #legendDlg, #logDlg, #editDlg, #newDlg, #answerDlg, #approveDlg, #refineDlg, #rulesDlg, #procDlg) { width: 100%; max-width: 100%; height: 100%; height: 100dvh; max-height: 100dvh; margin: 0; border: 0; border-radius: 0; padding: var(--safe-t) var(--safe-r) 0 var(--safe-l); }
+  dialog:is(#tokenDlg, #legendDlg, #logDlg, #editDlg, #newDlg, #answerDlg, #approveDlg, #refineDlg, #rulesDlg, #procDlg, #diffDlg) { width: 100%; max-width: 100%; height: 100%; height: 100dvh; max-height: 100dvh; margin: 0; border: 0; border-radius: 0; padding: var(--safe-t) var(--safe-r) 0 var(--safe-l); }
   dialog .head { flex-wrap: wrap; }
   .dlg-actions { position: fixed; z-index: 2; left: 0; right: 0; bottom: 0; padding: 10px calc(14px + var(--safe-r)) calc(10px + var(--safe-b)) calc(14px + var(--safe-l)); background: var(--panel); border-top: 1px solid var(--line); }
   .dlg-actions > button { flex: 1; min-height: 44px; }
@@ -753,6 +789,9 @@ body.typing :is(header, .tabbar, #savers) { display: none; }
   #tokenForm { display: flex; flex-direction: column; min-height: 100%; }
   #tokenSave { position: sticky; bottom: 0; margin-top: auto; margin-bottom: var(--safe-b); min-height: 44px; }
   #logBody { padding-bottom: calc(80px + var(--safe-b)); }
+  #diffBody { padding-bottom: calc(68px + var(--safe-b)); scroll-padding-bottom: calc(80px + var(--safe-b)); }
+  #diffDlg .dlg-actions > button { flex: none; }
+  #diffDlg #diffTalk { flex: 1; }
 }
 
 /* Wide screens: more room, with settings in two columns and text kept to readable lines. */
@@ -785,6 +824,7 @@ body.typing :is(header, .tabbar, #savers) { display: none; }
   .state .status[tabindex] { min-height: 0; min-width: 0; }
   #tasks .state :is([data-tip], [data-tip-more])::after { display: none; }
   button.more { margin-block: -6px; }
+  .dl { padding-block: 3px; }
   .chat-item a, .tool > a, #chatFileList [role="option"] { min-height: 44px; align-content: center; }
   #chatHint { display: none; }
   /* Only the info icon opens a tooltip: this one follows any text that has one. */
@@ -1185,10 +1225,19 @@ body.typing :is(header, .tabbar, #savers) { display: none; }
     <div class="err" id="approveError" role="alert" hidden></div>
     <b id="approveTask"></b>
     <div class="asks" id="approveWhat" tabindex="0" role="region" aria-label="What to approve"></div>
+    <div id="approveChanges"><button type="button" id="approveDiff">See the changes</button></div>
     <label class="field">What to change (only to send it back)
       <textarea id="approveText" rows="4" maxlength="10000"></textarea>
     </label>
   </form>
+</dialog>
+<dialog id="diffDlg" aria-labelledby="diffTitle">
+  <div class="head"><b id="diffTitle">Changes</b><div class="spacer"></div><div class="dlg-actions"><button type="button" id="diffClose">Close</button><button type="button" id="diffPrev" aria-label="Previous file">&#9650;</button><button type="button" id="diffNext" aria-label="Next file">&#9660;</button><button type="button" id="diffTalk">Comments</button></div></div>
+  <div id="diffBody">
+    <div id="diffTop"></div>
+    <div id="diffFiles"></div>
+    <section id="diffNotes" aria-labelledby="diffNotesTitle" hidden></section>
+  </div>
 </dialog>
 <dialog id="procDlg" aria-labelledby="procHeading">
   <div class="head"><b id="procHeading">Process</b><div class="spacer"></div><div class="dlg-actions"><button type="button" id="procClose">Cancel</button><button class="primary" type="submit" form="procForm" id="procSave">Save</button></div></div>
@@ -1686,7 +1735,7 @@ function refine(id) {
   });
 }
 function landTrain(id, base) {
-  const titles = (snap.trains?.find(t => t.id === id)?.accepted || []).map(task => `• ${allTasks?.find(t => t.id === task)?.title || task}`);
+  const titles = (snap.trains?.find(t => t.id === id)?.accepted || []).map(task => `• ${allTasks?.find(t => t.id === task)?.title || task}${commentsOn(task) ? ` (${count(commentsOn(task), "comment")} not sent)` : ""}`);
   // Landing approves the delicate changes named here, and no others: also those of the trains below it.
   const chain = [], delicate = [];
   for (let t = snap.trains?.find(t => t.id === id); t && !chain.includes(t); t = snap.trains.find(p => p.id === t.parent)) chain.push(t);
@@ -1751,6 +1800,8 @@ function actionsFor(t, waits) {
   const log = t.attempts > 0 || t.cost_usd > 0 || t.progress ? `<button type="button" data-log="${t.id}" data-name="${esc(t.title)}" aria-label="View the log of ${esc(t.title)}">Log</button>` : "";
   if (t.status === "running" && log) main.push(log);
   const blocked = waits.length && ["backlog","ready"].includes(t.status);
+  const drafts = commentsOn(t.id);
+  const changes = hasWork(t) ? `<button type="button" data-diff="open" data-id="${t.id}" aria-label="See the changes of ${esc(t.title)}${drafts ? `, ${count(drafts, "comment")} not sent` : ""}">Changes${drafts ? ` (${drafts})` : ""}</button>` : "";
   if (t.waiting_kind === "question") main.push(b("answer", "Answer", "Answer what the agent asked; the task then goes on."));
   if (t.waiting_kind === "approval") main.push(b("approve", "Look and decide", "See what is ready: approve it or send it back."));
   if (proposalOf(t)) main.push(b("proposal", "Review", "See the improved text: edit it, use it or discard it."));
@@ -1770,6 +1821,7 @@ function actionsFor(t, waits) {
     more.push("retry-keep-branch", "retry-fresh");
     if (t.retry?.can_reintegrate) more.push("reintegrate");
   }
+  if (changes) main.push(changes);
   if (t.status !== "running" && log) main.push(log);
   if (t.status === "failed") more.push("cancel");
   if (["failed","cancelled","backlog","ready"].includes(t.status)) more.push("resolve");
@@ -2336,10 +2388,16 @@ function pullView(t) {
   }
   return `<div class="pull">${out.join("")}</div>`;
 }
+// What a train is about to land, each task with its changes a tap away.
+function landingList(train) {
+  const shown = train.accepted.slice(0, 6), more = train.accepted.length - shown.length;
+  return `<div class="small">Lands:</div>` + shown.map(id => `<div><button type="button" class="link" data-diff="open" data-id="${id}"${tip("", `train-${train.id}-diff-${id}`, "See what this task changed.")}>${esc(allTasks?.find(t => t.id === id)?.title || id)}</button></div>`).join("") +
+    (more > 0 ? `<div><button type="button" class="link" data-stage="integrable">and ${more} more</button></div>` : "");
+}
 function renderTrains(trains, st) {
   render("trains", trains.length ? trains.slice(0, 8).map(t => `<div class="item train is-${TRAIN_COLORS[t.status] || "failed"}">
     <div class="top">${trainChip(t)}<span class="mono small" title="${esc(t.branch)}">${t.id}</span></div>
-    ${consist(t)}
+    ${consist(t)}${["passed","partial","landing"].includes(t.status) ? landingList(t) : ""}
     <div class="small">${t.details ? esc(t.details) + " · " : ""}${ago(t.created_at)}</div>
     ${t.parent ? `<div class="small">stacked on <span class="mono">${esc(t.parent)}</span></div>` : ""}
     ${t.pr_url ? pullView(t) : ""}
@@ -2374,6 +2432,7 @@ function renderData() {
     renderParents();
     showPendingTask();
   }
+  diffMoved();
   chatRender();
   if (accounts && st) renderAccounts(accounts, st);
   if (trains && st) renderTrains(trains, st);
@@ -4833,7 +4892,7 @@ $("legendClose").onclick = () => $("legendDlg").close();
 document.addEventListener("click", (ev) => {
   // Close an open action menu when clicking elsewhere.
   document.querySelectorAll("details.menu[open]").forEach(m => { if (!m.contains(ev.target) || ev.target === m) m.open = false; }); // the menu itself: its scrim on phones
-  const el = ev.target.closest("[data-act],[data-stage],[data-facts],[data-rules],[data-proc],[data-step],[data-addstep],[data-steplog],[data-new],[data-log],[data-trainlog],[data-droptrain],[data-chip],[data-showall],[data-acct],[data-install],[data-github],[data-copy],[data-epic],[data-edit],[data-remote],[data-notify],[data-landtrain],[data-bulk],[data-budget],[data-union],[data-landalways],[data-retry],[data-ctest],[data-addroute],[data-removeroute],[data-proj],[data-chat],[data-fixpull]");
+  const el = ev.target.closest("[data-act],[data-stage],[data-facts],[data-rules],[data-proc],[data-step],[data-addstep],[data-steplog],[data-diff],[data-new],[data-log],[data-trainlog],[data-droptrain],[data-chip],[data-showall],[data-acct],[data-install],[data-github],[data-copy],[data-epic],[data-edit],[data-remote],[data-notify],[data-landtrain],[data-bulk],[data-budget],[data-union],[data-landalways],[data-retry],[data-ctest],[data-addroute],[data-removeroute],[data-proj],[data-chat],[data-fixpull]");
   // A button whose request is under way ignores clicks.
   if (!el || el.getAttribute("aria-disabled") === "true") return;
   if (el.dataset.retry) { retrySection(el); return; }
@@ -4891,6 +4950,7 @@ document.addEventListener("click", (ev) => {
   if (el.dataset.step) { selectStep(el.dataset.step); return; }
   if (el.dataset.addstep) { addStep(el.dataset.addstep); return; }
   if (el.dataset.steplog) { openLog(`/api/tasks/${el.dataset.id}/log?step=${encodeURIComponent(el.dataset.steplog)}`, `Task ${el.dataset.id} · ${el.dataset.steplog}`); return; }
+  if (el.dataset.diff) { diffAction(el); return; }
   if (el.dataset.budget) { changeBudget(el.dataset.budget); return; }
   if (el.dataset.union) { addUnionFile(el.dataset.union); return; }
   if (el.matches("[data-addroute],[data-removeroute]")) { editRoutes(el); return; }
@@ -5016,6 +5076,8 @@ function openApproval(id) {
   approving = { id, key, question: asked.question };
   $("approveTask").textContent = t.title;
   $("approveWhat").textContent = asked.question;
+  $("approveChanges").hidden = !hasWork(t);
+  approveNote();
   $("approveError").hidden = true;
   showDialog($("approveDlg"));
   $("approveWhat").scrollTop = 0;
@@ -5023,7 +5085,8 @@ function openApproval(id) {
 async function decideApproval(action) {
   const { id, question } = approving, changes = $("approveText").value.trim(), buttons = [$("approveBtn"), $("approveBack")];
   const wrong = action === "approve" && changes ? "You wrote what to change: send it back, or clear the text to approve it."
-    : action === "send-back" && !changes ? "Say what to change." : "";
+    : action === "approve" && commentsOn(id) ? "You commented on the changes: send the comments from there, or remove them to approve."
+    : action === "send-back" && !changes ? commentsOn(id) ? "Your comments are sent from the changes: open them." : "Say what to change." : "";
   $("approveError").textContent = wrong; $("approveError").hidden = !wrong;
   if (wrong) { $("approveText").focus(); return; }
   for (const b of buttons) b.disabled = true;
@@ -5038,6 +5101,325 @@ async function decideApproval(action) {
 $("approveForm").addEventListener("submit", (ev) => { ev.preventDefault(); decideApproval("approve"); });
 $("approveBack").onclick = () => decideApproval("send-back");
 $("approveClose").onclick = () => $("approveDlg").close();
+$("approveDiff").onclick = () => openDiff(approving.id);
+function approveNote() { const n = approving ? commentsOn(approving.id) : 0; $("approveDiff").textContent = `See the changes${n ? ` (${count(n, "comment")})` : ""}`; }
+// ---------------------------------------------------------------- the changes of a task
+// The view of one task's changes: { id, data, error, moved, files: [{ open, patch, error, lines }], draft }.
+let diff = null, followUp = null;
+const DIFF_OPEN_LINES = 400, DIFF_OPEN_FILES = 10, DIFF_LINES = 1000, DIFF_LINES_MAX = 20000;
+const FILE_STATUS = { added: "new", deleted: "deleted", renamed: "renamed", modified: "" };
+const count = (n, what) => `${n} ${what}${n === 1 ? "" : "s"}`;
+const hasWork = (t) => !t.progress && t.status !== "no_change" && !!(t.head_commit || t.repair || t.recovery?.fix || t.branch && (t.files?.length || ["running","failed","cancelled"].includes(t.status)));
+// Comments not sent yet are kept in this browser: { notes, about, writing }. A note is on the lines
+// `from`..`to` (each { side, no }) of a file, with their text to find them again.
+const draftKey = (id) => `forgetrain-comments:${project}:${id}`;
+function loadDraft(key) {
+  try { const d = JSON.parse(localStorage.getItem(key)); if (Array.isArray(d?.notes)) return d; } catch {}
+  return { notes: [], about: "", writing: null };
+}
+function storeDraft(key, d) {
+  try {
+    if (d && (d.notes.length || d.about.trim() || d.writing)) localStorage.setItem(key, JSON.stringify(d)); else localStorage.removeItem(key);
+  } catch {}
+}
+const draftSize = (d) => d.notes.length + (d.about.trim() ? 1 : 0) + (d.writing?.text.trim() ? 1 : 0);
+const commentsOn = (id) => draftSize(loadDraft(draftKey(id)));
+function saveComments() {
+  storeDraft(diff.key, diff.draft);
+  const n = draftSize(diff.draft);
+  $("diffTalk").textContent = n ? `Comments (${n})` : "Comments";
+}
+// Code as text: what would not show, or would show it in another order than it runs, is spelled out.
+const codeHtml = (s) => esc(s).replace(/[\0-\x08\x0b-\x1f\x7f\u200b\u200e\u200f\u202a-\u202e\u2060-\u2069\ufeff]/g, c => `<b class="ctl">${c === "\r" ? "CR" : "U+" + c.charCodeAt(0).toString(16).toUpperCase().padStart(4, "0")}</b>`);
+
+function openDiff(id) {
+  const t = allTasks?.find(x => x.id === id);
+  if (!t) return;
+  diff = { id, key: draftKey(id), data: null, error: "", files: [], draft: loadDraft(draftKey(id)) };
+  $("diffTitle").textContent = `Changes: ${t.title}`;
+  $("diffTop").innerHTML = `<div class="empty loading">Loading…</div>`;
+  $("diffFiles").innerHTML = ""; $("diffNotes").hidden = true;
+  saveComments();
+  showDialog($("diffDlg"));
+  $("diffBody").scrollTop = 0;
+  loadDiff();
+}
+async function loadDiff() {
+  const view = diff;
+  try {
+    const data = await api(`/api/tasks/${view.id}/diff`, { method: "GET" }, LONG_TIMEOUT_MS);
+    if (diff !== view) return;
+    const before = new Map(view.files.map((f, i) => [view.data.files[i].path, f]));
+    let left = DIFF_OPEN_LINES, slots = DIFF_OPEN_FILES;
+    view.files = data.files.map(f => {
+      const old = before.get(f.path), size = f.additions + f.deletions;
+      const open = old ? old.open : !f.binary && !f.generated && slots > 0 && size <= left;
+      if (open) { left -= size; slots--; }
+      return { open, patch: null, error: "", lines: old?.lines || DIFF_LINES };
+    });
+    // What is being written shows again in its file.
+    const at = data.files.findIndex(f => f.path === view.draft.writing?.path);
+    if (at >= 0) view.files[at].open = true;
+    if (view.draft.writing) delete view.draft.writing.first; // a row number of the changes read before
+    view.data = data; view.error = ""; view.moved = false;
+  } catch (e) {
+    if (diff !== view) return;
+    view.error = e.message;
+  }
+  renderDiff();
+  view.files.forEach((f, i) => { if (f.open) loadPatch(i); });
+}
+async function loadPatch(i) {
+  const view = diff, file = view.files[i], f = view.data.files[i];
+  file.error = "";
+  try {
+    const q = new URLSearchParams({ path: f.path, lines: file.lines });
+    if (f.old_path) q.set("old", f.old_path);
+    file.patch = await api(`/api/tasks/${view.id}/diff?${q}`, { method: "GET" }, LONG_TIMEOUT_MS);
+  } catch (e) { file.error = e.message; }
+  if (diff === view && view.files[i] === file) renderFile(i);
+}
+// The task changed since its changes were read (an agent or a train did something).
+function diffMoved() {
+  const t = diff?.data && $("diffDlg").open && allTasks?.find(x => x.id === diff.id), d = diff?.data;
+  if (!t || diff.moved) return;
+  const other = !d.live && ["completed","integrable","merged"].includes(t.status) && t.head_commit !== d.head;
+  if (t.status !== d.status || other) { diff.moved = label(t.status); renderDiffTop(); renderDiffNotes(); }
+}
+function renderDiff() {
+  renderDiffTop();
+  const d = diff.data;
+  $("diffFiles").innerHTML = d ? d.files.map((f, i) => `<section class="dfile" id="diff-${i}"></section>`).join("") +
+    (d.total > d.files.length ? `<div class="empty">${d.total - d.files.length} more files are not listed. Read them with <code class="cmd">forgetrain task diff ${diff.id}</code></div>` : "") : "";
+  d?.files.forEach((_, i) => renderFile(i));
+  renderDiffNotes();
+}
+function renderDiffTop() {
+  const d = diff.data, reload = `<button type="button" data-diff="reload">Reload</button>`;
+  $("diffTop").innerHTML = (diff.error ? `<div class="err" role="alert">${esc(diff.error)} ${reload}</div>` : "") +
+    (!d ? "" : `<p><b>${d.total ? count(d.total, "file") : "No changes"}</b>${d.total ? ` <span class="dplus">+${d.additions}</span> <span class="dminus">−${d.deletions}</span>` : d.status === "running" ? " yet." : "."}${d.total ? ` <span class="small">Tap a line to comment on it.</span>` : ""}</p>` +
+    (diff.moved ? `<p class="doubt" role="status">The task is now ${esc(diff.moved)}: its changes may differ from these. ${reload}</p>`
+      : d.status === "running" ? `<p class="small">An agent is working on it. These are its files as they were at ${new Date().toLocaleTimeString()}. ${reload}</p>` : ""));
+}
+const noteRow = (n) => n.side === "old" ? `removed line ${n.no}` : `line ${n.no}`;
+const noteWhere = (n) => n.from.side === n.to.side ? n.from.no === n.to.no ? noteRow(n.to) : noteRow(n.from).replace("line", "lines") + `–${n.to.no}` : `${noteRow(n.from)} to ${noteRow(n.to)}`;
+// The commentable lines of a file in order, and where a note is among them: its last line must still read the same.
+const patchRows = (patch) => patch.hunks.flatMap(h => h.lines.filter(l => l.kind !== "\\"));
+const rowEnd = (l) => l.kind === "-" ? { side: "old", no: l.old } : { side: "new", no: l.new };
+const isRow = (l, end) => { const e = rowEnd(l); return e.side === end.side && e.no === end.no; };
+const quoteRow = (l) => l.kind + l.text.slice(0, 200);
+function noteSpan(rows, n) {
+  const from = rows.findIndex(l => isRow(l, n.from)), to = rows.findIndex(l => isRow(l, n.to));
+  return from >= 0 && to >= 0 && quoteRow(rows[from]) === n.quote[0] && quoteRow(rows[to]) === n.quote.at(-1) ? [from, to] : null;
+}
+function noteHtml(n, k, stray) {
+  return `<div class="dnote"><div class="small">You, ${stray ? "on an earlier version, " : ""}${noteWhere(n)}</div>${stray ? `<div class="quoted">${codeHtml(n.quote.join("\n"))}</div>` : ""}<div class="said">${esc(n.text)}</div>` +
+    `<div class="do"><button type="button" data-diff="edit" data-id="${k}">Edit</button><button type="button" data-diff="drop" data-id="${k}">Remove</button></div></div>`;
+}
+function renderFile(i) {
+  const f = diff.data.files[i], file = diff.files[i], el = $(`diff-${i}`), { notes, writing } = diff.draft;
+  const cut = f.path.lastIndexOf("/") + 1, here = notes.map((n, k) => [n, k]).filter(([n]) => n.path === f.path);
+  const what = [FILE_STATUS[f.status], f.binary && "binary", f.generated && "generated"].filter(Boolean).join(", ");
+  let html = `<h3><button type="button" data-diff="file" data-id="${i}" aria-expanded="${file.open}"><span class="path">${codeHtml(f.path.slice(0, cut))}<b>${codeHtml(f.path.slice(cut))}</b>${what ? ` <span class="dwhat">${what}</span>` : ""}${here.length ? ` <span class="dwhat">· ${count(here.length, "comment")}</span>` : ""}</span>` +
+    (f.binary || !(f.additions + f.deletions) ? "" : `<span class="count"><span class="dplus">+${f.additions}</span> <span class="dminus">−${f.deletions}</span></span>`) + `</button></h3>`;
+  if (file.open) {
+    if (f.old_path) html += `<div class="small">Was ${codeHtml(f.old_path)}</div>`;
+    if (f.mode) html += `<div class="small">Its kind or permissions changed: ${esc(f.mode)}</div>`;
+    if (file.error) html += `<div class="err small" role="alert">${esc(file.error)} <button type="button" data-diff="again" data-id="${i}">Try again</button></div>`;
+    else if (f.binary) html += `<div class="small">A binary file: it cannot be shown here.</div>`;
+    else if (!file.patch) html += `<div class="small loading">Loading…</div>`;
+    else html += patchHtml(i, file.patch, here, writing?.path === f.path ? writing : null);
+  }
+  el.innerHTML = html;
+  const text = $("diffWrite");
+  if (text && el.contains(text)) text.value = writing.text;
+}
+function patchHtml(i, patch, here, writing) {
+  const f = diff.data.files[i], rows = patchRows(patch), after = new Map(), stray = [];
+  for (const [n, k] of here) {
+    const span = noteSpan(rows, n);
+    if (span) after.set(span[1], (after.get(span[1]) || "") + noteHtml(n, k)); else stray.push(noteHtml(n, k, true));
+  }
+  const picked = writing && noteSpan(rows, writing);
+  if (writing) {
+    const form = `<div class="dnote"><label class="field">${picked ? "Your comment on" : "Your comment on an earlier version,"} ${noteWhere(writing)}<textarea id="diffWrite" rows="3" maxlength="4000"></textarea></label>${picked ? `<div class="small">Tap another line to include the lines up to it.</div>` : `<div class="quoted">${codeHtml(writing.quote.join("\n"))}</div>`}` +
+      `<div class="do"><button type="button" class="primary" data-diff="keep">Add comment</button><button type="button" data-diff="cancel">Cancel</button></div></div>`;
+    if (picked) after.set(picked[1], (after.get(picked[1]) || "") + form); else stray.push(form);
+  }
+  if (!rows.length) return stray.join("") + `<div class="small">${f.additions + f.deletions ? "Its lines cannot be shown here." : "Its text did not change."}</div>`;
+  let at = -1;
+  const lines = patch.hunks.map((h, k) => {
+    const first = h.lines.find(l => l.kind !== "\\"), start = first?.new ?? first?.old;
+    return (k || start > 1 || h.section ? `<div class="dh">Line ${start}${h.section ? ` · ${codeHtml(h.section)}` : ""}</div>` : "") + h.lines.map(l => {
+      if (l.kind === "\\") return `<div class="dh">${esc(l.text)}</div>`;
+      at++;
+      const [cls, sign, name] = l.kind === "+" ? [" add", "+", "added"] : l.kind === "-" ? [" del", "−", "removed"] : ["", " ", ""];
+      return `<div class="dl${cls}${picked && at >= picked[0] && at <= picked[1] ? " picked" : ""}" role="button" tabindex="${at === (picked ? picked[1] : 0) ? 0 : -1}" data-diff="line" data-id="${i}:${at}"><span class="no">${l.new ?? l.old}</span><i${name ? ` role="img" aria-label="${name}"` : ""}>${sign}</i><code>${codeHtml(l.text)}</code></div>${after.get(at) || ""}`;
+    }).join("");
+  }).join("");
+  const more = !patch.more ? "" : diff.files[i].lines < DIFF_LINES_MAX ? `<div class="small"><button type="button" data-diff="more" data-id="${i}">Show more lines</button></div>`
+    : `<div class="small">The rest is too long to show here. Read it with <code class="cmd">forgetrain task diff ${diff.id}</code></div>`;
+  return stray.join("") + lines + more;
+}
+// All comments with what sending them does; also those whose file is no longer changed.
+function renderDiffNotes() {
+  const box = $("diffNotes"), d = diff.data, { notes, about } = diff.draft;
+  box.hidden = !d || !d.total && !draftSize(diff.draft);
+  if (box.hidden) return;
+  const how = diff.moved ? "wait" : d.correction.how, why = diff.moved ? "The task changed meanwhile: reload to see its changes as they are now." : d.correction.why;
+  box.innerHTML = `<h3 id="diffNotesTitle" tabindex="-1">Your comments</h3><div class="err" id="diffError" role="alert" hidden></div>` +
+    notes.map((n, k) => `<div class="dnote"><div><button type="button" class="link" data-diff="goto" data-id="${k}">${codeHtml(n.path)}, ${noteWhere(n)}</button></div><div class="said">${esc(n.text)}</div><div class="do"><button type="button" data-diff="drop" data-id="${k}">Remove</button></div></div>`).join("") +
+    `<label class="field">About the whole change (optional)<textarea id="diffAbout" rows="2" maxlength="4000"></textarea></label><p class="small">${esc(why)}</p>` +
+    `<div class="do">` + (how === "wait" || how === "none" ? `<button type="button" disabled>Send to the agent</button> <button type="button" data-diff="reload">Reload</button>`
+      : `<button type="button" class="primary" data-diff="${how === "follow-up" ? "follow" : "send"}">${how === "follow-up" ? "Write a follow-up task" : "Send to the agent"}</button>`) + `</div>`;
+  $("diffAbout").value = about;
+}
+function diffError(message) { $("diffError").textContent = message; $("diffError").hidden = !message; if (message) $("diffError").scrollIntoView({ block: "center" }); }
+// A comment being written that has text becomes one of the comments; an empty one is dropped.
+function keepWriting() {
+  const { draft } = diff, n = draft.writing;
+  if (!n) return;
+  draft.writing = null;
+  if (n.text.trim()) draft.notes.push({ ...n, text: n.text.trim() });
+}
+const fileOf = (path) => diff.data.files.findIndex(f => f.path === path);
+function redraw(...paths) {
+  saveComments();
+  for (const i of new Set(paths.map(fileOf))) if (i >= 0) renderFile(i);
+  renderDiffNotes();
+}
+function writeOn(i, at) {
+  const { draft } = diff, path = diff.data.files[i].path, rows = patchRows(diff.files[i].patch), old = draft.writing;
+  const span = old?.path === path && noteSpan(rows, old);
+  let from = at, to = at, text = "";
+  if (span) {
+    // From the line first tapped to this one.
+    const first = old.first ?? span[0];
+    [from, to, text] = [Math.min(first, at), Math.max(first, at), old.text];
+  } else keepWriting();
+  const quoted = rows.slice(from, to + 1).map(quoteRow);
+  draft.writing = { path, from: rowEnd(rows[from]), to: rowEnd(rows[to]), first: span ? old.first ?? span[0] : at, text,
+    quote: quoted.length > 8 ? [...quoted.slice(0, 4), " …", ...quoted.slice(-3)] : quoted };
+  redraw(path, old?.path);
+  $("diffWrite")?.focus({ preventScroll: true });
+  $("diffWrite")?.closest(".dnote").scrollIntoView({ block: "nearest" });
+}
+function diffAction(el) {
+  const what = el.dataset.diff, id = el.dataset.id;
+  if (what === "open") { openDiff(id); return; }
+  if (what === "reload") { el.disabled = true; loadDiff(); return; }
+  const { draft } = diff, i = Number(id), n = draft.notes[i];
+  if (what === "file") {
+    const file = diff.files[i];
+    file.open = !file.open;
+    renderFile(i);
+    if (file.open && !file.patch) loadPatch(i);
+    $(`diff-${i}`).querySelector("h3 button").focus({ preventScroll: true });
+    // Closing a long file from its header, which stays in view, goes to where it is.
+    if (!file.open && $(`diff-${i}`).offsetTop < $("diffBody").scrollTop) $("diffBody").scrollTop = $(`diff-${i}`).offsetTop;
+  } else if (what === "again") loadPatch(i);
+  else if (what === "more") { diff.files[i].lines = Math.min(diff.files[i].lines * 4, DIFF_LINES_MAX); el.disabled = true; loadPatch(i); }
+  else if (what === "line") {
+    // Not at the end of selecting text to copy it.
+    if (!getSelection().isCollapsed) return;
+    const [file, at] = id.split(":").map(Number);
+    writeOn(file, at);
+  } else if (what === "keep") {
+    const { path, text } = draft.writing;
+    if (!text.trim()) { $("diffWrite").focus(); return; }
+    keepWriting(); redraw(path);
+  } else if (what === "cancel") {
+    const { path, text } = draft.writing;
+    if (text.trim() && !confirm("Drop this comment?")) return;
+    draft.writing = null; redraw(path);
+  } else if (what === "edit") {
+    const other = draft.writing?.path;
+    draft.notes.splice(i, 1);
+    keepWriting();
+    draft.writing = { ...n, first: undefined }; redraw(n.path, other);
+    $("diffWrite")?.focus();
+  } else if (what === "drop") { draft.notes.splice(i, 1); redraw(n.path); }
+  else if (what === "goto") { const at = fileOf(n.path); if (at >= 0) goToFile(at, true); else diffError("That file is no longer changed."); }
+  else if (what === "send") sendComments(el);
+  else if (what === "follow") writeFollowUp();
+}
+function goToFile(i, open) {
+  const file = diff.files[i], f = diff.data.files[i];
+  if (!file.open && (open || !f.binary && !f.generated)) { file.open = true; renderFile(i); if (!file.patch) loadPatch(i); }
+  $("diffBody").scrollTop = $(`diff-${i}`).offsetTop;
+  $(`diff-${i}`).querySelector("h3 button").focus({ preventScroll: true });
+}
+function stepFile(by) {
+  if (!diff?.data) return;
+  const top = $("diffBody").scrollTop, tops = diff.files.map((_, i) => $(`diff-${i}`).offsetTop);
+  const at = tops.findLastIndex(t => t <= top + 1);
+  // Up first goes to the start of the file being read.
+  const to = by > 0 ? at + 1 : at >= 0 && tops[at] < top - 1 ? at : at - 1;
+  if (to < 0) $("diffBody").scrollTop = 0; else if (to < tops.length) goToFile(to); else goToComments();
+}
+function goToComments() {
+  if ($("diffNotes").hidden) return;
+  $("diffNotes").scrollIntoView({ block: "start" });
+  $("diffNotesTitle").focus({ preventScroll: true });
+}
+// The comments as one text, each with its file, its line and what that line says.
+function commentsText() {
+  const { notes, about } = diff.draft;
+  const list = notes.map((n, i) => `${i + 1}. ${n.path}, ${noteWhere(n)}:\n${n.quote.map(q => `   > ${q}`).join("\n")}\n   ${n.text.replaceAll("\n", "\n   ")}`);
+  return [about.trim(), list.length ? `Comments on lines of the changes (quoted with + if added, - if removed):\n\n${list.join("\n\n")}` : ""].filter(Boolean).join("\n\n");
+}
+async function sendComments(el) {
+  const view = diff, path = view.draft.writing?.path;
+  keepWriting(); redraw(path);
+  const changes = commentsText();
+  if (!changes) { diffError("Write a comment first: tap a line, or say something about the whole change."); return; }
+  el = $("diffNotes").querySelector('[data-diff="send"]');
+  setBusy(el, true); diffError("");
+  try {
+    await api(`/api/tasks/${view.id}/fix`, { method: "POST", body: JSON.stringify({ changes, head: view.data.head }) }, LONG_TIMEOUT_MS);
+    storeDraft(view.key, null);
+    if (diff === view) $("diffDlg").close();
+    $("approveDlg").close();
+    showSuccess("Sent. The agent makes the changes; then the work is checked again.");
+    await refresh();
+  } catch (e) {
+    // The work or the task is not what was read any more; the comments stay.
+    if (diff === view) { await loadDiff(); diffError(e.message); }
+  }
+}
+function writeFollowUp() {
+  const { id, key, draft } = diff, path = draft.writing?.path;
+  keepWriting(); redraw(path);
+  if (($("title").value.trim() || $("desc").value.trim()) && followUp !== key && !confirm("Replace what you had written in New task?")) return;
+  const title = allTasks?.find(t => t.id === id)?.title || id;
+  $("diffDlg").close();
+  followUp = key;
+  openNew();
+  $("title").value = `Follow-up: ${title}`.slice(0, 300);
+  $("desc").value = `Follow-up of task ${id} (${title}), whose work is done. Change this in the current code:\n\n${commentsText()}`;
+}
+$("diffClose").onclick = () => $("diffDlg").close();
+$("diffPrev").onclick = () => stepFile(-1);
+$("diffNext").onclick = () => stepFile(1);
+$("diffTalk").onclick = goToComments;
+$("diffDlg").addEventListener("close", () => { renderTasks(); approveNote(); });
+$("diffDlg").addEventListener("input", (ev) => {
+  if (ev.target.id === "diffWrite") diff.draft.writing.text = ev.target.value;
+  else if (ev.target.id === "diffAbout") diff.draft.about = ev.target.value;
+  saveComments();
+});
+// The lines of a file are one stop for Tab; the arrows move between them.
+$("diffFiles").addEventListener("keydown", (ev) => {
+  const row = ev.target.closest(".dl");
+  if (!row) return;
+  if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); diffAction(row); return; }
+  const by = { ArrowDown: 1, ArrowUp: -1 }[ev.key];
+  if (!by) return;
+  ev.preventDefault();
+  const rows = [...row.closest(".dfile").querySelectorAll(".dl")], next = rows[rows.indexOf(row) + by];
+  if (!next) return;
+  row.tabIndex = -1; next.tabIndex = 0; next.focus();
+});
 // ---------------------------------------------------------------- processes
 const STEP_KINDS = { plan: "Plan", work: "Work", check: "Checks", review: "Review", approval: "Your approval" };
 const STEP_STATES = { running: "running", passed: "passed", rejected: "turned it down", noted: "found something", skipped: "could not run", failed: "could not run", waiting: "waits for you" };
@@ -5395,23 +5777,27 @@ function keepAddress() {
   if (view) for (const [k, v] of Object.entries(viewValues())) if (k === "q" && !v) u.searchParams.delete(k); else u.searchParams.set(k, v);
   try { history.replaceState(null, "", u); } catch {}
 }
-// A dialog also closes with Back (on a phone, the gesture people try first).
-let backDialog = null;
+// A dialog also closes with Back (on a phone, the gesture people try first); of several, the last one.
+const backDialogs = [];
+let closed = 0, ownBacks = 0; // dialogs closed without Back; steps back made for them
 function showDialog(dialog) {
   dialog.showModal();
-  backDialog = dialog;
-  try { history.pushState(null, "", location.href); } catch { backDialog = null; }
+  try { history.pushState(null, "", location.href); backDialogs.push(dialog); } catch {}
 }
-for (const id of ["logDlg", "editDlg", "newDlg", "legendDlg", "answerDlg", "approveDlg", "refineDlg", "rulesDlg", "procDlg"]) $(id).addEventListener("close", () => {
-  if (backDialog === $(id)) { backDialog = null; history.back(); }
+for (const id of ["logDlg", "editDlg", "newDlg", "legendDlg", "answerDlg", "approveDlg", "refineDlg", "rulesDlg", "procDlg", "diffDlg"]) $(id).addEventListener("close", () => {
+  const at = backDialogs.lastIndexOf($(id));
+  if (at < 0) return;
+  backDialogs.splice(at, 1);
+  // Those closed together take one step.
+  if (!closed++) setTimeout(() => { history.go(-closed); closed = 0; ownBacks++; });
 });
 window.addEventListener("popstate", () => {
-  const dialog = backDialog;
+  if (ownBacks) { ownBacks--; return; }
+  const dialog = backDialogs.pop();
   if (!dialog) return;
-  backDialog = null;
   if (dialog.id === "editDlg") closeEdit(); else if (dialog.id === "procDlg") closeProcess(); else dialog.close();
   // Its unsaved changes were kept.
-  if (dialog.open) { backDialog = dialog; history.pushState(null, "", location.href); }
+  if (dialog.open) { backDialogs.push(dialog); history.pushState(null, "", location.href); }
 });
 $("restartBtn").onclick = restartServer;
 $("remoteForm").addEventListener("submit", saveRemote);
@@ -5528,6 +5914,9 @@ $("newTask").addEventListener("submit", async (ev) => {
     const dependsOn = $("dependsOn").value.split(/[\s,]+/).filter(Boolean);
     if (dependsOn.length) body.depends_on = dependsOn;
     const added = await api("/api/tasks", { method: "POST", body: JSON.stringify(body) });
+    // The comments it was written from are now a task.
+    if (followUp && body.description?.includes(`task ${followUp.split(":").pop()} `)) storeDraft(followUp, null);
+    followUp = null;
     if ($("improve").checked) refine(added.id);
     showSuccess($("improve").checked ? `Task ${added.id} added to the backlog. Its improved text will show on it.` : `Task ${added.id} added.`);
     for (const id of ["title", "desc", "priority", "model", "budget", "labels", "parent", "process", "execution", "dependsOn"]) $(id).value = "";

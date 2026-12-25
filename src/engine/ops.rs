@@ -552,6 +552,8 @@ impl Engine {
             bail!("it has (or is getting) subtasks");
         }
         let note = self.move_to_tip(&t, None)?;
+        // Changes the user asked for and then did not wait for.
+        self.store.update_recovery(&t.id, |r| r.fix = None)?;
         self.store.transition(&t.id, "completed", Some("re-validated without an agent"))?;
         Ok(note)
     }

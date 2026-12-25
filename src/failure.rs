@@ -125,6 +125,7 @@ pub fn event_label(kind: &str) -> &str {
         "judged_unmet" => "Work falls short",
         "approved" => "You approved it",
         "sent_back" => "You sent it back",
+        "changes_asked" => "You asked for changes",
         "step_passed" => "Step passed",
         "step_rejected" => "Step turned the work down",
         "step_noted" => "Step found something",

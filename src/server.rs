@@ -539,6 +539,45 @@ async fn task_log(
     Ok(resp)
 }
 
+#[derive(Deserialize)]
+struct DiffQuery {
+    /// Only the lines of this file (`old`: its path before, if it was renamed).
+    path: Option<String>,
+    old: Option<String>,
+    /// How many of them at most.
+    lines: Option<usize>,
+}
+
+/// What a task changed: its files, or the lines of one of them.
+pub fn diff_json(e: &Engine, id: &str, path: Option<&str>, old: Option<&str>, lines: Option<usize>) -> Result<Value> {
+    let t = e.store.task(id)?;
+    let work = e.changes(&t)?;
+    if let Some(path) = path {
+        let work = work.with_context(|| format!("task {} has no changes", t.id))?;
+        return Ok(json!(work.range.file(path, old, lines)?));
+    }
+    let files = work.as_ref().map(|w| w.range.files()).transpose()?.unwrap_or_default();
+    let mut v = json!(files);
+    v["task"] = json!(t.id);
+    v["title"] = json!(t.title);
+    v["status"] = json!(t.status);
+    v["from"] = json!(work.as_ref().map(|w| &w.range.from));
+    v["head"] = json!(work.as_ref().map(|w| &w.head));
+    // The files as they are now, committed or not.
+    v["live"] = json!(work.as_ref().is_some_and(|w| w.range.to.is_none()));
+    v["correction"] = json!(e.correction(&t)?);
+    Ok(v)
+}
+
+async fn task_diff(
+    Extension(st): Extension<Arc<Project>>,
+    UrlPath(id): UrlPath<String>,
+    Query(q): Query<DiffQuery>,
+) -> ApiResult {
+    let e = Arc::clone(&st.engine);
+    blocking(move || Ok(Json(diff_json(&e, &id, q.path.as_deref(), q.old.as_deref(), q.lines)?))).await
+}
+
 /// Apply a user's action to a task. `args` holds what some actions take: `reason` (resolve), `title`,
 /// `description`, `priority`, `model`, `max_budget_usd`, `labels`, `parent_id`, `depends_on` and
 /// `complexity` (edit),
@@ -636,6 +675,10 @@ pub fn task_action(e: &Engine, id: &str, action: &str, args: &Value) -> Result<(
             let changes = text("changes")?.unwrap_or_default();
             e.decide(id, (action == "send-back").then_some(changes))
         }
+        "fix" => match text("changes")? {
+            Some(changes) => e.request_changes(id, changes, text("head")?),
+            None => bail!("pass changes: what to change in the work"),
+        },
         // The server runs it in the background instead (see `refine_task`).
         "refine" => e.refine(id),
         "refine-accept" => {
@@ -649,7 +692,7 @@ pub fn task_action(e: &Engine, id: &str, action: &str, args: &Value) -> Result<(
         }
         other => bail!(
             "unknown action '{other}' (ready, backlog, retry, retry-keep-branch, retry-fresh, retry-dependency, \
-             answer, approve, send-back, refine, refine-accept, refine-discard, reintegrate, cancel, resolve, edit, budget, execution-local, execution-cloud, execution-auto)"
+             answer, approve, send-back, fix, refine, refine-accept, refine-discard, reintegrate, cancel, resolve, edit, budget, execution-local, execution-cloud, execution-auto)"
         ),
     };
     Ok((task?, None))
@@ -1516,6 +1559,7 @@ fn router(hub: Arc<Hub>) -> Router {
         .route("/api/tasks/bulk", post(bulk_tasks))
         .route("/api/tasks/{id}", get(show_task))
         .route("/api/tasks/{id}/log", get(task_log))
+        .route("/api/tasks/{id}/diff", get(task_diff))
         .route("/api/tasks/{id}/split", post(split_task))
         .route("/api/tasks/{id}/refine", post(refine_task))
         .route("/api/tasks/{id}/{action}", post(act))
@@ -2329,6 +2373,28 @@ mod tests {
             assert!(options.contains(&attr), "the options tab lacks {id}");
             assert_eq!(DASHBOARD.matches(&attr).count(), 1, "{id}");
         }
+    }
+
+    #[test]
+    fn dashboard_shows_changes_as_text_and_keeps_comments() {
+        // Code, paths and comments come from agents and repositories: each goes through an escape.
+        let (file, patch) = (function("renderFile"), function("patchHtml"));
+        assert!(DASHBOARD.contains("const codeHtml = (s) => esc(s)"));
+        for raw in ["${f.path", "${f.old_path", "${l.text", "${h.section}", "${n.text", "${file.error"] {
+            assert!(!file.contains(raw) && !patch.contains(raw), "{raw}");
+        }
+        assert!(function("noteHtml").contains("${esc(n.text)}") && file.contains("codeHtml(f.path"));
+        // Added and removed lines differ by a sign and its name, not only by colour.
+        assert!(patch.contains("\"added\"") && patch.contains("\"removed\"") && patch.contains("aria-label"));
+        // Comments outlive a reload, go away once sent, and are never sent for other work than was read.
+        assert!(function("storeDraft").contains("localStorage.setItem"));
+        let send = function("sendComments");
+        assert!(send.contains("head: view.data.head"));
+        assert!(send.find("await api(").unwrap() < send.find("storeDraft(view.key, null)").unwrap());
+        for entry in [function("landingList"), function("actionsFor")] {
+            assert!(entry.contains("data-diff=\"open\""));
+        }
+        assert!(DASHBOARD.contains("$(\"approveDiff\").onclick = () => openDiff("));
     }
 
     #[test]
