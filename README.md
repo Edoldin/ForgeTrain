@@ -998,6 +998,7 @@ timeout_minutes = 60
 auto_commit = true
 questions = true                     # agents may ask you what only you can decide
 learn_rules = true                   # failures may propose rules; they apply once you accept them
+sandbox = "off"                      # off | imported | all: see "Sandbox"
 retriage = false                     # subtasks first verify their point is still open on the base
 instructions = "Do not run the GPU tests; ForgeTrain runs them during integration."
 prompt_file = ""                     # more prompt text from a file in the repo
@@ -1222,7 +1223,7 @@ All endpoints are JSON. Send `Authorization: Bearer <token>` when a token is con
 | `GET /api/connectors` | The `github` issues connector (`import`, `labels`, `import_as`, `report`; `name` is null while there is none), the report `events` and the `others` |
 | `POST /api/connectors/github` `{import, labels, import_as, report}` | Save the GitHub issues connector to `ForgeTrain.toml` and apply it |
 | `POST /api/connectors/test[?name=N]` | Test a connector without side effects (`ok`, `checks`); without `name`, the body may hold unsaved GitHub settings |
-| `GET /api/settings` | Editable settings of the project (`values`, keyed `table.key`: `project.max_parallel`, `project.keep_worktrees`, `agent.provider`, `agent.model`, `agent.tiers` (`{provider: {simple, standard, hard}}`), `agent.auto_low_quota_pct`, `agent.auto_surplus_pct`, `agent.auto_floor_pct`, `agent.permissions`, `agent.timeout_minutes`, `agent.max_budget_usd`, `agent.daily_budget_usd`, `agent.budget_banner`, `agent.fix_rounds`, `agent.default_execution`, `agent.cloud_environment`, `agent.instructions`, `agent.route` (a list of `{labels, attempts, model, max_budget_usd}`), `project.target_branch`, `project.base`, `validation.task`, `validation.train` (lists of commands), `integration.conflict_retries`, `integration.max_batch`, `integration.auto_train`, `integration.isolation`, `integration.chain`, `integration.land`, `integration.auto_merge`, `integration.union_files` (a list), `integration.suggest_union_files`, `integration.max_unlanded`, `integration.auto_reintegrate`, `integration.conflict_repair`, `integration.combined_repair`, `integration.repair_model`, `integration.repair_budget_usd`, `integration.mid_model`, `integration.second_repair_budget_usd`, `integration.review`, `integration.review_model`, `integration.review_budget_usd`, `validation.flaky_retries`, `scheduler.avoid_overlap`, `scheduler.overlap_max_wait_minutes`, `scheduler.fresh_on_stale_start`, `scheduler.skip_blocked`, `server.poll_seconds`, `accounts.usage_refresh_minutes`, `chat.max_budget_usd`) and the allowed `options` of enumerations; `union_suggestions` lists `{path, conflicts}` worth adding to `integration.union_files`; `auto` has the `stats` of automatic model choices and `suggestions` |
+| `GET /api/settings` | Editable settings of the project (`values`, keyed `table.key`: `project.max_parallel`, `project.keep_worktrees`, `agent.provider`, `agent.model`, `agent.tiers` (`{provider: {simple, standard, hard}}`), `agent.auto_low_quota_pct`, `agent.auto_surplus_pct`, `agent.auto_floor_pct`, `agent.permissions`, `agent.timeout_minutes`, `agent.max_budget_usd`, `agent.daily_budget_usd`, `agent.budget_banner`, `agent.fix_rounds`, `agent.sandbox`, `agent.sandbox_write`, `agent.sandbox_read`, `agent.sandbox_hide`, `agent.sandbox_env` (lists), `agent.default_execution`, `agent.cloud_environment`, `agent.instructions`, `agent.route` (a list of `{labels, attempts, model, max_budget_usd}`), `project.target_branch`, `project.base`, `validation.task`, `validation.train` (lists of commands), `integration.conflict_retries`, `integration.max_batch`, `integration.auto_train`, `integration.isolation`, `integration.chain`, `integration.land`, `integration.auto_merge`, `integration.union_files` (a list), `integration.suggest_union_files`, `integration.max_unlanded`, `integration.auto_reintegrate`, `integration.conflict_repair`, `integration.combined_repair`, `integration.repair_model`, `integration.repair_budget_usd`, `integration.mid_model`, `integration.second_repair_budget_usd`, `integration.review`, `integration.review_model`, `integration.review_budget_usd`, `validation.flaky_retries`, `scheduler.avoid_overlap`, `scheduler.overlap_max_wait_minutes`, `scheduler.fresh_on_stale_start`, `scheduler.skip_blocked`, `server.poll_seconds`, `accounts.usage_refresh_minutes`, `chat.max_budget_usd`) and the allowed `options` of enumerations; `union_suggestions` lists `{path, conflicts}` worth adding to `integration.union_files`; `auto` has the `stats` of automatic model choices and `suggestions` |
 | `POST /api/settings` `{"project.max_parallel": 3, ...}` | Change any of those settings: validated (400 if invalid), written to `ForgeTrain.toml` keeping comments, and applied to the running project. A new `agent.provider` or `agent.permissions` reloads it instead (`reloaded: true`), requeueing its running tasks: 409 while any runs, unless `?confirm=true` |
 | `GET /api/tasks[?status=S]`, `POST /api/tasks` `{title, description, ready, parent_id?, depends_on?, execution?}` | List (with `parent_id`, `depends_on`, `execution`, `execution_reason`, `ran_on`, `ran_reason`; epics add `derived_status`, `progress`; waiting tasks `waiting_reason`, `waiting_kind`, `waiting_until`, `blocked_by`; failed ones `failure`: `{kind, label, cause, output, action, action_label}`) / add |
 | `GET /api/tasks/{id}`, `GET /api/tasks/{id}/log[?offset=N]` | Details + events / log text (its last 256 KiB). With `offset`, only what was written since that byte: continue from the `X-Log-Offset` header, and replace what you have when `X-Log-Reset` is `1` |
@@ -1275,7 +1276,8 @@ Project-specific endpoints take `?project=NAME` (or `X-ForgeTrain-Project`); def
 
 ## Security
 
-- Agents run with your user's permissions. ForgeTrain isolates work in git worktrees; it is not a sandbox.
+- Agents and checks run with your user's permissions unless you turn on the [sandbox](#sandbox); git worktrees alone
+  isolate work, not access.
 - Whoever can use the API can chat with an agent that reads the project and manages its tasks, and, in a
   conversation that allows edits, changes files with `agent.permissions`.
 - The confirmation of chat actions guards the agent's ForgeTrain tools. A read-only conversation has no other
@@ -1290,6 +1292,61 @@ Project-specific endpoints take `?project=NAME` (or `X-ForgeTrain-Project`); def
   A token generated in the dashboard is stored readable by your user only; agents run as that user and can
   read it.
 - State lives in `.forgetrain/` (SQLite database, logs, worktrees), which `init` adds to `.git/info/exclude`.
+
+### Sandbox
+
+A ticket somebody else wrote is text your agent acts on, with your permissions. `agent.sandbox` runs agents, and the
+checks that execute what they wrote, in a sandbox of the operating system:
+
+```toml
+[agent]
+sandbox = "imported"          # off (default) | imported | all
+sandbox_write = []            # more paths they may write to
+sandbox_read = ["~/.npmrc"]   # hidden paths they may read
+sandbox_hide = []             # more paths to hide
+sandbox_env = []              # variables let through although they look like secrets
+```
+
+`imported` covers tasks that came from a connector, their subtasks, and whatever contains their work until it lands:
+tasks and trains on top of it, repairs, reviews, the judge. `all` covers every task. **A task that must be sandboxed
+and cannot be does not run**; `forgetrain doctor`, the task and a banner of the dashboard say why.
+
+| | |
+| --- | --- |
+| Linux | [bubblewrap](https://github.com/containers/bubblewrap): `sudo apt install bubblewrap`. Ubuntu 24.04 and later forbid it user namespaces until an AppArmor profile for `/usr/bin/bwrap` allows `userns` |
+| macOS | `sandbox-exec`. **Experimental: it has not been tried on a Mac**, and it is weaker (see below) |
+| Windows | Not supported (use WSL) |
+
+What runs inside:
+
+- **Reads** the system and your home directory, but not the usual places of credentials (SSH, GnuPG, cloud and
+  Kubernetes, `gh`, `.netrc`, `.npmrc`, browsers, shell histories, other agent accounts...), ForgeTrain's own files and
+  token, other tasks' worktrees, or `.env*` and `ForgeTrain.toml` of the main checkout. It is a list: hide what else
+  matters to you with `sandbox_hide`.
+- **Writes** its worktree, a private `/tmp`, the state of its CLI (not its settings, hooks, skills or plugins) and
+  build caches that only sandboxed runs share, so the first build starts cold. New files in the home directory are lost.
+- **Git** works on a private copy of the repository's configuration, hooks and refs. ForgeTrain takes over only the
+  commits, onto the task's own branch: hooks, configuration and other branches cannot be changed. Repositories
+  created or cloned inside the worktree lose their `.git`, submodules included, and ForgeTrain's own git runs no hooks
+  in worktrees. Custom git filters and merge drivers (other than Git LFS, git-crypt and nbstripout) stop tasks from running, as
+  git would execute them outside.
+- **Environment** variables that look like secrets are left out, except those the CLI logs in with. `project.env` is passed.
+- Services reached through sockets in `/run` or `/tmp` (Docker, D-Bus, ssh-agent) are not there, so checks that need
+  Docker fail.
+
+What it does **not** protect against:
+
+- **The network is open.** An agent can send out anything it can read: the code, and the login of its own CLI, which it
+  needs. It also reaches services on `localhost`, such as a development database. That is why the server must have an
+  API token: without one nothing is sandboxed.
+- **What you land.** Once merged, the work is yours and runs unsandboxed. With `land = "push"` or `auto_merge` nobody
+  looks at it first.
+- The state of the CLI in use is shared with yours: a sandboxed run could damage it, or add a file there that ForgeTrain
+  does not know to be a setting. Use a separate [account](#agents-and-accounts) for untrusted work.
+- The [chat](#chat), connectors and cloud runs are not covered.
+- Kernel bugs. A container or a virtual machine for ForgeTrain itself is stronger.
+- On macOS, processes are not isolated from yours, more of the CLI's state is shared, the login keychain can be read by
+  the agent (macOS asks before giving out items of other programs), and files under `/tmp` cannot be used.
 
 ## Development
 
@@ -1307,7 +1364,7 @@ To release, bump `version` in `Cargo.toml` (and `Cargo.lock`), date the `CHANGEL
 
 - GitHub Projects board sync, more built-in connectors (GitLab, Linear)
 - macOS and ARM builds
-- Optional container sandbox for agents
+- Limiting the network of sandboxed agents
 
 See [CHANGELOG.md](CHANGELOG.md) for what changed in each release.
 

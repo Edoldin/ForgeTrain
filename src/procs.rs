@@ -36,6 +36,8 @@ pub struct Spec {
     pub stdin: Option<String>,
     pub log: PathBuf,
     pub timeout: Option<Duration>,
+    /// Also end what it left running in the background (macOS: elsewhere the sandbox does).
+    pub reap: bool,
 }
 
 impl Spec {
@@ -50,6 +52,7 @@ impl Spec {
             stdin: None,
             log: log.to_path_buf(),
             timeout: None,
+            reap: false,
         }
     }
 }
@@ -150,6 +153,9 @@ pub fn run(spec: Spec, should_stop: &dyn Fn() -> bool) -> Result<Outcome> {
     let mut last_poll = Instant::now() - Duration::from_secs(10);
     loop {
         if let Some(status) = child.try_wait()? {
+            if spec.reap && cfg!(target_os = "macos") {
+                platform::kill_tree(&mut child);
+            }
             // A child killed as part of a shutdown/cancel (e.g. SIGTERM from systemd) is a stop, not a failure.
             if !status.success() && should_stop() {
                 return Ok(Outcome::Cancelled);

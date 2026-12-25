@@ -143,6 +143,9 @@ pub struct Recovery {
     pub proposal: Option<crate::refine::Proposal>,
     /// Why the latest try to improve its text gave none.
     pub refine_error: Option<String>,
+    /// `agent.sandbox` applied to it as imported: it does until its work landed.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub sandboxed: bool,
 }
 
 impl Recovery {

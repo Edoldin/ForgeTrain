@@ -1516,6 +1516,9 @@ function saverBanners(st) {
   if (st.accounts_exhausted) {
     banners.push(`<div class="banner warn b-accounts"><span><b>All ${esc(st.provider)} accounts are out of usage</b>${resumes(st, "accounts")}. Tasks wait until one has usage left again. ${esc(st.accounts_exhausted)}</span></div>`);
   }
+  if (st.sandbox?.problem) {
+    banners.push(`<div class="banner warn b-sandbox"><span><b>The sandbox does not work: ${st.sandbox.mode === "all" ? "no task" : "no task from a ticket"} can run.</b> ${esc(st.sandbox.problem[0].toUpperCase() + st.sandbox.problem.slice(1))}.</span></div>`);
+  }
   if (st.rules_proposed) {
     banners.push(`<div class="banner warn b-rules"><span><b>${st.rules_proposed} ${st.rules_proposed === 1 ? "rule" : "rules"} proposed</b> after failures.</span><button type="button" data-rules="open">Review</button></div>`);
   }
@@ -2941,6 +2944,11 @@ const SETTING_GROUPS = [
     ["agent.fix_rounds", "Warm retries per attempt (0 = none)", 0],
     ["agent.questions", "Agents may ask you"],
     ["agent.learn_rules", "Propose rules after failures"],
+    ["agent.sandbox", "Sandbox agents and checks"],
+    ["agent.sandbox_write", "Sandbox: also writable"],
+    ["agent.sandbox_read", "Sandbox: readable although hidden"],
+    ["agent.sandbox_hide", "Sandbox: also hidden"],
+    ["agent.sandbox_env", "Sandbox: variables let through"],
     ["agent.default_execution", "Runs on (default for tasks)"],
     ["agent.cloud_environment", "Codex cloud environment"],
     ["agent.instructions", "Instructions added to every prompt"],
@@ -3009,7 +3017,7 @@ function settingGroups(values) {
 function settingField([key, name, min], value, options, help, form = settings) {
   const id = settingId(key, form.prefix), attrs = `id="${id}" data-key="${key}" aria-describedby="${id}-help"`;
   // The description is also in a hidden element, so the control is described without opening the tooltip.
-  const item = key.startsWith("validation.") ? "command" : "pattern";
+  const item = key.startsWith("validation.") ? "command" : key === "agent.sandbox_env" ? "name" : key.startsWith("agent.") ? "path" : "pattern";
   const more = [help, Array.isArray(value) && key !== "agent.route" ? `One ${item} per line.` : ""].filter(Boolean).join("\n");
   const about = `<button type="button" class="help" aria-label="About ${esc(name)}"${tip("", `${id}-about`, more)}>?</button>`
     + `<span id="${id}-help" hidden>${esc(more)}</span>`;

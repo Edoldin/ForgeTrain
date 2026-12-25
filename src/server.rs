@@ -278,6 +278,7 @@ pub fn status_json(e: &Engine) -> Result<Value> {
         "unlanded": e.unlanded_pause()?,
         "accounts_exhausted": e.accounts_exhausted(true),
         "counts": counts,
+        "sandbox": { "mode": e.cfg.agent.sandbox, "problem": e.sandbox_problem() },
         "rules_proposed": e.store.rules("proposed")?.len(),
         "active": e.active_tasks(),
         "train_running": e.train_running(),
@@ -2051,6 +2052,7 @@ pub fn serve(root: &Path, opts: ServeOptions) -> Result<()> {
         return Ok(());
     }
     let (token, token_source) = remote::startup_token(&cfg.server.token).unzip();
+    crate::sandbox::set_open_api(token.is_none());
     let bind = opts.bind.clone().or_else(remote::saved_bind).unwrap_or_else(|| cfg.server.bind.clone());
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
     let listener = match (listen(&rt, &bind, opts.previous, token.is_some()), opts.previous) {

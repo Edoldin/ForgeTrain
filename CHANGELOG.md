@@ -30,6 +30,9 @@ configuration keys but existing `ForgeTrain.toml` files keep working.
   the tasks it lands.
 - Fixed: the *Add task* row covered the title while typing on a phone, and the chat had almost no room in
   landscape.
+- **Sandbox** (`agent.sandbox`): agents and checks can run in a sandbox of the operating system that hides your
+  credentials and lets them write only to their worktree, for tasks imported from tickets or for all. Linux
+  (bubblewrap) and, untested, macOS. Off by default; the network stays open.
 
 ## 0.3.0 - 2026-11-29
 
