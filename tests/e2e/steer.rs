@@ -313,20 +313,6 @@ fn a_message_survives_a_server_that_stops() {
 }
 
 #[test]
-fn a_message_does_not_wait_for_work_on_the_same_files() {
-    let l = lab(Kind::Deaf, "commands = []\njudge = \"off\"", "");
-    // Finished, but not landed: a new task on work.txt would be held.
-    let other = add(&l.r.root, "work");
-    assert_eq!(l.run(&other, || ())["status"], "completed");
-    let id = add(&l.r.root, "LONG work");
-    let t = l.run(&id, || {
-        l.wait_log(&id, WORKING);
-        assert!(l.send(&id, "NOW-MSG"));
-    });
-    assert_eq!((&t["status"], l.told(&id, "NOW-MSG")), (&"completed".into(), 1), "{}", l.log(&id));
-}
-
-#[test]
 fn messages_do_not_get_past_the_budget() {
     // One run costs 0.25.
     let l = lab(Kind::Deaf, "commands = []", "");

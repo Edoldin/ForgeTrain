@@ -5494,6 +5494,29 @@ mod tests {
     }
 
     #[test]
+    fn a_task_back_for_a_message_does_not_wait_for_overlapping_tasks() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        gitops::git(root, &["init", "-q", "-b", "main"]).unwrap();
+        gitops::git(root, &["config", "user.name", "t"]).unwrap();
+        gitops::git(root, &["config", "user.email", "t@example.com"]).unwrap();
+        gitops::git(root, &["commit", "-q", "--allow-empty", "-m", "init"]).unwrap();
+        let engine = Engine::with_config(root, Config::default()).unwrap();
+        let add = |title: &str| engine.store.add_task(title, "", true).unwrap().id;
+        let done = add("done");
+        assert!(engine.store.claim(&done).unwrap());
+        engine.store.set_files(&done, &["shared.txt".to_string()]).unwrap();
+        engine.store.transition(&done, "completed", None).unwrap();
+
+        let told = add("change `shared.txt`");
+        assert!(engine.pick_tasks(1).unwrap().is_empty());
+        assert!(engine.store.claim(&told).unwrap());
+        engine.store.tell_agent(&told, "x").unwrap();
+        engine.store.put_off(&told, MESSAGED).unwrap();
+        assert_eq!(engine.pick_tasks(1).unwrap(), [told]);
+    }
+
+    #[test]
     fn overlapping_tasks_are_held_until_the_blocker_is_gone_or_the_wait_is_over() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
