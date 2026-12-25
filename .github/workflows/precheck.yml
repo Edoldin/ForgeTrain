@@ -1,4 +1,4 @@
-# Temporary: the tests of the release, before its tag exists. Publishes nothing.
+# Temporary: looks into a test that is slow on Windows. Publishes nothing.
 name: Precheck
 on:
   push:
@@ -7,21 +7,19 @@ permissions:
   contents: read
 jobs:
   test:
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { os: ubuntu-latest, target: x86_64-unknown-linux-musl }
-          - { os: windows-latest, target: x86_64-pc-windows-msvc }
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
-      - if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y musl-tools
       - run: |
           git config --global user.name "ForgeTrain CI"
           git config --global user.email "ci@forgetrain.invalid"
-      - run: cargo test --locked --no-fail-fast --target ${{ matrix.target }}
+      - run: cargo test --locked --no-run
+      - name: Alone
+        run: for i in 1 2 3 4; do cargo test --locked --test e2e server_schedules -- --nocapture; done
+      - name: Under load
+        if: always()
+        run: for i in 1 2; do cargo test --locked --test e2e server_ -- --nocapture --test-threads 4; done
