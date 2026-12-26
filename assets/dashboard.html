@@ -308,6 +308,7 @@ select { font: inherit; color: var(--ink); background: var(--field); border: 1px
 .res { display: grid; gap: 4px; min-width: 0; }
 .sys .group { display: grid; gap: 5px; border-top: 1px solid var(--line); padding-top: 8px; margin-top: 2px; }
 .sys .small { overflow-wrap: anywhere; }
+#helperList { margin-top: 8px; }
 .helper { display: grid; gap: 10px; border: 1px solid var(--line); border-radius: 8px; padding: 12px; margin-bottom: 8px; }
 .use { display: grid; grid-template-columns: 58px minmax(0, 1fr); gap: 8px; font-size: 12px; color: var(--muted); }
 .use > span:last-child { color: var(--ink); font-variant-numeric: tabular-nums; }
@@ -1025,7 +1026,7 @@ body.typing :is(header, .tabbar, #savers) { display: none; }
         <div class="small">Other computers of yours can run the checks of tasks and trains, so that this one is free for the agents. They get the code to check, but no agent and no account.</div>
         <div id="helperList"></div>
         <div id="helperInvite" class="remote"></div>
-        <div class="row" style="align-items:center"><button type="button" data-helper="invite">Add a computer</button></div>
+        <div class="row" style="align-items:center; position:static"><button type="button" data-helper="invite">Add a computer</button></div>
       </div>
     </section>
     <section aria-labelledby="sysHead">
