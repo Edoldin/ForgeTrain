@@ -80,13 +80,26 @@ detaches by itself, as with `--detach`, and prints where the log is. Use `--fore
 for example under a process supervisor or as a container's main process (`forgetrain service install`
 already does).
 
-The dashboard's **Work** tab shows the tasks, epics, integration trains and recent activity. All
-configuration is in its **Settings** tab (`#options`): AI providers and usage (agent accounts and CLIs),
-[remote access](#remote-access), server status and updates, and the project and server settings (including the check lists, target branch, prompt instructions,
-[model routing](#configuration) rules and connectors). The **Usage** button in the top bar shows
-the fullest usage window (e.g. *Claude 68% wk*) and opens `#options/usage`.
+The dashboard has two places, each with its own tabs and its own settings:
 
-Settings saved there apply to the running project at once (parallel agents, budgets, scheduler,
+- **ForgeTrain**, what is common to every project. **Overview** says at a glance what runs and on which computer,
+  what needs you, how each project, account and computer is doing. **Projects** adds and removes repositories.
+  **ForgeTrain settings** (`#forge`) has the AI providers and usage (agent accounts and CLIs), GitHub,
+  [helper computers](#helper-computers), [remote access](#remote-access), phone notifications, and the server and
+  its updates.
+- **The project** chosen in the header. **Work** shows its tasks, epics, integration trains and recent activity,
+  **Chat** its conversations, and **Project settings** (`#options`) what is in its `ForgeTrain.toml` (check lists,
+  target branch, budgets, prompt instructions, [model routing](#configuration) rules...), its processes, learned
+  rules and connectors.
+
+On a phone the bar at the bottom has the tabs of one place, and a button to go to the other one. The **Usage**
+button in the top bar shows the fullest usage window (e.g. *Claude 68% wk*) and opens the accounts.
+
+**What runs, and where.** The overview, the top of the Work tab and the row of each task or train say what is being
+done at this moment (working, checking and with which command, judging, solving a conflict...), for how long, and
+where: this server, a helper computer or the cloud of the agent.
+
+Project settings apply to the running project at once (parallel agents, budgets, scheduler,
 integration, usage...) without touching its agents. Only a change of provider or permissions (or, if you
 edited the file, of the base, target branch or `work_dir`) reloads the project; the dashboard asks first
 while agents run.
@@ -144,7 +157,7 @@ read it first, because its checks and connectors run commands on the server.
 
 ## Remote access
 
-To use the dashboard from a phone or another computer, open **Remote access** in the dashboard's *Settings*
+To use the dashboard from a phone or another computer, open **Remote access** in the dashboard's *ForgeTrain settings*
 tab on the server's computer. No file or environment variable needs editing:
 
 1. **Generate token**. Every device then needs it.
@@ -182,7 +195,7 @@ The server speaks plain HTTP: reach it over a network you trust or an encrypted 
 ## Phone notifications
 
 ForgeTrain can tell your phone when something needs you, through the free [ntfy](https://ntfy.sh) app
-(Android and iPhone). In the dashboard's *Settings* tab, under **Phone notifications**:
+(Android and iPhone). In the dashboard's *ForgeTrain settings*, under **Phone notifications**:
 
 1. Tick *Notify my phone* and **Save**. ForgeTrain makes up a topic that nobody can guess.
 2. Install the ntfy app and subscribe to that topic (**Copy topic**, or its QR code).
@@ -210,7 +223,7 @@ Other computers of yours can run the checks, usually what loads a computer most,
 the agents:
 
 1. Open this server to your network (see [remote access](#remote-access)).
-2. In the dashboard's *Settings* tab, under **Helper computers**, press *Add a computer* (or run
+2. In the dashboard's *ForgeTrain settings*, under **Helper computers**, press *Add a computer* (or run
    `forgetrain helpers invite`). It gives a command that works once, for 15 minutes.
 3. Run that command, `forgetrain join <address> <code>`, on the other computer, which needs ForgeTrain, git and
    whatever your checks use. It helps for as long as it runs; `forgetrain join` alone goes on later, and
@@ -234,7 +247,7 @@ A check goes to a helper that has nothing to do, and runs here when there is non
 - **What it runs**: the commands of the server, as your user and without a [sandbox](#sandbox). Join only a server
   you trust. Checks of sandboxed tasks never leave the server's computer.
 - Only helpers with the same system (Linux, Windows or macOS) are used. Submodules and Git LFS files are not sent.
-- The *Settings* tab shows the CPU, memory and disk of each helper and how much it was used (checks passed, failed
+- *ForgeTrain settings* shows the CPU, memory and disk of each helper and how much it was used (checks passed, failed
   and lost, and the time they took), as it does for the server. A helper with an older version shows no CPU,
   memory or disk until you update it; its use is counted by the server.
 - Build output is kept there between checks, in `helper/` in the per-user ForgeTrain directory.
@@ -346,7 +359,7 @@ from plan** then has it propose the epic and subtasks for you to confirm.
 | `copilot` | GitHub Copilot CLI (`copilot`) | Copilot subscription; Copilot Free works with a small monthly allowance | live monthly quota when the token can be read, else tokens counted by ForgeTrain |
 
 `forgetrain provider list` shows which are installed. `forgetrain provider install opencode` (or the
-**Install** button under *Agent CLIs* in the dashboard's *Settings* tab) installs one. With `provider = "opencode"` and no
+**Install** button under *Agent CLIs* in the dashboard's *ForgeTrain settings*) installs one. With `provider = "opencode"` and no
 `model`, ForgeTrain picks one of OpenCode's free models.
 
 **GitHub Copilot CLI** (`provider = "copilot"`). The *Install* button uses `winget install GitHub.Copilot`
@@ -392,7 +405,7 @@ words printed by tests), its account is paused until the window resets and the t
 account. Deferred and interrupted runs do not count as attempts. When every account is out of
 usage, tasks wait in `ready`. Accounts belong to the user, so every repository served by the server
 shares them. When no account of a provider is enabled, its CLI runs as it would on its own. The dashboard
-shows them under *AI providers & usage* in its *Settings* tab, where you can also add, pause, remove and log
+shows them under *AI providers & usage* in *ForgeTrain settings*, where you can also add, pause, remove and log
 them in.
 
 **How usage is read.** Checking usage never spends model tokens: no prompt is sent. ForgeTrain only reads
@@ -453,7 +466,7 @@ take precedence over the key, and so that `agy` is set to use it (`modelProvider
 
 The `github` connector (issues, sub-issues, pull requests) works through the GitHub CLI, `gh`. Link your
 account once; it is shared by every repository served by the server. Use the *GitHub* section of the
-dashboard's *Settings* tab, or the CLI:
+dashboard's *ForgeTrain settings*, or the CLI:
 
 ```sh
 forgetrain github status               # gh installed? linked as whom, how, with which scopes (--json)
@@ -505,7 +518,7 @@ forgetrain connector test issues     # protocol check, dry runs only
 forgetrain import                    # the server also polls every poll_minutes
 ```
 
-The dashboard's **Connectors** card (Settings tab) turns on the GitHub issues import and sets its labels,
+The dashboard's **Connectors** card (Project settings) turns on the GitHub issues import and sets its labels,
 `import_as` and reported events, with a **Test** button; saving applies to the running server. Other
 connectors are written in `ForgeTrain.toml`.
 
@@ -663,7 +676,7 @@ the work of the task's dependencies that a new run would get, starts from scratc
 `task reintegrate --all-conflicts` re-validates those rejected for a conflict; the dashboard offers both
 for the failed tasks currently listed.
 
-`forgetrain clean --merged-branches` (**Clean merged branches** in the dashboard's Settings tab) deletes the
+`forgetrain clean --merged-branches` (**Clean merged branches** in the dashboard's Project settings) deletes the
 task and train branches, and their worktrees, whose work is already in the base, locally and on
 `integration.remote`. It first says how many (`--dry-run` stops there). It keeps the branches of failed,
 cancelled and unfinished tasks and of candidates that have not landed, branches this repository's
@@ -778,7 +791,7 @@ Redoing a task costs a full agent run, so a train first tries to solve conflicts
   `.git/info/attributes` takes precedence.
 
   A file that conflicted in trains 2 or more times, every time with both sides only adding lines, is
-  **suggested** for this list by `forgetrain doctor` and under the setting in the dashboard's Settings tab,
+  **suggested** for this list by `forgetrain doctor` and under the setting in the dashboard's Project settings,
   with a one-click **Add** (`suggest_union_files`, on by default).
 
 **Re-validation first** (`auto_reintegrate`, on by default). A task a train rejects only for a merge
@@ -888,7 +901,7 @@ prevented it, such as "Run `make gen` after editing a .proto file" (`agent.learn
 with the answer they give anyway, so it takes no extra run.
 
 **A rule applies only once you accept it.** The dashboard says when there are proposals: *Review* shows what each was
-learned from, and lets you edit, accept or refuse it. *Learned rules* in *Settings* lists those in force, to change
+learned from, and lets you edit, accept or refuse it. *Learned rules* in *Project settings* lists those in force, to change
 or remove them or add your own. In a terminal: `forgetrain rules`, `rules accept`, `rules reject`, `rules add`.
 
 - Rules in force are part of the project instructions of every agent prompt, chats included. As each prompt pays for
@@ -984,7 +997,7 @@ output is in `.forgetrain/logs/judge-<id>.log`.
 ### Processes
 
 A **process** is your own way to get a task done, drawn as a graph of steps. Steps that do not depend on each other run
-at the same time. Draw one in *Settings > Processes* (four templates to start from), or write it:
+at the same time. Draw one in *Project settings > Processes* (four templates to start from), or write it:
 
 ```toml
 [[agent.process]]
@@ -1170,7 +1183,7 @@ Corrections of finished work do not count as attempts nor as automatic fixes. Fr
 
 Each attempt of a task runs either on this computer or in the provider's cloud agent:
 
-- `agent.default_execution = "local" | "cloud"` (default `local`; also in the Settings tab) applies to
+- `agent.default_execution = "local" | "cloud"` (default `local`; also in Project settings) applies to
   tasks on *auto*.
 - A task that needs this computer (running or inspecting local binaries or game files, Windows, a GPU or
   other hardware, local MCP tools such as reverse-engineering tools, files outside the repository, local
@@ -1361,7 +1374,7 @@ skip_blocked = true                  # unqueue tasks behind a failed or cancelle
 
 [server]
 bind = "127.0.0.1:7878"               # used by the repository that starts the server; others join it
-token = ""                           # or env FORGETRAIN_TOKEN, or generate one under Settings > Remote access
+token = ""                           # or env FORGETRAIN_TOKEN, or generate one under ForgeTrain settings > Remote access
 poll_seconds = 5
 
 [accounts]
@@ -1498,7 +1511,7 @@ Model ids change over time; set `[agent.tiers.<provider>]` to what your CLI offe
 - **Escalation.** The attempt after a failed task check, or after a review says `redo` (which may name a
   tier), goes one tier up. Conflict repairs, targeted fixes and reviews keep using the cheap models.
 - **Learning.** ForgeTrain records the success rate and average cost per complexity and model, shown by
-  `forgetrain doctor` and in Settings, and suggests another model for a tier that keeps failing (under
+  `forgetrain doctor` and in Project settings, and suggests another model for a tier that keeps failing (under
   half of at least 5 attempts). It never changes the settings by itself.
 
 The dashboard shows the choice on each task, e.g. `auto: sonnet (standard; weekly 62% left)`; for a queued
@@ -1510,7 +1523,7 @@ All endpoints are JSON. Send `Authorization: Bearer <token>` when a token is con
 
 | | |
 |---|---|
-| `GET /api/status` | Counts, running tasks, config summary; `unlanded` (`{count, max, train, reason}`) while `integration.max_unlanded` pauses new runs, `budget_paused` at the daily budget; `paused` (`{kind, reason, until}` for each thing stopping new runs) and `validated` (`{count, train}`, integrable tasks not landed) |
+| `GET /api/status` | Counts, running tasks, config summary; `running` (what runs now: `what`, the `command` of a check, `task` and its `title` or `train`, `place` (`here`, `helper` or `cloud`), `helper`, `provider`, `model`, `account`, `since`); `unlanded` (`{count, max, train, reason}`) while `integration.max_unlanded` pauses new runs, `budget_paused` at the daily budget; `paused` (`{kind, reason, until}` for each thing stopping new runs) and `validated` (`{count, train}`, integrable tasks not landed) |
 | `GET /api/connectors` | The `github` issues connector (`import`, `labels`, `import_as`, `report`; `name` is null while there is none), the report `events` and the `others` |
 | `POST /api/connectors/github` `{import, labels, import_as, report}` | Save the GitHub issues connector to `ForgeTrain.toml` and apply it |
 | `POST /api/connectors/test[?name=N]` | Test a connector without side effects (`ok`, `checks`); without `name`, the body may hold unsaved GitHub settings |
@@ -1559,6 +1572,7 @@ All endpoints are JSON. Send `Authorization: Bearer <token>` when a token is con
 | `GET /api/notify`, `POST /api/notify` `{enabled, events, details, server?, token?, new_topic?}` | [Phone notifications](#phone-notifications): the settings, `topic`, `subscribe` address and `qr`, `has_token` (never the token), `last_sent` and `last_error` / save them |
 | `GET /api/helpers`, `POST /api/helpers/invite` `{}`, `DELETE /api/helpers/{id}` | [Helper computers](#helper-computers): `helpers` (`name`, `os`, `online`, `usable`, `running`; `machine`, as in `/api/system`, null when it says nothing; `usage`) and the `commands` each project lets them run / a one-time code, in the `commands` to join with / remove one. Helpers themselves use `/api/helper/`, with a token that opens nothing else |
 | `POST /api/notify/test` `{}` | Send a test notification with the saved settings (400 with the reason if it cannot be sent) |
+| `GET /api/overview` | Every project at once: for each of `projects`, its `name`, what `/api/status` says, `asks` (what waits for you: `kind`, `task` or `train`, `title`, `text`) and `last_activity`; or `error` if it cannot be read |
 | `GET /api/system` | Server resources: `hostname`, `os`, `cpu` (`count`, `usage_percent`, `load_average`, null on Windows), `memory` and `swap`, `server` (`version`, `uptime_seconds`, own `memory`), `projects` (`disk` `total`/`free` of the repository's volume, `worktrees_bytes`, measured in the background at most once a minute and null until the first result) and `agents` (processes, `cpu_percent` of the machine and `memory` of each running task's process tree). `usage`: what this computer did `today` and in the last `week` and `month` (`passed`, `failed` and `lost` checks, `check_seconds`, `agents`, `agent_seconds`), 30 days at most. Sizes in bytes |
 | `GET /api/accounts[?refresh=1]`, `POST /api/accounts` `{name, provider, mode, api_key?, weekly_limit?}` | Agent accounts, including current logins (`implicit`), with cached usage (`refresh=1`: check now) / add. `usage`: `source` (`live`, `session`, `local`, `none`), `five_hour`, `weekly`, `models` (per-model windows), `model_tokens` (ledger by model), `data_at`, `checked_at` |
 | `POST /api/accounts/{id}/refresh` | Check one account's usage now |

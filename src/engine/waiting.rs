@@ -240,6 +240,33 @@ impl Engine {
 
     /// Tasks as JSON with what users need to act on them: `retry` (advice), `waiting_reason` (with
     /// `waiting_kind`, `waiting_until` and `blocked_by`) and `failure` (see [`failure::explain`]).
+    /// What waits for the user in unfinished tasks: a question, an approval or a text to review.
+    pub fn asks_you(&self) -> Result<Vec<Value>> {
+        let scenarios = self.store.all_scenarios()?;
+        let open = ["backlog", "ready", "completed", "integrable", "failed"];
+        let mut found = vec![];
+        for t in self.store.tasks(None)?.iter().filter(|t| open.contains(&t.status.as_str())) {
+            let (kind, text) = if let Some(q) = t.recovery.open_question().filter(|_| t.status != "failed") {
+                (if q.step.is_empty() { "question" } else { "approval" }, q.question.lines().next().unwrap_or_default())
+            } else if let Some(p) = t.open_proposal() {
+                ("proposal", p.title.as_str())
+            } else if scenarios.get(&t.id).is_some_and(|s| !s.proposed.is_empty()) {
+                ("scenarios", "")
+            } else {
+                continue;
+            };
+            found.push(json!({ "kind": kind, "task": t.id, "title": t.title, "text": text }));
+        }
+        for t in self.store.trains(50)?.iter().filter(|t| matches!(t.status.as_str(), "passed" | "partial" | "landing"))
+        {
+            if let Some(p) = t.pull.as_ref().filter(|p| p.needs_you) {
+                found
+                    .push(json!({ "kind": "pull", "train": t.id, "title": format!("Train {}", t.id), "text": p.note }));
+            }
+        }
+        Ok(found)
+    }
+
     pub fn describe_tasks(&self, tasks: &[Task]) -> Result<Vec<Value>> {
         let mut waiting = self.waiting_reasons(tasks)?;
         let scenarios = self.store.all_scenarios()?;

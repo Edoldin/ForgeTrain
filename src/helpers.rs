@@ -7,6 +7,7 @@
 //! costs time: the engine runs the check here when a helper is lost, and runs every check again here
 //! before it calls work failed.
 
+use crate::activity::{self, Board, Doing};
 use crate::gitops;
 use crate::machines::{self, Did, Machine};
 use crate::procs::{self, Outcome};
@@ -109,6 +110,9 @@ pub struct Request<'a> {
     pub env: Vec<(String, String)>,
     pub timeout: Option<Duration>,
     pub log: &'a Path,
+    /// Where the check is noted while the helper runs it.
+    pub board: &'a Board,
+    pub doing: Doing,
 }
 
 struct Job {
@@ -341,6 +345,7 @@ pub fn run(r: &Request, prefer: &mut Option<String>, stop: &dyn Fn() -> bool) ->
     });
     let Some(helper) = given else { return Ok(None) };
     *prefer = Some(helper.id.clone());
+    let _doing = r.board.start(Doing { place: activity::HELPER, helper: Some(helper.name.clone()), ..r.doing.clone() });
     procs::log_line(r.log, &format!("--- on the helper '{}'", helper.name));
     let start = Instant::now();
     let record = |did| machines::record(&helper.id, did, start.elapsed());

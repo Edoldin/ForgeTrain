@@ -526,7 +526,7 @@ fn check(root: &Path) -> Result<()> {
     if open_api() {
         bail!(
             "the ForgeTrain server has no API token, so a sandboxed process could use its API to run anything \
-             outside: generate one in Settings > Remote access (or set FORGETRAIN_TOKEN) and restart the server"
+             outside: generate one in ForgeTrain settings > Remote access (or set FORGETRAIN_TOKEN) and restart the server"
         );
     }
     Ok(())

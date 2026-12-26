@@ -630,7 +630,7 @@ pub struct IntegrationConfig {
     /// Glob patterns (gitattributes syntax) of append-only files: trains merge them with `merge=union`,
     /// keeping the lines of both sides.
     pub union_files: Vec<String>,
-    /// Suggest (in the doctor command and the Settings tab) adding to union_files the files that
+    /// Suggest (in the doctor command and Project settings) adding to union_files the files that
     /// conflicted in trains 2 or more times with both sides only adding lines.
     pub suggest_union_files: bool,
     /// Start no new agent runs while more than this many tasks are validated but not landed, as they
@@ -1236,7 +1236,7 @@ impl Config {
         let commands = validation.iter().map(|c| format!("{c:?}")).collect::<Vec<_>>().join(", ");
         format!(
             r#"# ForgeTrain configuration. Reference: https://github.com/Edoldin/ForgeTrain#configuration
-# The dashboard's Settings tab edits most settings. See also the commands `forgetrain account` (several
+# The dashboard's Project settings edit most settings. See also the commands `forgetrain account` (several
 # logins per provider), `provider` (agent CLIs), `github` (link your account) and `update`.
 
 [project]
@@ -1459,7 +1459,7 @@ skip_blocked = true
 [server]
 bind = "127.0.0.1:7878"
 token = ""
-#   required for non-loopback binds; leave empty and generate one in the dashboard (Settings > Remote
+#   required for non-loopback binds; leave empty and generate one in the dashboard (ForgeTrain settings > Remote
 #   access), which also chooses the listen address, or set FORGETRAIN_TOKEN
 poll_seconds = 5
 

@@ -171,7 +171,7 @@ pushed to `remote`.
 ### `github`: Issues and pull requests through the GitHub CLI
 
 Uses `gh`, so authentication, GitHub Enterprise and proxies follow your `gh` setup (`gh auth login`) or the
-account linked in ForgeTrain (`forgetrain github`, or *GitHub* in the dashboard's Settings tab).
+account linked in ForgeTrain (`forgetrain github`, or *GitHub* in the dashboard's ForgeTrain settings).
 
 | option | default | |
 |---|---|---|

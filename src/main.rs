@@ -1,4 +1,5 @@
 mod accounts;
+mod activity;
 mod agent;
 mod automodel;
 mod chat;

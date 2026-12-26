@@ -2791,6 +2791,10 @@ fn improving_over_http_runs_in_the_background_and_holds_the_task() {
     assert_eq!(code, 200, "{body}");
     assert_eq!(post("ready", "{}").0, 200);
     wait_for("a proposal", Duration::from_secs(60), || task_of(&r.root, &id)["waiting_kind"] == "proposal");
+    let overview: Value =
+        serde_json::from_str(&http(&server_url(&r.root), "GET", "/api/overview", None, None).1).unwrap();
+    let asks = &overview["projects"][0]["asks"];
+    assert_eq!((&asks[0]["kind"], &asks[0]["task"]), (&json!("proposal"), &json!(id)), "{asks}");
     // Several polls of the scheduler later it has not started.
     std::thread::sleep(Duration::from_millis(2500));
     assert_eq!(task_of(&r.root, &id)["attempts"], 0);
@@ -2862,7 +2866,7 @@ fn github_links_with_gh_or_a_validated_token() {
     assert_eq!(s["error"], "not logged in to github.com");
     let doctor = text(&ft_gh(&r.root, state, &["doctor"]));
     assert!(doctor.contains("[FAIL] github: GitHub: not linked"), "{doctor}");
-    assert!(doctor.contains("link GitHub in Settings"), "{doctor}");
+    assert!(doctor.contains("link GitHub in ForgeTrain settings"), "{doctor}");
 
     // gh's own login.
     std::fs::write(state.join("logged-in"), "").unwrap();
@@ -2912,7 +2916,7 @@ fn github_connector_asks_to_link_github() {
     let r = setup(1, "[[connectors]]\nname = \"github\"\nbuiltin = \"github\"\n");
     let state = tempfile::tempdir().unwrap();
     let out = text(&ft_gh(&r.root, state.path(), &["import"]));
-    assert!(out.contains("GitHub is not linked") && out.contains("link GitHub in Settings"), "{out}");
+    assert!(out.contains("GitHub is not linked") && out.contains("link GitHub in ForgeTrain settings"), "{out}");
     assert!(!out.contains("To get started with GitHub CLI"), "{out}");
     let out = text(&ft(&r.root, &["import"]));
     assert!(out.contains("GitHub is not linked") && out.contains("not installed"), "{out}");
@@ -6714,11 +6718,24 @@ fn helpers_run_the_checks_and_cannot_make_work_fail() {
     wait_for("the check there", Duration::from_secs(60), || log(&id).contains("RAN there"));
     let listed = helpers();
     assert_eq!(listed["helpers"][0]["running"][0]["command"], slow, "{listed}");
+    // The overview says what runs and where, here and for the project.
+    let running = |path: &str| -> Value {
+        let v: Value = serde_json::from_str(&http(&url, "GET", path, None, None).1).unwrap();
+        if path == "/api/overview" { v["projects"][0]["running"].clone() } else { v["running"].clone() }
+    };
+    for path in ["/api/overview", "/api/status"] {
+        let now = running(path);
+        assert_eq!(now.as_array().unwrap().len(), 1, "{now}");
+        assert_eq!((&now[0]["what"], &now[0]["place"]), (&json!("check"), &json!("helper")), "{now}");
+        assert_eq!((&now[0]["helper"], &now[0]["title"]), (&json!("attic"), &json!("Fourth change")), "{now}");
+        assert_eq!((&now[0]["task"], &now[0]["command"]), (&json!(id), &json!(slow)), "{now}");
+    }
     let gone = listed["helpers"][0]["id"].as_str().unwrap().to_string();
     assert_eq!(http(&url, "DELETE", &format!("/api/helpers/{gone}"), None, None).0, 200);
     wait_for("the check here", Duration::from_secs(30), || log(&id).contains("RAN here"));
     wait_for("the fourth", Duration::from_secs(30), || status_of(root, &id) != "running");
     assert_ne!(status_of(root, &id), "failed", "{}", log(&id));
+    wait_for("nothing to run", Duration::from_secs(10), || running("/api/overview") == json!([]));
     // It learns that it was removed, and ends.
     wait_for("its end", Duration::from_secs(30), || helper.0.try_wait().unwrap().is_some());
     assert!(!helper.0.wait().unwrap().success());

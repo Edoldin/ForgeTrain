@@ -268,7 +268,18 @@ impl Engine {
             let prompt = scenarios::trying_prompt(task, list, &app, port, &step.prompt, &self.prompt_extra_for(task));
             let prompt_file = state_dir(&self.root).join("logs").join(format!("{id}.step-{}.prompt.md", step.id));
             std::fs::write(&prompt_file, &prompt)?;
-            let run = self.run_agent(cfg, task, ws, &prompt, &prompt_file, log, limits, None, &stopped);
+            let run = self.run_agent(
+                cfg,
+                task,
+                ws,
+                &prompt,
+                &prompt_file,
+                log,
+                limits,
+                None,
+                &stopped,
+                &format!("step-{}", step.id),
+            );
             // The agents that correct the work are not to come across it.
             let _ = std::fs::remove_file(&prompt_file);
             drop(end);

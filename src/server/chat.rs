@@ -295,7 +295,7 @@ fn apply_settings(hub: &Hub, st: &Project, action: &Action, confirm: bool) -> Re
     let reloaded = if saved["reloaded"] == true { " and reloaded the project" } else { "" };
     Ok(Applied {
         text: format!("Saved ForgeTrain.toml{reloaded}"),
-        links: vec![Link { label: "Settings".into(), href: "#options".into() }],
+        links: vec![Link { label: "Project settings".into(), href: "#options".into() }],
     })
 }
 

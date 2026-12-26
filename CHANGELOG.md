@@ -8,7 +8,13 @@ configuration keys but existing `ForgeTrain.toml` files keep working.
 - **Helper computers** (`forgetrain helpers invite` here, `forgetrain join` there): other computers of yours run the
   checks you choose (`validation.helper_commands`), without agents or accounts. What fails there is run again here
   before it counts.
-- The *Settings* tab shows CPU, memory and disk of every helper, and what each computer, the server included, was
+- **Overview** of the whole server: what runs and on which computer, what needs you, and the state of every project,
+  agent account and computer. The dashboard opens with it (also `GET /api/overview`).
+- **What runs, and where**: the overview, the Work tab and the row of each task and train say what is being done, with
+  which command or agent, for how long, and on the server, a helper or the cloud (`running` in `GET /api/status`).
+- The dashboard separates **ForgeTrain** (overview, projects, *ForgeTrain settings*) from the **project** (work, chat,
+  *Project settings*), with links to each section of the settings, which are grouped by subject.
+- *ForgeTrain settings* shows CPU, memory and disk of every helper, and what each computer, the server included, was
   used for today and in the last 7 and 30 days.
 
 ## 0.4.0 - 2026-12-25

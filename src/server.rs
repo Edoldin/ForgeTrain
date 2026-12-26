@@ -182,6 +182,7 @@ async fn auth(State(hub): State<Arc<Hub>>, headers: HeaderMap, mut req: Request,
         || path.starts_with("/api/remote")
         || path.starts_with("/api/notify")
         || path.starts_with("/api/helpers")
+        || path == "/api/overview"
         || path.starts_with("/api/update");
     if api && !hub_wide {
         // Pick the project: ?project=NAME or the X-ForgeTrain-Project header; default: the first one.
@@ -305,6 +306,7 @@ pub fn status_json(e: &Engine) -> Result<Value> {
         "processes": e.cfg.agent.process,
         "rules_proposed": e.store.rules("proposed")?.len(),
         "active": e.active_tasks(),
+        "running": e.running()?,
         "train_running": e.train_running(),
         "shutting_down": e.stopping(),
     }))
@@ -1627,6 +1629,30 @@ async fn list_projects(State(hub): State<Arc<Hub>>, Query(q): Query<ProjectsQuer
     .await
 }
 
+/// Every project at a glance: what runs, what waits for the user and what is paused. A project that
+/// cannot be read says why and leaves the others alone.
+async fn overview(State(hub): State<Arc<Hub>>) -> ApiResult {
+    let projects = hub.projects.read().unwrap().clone();
+    blocking(move || {
+        let about = |p: &Project| -> anyhow::Result<Value> {
+            let mut v = status_json(&p.engine)?;
+            v["asks"] = json!(p.engine.asks_you()?);
+            v["last_activity"] = json!(p.engine.store.events(None, 1)?.pop().map(|e| e.created_at));
+            Ok(v)
+        };
+        let list: Vec<Value> = projects
+            .iter()
+            .map(|p| {
+                let mut v = about(p).unwrap_or_else(|e| json!({ "error": format!("{e:#}") }));
+                v["name"] = json!(p.name);
+                v
+            })
+            .collect();
+        Ok(Json(json!({ "projects": list })))
+    })
+    .await
+}
+
 /// Resources of the machine, of this server and of the agents it runs.
 async fn system(State(hub): State<Arc<Hub>>) -> ApiResult {
     blocking(move || Ok(Json(system_json(&hub)))).await
@@ -1745,6 +1771,7 @@ fn router(hub: Arc<Hub>) -> Router {
         .route("/api/projects", get(list_projects).post(create_project))
         .route("/api/projects/{name}", delete(delete_project))
         .route("/api/fs/dirs", get(list_dirs))
+        .route("/api/overview", get(overview))
         .route("/api/system", get(system))
         .route("/api/hub/shutdown", post(hub_shutdown))
         .route("/api/hub/restart", post(hub_restart))
@@ -2393,7 +2420,7 @@ fn listen(
     }
     if !addr.ip().is_loopback() && !has_token {
         bail!(
-            "refusing to listen on non-loopback address {addr} without an API token (generate one in the dashboard's Settings tab while listening locally, or set server.token or FORGETRAIN_TOKEN)"
+            "refusing to listen on non-loopback address {addr} without an API token (generate one in the dashboard's ForgeTrain settings while listening locally, or set server.token or FORGETRAIN_TOKEN)"
         );
     }
     rt.block_on(tokio::net::TcpListener::bind(addr))
@@ -2582,15 +2609,13 @@ mod tests {
     use super::{DASHBOARD, is_loopback_host};
 
     #[test]
-    fn dashboard_keeps_configuration_in_the_options_tab() {
-        let between = |from: &str, to: &str| DASHBOARD.split_once(from).unwrap().1.split_once(to).unwrap().0;
-        let work = between(r#"id="work""#, r#"id="options""#);
-        let options = between(r#"id="options""#, "</main>");
-        for id in ["tasks", "filters", "bulk", "trains", "events"] {
-            assert!(work.contains(&format!("id=\"{id}\"")), "the work view lacks {id}");
-        }
-        assert!(DASHBOARD.contains("id=\"usageBtn\"") && DASHBOARD.contains("\"options/usage\""));
-        for id in [
+    fn dashboard_keeps_the_settings_of_forgetrain_apart_from_those_of_the_project() {
+        let panel = |id: &str| {
+            let from = format!(r#"id="{id}" role="tabpanel""#);
+            let rest = DASHBOARD.split_once(&from).unwrap_or_else(|| panic!("no panel {id}")).1;
+            rest.split_once(r#"role="tabpanel""#).map_or(rest, |(panel, _)| panel)
+        };
+        let of_forge: &[&str] = &[
             "remote",
             "remoteForm",
             "notifyForm",
@@ -2605,13 +2630,35 @@ mod tests {
             "system",
             "version",
             "updateBtn",
-            "cleanBtn",
-            "settingsForm",
+        ];
+        let of_project: &[&str] = &["settingsForm", "connForm", "procList", "rulesCard", "cleanBtn"];
+        for (tab, ids) in [
+            ("overview", &["ovNow", "ovAsks", "ovProjects", "ovMachines", "ovAccounts"][..]),
+            ("work", &["tasks", "filters", "bulk", "trains", "events"][..]),
+            ("forge", of_forge),
+            ("options", of_project),
         ] {
-            let attr = format!("id=\"{id}\"");
-            assert!(options.contains(&attr), "the options tab lacks {id}");
-            assert_eq!(DASHBOARD.matches(&attr).count(), 1, "{id}");
+            for id in ids {
+                let attr = format!("id=\"{id}\"");
+                assert!(panel(tab).contains(&attr), "{tab} lacks {id}");
+                assert_eq!(DASHBOARD.matches(&attr).count(), 1, "{id}");
+            }
         }
+        // The address the accounts had before still opens them.
+        assert!(DASHBOARD.contains("id=\"usageBtn\"") && DASHBOARD.contains("\"forge/usage\""));
+        assert!(DASHBOARD.contains("/^#options\\/usage/"));
+    }
+
+    #[test]
+    fn dashboard_says_what_runs_and_where() {
+        for place in ["here", "helper", "cloud"] {
+            assert!(DASHBOARD.contains(&format!("{place}: \"")), "{place}");
+        }
+        // Commands, titles and names of computers come from outside.
+        let row = function("runRows");
+        assert!(row.contains("esc(r.command)") && row.contains("esc(r.title)") && row.contains("esc(r.project)"));
+        assert!(function("placeChip").contains("esc(name)"));
+        assert!(function("taskRow").contains("nowLines(") && function("renderTrains").contains("nowLines("));
     }
 
     #[test]
@@ -2656,6 +2703,8 @@ mod tests {
             "data-tip",
             "data-tip-id",
             "data-tip-more",
+            // When something began: its age is counted from it.
+            "data-since",
             // Tabs get their handlers by element id.
             "data-tab",
         ];
@@ -2821,8 +2870,11 @@ mod tests {
     #[test]
     fn dashboard_has_a_chat_tab_next_to_work() {
         let at = |id: &str| DASHBOARD.find(&format!("id=\"tab-{id}\"")).unwrap_or_else(|| panic!("no tab {id}"));
-        assert!(at("work") < at("chat") && at("chat") < at("projects") && at("projects") < at("options"));
-        assert!(DASHBOARD.contains(r#"const TABS = ["work", "chat", "projects", "options"];"#));
+        // First what is of ForgeTrain, then what is of the project.
+        let tabs = ["overview", "projects", "forge", "work", "chat", "options"];
+        assert!(tabs.is_sorted_by_key(|tab| at(tab)));
+        assert!(DASHBOARD.contains(r#"FORGE_TABS = ["overview", "projects", "forge"]"#));
+        assert!(DASHBOARD.contains(r#"PROJECT_TABS = ["work", "chat", "options"]"#));
         let view = DASHBOARD.split_once(r#"id="chat" role="tabpanel""#).unwrap().1;
         let view = view.split_once(r#"id="projects" role="tabpanel""#).unwrap().0;
         for id in [

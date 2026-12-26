@@ -764,7 +764,9 @@ pub fn main(cli: Cli) -> Result<()> {
         Commands::Processes => {
             let e = Engine::open(&root)?;
             if e.cfg.agent.process.is_empty() {
-                println!("No processes yet. Draw one in the dashboard (Settings) or add [[agent.process]] tables.");
+                println!(
+                    "No processes yet. Draw one in the dashboard (Project settings) or add [[agent.process]] tables."
+                );
             }
             for p in &e.cfg.agent.process {
                 let when = match (p.default, p.labels.is_empty()) {
@@ -1032,7 +1034,7 @@ fn init(repo: Option<&Path>, force: bool, land: Option<&str>) -> Result<()> {
     if path.exists() && !force {
         println!("{} already exists (use --force to overwrite).", path.display());
         if land.is_some() {
-            println!("Nothing changed: set integration.land in it (or in the dashboard's Settings tab).");
+            println!("Nothing changed: set integration.land in it (or in the dashboard's Project settings).");
         }
     } else {
         let found = projects::detect(&root);

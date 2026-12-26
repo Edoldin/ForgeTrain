@@ -1,5 +1,6 @@
 //! Orchestration core: task execution, validation, integration trains, recovery and scheduling.
 
+use crate::activity::{self, Doing};
 use crate::automodel::{self, AUTO, Choice, Quota, Tier};
 use crate::chat::artifacts;
 use crate::cloud::{self, Cloud, Poll, Work};
@@ -345,6 +346,19 @@ impl Isolation<'_> {
     }
 }
 
+/// A check, on this computer unless a helper takes it. The log of a train carries its name.
+fn check_on(task: Option<&str>, log: &Path, command: &str) -> Doing {
+    let log = log.file_stem().unwrap_or_default().to_string_lossy();
+    Doing {
+        task: task.map(Into::into),
+        train: log.strip_prefix("train-").filter(|_| task.is_none()).map(Into::into),
+        what: "check".into(),
+        command: Some(command.into()),
+        place: activity::HERE,
+        ..Default::default()
+    }
+}
+
 pub struct Engine {
     pub root: PathBuf,
     /// Replaced in place when settings are saved (see [`LiveConfig`]).
@@ -354,6 +368,8 @@ pub struct Engine {
     /// Conversations being answered (see [`crate::chat`]).
     pub chats: crate::chat::Live,
     active: Mutex<HashSet<String>>,
+    /// What runs now, and where.
+    pub(crate) doing: activity::Board,
     train_busy: AtomicBool,
     last_fetch: Mutex<Option<Instant>>,
     last_sync: Mutex<Option<Instant>>,
@@ -407,6 +423,7 @@ impl Engine {
             git_lock: Mutex::new(()),
             chats: Default::default(),
             active: Mutex::new(HashSet::new()),
+            doing: Default::default(),
             train_busy: AtomicBool::new(false),
             last_fetch: Mutex::new(None),
             last_sync: Mutex::new(None),
@@ -502,6 +519,34 @@ impl Engine {
 
     pub fn active_tasks(&self) -> Vec<String> {
         self.active.lock().unwrap().iter().cloned().collect()
+    }
+
+    /// What runs now, with the title of its task. A task between two steps is there too, as "prepare".
+    pub fn running(&self) -> Result<Vec<Value>> {
+        let mut doing = self.doing.now();
+        for id in self.active_tasks() {
+            if !doing.iter().any(|d| d.task.as_deref() == Some(&id)) {
+                let what = "prepare".into();
+                doing.push(Doing { task: Some(id), what, place: activity::HERE, ..Default::default() });
+            }
+        }
+        if self.train_running() && !doing.iter().any(|d| d.train.is_some()) {
+            doing.push(Doing { what: "train".into(), place: activity::HERE, ..Default::default() });
+        }
+        for _ in 0..self.chats.running() {
+            let provider = Some(self.cfg.agent.provider.clone());
+            doing.push(Doing { what: "chat".into(), place: activity::HERE, provider, ..Default::default() });
+        }
+        doing
+            .into_iter()
+            .map(|d| {
+                // It may have been deleted meanwhile.
+                let title = d.task.as_deref().and_then(|id| self.store.task(id).ok()).map(|t| t.title);
+                let mut v = serde_json::to_value(&d)?;
+                v["title"] = json!(title);
+                Ok(v)
+            })
+            .collect()
     }
 
     pub fn train_running(&self) -> bool {
@@ -1533,12 +1578,13 @@ impl Engine {
         limits: agent::RunLimits,
         resume: Option<&Session>,
         stop: &dyn Fn() -> bool,
+        what: &str,
     ) -> Result<AgentRun> {
-        self.run_worker(cfg, task, ws, prompt, prompt_file, log, limits, resume, stop, None)
+        self.run_worker(cfg, task, ws, prompt, prompt_file, log, limits, resume, stop, None, what)
     }
 
     /// [`Engine::run_agent`] for the agent that does the work, which the user can write to meanwhile:
-    /// `told` are the messages that `prompt` has already.
+    /// `told` are the messages that `prompt` has already, and `what` says on the dashboard what it is for.
     #[allow(clippy::too_many_arguments)]
     fn run_worker(
         &self,
@@ -1552,6 +1598,7 @@ impl Engine {
         resume: Option<&Session>,
         stop: &dyn Fn() -> bool,
         told: Option<&[String]>,
+        what: &str,
     ) -> Result<AgentRun> {
         let mut limits = limits;
         limits.resume = resume.map(|s| s.id.clone());
@@ -1622,6 +1669,15 @@ impl Engine {
             write: agent::usage_file(&cfg.provider, log).into_iter().collect(),
             keep: true,
         };
+        let _doing = self.doing.start(Doing {
+            task: Some(task.id.clone()),
+            what: what.into(),
+            place: activity::HERE,
+            provider: Some(cfg.provider.clone()),
+            model: limits.model.clone(),
+            account: account.as_ref().map(|(a, _)| a.name.clone()),
+            ..Default::default()
+        });
         let start = Instant::now();
         let outcome = match told {
             Some(told) => {
@@ -1801,6 +1857,7 @@ impl Engine {
             Some(&session),
             w.stop,
             Some(&told),
+            "work",
         )?;
         match run {
             AgentRun::Deferred(why) | AgentRun::LimitHit(why) => {
@@ -2159,6 +2216,7 @@ impl Engine {
                         Some(session),
                         &stop,
                         Some(&told),
+                        "work",
                     )?;
                     let r = match resumed {
                         AgentRun::Deferred(why) => return Ok(End::Deferred(why)),
@@ -2196,6 +2254,7 @@ impl Engine {
                             None,
                             &stop,
                             Some(&told),
+                            "work",
                         )?;
                         match run {
                             AgentRun::Deferred(why) => return Ok(End::Deferred(why)),
@@ -2432,7 +2491,7 @@ impl Engine {
         if let Some(model) = self.cheap_model(&cfg) {
             limits.model = Some(model);
         }
-        let run = self.run_agent(&cfg, task, &ws, &prompt, &prompt_file, log, limits, None, stop);
+        let run = self.run_agent(&cfg, task, &ws, &prompt, &prompt_file, log, limits, None, stop, "classify");
         {
             let _g = self.git_lock.lock().unwrap();
             if let Err(e) = gitops::remove_worktree(&self.root, &ws) {
@@ -2513,6 +2572,13 @@ impl Engine {
         procs::log_line(log, &format!("--- {note} (its cost is not reported to ForgeTrain)"));
         self.store.event(Some(&task.id), None, "cloud_started", &note)?;
 
+        let _doing = self.doing.start(Doing {
+            task: Some(task.id.clone()),
+            what: "work".into(),
+            place: activity::CLOUD,
+            provider: Some(cloud.provider.id().into()),
+            ..Default::default()
+        });
         let started = std::time::Instant::now();
         let limit = self.cfg.agent.timeout_minutes * 60;
         let mut failures = 0;
@@ -2805,7 +2871,8 @@ impl Engine {
             warm.cap = limits.budget_usd;
             // A repair has its hands full with the conflict: it hears of the messages after that.
             let told = if fix.is_some() { task.recovery.unread_ids() } else { vec![] };
-            let run = self.run_worker(cfg, task, ws, &prompt, &prompt_file, log, limits, None, &stop, Some(&told))?;
+            let run =
+                self.run_worker(cfg, task, ws, &prompt, &prompt_file, log, limits, None, &stop, Some(&told), kind)?;
             let run = match run {
                 AgentRun::Deferred(why) => return Ok(End::Deferred(why)),
                 AgentRun::LimitHit(why) => {
@@ -3290,7 +3357,7 @@ impl Engine {
             let heeds = what == "judge" || what.starts_with("step-") || what.starts_with("plan-");
             let outdated = || heeds && self.store.has_messages(id);
             let stop = || self.stopping() || self.store.cancel_requested(id) || closed() || outdated();
-            let run = match self.run_agent(&cfg, task, &ws, prompt, &prompt_file, &log, limits, None, &stop)? {
+            let run = match self.run_agent(&cfg, task, &ws, prompt, &prompt_file, &log, limits, None, &stop, what)? {
                 AgentRun::Deferred(why) | AgentRun::LimitHit(why) => return Err(PutOff(why).into()),
                 AgentRun::Ran(run) => run,
             };
@@ -3490,7 +3557,7 @@ impl Engine {
         let stop = || self.stopping() || closed();
         let cfg = agent::read_only(&self.agent_for(task));
         let (limits, _) = self.limits_for(task);
-        let run = match self.run_agent(&cfg, task, ws, &prompt, &prompt_file, log, limits, None, &stop)? {
+        let run = match self.run_agent(&cfg, task, ws, &prompt, &prompt_file, log, limits, None, &stop, "split")? {
             AgentRun::Deferred(why) | AgentRun::LimitHit(why) => bail!("{why}"),
             AgentRun::Ran(run) => run,
         };
@@ -3699,6 +3766,8 @@ impl Engine {
                     env: env.clone(),
                     timeout: (v.timeout_minutes > 0).then(|| Duration::from_secs(v.timeout_minutes * 60)),
                     log,
+                    board: &self.doing,
+                    doing: check_on(task, log, command),
                 };
                 procs::log_line(log, &format!("--- {} check: {command}", stage.env()));
                 // Trouble with a helper is no trouble with the work.
@@ -3743,6 +3812,7 @@ impl Engine {
     ) -> Result<Check> {
         let v = &self.cfg.validation;
         for command in commands {
+            let _doing = self.doing.start(check_on(task, log, command));
             let mut attempt = 0;
             loop {
                 procs::log_line(log, &format!("--- {} check: {command}", stage.env()));

@@ -268,10 +268,10 @@ impl Engine {
     fn settings_preview(&self, changes: &Map<String, Value>) -> Result<Value> {
         // Among other changes it could be confirmed without noticing.
         if let Some(key) = changes.keys().find(|k| k.starts_with("validation.risk")) {
-            bail!("{key} decides what needs the user's approval: only they change it, in Settings");
+            bail!("{key} decides what needs the user's approval: only they change it, in Project settings");
         }
         if let Some(key) = changes.keys().find(|k| k.starts_with("validation.helper")) {
-            bail!("{key} decides what leaves this computer: only the user changes it, in Settings");
+            bail!("{key} decides what leaves this computer: only the user changes it, in Project settings");
         }
         let path = Config::path(&self.root);
         let text = std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
