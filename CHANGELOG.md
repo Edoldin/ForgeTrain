@@ -8,6 +8,8 @@ configuration keys but existing `ForgeTrain.toml` files keep working.
 - **Helper computers** (`forgetrain helpers invite` here, `forgetrain join` there): other computers of yours run the
   checks you choose (`validation.helper_commands`), without agents or accounts. What fails there is run again here
   before it counts.
+- The *Settings* tab shows CPU, memory and disk of every helper, and what each computer, the server included, was
+  used for today and in the last 7 and 30 days.
 
 ## 0.4.0 - 2026-12-25
 

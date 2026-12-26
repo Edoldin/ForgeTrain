@@ -51,6 +51,13 @@ impl Monitor {
         self.sample();
     }
 
+    /// Like `refresh`, but for `machine_json` alone. The first figure of the CPU is no good before the
+    /// second call.
+    pub fn refresh_machine(&mut self) {
+        self.sys.refresh_memory();
+        self.sys.refresh_cpu_usage();
+    }
+
     fn sample(&mut self) {
         self.sys.refresh_cpu_usage();
         let what = ProcessRefreshKind::nothing().with_cpu().with_memory().without_tasks();

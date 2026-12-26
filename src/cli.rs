@@ -2014,6 +2014,22 @@ fn helpers_cmd(command: Option<HelperCommands>) -> Result<()> {
                     _ => format!("running {}", running.join(", ")),
                 };
                 println!("{:<24} {:<9} {state}", s("name"), s("os"));
+                let m = &h["machine"];
+                if let (Some(cpu), Some(used), Some(total)) =
+                    (m["cpu"]["usage_percent"].as_f64(), m["memory"]["used"].as_f64(), m["memory"]["total"].as_f64())
+                {
+                    println!("{:<34} CPU {cpu:.0}%, RAM {:.0}%", "", 100.0 * used / total.max(1.0));
+                }
+                let week = &h["usage"]["week"];
+                let n = |k: &str| week[k].as_u64().unwrap_or(0);
+                println!(
+                    "{:<34} last 7 days: {} check(s) passed, {} failed, {} lost, {:.0} min busy",
+                    "",
+                    n("passed"),
+                    n("failed"),
+                    n("lost"),
+                    week["check_seconds"].as_f64().unwrap_or(0.0) / 60.0
+                );
             }
             for p in v["projects"].as_array().into_iter().flatten() {
                 if p["commands"].as_array().is_none_or(|c| c.is_empty()) {

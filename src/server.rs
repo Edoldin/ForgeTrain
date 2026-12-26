@@ -9,6 +9,7 @@ use crate::engine::{self, Engine, RunnerLock, SHUTDOWN};
 use crate::failure;
 use crate::gitops;
 use crate::helpers;
+use crate::machines;
 use crate::notify;
 use crate::procs;
 use crate::projects::{self, OutsideHome, Source};
@@ -1495,6 +1496,11 @@ async fn helper_poll(Extension(from): Extension<FromHelper>, Json(hello): Json<h
     }
 }
 
+async fn helper_machine(Extension(from): Extension<FromHelper>, Json(body): Json<machines::Machine>) -> ApiResult {
+    helpers::machine(&from.0, body);
+    Ok(Json(json!({ "ok": true })))
+}
+
 fn no_job() -> ApiError {
     ApiError(StatusCode::GONE, "this check is no longer wanted".into())
 }
@@ -1666,6 +1672,7 @@ fn system_json(hub: &Hub) -> Value {
     });
     v["projects"] = json!(project_list);
     v["agents"] = json!(agents);
+    v["usage"] = machines::Usage::load().of(machines::SERVER);
     v
 }
 
@@ -1749,6 +1756,7 @@ fn router(hub: Arc<Hub>) -> Router {
         .route("/api/helpers/{id}", delete(remove_helper))
         .route("/api/helper/join", post(helper_join))
         .route("/api/helper/poll", post(helper_poll))
+        .route("/api/helper/machine", post(helper_machine))
         .route("/api/helper/jobs/{id}/source", post(helper_source))
         .route("/api/helper/jobs/{id}/log", post(helper_log))
         .route("/api/helper/jobs/{id}/done", post(helper_done))

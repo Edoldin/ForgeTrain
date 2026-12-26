@@ -9,6 +9,7 @@ use crate::epics::Progress;
 use crate::gitops::Conflict;
 use crate::helpers;
 use crate::judge::{self, FIX_LIMIT, Judgement, Verdict::Unmet};
+use crate::machines::{self, Did};
 use crate::overlap::{self, FileRef};
 use crate::pull::View;
 use crate::review::{self, Action, Case, Decision, Failure, REVIEW_LIMIT};
@@ -1621,6 +1622,7 @@ impl Engine {
             write: agent::usage_file(&cfg.provider, log).into_iter().collect(),
             keep: true,
         };
+        let start = Instant::now();
         let outcome = match told {
             Some(told) => {
                 let account = account.as_ref().map(|(a, _)| a.id.as_str());
@@ -1628,6 +1630,7 @@ impl Engine {
             }
             None => self.run_spec(spec, Some(&task.id), &needs, stop, &mut || procs::Say::End)?,
         };
+        machines::record(machines::SERVER, Did::Agent, start.elapsed());
         let output = read_from(log, offset);
         let mut result = agent::parse_result(&output);
         let mut session = agent::session_id(&cfg.provider, &output).map(|id| Session {
@@ -3750,21 +3753,28 @@ impl Engine {
                 if v.timeout_minutes > 0 {
                     spec.timeout = Some(Duration::from_secs(v.timeout_minutes * 60));
                 }
-                let failure =
-                    match self.run_spec(spec, task, &sandbox::Needs::default(), stop, &mut || procs::Say::End)? {
-                        procs::Outcome::Exited(Some(0)) => {
-                            if attempt > 0 {
-                                procs::log_line(log, &format!("--- '{command}' passed on retry {attempt} (flaky?)"));
-                                let _ = self.store.event(None, None, "flaky_check", command);
-                            }
-                            break;
+                let start = Instant::now();
+                let outcome = self.run_spec(spec, task, &sandbox::Needs::default(), stop, &mut || procs::Say::End)?;
+                let did = match outcome {
+                    procs::Outcome::Exited(Some(0)) => Did::Passed,
+                    procs::Outcome::Cancelled => Did::Stopped,
+                    _ => Did::Failed,
+                };
+                machines::record(machines::SERVER, did, start.elapsed());
+                let failure = match outcome {
+                    procs::Outcome::Exited(Some(0)) => {
+                        if attempt > 0 {
+                            procs::log_line(log, &format!("--- '{command}' passed on retry {attempt} (flaky?)"));
+                            let _ = self.store.event(None, None, "flaky_check", command);
                         }
-                        procs::Outcome::Exited(code) => format!("check '{command}' failed with {}", fmt_code(code)),
-                        procs::Outcome::TimedOut => {
-                            format!("check '{command}' timed out after {} minutes", v.timeout_minutes)
-                        }
-                        procs::Outcome::Cancelled => return Ok(Check::Stopped),
-                    };
+                        break;
+                    }
+                    procs::Outcome::Exited(code) => format!("check '{command}' failed with {}", fmt_code(code)),
+                    procs::Outcome::TimedOut => {
+                        format!("check '{command}' timed out after {} minutes", v.timeout_minutes)
+                    }
+                    procs::Outcome::Cancelled => return Ok(Check::Stopped),
+                };
                 if attempt >= v.flaky_retries {
                     let output = review::tail(&read_from(log, offset));
                     return Ok(Check::Fail(CheckFailure { why: failure, command: command.clone(), output }));

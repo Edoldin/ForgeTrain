@@ -16,6 +16,7 @@ mod gitops;
 mod helpers;
 mod judge;
 mod login;
+mod machines;
 mod mcp;
 mod notify;
 mod overlap;

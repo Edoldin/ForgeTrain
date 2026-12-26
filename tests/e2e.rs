@@ -6684,6 +6684,15 @@ fn helpers_run_the_checks_and_cannot_make_work_fail() {
     let (second, _) = run("Second change");
     assert!(second.contains("RAN there") && second.contains("BUILT True"), "{second}");
 
+    // How the helper is doing, and what each computer did.
+    wait_for("its figures", Duration::from_secs(20), || helpers()["helpers"][0]["machine"]["memory"]["total"].is_u64());
+    let machine = helpers()["helpers"][0]["machine"].clone();
+    assert!(machine["cpu"]["count"].as_u64().unwrap() > 0 && machine["disk"]["total"].is_u64(), "{machine}");
+    let used = |v: &Value| ["passed", "failed", "lost", "agents"].map(|k| v["usage"]["today"][k].as_u64().unwrap());
+    let server = || -> Value { serde_json::from_str(&http(&url, "GET", "/api/system", None, None).1).unwrap() };
+    assert_eq!(used(&helpers()["helpers"][0]), [2, 0, 0, 0]);
+    assert_eq!(used(&server()), [0, 0, 0, 2]);
+
     // What fails there is run here, all of it, before it counts.
     let reload = |checks: &[&String]| {
         configure(checks);
@@ -6693,6 +6702,11 @@ fn helpers_run_the_checks_and_cannot_make_work_fail() {
     let (third, _) = run("Third change");
     let (tried, sure) = third.split_once("running every check on this computer").expect(&third);
     assert_eq!((tried.matches("RAN there").count(), sure.matches("RAN here yes secret").count()), (2, 2), "{third}");
+
+    assert_eq!(used(&helpers()["helpers"][0]), [3, 1, 0, 0]);
+    assert_eq!(used(&server()), [2, 0, 0, 3]);
+    let kept = home_for(root).join("machine-usage.json");
+    assert!(std::fs::read_to_string(kept).unwrap().contains("passed"), "it outlives the server");
 
     // A helper that goes away in the middle.
     reload(&[&slow]);

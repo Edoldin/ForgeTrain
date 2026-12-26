@@ -8,10 +8,12 @@
 //! before it calls work failed.
 
 use crate::gitops;
+use crate::machines::{self, Did, Machine};
 use crate::procs::{self, Outcome};
 use crate::remote::write_private;
 use crate::server::hub_dir;
 use crate::store::now;
+use crate::sysmon;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -37,6 +39,9 @@ const TAKE: Duration = Duration::from_secs(15);
 const LOST: Duration = Duration::from_secs(60);
 /// Time beyond a check's own limit before the server stops waiting for it.
 const GRACE: Duration = Duration::from_secs(120);
+/// How often a helper says how its computer is doing, and how long that is good for.
+const MACHINE_EVERY: Duration = Duration::from_secs(5);
+const MACHINE_GOOD: Duration = Duration::from_secs(30);
 const REPORT_EVERY: Duration = Duration::from_millis(700);
 const CHUNK: usize = 4 * 1024 * 1024;
 const LOG_CHUNK: usize = 256 * 1024;
@@ -90,6 +95,8 @@ struct Live {
     /// Checks it runs at a time.
     slots: usize,
     version: String,
+    /// How its computer is doing, and when it said so. Older versions do not say.
+    machine: Option<(Instant, Machine)>,
 }
 
 /// A check to run on a helper.
@@ -244,6 +251,7 @@ pub fn remove(which: &str) -> Result<String> {
     let at = list.iter().position(|m| m.id == which || m.name == which);
     let gone = list.remove(at.with_context(|| format!("no helper is called '{which}'"))?);
     save_members(&list)?;
+    machines::forget(&gone.id);
     with(|s| {
         s.live.remove(&gone.id);
         s.jobs.values_mut().filter(|j| j.helper == gone.id).for_each(|j| j.done = Some(Err("it was removed".into())));
@@ -254,6 +262,7 @@ pub fn remove(which: &str) -> Result<String> {
 /// The helpers and what they do now.
 pub fn list() -> Result<Vec<Value>> {
     let list = members()?;
+    let usage = machines::Usage::load();
     Ok(with(|s| {
         list.iter()
             .map(|m| {
@@ -271,6 +280,11 @@ pub fn list() -> Result<Vec<Value>> {
                     "jobs": live.map(|l| l.slots),
                     "version": live.map(|l| l.version.clone()),
                     "running": running,
+                    "machine": live
+                        .and_then(|l| l.machine.as_ref())
+                        .filter(|(at, _)| at.elapsed() < MACHINE_GOOD)
+                        .map(|(_, m)| m),
+                    "usage": usage.of(&m.id),
                 })
             })
             .collect()
@@ -328,10 +342,13 @@ pub fn run(r: &Request, prefer: &mut Option<String>, stop: &dyn Fn() -> bool) ->
     let Some(helper) = given else { return Ok(None) };
     *prefer = Some(helper.id.clone());
     procs::log_line(r.log, &format!("--- on the helper '{}'", helper.name));
+    let start = Instant::now();
+    let record = |did| machines::record(&helper.id, did, start.elapsed());
     let lost = loop {
         // Taking the job away is what tells the helper to stop.
         if stop() {
             with(|s| s.jobs.remove(&id));
+            record(Did::Stopped);
             return Ok(Some((helper.name, Outcome::Cancelled)));
         }
         let ended = with(|s| {
@@ -351,6 +368,7 @@ pub fn run(r: &Request, prefer: &mut Option<String>, stop: &dyn Fn() -> bool) ->
         match ended {
             Some(Ok(outcome)) => {
                 with(|s| s.jobs.remove(&id));
+                record(if outcome.success() { Did::Passed } else { Did::Failed });
                 return Ok(Some((helper.name, outcome)));
             }
             Some(Err(why)) => break why,
@@ -358,6 +376,10 @@ pub fn run(r: &Request, prefer: &mut Option<String>, stop: &dyn Fn() -> bool) ->
         }
     };
     with(|s| s.jobs.remove(&id));
+    // One that was removed is forgotten.
+    if members().is_ok_and(|l| l.iter().any(|m| m.id == helper.id)) {
+        record(Did::Lost);
+    }
     procs::log_line(r.log, &format!("--- the helper '{}' could not do it: {lost}; running it here", helper.name));
     Ok(None)
 }
@@ -377,12 +399,22 @@ pub fn offer(helper: &str, hello: &Hello) -> Result<Option<Value>> {
     }
     Ok(with(|s| {
         let slots = hello.jobs.clamp(1, JOBS_MAX);
-        s.live.insert(helper.into(), Live { seen: Instant::now(), slots, version: hello.version.clone() });
+        let machine = s.live.remove(helper).and_then(|l| l.machine);
+        s.live.insert(helper.into(), Live { seen: Instant::now(), slots, version: hello.version.clone(), machine });
         let job = s.jobs.values_mut().find(|j| j.helper == helper && !j.taken && j.done.is_none())?;
         job.taken = true;
         job.heard = Instant::now();
         Some(job.order.clone())
     }))
+}
+
+/// How the computer of a helper is doing. It says nothing of whether it takes checks.
+pub fn machine(helper: &str, machine: Machine) {
+    with(|s| {
+        if let Some(l) = s.live.get_mut(helper) {
+            l.machine = Some((Instant::now(), machine.tidy()));
+        }
+    });
 }
 
 pub fn hold() -> Duration {
@@ -628,6 +660,7 @@ pub fn work(
     let failed = Mutex::new(None);
     let over = || stop.load(Ordering::SeqCst) || failed.lock().unwrap().is_some();
     std::thread::scope(|s| {
+        s.spawn(|| tell_machine(&client, &over));
         for slot in 0..client.joined.jobs {
             let (client, failed, over) = (&client, &failed, &over);
             s.spawn(move || {
@@ -640,6 +673,32 @@ pub fn work(
     match failed.into_inner().unwrap() {
         Some(e) => Err(e),
         None => Ok(()),
+    }
+}
+
+/// Say every few seconds how this computer is doing, whatever it does. An older server does not listen.
+fn tell_machine(client: &Client, over: &dyn Fn() -> bool) {
+    let (started, mut monitor) = (Instant::now(), sysmon::Monitor::default());
+    let dir = hub_dir();
+    let dir = dir.canonicalize().unwrap_or(dir);
+    monitor.refresh_machine();
+    let mut wait = Duration::from_millis(500);
+    loop {
+        let until = Instant::now() + wait;
+        while Instant::now() < until {
+            if over() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        wait = MACHINE_EVERY;
+        monitor.refresh_machine();
+        let mut v = monitor.machine_json();
+        v["disk"] = json!(sysmon::disk_of(&sysmon::disks(), &dir));
+        v["uptime_seconds"] = json!(started.elapsed().as_secs());
+        v["build"] = json!(env!("FORGETRAIN_VERSION"));
+        // What is wrong with the server, `serve_slot` finds out.
+        let _ = client.post("machine", v.to_string().as_bytes(), Duration::from_secs(10));
     }
 }
 

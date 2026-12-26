@@ -234,6 +234,9 @@ A check goes to a helper that has nothing to do, and runs here when there is non
 - **What it runs**: the commands of the server, as your user and without a [sandbox](#sandbox). Join only a server
   you trust. Checks of sandboxed tasks never leave the server's computer.
 - Only helpers with the same system (Linux, Windows or macOS) are used. Submodules and Git LFS files are not sent.
+- The *Settings* tab shows the CPU, memory and disk of each helper and how much it was used (checks passed, failed
+  and lost, and the time they took), as it does for the server. A helper with an older version shows no CPU,
+  memory or disk until you update it; its use is counted by the server.
 - Build output is kept there between checks, in `helper/` in the per-user ForgeTrain directory.
 
 Agents always run on this computer.
@@ -1554,9 +1557,9 @@ All endpoints are JSON. Send `Authorization: Bearer <token>` when a token is con
 | `GET /api/remote/token`, `POST /api/remote/token` `{}` | The token in force after a restart and QR codes that include it (403 on a server without token) / generate or rotate it, applied on restart (409 when `FORGETRAIN_TOKEN` or `server.token` set it) |
 | `GET /api/rules`, `POST /api/rules` `{text}`, `POST /api/rules/{id}/{accept\|reject}` `{text?}` | [Learned rules](#rules-learned-from-failures): each answers with those `proposed` and `accepted` |
 | `GET /api/notify`, `POST /api/notify` `{enabled, events, details, server?, token?, new_topic?}` | [Phone notifications](#phone-notifications): the settings, `topic`, `subscribe` address and `qr`, `has_token` (never the token), `last_sent` and `last_error` / save them |
-| `GET /api/helpers`, `POST /api/helpers/invite` `{}`, `DELETE /api/helpers/{id}` | [Helper computers](#helper-computers): `helpers` (`name`, `os`, `online`, `usable`, `running`) and the `commands` each project lets them run / a one-time code, in the `commands` to join with / remove one. Helpers themselves use `/api/helper/`, with a token that opens nothing else |
+| `GET /api/helpers`, `POST /api/helpers/invite` `{}`, `DELETE /api/helpers/{id}` | [Helper computers](#helper-computers): `helpers` (`name`, `os`, `online`, `usable`, `running`; `machine`, as in `/api/system`, null when it says nothing; `usage`) and the `commands` each project lets them run / a one-time code, in the `commands` to join with / remove one. Helpers themselves use `/api/helper/`, with a token that opens nothing else |
 | `POST /api/notify/test` `{}` | Send a test notification with the saved settings (400 with the reason if it cannot be sent) |
-| `GET /api/system` | Server resources: `hostname`, `os`, `cpu` (`count`, `usage_percent`, `load_average`, null on Windows), `memory` and `swap`, `server` (`version`, `uptime_seconds`, own `memory`), `projects` (`disk` `total`/`free` of the repository's volume, `worktrees_bytes`, measured in the background at most once a minute and null until the first result) and `agents` (processes, `cpu_percent` of the machine and `memory` of each running task's process tree). Sizes in bytes |
+| `GET /api/system` | Server resources: `hostname`, `os`, `cpu` (`count`, `usage_percent`, `load_average`, null on Windows), `memory` and `swap`, `server` (`version`, `uptime_seconds`, own `memory`), `projects` (`disk` `total`/`free` of the repository's volume, `worktrees_bytes`, measured in the background at most once a minute and null until the first result) and `agents` (processes, `cpu_percent` of the machine and `memory` of each running task's process tree). `usage`: what this computer did `today` and in the last `week` and `month` (`passed`, `failed` and `lost` checks, `check_seconds`, `agents`, `agent_seconds`), 30 days at most. Sizes in bytes |
 | `GET /api/accounts[?refresh=1]`, `POST /api/accounts` `{name, provider, mode, api_key?, weekly_limit?}` | Agent accounts, including current logins (`implicit`), with cached usage (`refresh=1`: check now) / add. `usage`: `source` (`live`, `session`, `local`, `none`), `five_hour`, `weekly`, `models` (per-model windows), `model_tokens` (ledger by model), `data_at`, `checked_at` |
 | `POST /api/accounts/{id}/refresh` | Check one account's usage now |
 | `POST /api/accounts/{id}` `{enabled?, weekly_limit?}`, `DELETE /api/accounts/{id}` | Change / remove an account |

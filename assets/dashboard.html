@@ -308,6 +308,9 @@ select { font: inherit; color: var(--ink); background: var(--field); border: 1px
 .res { display: grid; gap: 4px; min-width: 0; }
 .sys .group { display: grid; gap: 5px; border-top: 1px solid var(--line); padding-top: 8px; margin-top: 2px; }
 .sys .small { overflow-wrap: anywhere; }
+.helper { display: grid; gap: 10px; border: 1px solid var(--line); border-radius: 8px; padding: 12px; margin-bottom: 8px; }
+.use { display: grid; grid-template-columns: 58px minmax(0, 1fr); gap: 8px; font-size: 12px; color: var(--muted); }
+.use > span:last-child { color: var(--ink); font-variant-numeric: tabular-nums; }
 .sys b.name { font-size: 13px; overflow-wrap: anywhere; }
 
 .subnav { display: none; grid-column: 1 / -1; border: 1px solid var(--control); border-radius: 6px; overflow: hidden; background: var(--panel); }
@@ -1550,10 +1553,10 @@ const HELP = {
   free: "Works without any account.",
   freeTier: "Has a free tier, with a free account.",
   paid: "Needs a paid account or API key.",
-  cpu: "Processor use of the server's computer. More agents at the same time need more CPU.",
-  ram: "Memory use of the server's computer.",
-  swap: "Memory moved to disk. Heavy use suggests running fewer agents at the same time.",
-  disk: "Space used on the disk holding this repository's worktrees.",
+  cpu: "Processor use of this computer. More agents or checks at the same time need more CPU.",
+  ram: "Memory use of this computer.",
+  swap: "Memory moved to disk. Heavy use suggests running fewer agents or checks at the same time.",
+  disk: "Space used on the disk where ForgeTrain works on this computer.",
   worktrees: "Disk space taken by the task and train worktrees.",
   agentUse: "CPU and memory used by this running task's processes.",
   server: "ForgeTrain server: version, uptime and its own memory use.",
@@ -3079,7 +3082,11 @@ function renderHelpers(h) {
   if (h.helpers.length > helperCount) render("helperInvite", "");
   helperCount = h.helpers.length;
   render("helpersNote", h.helpers.length ? `${h.helpers.filter(x => x.online && x.usable).length} of ${h.helpers.length} there` : "none");
-  render("helperList", `<div class="list">${h.helpers.map(x => `<div class="item"><div><strong>${esc(x.name)}</strong><div class="small">${state(x)}</div></div><div class="spacer"></div><button type="button" data-helper="remove" data-id="${esc(x.id)}" data-name="${esc(x.name)}" aria-label="Remove ${esc(x.name)}">Remove</button></div>`).join("")}</div>
+  const machine = (x) => !x.online ? "" : !x.machine ? `<div class="small">No data of this computer. If none comes, its ForgeTrain is an older version: update it there.</div>`
+    : `<div class="sys">${machineParts(x.machine, "helper-" + x.id)}${x.machine.disk ? `<div class="res">${diskPart(x.machine.disk, `helper-${x.id}-disk`)}</div>` : ""}</div>`;
+  const about = (x) => x.online && x.machine ? `<div class="small">ForgeTrain v${esc(x.machine.build)} · helping for ${duration(x.machine.uptime_seconds)}${x.machine.os ? ` · ${esc(x.machine.os)}` : ""}</div>` : "";
+  render("helperList", h.helpers.map(x => `<div class="helper"><div class="row" style="align-items:center"><div><b class="name">${esc(x.name)}</b><div class="small">${state(x)}</div></div><div class="spacer"></div><button type="button" data-helper="remove" data-id="${esc(x.id)}" data-name="${esc(x.name)}" aria-label="Remove ${esc(x.name)}">Remove</button></div>
+    ${machine(x)}<div class="sys"><div class="group">${usagePart(x.usage)}</div></div>${about(x)}</div>`).join("") + `
     ${h.helpers.length && none.length ? `<div class="small" style="margin-top:8px">${none.join(", ")}: no check may run there yet. Choose which under Validation, in the project's settings.</div>` : ""}`);
 }
 async function helperAction(el) {
@@ -3114,22 +3121,38 @@ function duration(s) {
   if (s < 86400) return `${Math.floor(s / 3600)}h ${Math.floor(s % 3600 / 60)}m`;
   return `${Math.floor(s / 86400)}d ${Math.floor(s % 86400 / 3600)}h`;
 }
-function renderSystem(s) {
+// CPU, memory and swap of a computer, the server's or a helper's.
+function machineParts(s, id) {
   const pct = (used, total) => ({ used_pct: total ? used / total * 100 : 0 });
-  const m = s.memory, w = s.swap, load = s.cpu.load_average;
+  const m = s.memory, w = s.swap, load = s.cpu.load_average, cpus = `${s.cpu.count} CPU${s.cpu.count === 1 ? "" : "s"}`;
   const ram = `${fmtBytes(m.used)} of ${fmtBytes(m.total)} used, ${fmtBytes(m.available)} available`;
+  return `<div class="res">` + meter("CPU", { used_pct: s.cpu.usage_percent || 0 }, "cpu", id + "-cpu", cpus) +
+    `<div class="small">${cpus}${load ? ` · load ${load.map(l => l.toFixed(2)).join(" ")}` : ""}</div></div>` +
+    `<div class="res">` + meter("RAM", pct(m.used, m.total), "ram", id + "-ram", ram) + `<div class="small">${ram}</div></div>` +
+    (w.total ? `<div class="res">${meter("Swap", pct(w.used, w.total), "swap", id + "-swap", `${fmtBytes(w.used)} of ${fmtBytes(w.total)}`)}</div>` : "");
+}
+function diskPart(d, id) {
+  return meter("Disk", { used_pct: d.total ? (d.total - d.free) / d.total * 100 : 0 }, "disk", id, d.mount) + `<div class="small">${fmtBytes(d.free)} free of ${fmtBytes(d.total)}</div>`;
+}
+// What a computer did for ForgeTrain. Checks at the same time add up. Agents only run on the server.
+function usagePart(u, agents) {
+  const line = (label, x) => {
+    const n = x.passed + x.failed + x.lost;
+    const checks = n || x.check_seconds >= 1 ? `${n} check${n === 1 ? "" : "s"}${x.failed ? `, <span class="status-bad">${x.failed} failed</span>` : ""}${x.lost ? `, <span class="status-bad">${x.lost} lost</span>` : ""} · ${duration(Math.round(x.check_seconds))}` : "no checks";
+    const runs = agents ? `<br>${x.agents ? `${x.agents} agent run${x.agents === 1 ? "" : "s"} · ${duration(Math.round(x.agent_seconds))}` : "no agents"}` : "";
+    return `<div class="use"><span>${label}</span><span>${checks}${runs}</span></div>`;
+  };
+  return `<b class="name">Use</b>` + line("Today", u.today) + line("7 days", u.week) + line("30 days", u.month);
+}
+function renderSystem(s) {
   snapHost = s.hostname || "";
-  render("system",
-    `<div class="res">` + meter("CPU", { used_pct: s.cpu.usage_percent }, "cpu", "sys-cpu", `${s.cpu.count} CPUs`) +
-    `<div class="small">${s.cpu.count} CPUs${load ? ` · load ${load.map(l => l.toFixed(2)).join(" ")}` : ""}</div></div>` +
-    `<div class="res">` + meter("RAM", pct(m.used, m.total), "ram", "sys-ram", ram) + `<div class="small">${ram}</div></div>` +
-    (w.total ? `<div class="res">${meter("Swap", pct(w.used, w.total), "swap", "sys-swap", `${fmtBytes(w.used)} of ${fmtBytes(w.total)}`)}</div>` : "") +
+  render("system", machineParts(s, "sys") +
     s.projects.map(p => `<div class="group"><b class="name" title="${esc(p.repo)}">${esc(p.name)}</b>` +
-      (p.disk ? meter("Disk", pct(p.disk.total - p.disk.free, p.disk.total), "disk", `sys-disk-${p.name}`, p.disk.mount) +
-        `<div class="small">${fmtBytes(p.disk.free)} free of ${fmtBytes(p.disk.total)}</div>` : `<div class="small">disk space unknown</div>`) +
+      (p.disk ? diskPart(p.disk, `sys-disk-${p.name}`) : `<div class="small">disk space unknown</div>`) +
       `<div class="small"${tip("worktrees", `sys-worktrees-${p.name}`)}>worktrees ${p.worktrees_bytes == null ? "measuring…" : fmtBytes(p.worktrees_bytes)}</div></div>`).join("") +
     (s.agents.length ? `<div class="group"><b class="name">Running tasks</b>` + s.agents.map(a =>
       `<div class="small"${tip("agentUse", `sys-agent-${a.project}-${a.task}`, `${a.processes} process(es)`)}><span class="mono">${esc(a.task)}</span> ${esc(a.project)} · CPU ${a.cpu_percent.toFixed(0)}% · ${fmtBytes(a.memory)}</div>`).join("") + `</div>` : "") +
+    `<div class="group">${usagePart(s.usage, true)}</div>` +
     `<div class="group small wide"><div${tip("server", "sys-server")}>ForgeTrain v${esc(s.server.build)} · up ${duration(s.server.uptime_seconds)}${s.server.memory != null ? ` · uses ${fmtBytes(s.server.memory)}` : ""}</div>` +
     (s.os ? `<div>${esc(s.os)}</div>` : "") + `</div>`);
 }
